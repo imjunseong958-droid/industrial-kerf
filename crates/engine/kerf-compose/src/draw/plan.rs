@@ -142,6 +142,25 @@ impl SequencePlan {
     pub(super) fn moved_by_parents(&self, clip: &Clip, at: Time) -> Affine {
         self.taken_by_parents(clip, at).moved
     }
+
+    /// Topmost showing `gen=camera` clip at `at`, matching [`three_d::Scene`]'s camera selection.
+    pub(super) fn active_camera(&self, at: Time) -> Option<&ClipPlan> {
+        let mut active = None;
+        for track in self.tracks.iter().filter(|track| track.shows) {
+            for shown in &track.shown {
+                if !shown.shows(at) {
+                    continue;
+                }
+                if matches!(
+                    &shown.plan.clip.content,
+                    Content::Generator { fx, .. } if fx == "camera"
+                ) {
+                    active = Some(&shown.plan);
+                }
+            }
+        }
+        active
+    }
 }
 
 impl Rig {

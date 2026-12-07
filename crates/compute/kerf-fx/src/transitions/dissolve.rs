@@ -1,10 +1,10 @@
-//! Dissolves (the classic Cross Dissolve / Dip / Film / Additive family stays in `legacy.rs`,
-//! whose output the golden images pin).
+//! Dissolve transitions.
 
 use super::{
     add_light, bell, blurred, fbm, hash, luma, mid_mix, mix, paint, scale4, smoothstep, Tx,
 };
 use kerf_draw::Image;
+use rayon::prelude::*;
 
 /// Perceptual (≈ gamma 2.2) luma of a premultiplied linear pixel, 0..1.
 pub(crate) fn perceptual_luma(c: [f32; 4]) -> f32 {
@@ -14,6 +14,28 @@ pub(crate) fn perceptual_luma(c: [f32; 4]) -> f32 {
 pub(super) fn apply(id: &str, t: &Tx) -> Option<Image> {
     let p = t.p;
     Some(match id {
+        "film_dissolve" => {
+            // Blend in gamma-2.2 perceptual space for a filmic, non-dipping cross dissolve.
+            let mut out = Image::new(t.a.w, t.a.h);
+            out.px
+                .par_iter_mut()
+                .zip(t.a.px.par_iter().zip(t.b.px.par_iter()))
+                .for_each(|(o, (x, y))| {
+                    let g = 1.0 / 2.2;
+                    let v = x.max(0.0).powf(g) * (1.0 - p) + y.max(0.0).powf(g) * p;
+                    *o = v.powf(2.2);
+                });
+            out
+        }
+        "additive_dissolve" => {
+            let (ka, kb) = ((2.0 * (1.0 - p)).min(1.0), (2.0 * p).min(1.0));
+            let mut out = Image::new(t.a.w, t.a.h);
+            out.px
+                .par_iter_mut()
+                .zip(t.a.px.par_iter().zip(t.b.px.par_iter()))
+                .for_each(|(o, (x, y))| *o = (x * ka + y * kb).min(1.0));
+            out
+        }
         "blur_dissolve" => {
             let sigma = t.px("blur") * 0.5;
             let k = smoothstep(0.25, 0.75, p);

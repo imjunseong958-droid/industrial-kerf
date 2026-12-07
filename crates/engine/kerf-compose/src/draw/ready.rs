@@ -161,7 +161,7 @@ impl Drawing {
             })?,
             None => before()?,
         };
-        if self.pass != Pass::Picture {
+        if self.current_pass() != Pass::Picture {
             let picture = Arc::make_mut(&mut ready.picture);
             self.as_pass(sequence, plan, picture, &ready.placement, (at, scale), size);
         }

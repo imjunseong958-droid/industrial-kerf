@@ -54,6 +54,7 @@ mod geometry;
 mod gpu;
 mod heard;
 mod ids;
+pub(crate) mod kernel;
 mod output;
 mod plan;
 mod ready;
@@ -113,6 +114,10 @@ pub fn sequence_world_spec(
 }
 
 type Result<T> = std::result::Result<T, ComposeError>;
+
+thread_local! {
+    static PASS_OVERRIDE: std::cell::Cell<Option<Pass>> = const { std::cell::Cell::new(None) };
+}
 
 /// A program ready to draw.
 pub(crate) struct Drawing {
@@ -301,9 +306,32 @@ impl Drawing {
         drawn
     }
 
+    /// Effective pass being drawn on this thread (allowing camera AOV sub-passes during `Picture`).
+    #[inline]
+    pub(super) fn current_pass(&self) -> Pass {
+        PASS_OVERRIDE.with(|slot| slot.get()).unwrap_or(self.pass)
+    }
+
+    /// Run `body` with `pass` active on this thread, restoring any previous override on exit/panic.
+    pub(super) fn with_pass<R>(&self, pass: Pass, body: impl FnOnce() -> R) -> R {
+        struct Guard(Option<Pass>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                PASS_OVERRIDE.with(|slot| slot.set(self.0));
+            }
+        }
+        let prev = PASS_OVERRIDE.with(|slot| {
+            let old = slot.get();
+            slot.set(Some(pass));
+            old
+        });
+        let _guard = Guard(prev);
+        body()
+    }
+
     /// A clip's blend, which a pass does not have: it is laid over what is behind it.
     fn blend(&self, blend: Blend) -> Blend {
-        if self.pass == Pass::Picture {
+        if self.current_pass() == Pass::Picture {
             blend
         } else {
             Blend::Normal
@@ -322,7 +350,7 @@ impl Drawing {
         size: (usize, usize),
     ) {
         let to_output = &placement.to_output;
-        match self.pass {
+        match self.current_pass() {
             Pass::Picture => {}
             Pass::Motion => {
                 // The clip a frame on, and where what is at an output pixel now is then, as the

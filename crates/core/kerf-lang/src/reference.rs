@@ -201,19 +201,15 @@ pub fn reference_compact(catalog: &Catalog) -> String {
 
     writeln!(
         out,
-        "\n## Extended catalog (search on demand)\n\
-         Search by look or intent with `look(effects=\"<words>\"[, area=\"edit|color|motion|vfx|image\"])`, inspect all parameters with `look(effect=\"<id>\")`, or read `kerf://reference` / `look(help=\"reference\")`."
+        "\n## Programmable kernels & catalog\n\
+         Use `kernel.fx@1` (`code`/`stdlib`, AOVs on `gen=camera@1`) & `kernel.transition@1`; search via `look` or `kerf://reference`."
     )
     .expect("writing to a String cannot fail");
     for (label, engine, kind_filter) in [
-        (
-            "FilmCraft transitions",
-            Engine::Kerf,
-            Some(FxKind::Transition),
-        ),
-        ("FilmCraft effects", Engine::Kerf, Some(FxKind::Effect)),
-        ("Looks (`look.*` & `look.grade.*`)", Engine::Look, None),
-        ("EffectCraft raster effects", Engine::Raster, None),
+        ("Transitions", Engine::Kerf, Some(FxKind::Transition)),
+        ("Effects", Engine::Kerf, Some(FxKind::Effect)),
+        ("Looks (`look.*`)", Engine::Look, None),
+        ("Raster effects", Engine::Raster, None),
     ] {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         let mut total = 0usize;
@@ -316,38 +312,17 @@ pub fn reference(catalog: &Catalog) -> String {
     out
 }
 
-const KERF_TRANSITIONS: &str = "## Transitions from FilmCraft
-Drawn from both clips across the cut, and written
-like any transition (`transition add from=c1 to=c2 fx=push@2 dur=12f
-direction=from-east`). A direction names the side the incoming clip enters
-from, and a center is `center_x`/`center_y` in fractions of the frame.";
+const KERF_TRANSITIONS: &str = "## Programmable & standard transitions
+Use `kernel.transition@1` (`code` or `stdlib`, e.g. `transition.radial_wave`) for code-first transitions, or built-in transitions (`transition add from=c1 to=c2 fx=push@2 dur=12f`).";
 
-const KERF_EFFECTS: &str = "## Effects from FilmCraft
-Run in stack order on a clip's picture after its
-masks. A move is the clip's own: keyframes, an expression, or a look.
-Written like any effect (`fx c1 add color.lumetri@2 exposure=0.5`); `look`
-with `effect: \"<id>\"` lists the parameters of one, or of a transition. A
-point is `<name>_x`/`<name>_y` across the picture (0 to 1), an offset is in pixels, a curve is text of `x,y` points from 0 to 1, a LUT
-is a quoted `.cube` or `.3dl` path, and another track is its id
-(`matte=V2`), read even while it is hidden. Sizes are the clip's source
-pixels. An id at version 2 was an EffectCraft effect that FilmCraft's
-replaced; version 1 of it no longer reads.";
+const KERF_EFFECTS: &str = "## Programmable kernels & standard effects
+Use `kernel.fx@1` (`code` or `stdlib`, e.g. `optics.depth_fog`, `grade.filmic`) for code-first filters; adjacent stages fuse in E-Graph, and on `gen=camera@1` they read `depth(uv)`, `normal(uv)`, `velocity(uv)`. Use `look(effect: \"<id>\")` for parameters.";
 
 const LOOKS: &str = "## Looks
-Playful effects written in the Kerf language from the effects above, behind
-a few parameters. A clip takes one like any effect (`fx c1
-add look.shake@1 intensity=0.7 hit=12f`), a title the Titles ones, and a cut
-the Transitions ones like any transition. A time parameter is a time in the
-clip (`12f`, `0.5s`). The document keeps the one line; `fx c1 flatten 1`
-replaces the look at that place with what it expands to. A project's own
-looks are `.kerf/looks/*.kerflook` files.
+Declarative effects in `.kerf`/`.kerflook` expanding to built-ins (`fx c1 add look.shake@1 intensity=0.7 hit=12f`; `fx c1 flatten 1` expands inline). Project looks live in `.kerf/looks/*.kerflook`. Grades (`look.grade.*`) stack with animatable `amount`.";
 
-Grades (`look.grade.*`) stack as `fx` lines, each on what the line above drew,
-so order matters, and each with its own `amount`, which animates
-(`amount={0f:0 24f:1:ease}`). At 0 a grade is not there, to the byte.";
-
-const RASTER: &str = "## Effects kept from EffectCraft
-Restoration (grain, dust, rolling shutter, lens, upscaling), key/matte clean-up, curves, and blurs/distortions. Run in stack order beside FilmCraft's effects; use `look` (`effects:` / `effect:`) to search or inspect parameters.";
+const RASTER: &str = "## Restoration & raster effects
+Restoration (grain, dust, rolling shutter, lens, upscaling), key/matte clean-up, curves, and blurs; inspect parameters via `look`.";
 
 /// Secondary 3D physics, PBR material, and outline-border properties summarized on one line in
 /// [`reference`] (full descriptions remain available via `look` / `kerf catalog --kind prop`).

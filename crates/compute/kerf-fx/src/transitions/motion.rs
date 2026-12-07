@@ -368,6 +368,38 @@ pub(super) fn apply(id: &str, t: &Tx) -> Option<Image> {
                 mix(a, b, e)
             })
         }
+        "center_split" => {
+            use rayon::prelude::*;
+            let (wf, hf) = (t.a.w as f64, t.a.h as f64);
+            let pd = t.p as f64;
+            let mut out = t.b.clone();
+            let off_x = wf * 0.5 * pd;
+            let off_y = hf * 0.5 * pd;
+            let quads = [
+                (-off_x, -off_y, 0.0f32, 0.0f32),
+                (off_x, -off_y, 0.5, 0.0),
+                (-off_x, off_y, 0.0, 0.5),
+                (off_x, off_y, 0.5, 0.5),
+            ];
+            for (dx, dy, qx, qy) in quads {
+                let mut q = Image::new(t.a.w, t.a.h);
+                q.px.par_chunks_mut(t.a.w * 4)
+                    .enumerate()
+                    .for_each(|(y, row)| {
+                        let v = (y as f32 + 0.5) / t.a.h as f32;
+                        for x in 0..t.a.w {
+                            let u = (x as f32 + 0.5) / t.a.w as f32;
+                            if u >= qx && u < qx + 0.5 && v >= qy && v < qy + 0.5 {
+                                let i = (y * t.a.w + x) * 4;
+                                row[x * 4..x * 4 + 4].copy_from_slice(&t.a.px[i..i + 4]);
+                            }
+                        }
+                    });
+                let q = q.transformed(t.a.w, t.a.h, &kerf_geom::Affine::translate(dx, dy));
+                kerf_draw::blend::composite(&mut out, &q, 1.0, kerf_draw::Blend::Normal);
+            }
+            out
+        }
         _ => return None,
     })
 }

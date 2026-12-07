@@ -202,6 +202,12 @@ enum Op {
         per_source: f64,
         seed: u32,
     },
+    /// Programmable pure kernel (`kernel.fx`): E-Graph-fused WGSL compute shader (4-binding or
+    /// 7-binding AOV camera optical stack).
+    KernelProgram {
+        effect: kerf_model::Effect,
+        at: Time,
+    },
 }
 
 /// Execution context for GPU ops that sample another track (`TrackMatte`) or another clip moment
@@ -1062,10 +1068,10 @@ impl Drawing {
                 if !shown.shows(at) {
                     continue;
                 }
-                if track
-                    .pair_at(shown_idx, at)
-                    .is_some_and(|pair| transition_kernel(pair, at, (w, h), scale).is_none())
-                {
+                if track.pair_at(shown_idx, at).is_some_and(|pair| {
+                    pair.def.id.as_str() != kernel::KERNEL_TRANSITION
+                        && transition_kernel(pair, at, (w, h), scale).is_none()
+                }) {
                     return false;
                 }
                 if self.gpu_can_draw_clip(gpu, plan, shown, at, scale) {
@@ -1077,6 +1083,26 @@ impl Drawing {
                 } else {
                     return false;
                 }
+            }
+        }
+        if self.current_pass() == Pass::Picture
+            && let Some(camera) = plan.active_camera(at)
+            && !camera.effects.is_empty()
+        {
+            let shape = Shape {
+                size: (w, h),
+                source: (w, h),
+                to_output: Affine::IDENTITY,
+                per_source: scale,
+                source_per: scale,
+                past: None,
+            };
+            let time = camera.clip.time_at(at);
+            if self
+                .gpu_ops(plan, camera, time, at, scale, &shape)
+                .is_none()
+            {
+                return false;
             }
         }
         // Keep single-clip CPU-only timelines on CPU (avoiding upload+readback overhead),
@@ -1143,7 +1169,7 @@ impl Drawing {
         if count >= 2 && !gpu.fits(w, h * 2) {
             return false;
         }
-        if self.pass != Pass::Picture {
+        if self.current_pass() != Pass::Picture {
             return true;
         }
         let scene = three_d::Scene::at(plan, at, (w, h));
@@ -1194,14 +1220,14 @@ impl Drawing {
         scale: f64,
     ) -> bool {
         let plan = &shown.plan;
-        if matches!(plan.source, Source::Adjustment) && self.pass != Pass::Picture {
+        if matches!(plan.source, Source::Adjustment) && self.current_pass() != Pass::Picture {
             return true;
         }
         // A mesh is shaded via the GPU deferred G-buffer kernel (`depth.wgsl::gbuffer`), including
         // shadows (planes + mesh BVHs), environment IBL, masks, reveal wipes, and any GPU-capable
         // post-raster effects. Only meshes carrying a CPU-only effect under shadows/IBL stay on CPU.
         if matches!(plan.source, Source::Mesh) {
-            if self.pass != Pass::Picture
+            if self.current_pass() != Pass::Picture
                 || self.gpu_mesh_gbuffer_eligible(sequence, shown, at, scale)
             {
                 return true;
@@ -1251,7 +1277,7 @@ impl Drawing {
         }
         let size = output_size(sequence.width, sequence.height, scale);
         let scene = three_d::Scene::at(sequence, at, size);
-        let scene = if self.pass == Pass::Picture {
+        let scene = if self.current_pass() == Pass::Picture {
             scene
         } else {
             scene.bare()
@@ -1377,6 +1403,15 @@ impl Drawing {
                 return None;
             }
             let before = ops.len();
+            if effect.fx.as_str() == kernel::KERNEL_FX {
+                let (src, _) = kernel::resolve_fx_source(&effect.params).ok()?;
+                let _ = kernel::compile_cached(&[src]).ok()?;
+                ops.push(Op::KernelProgram {
+                    effect: effect.clone(),
+                    at: time,
+                });
+                continue;
+            }
             if effect.fx.as_str() == "image.warp" {
                 ops.push(Op::MeshWarp {
                     effect: effect.clone(),
@@ -1515,10 +1550,33 @@ impl Drawing {
         at: Time,
         scale: f64,
         angle: Option<&kerf_model::Id>,
-        multi: Option<&mut MultiPassCache>,
+        mut multi: Option<&mut MultiPassCache>,
     ) -> Option<GpuPicture> {
         let plan = &self.sequences[index];
         let (w, h) = output_size(plan.width, plan.height, scale);
+        let pass = self.current_pass();
+        let active_cam = (pass == Pass::Picture)
+            .then(|| plan.active_camera(at))
+            .flatten()
+            .filter(|cam| !cam.effects.is_empty());
+        let cam_mask = active_cam.map_or(kerf_kernel::program::InputMask::EMPTY, |cam| {
+            kernel::required_inputs(&cam.effects)
+        });
+        if let Some(cache) = multi.as_deref_mut()
+            && cam_mask.contains(kerf_kernel::program::InputMask::VELOCITY)
+        {
+            cache.motion_step.get_or_insert(self.step);
+        }
+        let mut local_multi =
+            (multi.is_none() && cam_mask.needs_aov_layout()).then(|| MultiPassCache {
+                bare_scene: None,
+                bare_built: None,
+                next_scenes: HashMap::new(),
+                motion_step: cam_mask
+                    .contains(kerf_kernel::program::InputMask::VELOCITY)
+                    .then_some(self.step),
+                binned: HashMap::new(),
+            });
         let mut canvas = frame.clear(w as u32, h as u32);
         let tracks = self.in_order(plan, at, scale, angle);
         let in_depth = tracks.iter().any(|track| {
@@ -1528,7 +1586,8 @@ impl Drawing {
                 .any(|shown| shown.shows(at) && shown.plan.three_d)
         });
         let mut depth = if in_depth {
-            Some(self.gpu_depth(frame, plan, &tracks, at, scale, (w, h), multi)?)
+            let cache_ref = multi.as_deref_mut().or(local_multi.as_mut());
+            Some(self.gpu_depth(frame, plan, &tracks, at, scale, (w, h), cache_ref)?)
         } else {
             None
         };
@@ -1563,7 +1622,74 @@ impl Drawing {
                 (w, h),
             )?;
         }
-        if self.captions && self.pass == Pass::Picture {
+        if let Some(camera) = active_cam {
+            drop(depth);
+            let depth_aov = if cam_mask.contains(kerf_kernel::program::InputMask::DEPTH) {
+                let cache_ref = multi.as_deref_mut().or(local_multi.as_mut());
+                Some(self.with_pass(Pass::Depth, || {
+                    self.gpu_draw_cached(frame, index, at, scale, angle, cache_ref)
+                })?)
+            } else {
+                None
+            };
+            let normal_aov = if cam_mask.contains(kerf_kernel::program::InputMask::NORMAL) {
+                let cache_ref = multi.as_deref_mut().or(local_multi.as_mut());
+                Some(self.with_pass(Pass::Normals, || {
+                    self.gpu_draw_cached(frame, index, at, scale, angle, cache_ref)
+                })?)
+            } else {
+                None
+            };
+            let velocity_aov = if cam_mask.contains(kerf_kernel::program::InputMask::VELOCITY) {
+                let cache_ref = multi.or(local_multi.as_mut());
+                let raw = self.with_pass(Pass::Motion, || {
+                    self.gpu_draw_cached(frame, index, at, scale, angle, cache_ref)
+                })?;
+                Some(frame.whole_or_nothing(raw)?)
+            } else {
+                None
+            };
+            let shape = Shape {
+                size: (w, h),
+                source: (w, h),
+                to_output: Affine::IDENTITY,
+                per_source: scale,
+                source_per: scale,
+                past: None,
+            };
+            let time = camera.clip.time_at(at);
+            let ops = self.gpu_ops(plan, camera, time, at, scale, &shape)?;
+            let ctx = OpCtx {
+                sequence: plan,
+                plan: camera,
+                at,
+                scale,
+                canvas: (canvas.w, canvas.h),
+                to_output: Affine::IDENTITY,
+                nested: false,
+            };
+            canvas = self.run_gpu_ops_with_aovs(
+                frame,
+                canvas,
+                &ops,
+                &ctx,
+                (
+                    depth_aov.as_ref(),
+                    normal_aov.as_ref(),
+                    velocity_aov.as_ref(),
+                ),
+            )?;
+            if let Some(p) = depth_aov {
+                frame.release(p);
+            }
+            if let Some(p) = normal_aov {
+                frame.release(p);
+            }
+            if let Some(p) = velocity_aov {
+                frame.release(p);
+            }
+        }
+        if self.captions && pass == Pass::Picture {
             for caption in plan.captions.iter().filter(|caption| caption.shows(at)) {
                 if let Some(roi) = caption_extent(caption, plan, scale, (w, h)) {
                     let key = caption_roi_key(caption, plan, scale, (w, h), roi);
@@ -1591,7 +1717,17 @@ impl Drawing {
         (at, scale): (Time, f64),
     ) -> Option<GpuPicture> {
         let (w, h) = (canvas.w, canvas.h);
-        let kernel = transition_kernel(pair, at, (w as usize, h as usize), scale)?;
+        let is_kernel = pair.def.id.as_str() == kernel::KERNEL_TRANSITION;
+        let legacy_kernel = if is_kernel {
+            None
+        } else {
+            Some(transition_kernel(
+                pair,
+                at,
+                (w as usize, h as usize),
+                scale,
+            )?)
+        };
         let (from, to) = (&track.shown[pair.from], &track.shown[pair.to]);
         let mut side = |frame: &mut GpuFrame<'static>, shown: Option<&Shown>| {
             let empty = frame.clear(w, h);
@@ -1615,7 +1751,12 @@ impl Drawing {
         };
         let a = side(frame, outgoing)?;
         let b = side(frame, incoming)?;
-        let mixed = kernel.run(frame, &a, &b)?;
+        let mixed = if is_kernel {
+            let p = progress(at, pair.start, pair.end) as f32;
+            kernel::run_transition_gpu(frame, &pair.params, &a, &b, p, at)?
+        } else {
+            legacy_kernel?.run(frame, &a, &b)?
+        };
         frame.release(a);
         frame.release(b);
         let out = if self.hard {
@@ -1687,7 +1828,7 @@ impl Drawing {
             return Some(canvas);
         }
         if matches!(plan.source, Source::Adjustment) {
-            if self.pass != Pass::Picture {
+            if self.current_pass() != Pass::Picture {
                 return Some(canvas);
             }
             let shape = self.gpu_shape(sequence, plan, at, scale, None);
@@ -1774,14 +1915,14 @@ impl Drawing {
         let kept = ready.crop.unwrap_or(whole);
         // A picture that moves while its shutter is open is smeared over where it goes; a pass,
         // which says one thing of each pixel, is not.
-        let smeared = (self.pass == Pass::Picture)
+        let smeared = (self.current_pass() == Pass::Picture)
             .then(|| sequence.smeared(plan, &ready.placement, scale, kept))
             .flatten();
         let canvas = match smeared {
             Some(places) => {
                 frame.smeared(canvas, &ready.picture, &places, kept, ready.opacity, blend)
             }
-            None if self.pass == Pass::Picture => frame.composite_ewa(
+            None if self.current_pass() == Pass::Picture => frame.composite_ewa(
                 canvas,
                 &ready.picture,
                 &ready.placement.to_output,
@@ -1818,7 +1959,7 @@ impl Drawing {
         size: (usize, usize),
         mut multi: Option<&'c mut MultiPassCache>,
     ) -> Option<Depth<'c>> {
-        let scene = if self.pass == Pass::Picture {
+        let scene = if self.current_pass() == Pass::Picture {
             let full = three_d::Scene::at(plan, at, size);
             if let Some(cache) = multi.as_deref_mut()
                 && cache.bare_scene.is_none()
@@ -1977,7 +2118,7 @@ impl Drawing {
                 picture,
             })
             .collect();
-        let built = if self.pass != Pass::Picture
+        let built = if self.current_pass() != Pass::Picture
             && let Some(cache) = multi.as_deref_mut()
         {
             if let Some(cached) = &cache.bare_built {
@@ -2122,7 +2263,7 @@ impl Drawing {
         scale: f64,
     ) -> bool {
         let plan = &shown.plan;
-        match self.pass {
+        match self.current_pass() {
             Pass::Picture => {
                 if plan.effects.is_empty() {
                     return true;
@@ -2142,7 +2283,7 @@ impl Drawing {
     }
 
     /// Rasterize one or more GPU-rasterizable 3D meshes in a single lock-free tile-binned
-    /// 2×2 MSAA compute pass for the active `self.pass` (`Picture`, `Ids`, `Depth`, `Relative`,
+    /// 2×2 MSAA compute pass for the active `self.current_pass()` (`Picture`, `Ids`, `Depth`, `Relative`,
     /// `Normals`, `Clay`, or `Motion`).
     #[expect(
         clippy::too_many_arguments,
@@ -2160,7 +2301,7 @@ impl Drawing {
         ink: Option<(f32, [f32; 4])>,
     ) -> Option<Option<GpuPicture>> {
         let canvas_usize = (size.0 as usize, size.1 as usize);
-        let bin_step = if self.pass == Pass::Motion {
+        let bin_step = if self.current_pass() == Pass::Motion {
             Some(self.step)
         } else {
             depth.multi.as_deref().and_then(|cache| cache.motion_step)
@@ -2254,7 +2395,7 @@ impl Drawing {
             }
         };
 
-        let drawn = match self.pass {
+        let drawn = match self.current_pass() {
             Pass::Picture => {
                 if let Some((ink_px, ink_color)) = ink {
                     let raw_depths = depths.map(|_| frame.depths(size));
@@ -2392,12 +2533,16 @@ impl Drawing {
                     .clone()
             })
         });
-        let ink_opt = (self.pass == Pass::Picture)
+        let ink_opt = (self.current_pass() == Pass::Picture)
             .then(|| three_d::mesh::clip_ink(plan, time, f64::from(size.1)))
             .flatten();
         let max_storage = frame.gpu().max_storage_buffer_binding_size();
-        let use_gpu_raster =
-            three_d::mesh::can_gpu_raster(plan, time, self.pass == Pass::Picture, max_storage);
+        let use_gpu_raster = three_d::mesh::can_gpu_raster(
+            plan,
+            time,
+            self.current_pass() == Pass::Picture,
+            max_storage,
+        );
         let drawn = if use_gpu_raster {
             let Some(drawn) = self.gpu_raster_meshes(
                 frame,
@@ -2414,7 +2559,7 @@ impl Drawing {
             };
             Some(drawn)
         } else {
-            if self.pass == Pass::Picture
+            if self.current_pass() == Pass::Picture
                 && !three_d::mesh::can_gpu_gbuffer(&depth.scene, plan, time)
             {
                 return None;
@@ -2473,7 +2618,7 @@ impl Drawing {
                 drawn = frame.mask(drawn, &specs)?;
             }
         }
-        if self.pass == Pass::Picture && !plan.effects.is_empty() {
+        if self.current_pass() == Pass::Picture && !plan.effects.is_empty() {
             let shape = self.gpu_shape(sequence, plan, at, scale, None);
             let ops = self.gpu_ops(sequence, plan, time, at, scale, &shape)?;
             let ctx = OpCtx {
@@ -2493,14 +2638,14 @@ impl Drawing {
     /// True when a `Source::Mesh` clip can be merged into a single unified GPU 3D raster pass (or
     /// occlusion-exact G-buffer bin) alongside other opaque normal-blended meshes in a crossing run.
     fn gpu_mesh_batchable(&self, sequence: &SequencePlan, shown: &Shown, at: Time) -> bool {
-        if self.pass == Pass::Picture && self.hard {
+        if self.current_pass() == Pass::Picture && self.hard {
             return false;
         }
         let plan = &shown.plan;
         if !matches!(plan.source, Source::Mesh)
-            || (self.pass == Pass::Picture && plan.blend != Blend::Normal)
+            || (self.current_pass() == Pass::Picture && plan.blend != Blend::Normal)
             || !plan.clip.masks.is_empty()
-            || (self.pass == Pass::Picture && !plan.effects.is_empty())
+            || (self.current_pass() == Pass::Picture && !plan.effects.is_empty())
         {
             return false;
         }
@@ -2510,7 +2655,9 @@ impl Drawing {
             Some((Reveal::Wipe { .. }, _, _)) => return false,
         };
         let time = sequence.placement(plan, at).time();
-        if self.pass == Pass::Picture && three_d::mesh::clip_ink(plan, time, 1.0).is_some() {
+        if self.current_pass() == Pass::Picture
+            && three_d::mesh::clip_ink(plan, time, 1.0).is_some()
+        {
             return false;
         }
         let opacity = (number(&param(&plan.clip, "opacity").value_at(time)) * fade) as f32;
@@ -2558,7 +2705,7 @@ impl Drawing {
         {
             let mut cpu_gbuf_specs = Vec::new();
             let mut others = Vec::new();
-            let require_fit = self.pass == Pass::Picture;
+            let require_fit = self.current_pass() == Pass::Picture;
             let max_storage = frame.gpu().max_storage_buffer_binding_size();
             for &shown in run {
                 if self.gpu_mesh_batchable(sequence, shown, at) {
@@ -2571,7 +2718,7 @@ impl Drawing {
                         max_storage,
                     ) {
                         gpu_raster_specs.push((&shown.plan, placement, clip_id));
-                    } else if self.pass != Pass::Picture
+                    } else if self.current_pass() != Pass::Picture
                         || three_d::mesh::can_gpu_gbuffer(
                             &depth.scene,
                             &shown.plan,
@@ -3068,7 +3215,7 @@ impl Drawing {
                 pre_crop,
                 &shape.to_output,
                 canvas_box,
-                self.pass == Pass::Picture,
+                self.current_pass() == Pass::Picture,
             );
             if dom_plan.culled {
                 return Some(None);
@@ -3230,7 +3377,7 @@ impl Drawing {
                 _ => plan.letterboxed,
             };
         let placement = Placement::of(plan, at, to_output);
-        if self.pass != Pass::Picture {
+        if self.current_pass() != Pass::Picture {
             let out_size = (canvas.0 as usize, canvas.1 as usize);
             picture = self.gpu_as_pass(
                 frame,
@@ -3262,7 +3409,7 @@ impl Drawing {
     ) -> Option<GpuPicture> {
         let to_output = &placement.to_output;
         let pic_size = (f64::from(picture.w), f64::from(picture.h));
-        match self.pass {
+        match self.current_pass() {
             Pass::Picture => Some(picture),
             Pass::Ids => {
                 let [r, g, b, _] = self.id_color(&plan.clip.id);
@@ -3453,7 +3600,7 @@ impl Drawing {
                 let memo_key = format!(
                     "nested:{}:{:?}:{}:{}:{}:{}",
                     self as *const Drawing as usize,
-                    self.pass,
+                    self.current_pass(),
                     *nested,
                     shown.flicks(),
                     scale.to_bits(),
@@ -3537,7 +3684,7 @@ impl Drawing {
                 }
             };
         }
-        if self.pass == Pass::Picture {
+        if self.current_pass() == Pass::Picture {
             for dip in track.dips.iter().filter(|dip| dip.shows(at)) {
                 let opacity = f64::from(dip.color.a) / 255.0
                     * (1.0 - (2.0 * progress(at, dip.from, dip.to) - 1.0).abs());
@@ -3703,7 +3850,8 @@ impl Drawing {
                 | Op::Bloom(_)
                 | Op::ImageClone { .. }
                 | Op::ImageHeal { .. }
-                | Op::ImageFill { .. } => dod::DomainOp::FullFrame,
+                | Op::ImageFill { .. }
+                | Op::KernelProgram { .. } => dod::DomainOp::FullFrame,
             })
             .collect()
     }
@@ -3779,7 +3927,7 @@ impl Drawing {
             pre_crop,
             &shape.to_output,
             canvas_box,
-            self.pass == Pass::Picture,
+            self.current_pass() == Pass::Picture,
         );
         dom_plan.canvas_dod
     }
@@ -3800,7 +3948,7 @@ impl Drawing {
         let Some(track) = sequence.tracks.get(track_index) else {
             return dod::PixelBox::EMPTY;
         };
-        if self.pass == Pass::Picture && track.dips.iter().any(|dip| dip.shows(at)) {
+        if self.current_pass() == Pass::Picture && track.dips.iter().any(|dip| dip.shows(at)) {
             return canvas_box;
         }
         let mut acc = dod::PixelBox::EMPTY;
@@ -4062,12 +4210,51 @@ impl Drawing {
     fn run_gpu_ops_ctx(
         &self,
         frame: &mut GpuFrame<'static>,
-        mut picture: GpuPicture,
+        picture: GpuPicture,
         ops: &[Op],
         ctx: &OpCtx<'_>,
     ) -> Option<GpuPicture> {
+        self.run_gpu_ops_with_aovs(frame, picture, ops, ctx, (None, None, None))
+    }
+
+    fn run_gpu_ops_with_aovs(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        mut picture: GpuPicture,
+        ops: &[Op],
+        ctx: &OpCtx<'_>,
+        aovs: (
+            Option<&GpuPicture>,
+            Option<&GpuPicture>,
+            Option<&GpuPicture>,
+        ),
+    ) -> Option<GpuPicture> {
         let mut i = 0;
         while i < ops.len() {
+            if let Op::KernelProgram { at, .. } = &ops[i] {
+                let mut k_effects = Vec::new();
+                let mut j = i;
+                while let Some(Op::KernelProgram { effect, .. }) = ops.get(j) {
+                    k_effects.push(effect.clone());
+                    j += 1;
+                }
+                let (audio, onset) = kernel::sequence_audio_at(ctx.sequence, ctx.at);
+                let batches = kernel::fuse_kernel_run(&k_effects, *at, audio, onset)?;
+                for batch in &batches {
+                    let next = kernel::run_program_gpu(
+                        frame,
+                        &picture,
+                        &batch.program,
+                        &batch.uniforms,
+                        None,
+                        aovs,
+                    )?;
+                    frame.release(picture);
+                    picture = next;
+                }
+                i = j;
+                continue;
+            }
             let size = (picture.w, picture.h);
             let mut chain: Vec<&GpuEffect> = Vec::new();
             let mut j = i;
@@ -4087,6 +4274,7 @@ impl Drawing {
                 continue;
             }
             picture = match &ops[i] {
+                Op::KernelProgram { .. } => unreachable!("handled above"),
                 Op::Effect(op) => op.run(frame, picture)?,
                 Op::Held(op) => op.run_held(frame, picture)?,
                 Op::Gamut(op) => op.run_in_gamut(frame, picture)?,

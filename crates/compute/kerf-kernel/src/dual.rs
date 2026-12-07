@@ -151,6 +151,8 @@ impl Num for Dual {
             0.0
         } else if (power - 1.0).abs() == 0.0 {
             self.deriv
+        } else if self.value <= 0.0 && power < 1.0 {
+            0.0
         } else {
             power * self.value.powf(power - 1.0) * self.deriv
         };
@@ -164,6 +166,8 @@ impl Num for Dual {
             0.0
         } else if (power.value - 1.0).abs() == 0.0 {
             self.deriv
+        } else if self.value <= 0.0 && power.value < 1.0 {
+            0.0
         } else {
             power.value * self.value.powf(power.value - 1.0) * self.deriv
         };
@@ -188,9 +192,20 @@ impl Num for Dual {
     }
 
     #[inline(always)]
+    fn ln(self) -> Self {
+        let value = self.value.ln();
+        let deriv = if self.deriv == 0.0 || self.value <= 0.0 {
+            0.0
+        } else {
+            self.deriv / self.value
+        };
+        Self { value, deriv }
+    }
+
+    #[inline(always)]
     fn log10(self) -> Self {
         let value = self.value.log10();
-        let deriv = if self.deriv == 0.0 {
+        let deriv = if self.deriv == 0.0 || self.value <= 0.0 {
             0.0
         } else {
             self.deriv / (self.value * std::f32::consts::LN_10)
@@ -199,11 +214,74 @@ impl Num for Dual {
     }
 
     #[inline(always)]
+    fn sin(self) -> Self {
+        let (s, c) = self.value.sin_cos();
+        Self {
+            value: s,
+            deriv: c * self.deriv,
+        }
+    }
+
+    #[inline(always)]
+    fn cos(self) -> Self {
+        let (s, c) = self.value.sin_cos();
+        Self {
+            value: c,
+            deriv: -s * self.deriv,
+        }
+    }
+
+    #[inline(always)]
+    fn tan(self) -> Self {
+        let (s, c) = self.value.sin_cos();
+        let c2 = c * c;
+        let deriv = if self.deriv == 0.0 || c2 <= 1e-12 {
+            0.0
+        } else {
+            self.deriv / c2
+        };
+        Self {
+            value: s / c,
+            deriv,
+        }
+    }
+
+    #[inline(always)]
+    fn atan2(self, x: Self) -> Self {
+        let value = self.value.atan2(x.value);
+        let h = self.value.hypot(x.value);
+        let deriv = if (self.deriv == 0.0 && x.deriv == 0.0) || h == 0.0 || !h.is_finite() {
+            0.0
+        } else {
+            ((x.value / h) * self.deriv - (self.value / h) * x.deriv) / h
+        };
+        Self { value, deriv }
+    }
+
+    #[inline(always)]
+    fn floor(self) -> Self {
+        Self {
+            value: self.value.floor(),
+            deriv: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn fract(self) -> Self {
+        Self {
+            value: self.value - self.value.floor(),
+            deriv: self.deriv,
+        }
+    }
+
+    #[inline(always)]
     fn rem_euclid(self, by: Self) -> Self {
-        let q = (self.value / by.value).floor();
+        let abs_by = by.value.abs();
+        let q = (self.value / abs_by).floor();
+        let sign_by = if by.value < 0.0 { -1.0 } else { 1.0 };
         Self {
             value: self.value.rem_euclid(by.value),
-            deriv: self.deriv - q * by.deriv,
+            deriv: self.deriv - q * sign_by * by.deriv,
         }
     }
 

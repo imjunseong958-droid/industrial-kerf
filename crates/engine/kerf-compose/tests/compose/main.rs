@@ -12,6 +12,7 @@ mod frame_key;
 mod gpu;
 mod grades;
 mod hdr;
+mod kernel;
 mod lands;
 mod mesh;
 mod motion;

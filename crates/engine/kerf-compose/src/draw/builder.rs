@@ -157,10 +157,18 @@ impl<'a> Builder<'a> {
                 "dissolve" | "crossfade" => Reveal::Dissolve,
                 kerf_model::look::STACK => Reveal::Over,
                 "wipe" => self.wipe(transition)?,
-                other if kerf_fx::transitions::filmcraft_id(other).is_some() => {
+                other
+                    if other == kernel::KERNEL_TRANSITION
+                        || kerf_fx::transitions::filmcraft_id(other).is_some() =>
+                {
                     let def = self.catalog.fx(other).ok_or_else(|| {
                         ComposeError::Invalid(format!("unknown transition `{other}`"))
                     })?;
+                    if other == kernel::KERNEL_TRANSITION {
+                        let (src, _) = kernel::resolve_transition_source(&transition.params)
+                            .map_err(ComposeError::Invalid)?;
+                        kernel::compile_cached(&[src]).map_err(ComposeError::Invalid)?;
+                    }
                     // Both clips show through the transition, which mixes them.
                     spans[from].1 = end;
                     spans[from].3 = true;

@@ -1,0 +1,2250 @@
+//! Safe, bounded, pure-functional Kernel DSL compiler for Industrial Kerf.
+//!
+//! Compiles a single declarative kernel source string into an E-Graph-optimized SSA
+//! [`crate::ir::Graph`] that executes identically across three backends:
+//!
+//! 1. **CPU (`f32`)**: direct evaluation via [`CompiledProgram::eval_pixel`].
+//! 2. **Forward-mode AD (`Dual`)**: exact analytical derivatives via [`CompiledProgram::eval_dual`],
+//!    differentiating cleanly through arithmetic, transcendentals, color-gauge ops, AND bilinear
+//!    2D texture/AOV sampling.
+//! 3. **GPU (`WGSL`)**: OpenCL-safe compute shader via [`CompiledProgram::emit_wgsl`], targeting
+//!    either the 4-binding `kerf_gpu::kernel_layout` (effects & binary transitions) or the
+//!    7-binding AOV layout (`src`, `aux`, `depth`, `normal`, `velocity`) for 3D camera optics.
+//!
+//! Multiple kernel stages compose as an **operator monoid** ([`CompiledProgram::compose`]):
+//! chaining $K$ programs wires each stage's output into the next stage's `color` input inside a
+//! single SSA graph before bounded E-Graph saturation, collapsing multi-pass stacks into one
+//! GPU compute dispatch and cancelling redundant `lin_to_srgb ∘ srgb_to_lin` color-gauge pairs.
+
+use crate::dual::Dual;
+use crate::egraph::EGraphLimits;
+use crate::fusion::{FUSED_HELPERS, MAX_FUSED_VEC4S};
+use crate::ir::{Graph, GraphStats, Sym};
+use crate::Num;
+use std::collections::HashMap;
+use std::fmt;
+
+/// Maximum kernel source size in bytes (16 KiB).
+pub const MAX_SOURCE_BYTES: usize = 16 * 1024;
+/// Maximum AST nesting depth.
+pub const MAX_AST_DEPTH: usize = 64;
+/// Maximum iterations per bounded `for` loop.
+pub const MAX_LOOP_ITERS: usize = 64;
+/// Maximum total unrolled loop iterations across one program.
+pub const MAX_TOTAL_LOOP_ITERS: usize = 256;
+/// Maximum SSA nodes permitted in one compiled program.
+pub const MAX_IR_NODES: usize = 8192;
+/// Maximum stages fused into one composed program (`2 + 4 * 31 = 126 <= 128` vec4 uniform slots).
+pub const MAX_COMPOSED_STAGES: usize = 31;
+
+/// Texture slot indices encoded into [`crate::ir::Op::Sample2D`].
+pub const TEX_COLOR: u8 = 0;
+pub const TEX_AUX: u8 = 1;
+pub const TEX_DEPTH: u8 = 2;
+pub const TEX_NORMAL: u8 = 3;
+pub const TEX_VELOCITY: u8 = 4;
+
+/// Bitmask of inputs read by a compiled kernel program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InputMask(pub u8);
+
+impl InputMask {
+    pub const EMPTY: Self = Self(0);
+    /// Reads primary input image (`color` or `a`).
+    pub const COLOR: Self = Self(1 << 0);
+    /// Calls `sample(...)` with arbitrary UV coordinates (spatial / warp / stencil).
+    pub const SPATIAL: Self = Self(1 << 1);
+    /// Reads secondary input image (`b` / `aux`, e.g., binary transitions).
+    pub const AUX: Self = Self(1 << 2);
+    /// Reads 3D scene `depth` AOV.
+    pub const DEPTH: Self = Self(1 << 3);
+    /// Reads 3D scene `normal` AOV.
+    pub const NORMAL: Self = Self(1 << 4);
+    /// Reads 3D scene `velocity` (screen-space motion) AOV.
+    pub const VELOCITY: Self = Self(1 << 5);
+    /// Reads `audio` or `onset` reactive uniforms.
+    pub const AUDIO: Self = Self(1 << 6);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn contains(self, flag: Self) -> bool {
+        (self.0 & flag.0) == flag.0
+    }
+
+    /// True if the program reads any 3D camera AOV (`depth`, `normal`, or `velocity`) and
+    /// therefore requires the 7-binding AOV GPU layout.
+    #[inline]
+    pub const fn needs_aov_layout(self) -> bool {
+        (self.0 & (Self::DEPTH.0 | Self::NORMAL.0 | Self::VELOCITY.0)) != 0
+    }
+
+    /// True if the program is purely pointwise in `color` (does not call `sample(color, ...)` at
+    /// displaced coordinates), allowing direct SSA chaining after a previous stage.
+    #[inline]
+    pub const fn is_pointwise_in_color(self) -> bool {
+        !self.contains(Self::SPATIAL)
+    }
+}
+
+/// Compile error with byte span/message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompileError {
+    pub position: usize,
+    pub message: String,
+}
+
+impl fmt::Display for CompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "kernel error at byte {}: {}",
+            self.position, self.message
+        )
+    }
+}
+
+impl std::error::Error for CompileError {}
+
+/// Runtime parameters passed into one kernel stage (4 `vec4<f32>` slots).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StageParams {
+    pub p: [f32; 8],
+    pub c0: [f32; 4],
+    pub c1: [f32; 4],
+}
+
+impl Default for StageParams {
+    fn default() -> Self {
+        Self {
+            p: [0.0; 8],
+            c0: [1.0, 1.0, 1.0, 1.0],
+            c1: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+}
+
+/// Frame-level uniforms passed to a compiled kernel (header + per-stage params).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgramUniforms {
+    /// Clip or sequence time in seconds.
+    pub time: f32,
+    /// Transition progress in `[0, 1]`.
+    pub progress: f32,
+    /// Audio percussive onset in `[0, 1]`.
+    pub onset: f32,
+    /// Dry/wet mix in `[0, 1]` (1.0 = full effect).
+    pub mix: f32,
+    /// Audio bands `[rms, bass, mid, high]` in `[0, 1]`.
+    pub audio: [f32; 4],
+    /// Stage parameter blocks (`len() >= 1`, one per fused stage).
+    pub stages: Vec<StageParams>,
+}
+
+impl Default for ProgramUniforms {
+    fn default() -> Self {
+        Self {
+            time: 0.0,
+            progress: 0.0,
+            onset: 0.0,
+            mix: 1.0,
+            audio: [0.0; 4],
+            stages: vec![StageParams::default()],
+        }
+    }
+}
+
+impl ProgramUniforms {
+    /// Single-stage uniforms convenience constructor.
+    pub fn single(stage: StageParams) -> Self {
+        Self {
+            stages: vec![stage],
+            ..Self::default()
+        }
+    }
+
+    /// Pack into `vec4<f32>` uniform slots matching the WGSL shader layout:
+    /// - `u.p[0]` = `[time, u, onset, mix]`
+    /// - `u.p[1]` = `[audio.rms, audio.bass, audio.mid, audio.high]`
+    /// - `u.p[2 + 4*k]` = `[p0, p1, p2, p3]`
+    /// - `u.p[3 + 4*k]` = `[p4, p5, p6, p7]`
+    /// - `u.p[4 + 4*k]` = `c0`
+    /// - `u.p[5 + 4*k]` = `c1`
+    pub fn pack(&self) -> Vec<[f32; 4]> {
+        let mut out = Vec::with_capacity(2 + 4 * self.stages.len());
+        out.push([self.time, self.progress, self.onset, self.mix]);
+        out.push(self.audio);
+        for st in &self.stages {
+            out.push([st.p[0], st.p[1], st.p[2], st.p[3]]);
+            out.push([st.p[4], st.p[5], st.p[6], st.p[7]]);
+            out.push(st.c0);
+            out.push(st.c1);
+        }
+        out.truncate(MAX_FUSED_VEC4S);
+        out
+    }
+
+    /// Pack into the full fixed-size `[ [f32; 4]; MAX_FUSED_VEC4S ]` buffer expected by the WGSL
+    /// `struct Uniforms { p: array<vec4<f32>, MAX_FUSED_VEC4S> }` binding.
+    pub fn pack_padded(&self) -> Vec<[f32; 4]> {
+        let mut out = self.pack();
+        out.resize(MAX_FUSED_VEC4S, [0.0; 4]);
+        out
+    }
+}
+
+/// Borrowed RGBA32F image plane for CPU / AD evaluation.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageView<'a> {
+    pub px: &'a [f32],
+    pub w: usize,
+    pub h: usize,
+}
+
+impl<'a> ImageView<'a> {
+    pub fn new(px: &'a [f32], w: usize, h: usize) -> Self {
+        Self { px, w, h }
+    }
+
+    /// Fetch pixel `(x, y)` clamped to bounds.
+    #[inline]
+    pub fn at(&self, x: isize, y: isize) -> [f32; 4] {
+        if self.w == 0 || self.h == 0 || self.px.len() < self.w * self.h * 4 {
+            return [0.0; 4];
+        }
+        let cx = x.clamp(0, self.w as isize - 1) as usize;
+        let cy = y.clamp(0, self.h as isize - 1) as usize;
+        let base = (cy * self.w + cx) * 4;
+        [
+            self.px[base],
+            self.px[base + 1],
+            self.px[base + 2],
+            self.px[base + 3],
+        ]
+    }
+
+    /// Differentiable bilinear clamped sampling at normalized UV `(u, v)` generic over [`Num`].
+    ///
+    /// Matches the WGSL `sample_2d_*` helpers (pixel-center convention `u * w - 0.5`) and
+    /// propagates exact spatial derivatives `∂I/∂u, ∂I/∂v` when `N = Dual`.
+    pub fn sample_bilinear_num<N: Num>(&self, u: N, v: N, uv_val: (f32, f32)) -> [N; 4] {
+        if self.w == 0 || self.h == 0 || self.px.len() < self.w * self.h * 4 {
+            return [N::lit(0.0); 4];
+        }
+        let wf = self.w as f32;
+        let hf = self.h as f32;
+        let u_s = if uv_val.0.is_finite() {
+            uv_val.0.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let v_s = if uv_val.1.is_finite() {
+            uv_val.1.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fx = u.clamp(N::lit(0.0), N::lit(1.0)) * N::lit(wf) - N::lit(0.5);
+        let fy = v.clamp(N::lit(0.0), N::lit(1.0)) * N::lit(hf) - N::lit(0.5);
+        let fx_v = u_s * wf - 0.5;
+        let fy_v = v_s * hf - 0.5;
+        let x0 = fx_v.floor() as isize;
+        let y0 = fy_v.floor() as isize;
+        let tx = fx - N::lit(x0 as f32);
+        let ty = fy - N::lit(y0 as f32);
+        let ox = N::lit(1.0) - tx;
+        let oy = N::lit(1.0) - ty;
+
+        let p00 = self.at(x0, y0);
+        let p10 = self.at(x0 + 1, y0);
+        let p01 = self.at(x0, y0 + 1);
+        let p11 = self.at(x0 + 1, y0 + 1);
+
+        let w00 = ox * oy;
+        let w10 = tx * oy;
+        let w01 = ox * ty;
+        let w11 = tx * ty;
+        std::array::from_fn(|c| {
+            N::lit(p00[c]) * w00
+                + N::lit(p10[c]) * w10
+                + N::lit(p01[c]) * w01
+                + N::lit(p11[c]) * w11
+        })
+    }
+}
+
+/// Complete set of input buffers bound for CPU / Dual evaluation of a compiled program.
+#[derive(Clone, Copy, Debug)]
+pub struct EvalContext<'a> {
+    pub color: ImageView<'a>,
+    pub aux: Option<ImageView<'a>>,
+    pub depth: Option<ImageView<'a>>,
+    pub normal: Option<ImageView<'a>>,
+    pub velocity: Option<ImageView<'a>>,
+    pub uniforms: &'a ProgramUniforms,
+}
+
+/// Which scalar input to differentiate with respect to during [`CompiledProgram::eval_dual`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DualSeed {
+    /// Differentiate w.r.t. parameter `p[index]` (`0..8`) of `stage`.
+    Param { stage: usize, index: usize },
+    /// Differentiate w.r.t. `time`.
+    Time,
+    /// Differentiate w.r.t. transition progress `u`.
+    Progress,
+    /// Differentiate w.r.t. horizontal normalized coordinate `uv.x`.
+    UvX,
+    /// Differentiate w.r.t. vertical normalized coordinate `uv.y`.
+    UvY,
+    /// Differentiate w.r.t. primary input color channel (`0..4`).
+    ColorChannel(usize),
+}
+
+/// Compiled WGSL shader artifact produced from a [`CompiledProgram`].
+#[derive(Clone, Debug)]
+pub struct ProgramShader {
+    pub wgsl: String,
+    pub stats: GraphStats,
+    pub inputs: InputMask,
+    pub uniform_vec4s: usize,
+    pub stage_count: usize,
+}
+
+/// An E-Graph-optimized, validated, deterministic kernel program ready for CPU, Dual AD, and GPU.
+#[derive(Clone)]
+pub struct CompiledProgram {
+    graph: Graph,
+    roots: [Sym; 4],
+    inputs: InputMask,
+    stage_count: usize,
+    stats: GraphStats,
+}
+
+impl fmt::Debug for CompiledProgram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledProgram")
+            .field("inputs", &self.inputs)
+            .field("stage_count", &self.stage_count)
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl CompiledProgram {
+    /// Compile a single Kerf Kernel DSL program source into an E-Graph-optimized SSA graph.
+    pub fn compile(source: &str) -> Result<Self, CompileError> {
+        Self::compose(&[source])
+    }
+
+    /// Compose $K \ge 1$ kernel programs into a single SSA graph (operator monoid) before
+    /// bounded E-Graph saturation.
+    ///
+    /// Stage 0 may read `color` spatially (`sample(color, ...)`) as well as any AOVs; stages
+    /// `1..K` wire the previous stage's output directly into `color` (and must be pointwise in
+    /// `color` so no intermediate framebuffer is required).
+    pub fn compose(sources: &[&str]) -> Result<Self, CompileError> {
+        if sources.is_empty() {
+            return Err(CompileError {
+                position: 0,
+                message: "cannot compile an empty kernel chain".into(),
+            });
+        }
+        if sources.len() > MAX_COMPOSED_STAGES {
+            return Err(CompileError {
+                position: 0,
+                message: format!(
+                    "kernel chain has {} stages, exceeding limit {}",
+                    sources.len(),
+                    MAX_COMPOSED_STAGES
+                ),
+            });
+        }
+
+        let mut parsed = Vec::with_capacity(sources.len());
+        for src in sources {
+            if src.len() > MAX_SOURCE_BYTES {
+                return Err(CompileError {
+                    position: 0,
+                    message: format!("kernel source exceeds {MAX_SOURCE_BYTES} bytes"),
+                });
+            }
+            let tokens = tokenize(src)?;
+            let mut parser = Parser::new(&tokens, src.len());
+            let block = parser.parse_program()?;
+            parsed.push(block);
+        }
+
+        let (raw_graph, trace_res) = Graph::trace(
+            || -> Result<([Sym; 4], InputMask), CompileError> {
+                let mut total_mask = InputMask::EMPTY;
+                let mut total_loop_iters = 0usize;
+                let mut current_color: Option<[Sym; 4]> = None;
+
+                for (stage_idx, block) in parsed.iter().enumerate() {
+                    let mut lower = Lowerer {
+                        stage: stage_idx,
+                        env: HashMap::new(),
+                        mask: InputMask::EMPTY,
+                        incoming_color: current_color,
+                        total_loop_iters: &mut total_loop_iters,
+                    };
+                    let out = lower.lower_block(block)?;
+                    if stage_idx > 0 && lower.mask.contains(InputMask::SPATIAL) {
+                        return Err(CompileError {
+                        position: 0,
+                        message: format!(
+                            "composed stage {stage_idx} calls spatial sample(color, ...); only stage 0 may displace primary color in a fused chain"
+                        ),
+                    });
+                    }
+                    total_mask = total_mask.union(lower.mask);
+                    current_color = Some(out);
+                }
+                Ok((current_color.expect("non-empty"), total_mask))
+            },
+        );
+
+        let (roots, inputs) = trace_res?;
+        if raw_graph.node_count() > MAX_IR_NODES {
+            return Err(CompileError {
+                position: 0,
+                message: format!(
+                    "compiled kernel IR has {} nodes, exceeding limit {MAX_IR_NODES}",
+                    raw_graph.node_count()
+                ),
+            });
+        }
+
+        let (opt_graph, opt_roots) = raw_graph.saturate_egraph(&roots, EGraphLimits::default());
+        let roots_arr = [opt_roots[0], opt_roots[1], opt_roots[2], opt_roots[3]];
+        let (_, _, stats) = opt_graph.emit_wgsl_body(&roots_arr, "    ");
+        Ok(Self {
+            graph: opt_graph,
+            roots: roots_arr,
+            inputs,
+            stage_count: sources.len(),
+            stats,
+        })
+    }
+
+    pub fn inputs(&self) -> InputMask {
+        self.inputs
+    }
+
+    pub fn stage_count(&self) -> usize {
+        self.stage_count
+    }
+
+    pub fn stats(&self) -> GraphStats {
+        self.stats
+    }
+
+    pub fn uniform_vec4s(&self) -> usize {
+        2 + 4 * self.stage_count
+    }
+
+    /// Evaluate the compiled program on CPU (`f32`) at pixel `(x, y)` using a caller-packed
+    /// uniform slice (avoids per-pixel uniform packing allocations during full-frame loops).
+    pub fn eval_pixel_packed(
+        &self,
+        ctx: &EvalContext<'_>,
+        packed: &[[f32; 4]],
+        x: usize,
+        y: usize,
+    ) -> [f32; 4] {
+        let src_px = ctx.color.at(x as isize, y as isize);
+        let mix = ctx.uniforms.mix.clamp(0.0, 1.0);
+        if mix <= 0.0 {
+            return src_px;
+        }
+        let w = ctx.color.w.max(1) as f32;
+        let h = ctx.color.h.max(1) as f32;
+        let px_f = x as f32;
+        let py_f = y as f32;
+        let uv_x = (px_f + 0.5) / w;
+        let uv_y = (py_f + 0.5) / h;
+
+        let out = self.graph.eval_generic::<f32>(
+            &self.roots,
+            |name| resolve_input_f32(name, src_px, [px_f, py_f], [w, h], [uv_x, uv_y], packed),
+            |tex, u, v| sample_ctx_f32(ctx, tex, u, v),
+        );
+        let raw = [out[0], out[1], out[2], out[3]];
+        if (mix - 1.0).abs() <= 1e-6 {
+            raw
+        } else {
+            std::array::from_fn(|i| src_px[i] + (raw[i] - src_px[i]) * mix)
+        }
+    }
+
+    /// Evaluate the compiled program on CPU (`f32`) at pixel `(x, y)`.
+    pub fn eval_pixel(&self, ctx: &EvalContext<'_>, x: usize, y: usize) -> [f32; 4] {
+        let packed = ctx.uniforms.pack();
+        self.eval_pixel_packed(ctx, &packed, x, y)
+    }
+
+    /// Evaluate the compiled program over an entire RGBA32F buffer on CPU (sequential row-major).
+    pub fn eval_image(&self, ctx: &EvalContext<'_>) -> Vec<f32> {
+        let (w, h) = (ctx.color.w, ctx.color.h);
+        let packed = ctx.uniforms.pack();
+        let mut out = vec![0.0f32; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let px = self.eval_pixel_packed(ctx, &packed, x, y);
+                let base = (y * w + x) * 4;
+                out[base..base + 4].copy_from_slice(&px);
+            }
+        }
+        out
+    }
+
+    /// Evaluate the compiled program with exact Forward-Mode AD ([`Dual`]) at pixel `(x, y)` with
+    /// respect to `seed`, differentiating cleanly through both scalar math and bilinear sampling.
+    pub fn eval_dual(
+        &self,
+        ctx: &EvalContext<'_>,
+        x: usize,
+        y: usize,
+        seed: DualSeed,
+    ) -> [Dual; 4] {
+        let packed = ctx.uniforms.pack();
+        let w = ctx.color.w.max(1) as f32;
+        let h = ctx.color.h.max(1) as f32;
+        let px_f = x as f32;
+        let py_f = y as f32;
+        let uv_x = (px_f + 0.5) / w;
+        let uv_y = (py_f + 0.5) / h;
+        let src_px = ctx.color.at(x as isize, y as isize);
+
+        let out = self.graph.eval_generic::<Dual>(
+            &self.roots,
+            |name| {
+                resolve_input_dual(
+                    name,
+                    src_px,
+                    [px_f, py_f],
+                    [w, h],
+                    [uv_x, uv_y],
+                    &packed,
+                    seed,
+                )
+            },
+            |tex, u, v| sample_ctx_dual(ctx, tex, u, v),
+        );
+        let raw = [out[0], out[1], out[2], out[3]];
+        let mix = ctx.uniforms.mix.clamp(0.0, 1.0);
+        if (mix - 1.0).abs() <= 1e-6 {
+            raw
+        } else {
+            let m = Dual::constant(mix);
+            std::array::from_fn(|i| {
+                let base = if seed == DualSeed::ColorChannel(i) {
+                    Dual::variable(src_px[i])
+                } else {
+                    Dual::constant(src_px[i])
+                };
+                base + (raw[i] - base) * m
+            })
+        }
+    }
+
+    /// Emit a complete OpenCL-safe WGSL `@compute` shader (`fn fused`) for this program.
+    ///
+    /// Uses the standard 4-binding `kerf_gpu::kernel_layout` when `!inputs.needs_aov_layout()`,
+    /// or the 7-binding `kerf_gpu::aov_kernel_layout` when `depth`, `normal`, or `velocity` AOVs
+    /// are referenced.
+    pub fn emit_wgsl(&self) -> ProgramShader {
+        let (body, root_exprs, stats) = self.graph.emit_wgsl_body(&self.roots, "    ");
+        let aov = self.inputs.needs_aov_layout();
+
+        let mut wgsl = String::with_capacity(body.len() + 2400);
+        wgsl.push_str(
+            "// Compiled by kerf-kernel::program (E-Graph optimized SSA -> OpenCL-safe WGSL)\n",
+        );
+        wgsl.push_str(&format!(
+            "struct Uniforms {{ p: array<vec4<f32>, {MAX_FUSED_VEC4S}> }}\n\
+             @group(0) @binding(0) var<uniform> u: Uniforms;\n\
+             @group(0) @binding(1) var src: texture_2d<f32>;\n\
+             @group(0) @binding(2) var dst: texture_storage_2d<rgba32float, write>;\n\
+             @group(0) @binding(3) var aux: texture_2d<f32>;\n"
+        ));
+        if aov {
+            wgsl.push_str(
+                "@group(0) @binding(4) var aov_depth: texture_2d<f32>;\n\
+                 @group(0) @binding(5) var aov_normal: texture_2d<f32>;\n\
+                 @group(0) @binding(6) var aov_velocity: texture_2d<f32>;\n",
+            );
+        }
+        wgsl.push_str(FUSED_HELPERS);
+        wgsl.push_str(SAMPLE_2D_HELPER_SRC);
+        if aov {
+            wgsl.push_str(SAMPLE_2D_HELPERS_AOV);
+        }
+        wgsl.push_str(
+            "\n@compute @workgroup_size(16, 16)\n\
+             fn fused(@builtin(global_invocation_id) id: vec3<u32>) {\n\
+                 let size = textureDimensions(dst);\n\
+                 if id.x >= size.x || id.y >= size.y { return; }\n\
+                 let p = vec2<i32>(id.xy);\n\
+                 let sz = vec2<f32>(f32(size.x), f32(size.y));\n\
+                 let px = vec2<f32>(f32(id.x), f32(id.y));\n\
+                 let uv = (px + vec2<f32>(0.5, 0.5)) / sz;\n\
+                 let c = textureLoad(src, p, 0);\n",
+        );
+        wgsl.push_str(&body);
+        wgsl.push_str(&format!(
+            "    let raw_out = vec4<f32>({}, {}, {}, {});\n\
+                 let mix_w = clamp(u.p[0u].w, 0.0, 1.0);\n\
+                 let final_out = mix(c, raw_out, mix_w);\n\
+                 textureStore(dst, p, final_out);\n\
+             }}\n",
+            root_exprs[0], root_exprs[1], root_exprs[2], root_exprs[3]
+        ));
+
+        ProgramShader {
+            wgsl,
+            stats,
+            inputs: self.inputs,
+            uniform_vec4s: MAX_FUSED_VEC4S,
+            stage_count: self.stage_count,
+        }
+    }
+}
+
+const SAMPLE_2D_HELPER_SRC: &str = r#"
+fn sample_2d_src(u_in: f32, v_in: f32) -> vec4<f32> {
+    let dims = textureDimensions(src);
+    let wf = f32(dims.x);
+    let hf = f32(dims.y);
+    let fx = clamp(u_in, 0.0, 1.0) * wf - 0.5;
+    let fy = clamp(v_in, 0.0, 1.0) * hf - 0.5;
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let mx = i32(dims.x) - 1;
+    let my = i32(dims.y) - 1;
+    let cx0 = clamp(x0, 0, mx);
+    let cy0 = clamp(y0, 0, my);
+    let cx1 = clamp(x0 + 1, 0, mx);
+    let cy1 = clamp(y0 + 1, 0, my);
+    let p00 = textureLoad(src, vec2<i32>(cx0, cy0), 0);
+    let p10 = textureLoad(src, vec2<i32>(cx1, cy0), 0);
+    let p01 = textureLoad(src, vec2<i32>(cx0, cy1), 0);
+    let p11 = textureLoad(src, vec2<i32>(cx1, cy1), 0);
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+
+fn sample_2d_aux(u_in: f32, v_in: f32) -> vec4<f32> {
+    let dims = textureDimensions(aux);
+    let wf = f32(dims.x);
+    let hf = f32(dims.y);
+    let fx = clamp(u_in, 0.0, 1.0) * wf - 0.5;
+    let fy = clamp(v_in, 0.0, 1.0) * hf - 0.5;
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let mx = i32(dims.x) - 1;
+    let my = i32(dims.y) - 1;
+    let cx0 = clamp(x0, 0, mx);
+    let cy0 = clamp(y0, 0, my);
+    let cx1 = clamp(x0 + 1, 0, mx);
+    let cy1 = clamp(y0 + 1, 0, my);
+    let p00 = textureLoad(aux, vec2<i32>(cx0, cy0), 0);
+    let p10 = textureLoad(aux, vec2<i32>(cx1, cy0), 0);
+    let p01 = textureLoad(aux, vec2<i32>(cx0, cy1), 0);
+    let p11 = textureLoad(aux, vec2<i32>(cx1, cy1), 0);
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+"#;
+
+const SAMPLE_2D_HELPERS_AOV: &str = r#"
+fn sample_2d_depth(u_in: f32, v_in: f32) -> vec4<f32> {
+    let dims = textureDimensions(aov_depth);
+    let wf = f32(dims.x);
+    let hf = f32(dims.y);
+    let fx = clamp(u_in, 0.0, 1.0) * wf - 0.5;
+    let fy = clamp(v_in, 0.0, 1.0) * hf - 0.5;
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let mx = i32(dims.x) - 1;
+    let my = i32(dims.y) - 1;
+    let cx0 = clamp(x0, 0, mx);
+    let cy0 = clamp(y0, 0, my);
+    let cx1 = clamp(x0 + 1, 0, mx);
+    let cy1 = clamp(y0 + 1, 0, my);
+    let p00 = textureLoad(aov_depth, vec2<i32>(cx0, cy0), 0);
+    let p10 = textureLoad(aov_depth, vec2<i32>(cx1, cy0), 0);
+    let p01 = textureLoad(aov_depth, vec2<i32>(cx0, cy1), 0);
+    let p11 = textureLoad(aov_depth, vec2<i32>(cx1, cy1), 0);
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+
+fn sample_2d_normal(u_in: f32, v_in: f32) -> vec4<f32> {
+    let dims = textureDimensions(aov_normal);
+    if dims.x <= 1u && dims.y <= 1u {
+        return vec4<f32>(0.21404114, 0.21404114, 1.0, 1.0);
+    }
+    let wf = f32(dims.x);
+    let hf = f32(dims.y);
+    let fx = clamp(u_in, 0.0, 1.0) * wf - 0.5;
+    let fy = clamp(v_in, 0.0, 1.0) * hf - 0.5;
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let mx = i32(dims.x) - 1;
+    let my = i32(dims.y) - 1;
+    let cx0 = clamp(x0, 0, mx);
+    let cy0 = clamp(y0, 0, my);
+    let cx1 = clamp(x0 + 1, 0, mx);
+    let cy1 = clamp(y0 + 1, 0, my);
+    let p00 = textureLoad(aov_normal, vec2<i32>(cx0, cy0), 0);
+    let p10 = textureLoad(aov_normal, vec2<i32>(cx1, cy0), 0);
+    let p01 = textureLoad(aov_normal, vec2<i32>(cx0, cy1), 0);
+    let p11 = textureLoad(aov_normal, vec2<i32>(cx1, cy1), 0);
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+
+fn sample_2d_velocity(u_in: f32, v_in: f32) -> vec4<f32> {
+    let dims = textureDimensions(aov_velocity);
+    if dims.x <= 1u && dims.y <= 1u {
+        return vec4<f32>(0.21404114, 0.21404114, 1.0, 1.0);
+    }
+    let wf = f32(dims.x);
+    let hf = f32(dims.y);
+    let fx = clamp(u_in, 0.0, 1.0) * wf - 0.5;
+    let fy = clamp(v_in, 0.0, 1.0) * hf - 0.5;
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let mx = i32(dims.x) - 1;
+    let my = i32(dims.y) - 1;
+    let cx0 = clamp(x0, 0, mx);
+    let cy0 = clamp(y0, 0, my);
+    let cx1 = clamp(x0 + 1, 0, mx);
+    let cy1 = clamp(y0 + 1, 0, my);
+    let p00 = textureLoad(aov_velocity, vec2<i32>(cx0, cy0), 0);
+    let p10 = textureLoad(aov_velocity, vec2<i32>(cx1, cy0), 0);
+    let p01 = textureLoad(aov_velocity, vec2<i32>(cx0, cy1), 0);
+    let p11 = textureLoad(aov_velocity, vec2<i32>(cx1, cy1), 0);
+    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+}
+"#;
+
+// ------------------------------------------------------------------------- CPU / Dual Input Binding
+
+fn parse_uniform_slot(name: &str) -> Option<(usize, usize)> {
+    let rest = name.strip_prefix("u.p[")?;
+    let (slot_str, tail) = rest.split_once("u].")?;
+    let slot = slot_str.parse::<usize>().ok()?;
+    let comp = match tail {
+        "x" => 0,
+        "y" => 1,
+        "z" => 2,
+        "w" => 3,
+        _ => return None,
+    };
+    Some((slot, comp))
+}
+
+fn resolve_input_f32(
+    name: &str,
+    src_px: [f32; 4],
+    px: [f32; 2],
+    size: [f32; 2],
+    uv: [f32; 2],
+    packed: &[[f32; 4]],
+) -> f32 {
+    match name {
+        "c.x" => src_px[0],
+        "c.y" => src_px[1],
+        "c.z" => src_px[2],
+        "c.w" => src_px[3],
+        "px.x" => px[0],
+        "px.y" => px[1],
+        "sz.x" => size[0],
+        "sz.y" => size[1],
+        "uv.x" => uv[0],
+        "uv.y" => uv[1],
+        _ => {
+            if let Some((slot, comp)) = parse_uniform_slot(name) {
+                packed.get(slot).map_or(0.0, |v| v[comp])
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+fn resolve_input_dual(
+    name: &str,
+    src_px: [f32; 4],
+    px: [f32; 2],
+    size: [f32; 2],
+    uv: [f32; 2],
+    packed: &[[f32; 4]],
+    seed: DualSeed,
+) -> Dual {
+    let val = resolve_input_f32(name, src_px, px, size, uv, packed);
+    let is_var = match seed {
+        DualSeed::ColorChannel(ch) => matches!(
+            (name, ch),
+            ("c.x", 0) | ("c.y", 1) | ("c.z", 2) | ("c.w", 3)
+        ),
+        DualSeed::UvX => name == "uv.x",
+        DualSeed::UvY => name == "uv.y",
+        DualSeed::Time => name == "u.p[0u].x",
+        DualSeed::Progress => name == "u.p[0u].y",
+        DualSeed::Param { stage, index } => {
+            if index < 8 {
+                let target_slot = 2 + 4 * stage + (index / 4);
+                let target_comp = index % 4;
+                parse_uniform_slot(name) == Some((target_slot, target_comp))
+            } else {
+                false
+            }
+        }
+    };
+    if is_var {
+        Dual::variable(val)
+    } else {
+        Dual::constant(val)
+    }
+}
+
+fn default_tex_pixel(tex: u8) -> [f32; 4] {
+    match tex {
+        TEX_DEPTH => [0.0, 0.0, 0.0, 1.0],
+        // Linear-encoded sRGB 0.5 (`srgb_to_linear(0.5) == 0.21404114`) matching Kerf's
+        // `Pass::Normals` / `Pass::Motion` working buffer convention.
+        TEX_NORMAL => [0.214_041_14, 0.214_041_14, 1.0, 1.0],
+        TEX_VELOCITY => [0.214_041_14, 0.214_041_14, 1.0, 1.0],
+        _ => [0.0, 0.0, 0.0, 0.0],
+    }
+}
+
+fn sample_ctx_f32(ctx: &EvalContext<'_>, tex: u8, u: f32, v: f32) -> [f32; 4] {
+    let view = match tex {
+        TEX_COLOR => Some(ctx.color),
+        TEX_AUX => ctx.aux,
+        TEX_DEPTH => ctx.depth,
+        TEX_NORMAL => ctx.normal,
+        TEX_VELOCITY => ctx.velocity,
+        _ => None,
+    };
+    match view {
+        Some(img) => img.sample_bilinear_num(u, v, (u, v)),
+        None => default_tex_pixel(tex),
+    }
+}
+
+fn sample_ctx_dual(ctx: &EvalContext<'_>, tex: u8, u: Dual, v: Dual) -> [Dual; 4] {
+    let view = match tex {
+        TEX_COLOR => Some(ctx.color),
+        TEX_AUX => ctx.aux,
+        TEX_DEPTH => ctx.depth,
+        TEX_NORMAL => ctx.normal,
+        TEX_VELOCITY => ctx.velocity,
+        _ => None,
+    };
+    match view {
+        Some(img) => img.sample_bilinear_num(u, v, (u.value, v.value)),
+        None => {
+            let d = default_tex_pixel(tex);
+            std::array::from_fn(|i| Dual::constant(d[i]))
+        }
+    }
+}
+
+// ------------------------------------------------------------------------- Lexer
+
+#[derive(Clone, Debug, PartialEq)]
+enum TokKind {
+    Ident(String),
+    Number(f32),
+    Int(i32),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Comma,
+    Semi,
+    Dot,
+    DotDot,
+    Eq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Let,
+    If,
+    Else,
+    For,
+    In,
+}
+
+#[derive(Clone, Debug)]
+struct Token {
+    kind: TokKind,
+    pos: usize,
+}
+
+fn tokenize(src: &str) -> Result<Vec<Token>, CompileError> {
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let pos = i;
+        if b.is_ascii_alphabetic() || b == b'_' {
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &src[pos..i];
+            let kind = match word {
+                "let" => TokKind::Let,
+                "if" => TokKind::If,
+                "else" => TokKind::Else,
+                "for" => TokKind::For,
+                "in" => TokKind::In,
+                _ => TokKind::Ident(word.to_owned()),
+            };
+            out.push(Token { kind, pos });
+            continue;
+        }
+        if b.is_ascii_digit() || (b == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+            let mut is_float = false;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' && bytes.get(i + 1) != Some(&b'.') {
+                is_float = true;
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                is_float = true;
+                i += 1;
+                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let slice = &src[pos..i];
+            if is_float {
+                let v = slice.parse::<f32>().map_err(|_| CompileError {
+                    position: pos,
+                    message: format!("invalid float literal `{slice}`"),
+                })?;
+                if !v.is_finite() {
+                    return Err(CompileError {
+                        position: pos,
+                        message: format!("non-finite float literal `{slice}`"),
+                    });
+                }
+                out.push(Token {
+                    kind: TokKind::Number(v),
+                    pos,
+                });
+            } else {
+                let v = slice.parse::<i32>().map_err(|_| CompileError {
+                    position: pos,
+                    message: format!("invalid integer literal `{slice}`"),
+                })?;
+                out.push(Token {
+                    kind: TokKind::Int(v),
+                    pos,
+                });
+            }
+            continue;
+        }
+        let kind = match b {
+            b'+' => {
+                i += 1;
+                TokKind::Plus
+            }
+            b'-' => {
+                i += 1;
+                TokKind::Minus
+            }
+            b'*' => {
+                i += 1;
+                TokKind::Star
+            }
+            b'/' => {
+                i += 1;
+                TokKind::Slash
+            }
+            b'(' => {
+                i += 1;
+                TokKind::LParen
+            }
+            b')' => {
+                i += 1;
+                TokKind::RParen
+            }
+            b'{' => {
+                i += 1;
+                TokKind::LBrace
+            }
+            b'}' => {
+                i += 1;
+                TokKind::RBrace
+            }
+            b',' => {
+                i += 1;
+                TokKind::Comma
+            }
+            b';' => {
+                i += 1;
+                TokKind::Semi
+            }
+            b'.' => {
+                if bytes.get(i + 1) == Some(&b'.') {
+                    i += 2;
+                    TokKind::DotDot
+                } else {
+                    i += 1;
+                    TokKind::Dot
+                }
+            }
+            b'=' => {
+                i += 1;
+                TokKind::Eq
+            }
+            b'<' => {
+                if bytes.get(i + 1) == Some(&b'=') {
+                    i += 2;
+                    TokKind::Le
+                } else {
+                    i += 1;
+                    TokKind::Lt
+                }
+            }
+            b'>' => {
+                if bytes.get(i + 1) == Some(&b'=') {
+                    i += 2;
+                    TokKind::Ge
+                } else {
+                    i += 1;
+                    TokKind::Gt
+                }
+            }
+            other => {
+                return Err(CompileError {
+                    position: pos,
+                    message: format!("unexpected character `{}`", other as char),
+                });
+            }
+        };
+        out.push(Token { kind, pos });
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------------- AST & Parser
+
+#[derive(Clone, Debug)]
+struct Block {
+    lets: Vec<(String, Expr, usize)>,
+    result: Box<Expr>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CmpOp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug)]
+enum Expr {
+    Num(f32),
+    Ident(String, usize),
+    Neg(Box<Expr>),
+    Bin(BinOp, Box<Expr>, Box<Expr>, usize),
+    Swizzle(Box<Expr>, String, usize),
+    Call(String, Vec<Expr>, usize),
+    If {
+        lhs: Box<Expr>,
+        op: CmpOp,
+        rhs: Box<Expr>,
+        yes: Block,
+        no: Block,
+        pos: usize,
+    },
+    For {
+        iter_var: String,
+        start: i32,
+        end: i32,
+        acc_var: String,
+        init: Box<Expr>,
+        body: Block,
+        pos: usize,
+    },
+}
+
+struct Parser<'a> {
+    tokens: &'a [Token],
+    at: usize,
+    end_pos: usize,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(tokens: &'a [Token], end_pos: usize) -> Self {
+        Self {
+            tokens,
+            at: 0,
+            end_pos,
+            depth: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.at)
+    }
+
+    fn pos(&self) -> usize {
+        self.peek().map_or(self.end_pos, |t| t.pos)
+    }
+
+    fn next(&mut self) -> Option<&Token> {
+        let tok = self.tokens.get(self.at)?;
+        self.at += 1;
+        Some(tok)
+    }
+
+    fn err(&self, message: impl Into<String>) -> CompileError {
+        CompileError {
+            position: self.pos(),
+            message: message.into(),
+        }
+    }
+
+    fn expect(&mut self, expected: &TokKind, desc: &str) -> Result<(), CompileError> {
+        match self.peek() {
+            Some(tok) if &tok.kind == expected => {
+                self.at += 1;
+                Ok(())
+            }
+            _ => Err(self.err(format!("expected {desc}"))),
+        }
+    }
+
+    fn parse_program(&mut self) -> Result<Block, CompileError> {
+        let block = self.parse_block_inner(false)?;
+        if self.peek().is_some() {
+            return Err(self.err("unexpected trailing tokens after kernel result expression"));
+        }
+        Ok(block)
+    }
+
+    fn parse_braced_block(&mut self) -> Result<Block, CompileError> {
+        self.expect(&TokKind::LBrace, "`{`")?;
+        let block = self.parse_block_inner(true)?;
+        self.expect(&TokKind::RBrace, "`}`")?;
+        Ok(block)
+    }
+
+    fn parse_block_inner(&mut self, in_braces: bool) -> Result<Block, CompileError> {
+        let mut lets = Vec::new();
+        while matches!(self.peek().map(|t| &t.kind), Some(TokKind::Let)) {
+            let pos = self.pos();
+            self.at += 1;
+            let name = match self.next() {
+                Some(Token {
+                    kind: TokKind::Ident(s),
+                    ..
+                }) => s.clone(),
+                _ => return Err(self.err("expected identifier after `let`")),
+            };
+            self.expect(&TokKind::Eq, "`=`")?;
+            let expr = self.parse_expr()?;
+            self.expect(&TokKind::Semi, "`;` after `let` binding")?;
+            lets.push((name, expr, pos));
+        }
+        if in_braces && matches!(self.peek().map(|t| &t.kind), Some(TokKind::RBrace)) {
+            return Err(self.err("block must end with a result expression"));
+        }
+        let result = self.parse_expr()?;
+        if matches!(self.peek().map(|t| &t.kind), Some(TokKind::Semi)) {
+            self.at += 1;
+        }
+        Ok(Block {
+            lets,
+            result: Box::new(result),
+        })
+    }
+
+    fn enter(&mut self) -> Result<(), CompileError> {
+        self.depth += 1;
+        if self.depth > MAX_AST_DEPTH {
+            return Err(self.err("expression nesting exceeds safety limit"));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, CompileError> {
+        self.enter()?;
+        let res = match self.peek().map(|t| &t.kind) {
+            Some(TokKind::If) => self.parse_if(),
+            Some(TokKind::For) => self.parse_for(),
+            _ => self.parse_add(),
+        };
+        self.leave();
+        res
+    }
+
+    fn parse_cmp(&mut self) -> Result<(Expr, CmpOp, Expr), CompileError> {
+        let lhs = self.parse_add()?;
+        let op = match self.next().map(|t| &t.kind) {
+            Some(TokKind::Lt) => CmpOp::Lt,
+            Some(TokKind::Le) => CmpOp::Le,
+            Some(TokKind::Gt) => CmpOp::Gt,
+            Some(TokKind::Ge) => CmpOp::Ge,
+            _ => {
+                return Err(self.err("expected comparison operator (`<`, `<=`, `>`, `>=`) in `if`"))
+            }
+        };
+        let rhs = self.parse_add()?;
+        Ok((lhs, op, rhs))
+    }
+
+    fn parse_if(&mut self) -> Result<Expr, CompileError> {
+        let pos = self.pos();
+        self.at += 1;
+        // Support both `if (a < b) { ... }` and `if (a + b) < c { ... }`: try parsing an outer
+        // parenthesized comparison first and fall back to an unparenthesized comparison if the
+        // `(` belongs to the LHS expression itself.
+        let (lhs, op, rhs) = if matches!(self.peek().map(|t| &t.kind), Some(TokKind::LParen)) {
+            let saved = self.at;
+            self.at += 1;
+            match self.parse_cmp() {
+                Ok(cmp) if matches!(self.peek().map(|t| &t.kind), Some(TokKind::RParen)) => {
+                    self.at += 1;
+                    cmp
+                }
+                _ => {
+                    self.at = saved;
+                    self.parse_cmp()?
+                }
+            }
+        } else {
+            self.parse_cmp()?
+        };
+        let yes = self.parse_braced_block()?;
+        self.expect(&TokKind::Else, "`else`")?;
+        let no = if matches!(self.peek().map(|t| &t.kind), Some(TokKind::If)) {
+            self.enter()?;
+            let nested = self.parse_if();
+            self.leave();
+            Block {
+                lets: Vec::new(),
+                result: Box::new(nested?),
+            }
+        } else {
+            self.parse_braced_block()?
+        };
+        Ok(Expr::If {
+            lhs: Box::new(lhs),
+            op,
+            rhs: Box::new(rhs),
+            yes,
+            no,
+            pos,
+        })
+    }
+
+    fn parse_signed_int(&mut self) -> Result<i32, CompileError> {
+        let neg = if matches!(self.peek().map(|t| &t.kind), Some(TokKind::Minus)) {
+            self.at += 1;
+            true
+        } else {
+            false
+        };
+        match self.next() {
+            Some(Token {
+                kind: TokKind::Int(v),
+                ..
+            }) => Ok(if neg { -*v } else { *v }),
+            _ => Err(self.err("expected integer bound in `for` range")),
+        }
+    }
+
+    fn parse_for(&mut self) -> Result<Expr, CompileError> {
+        let pos = self.pos();
+        self.at += 1; // `for`
+        let iter_var = match self.next() {
+            Some(Token {
+                kind: TokKind::Ident(s),
+                ..
+            }) => s.clone(),
+            _ => return Err(self.err("expected loop variable identifier after `for`")),
+        };
+        self.expect(&TokKind::In, "`in`")?;
+        let start = self.parse_signed_int()?;
+        self.expect(&TokKind::DotDot, "`..`")?;
+        let end = self.parse_signed_int()?;
+        if end <= start {
+            return Err(CompileError {
+                position: pos,
+                message: format!("for range `{start}..{end}` must have end > start"),
+            });
+        }
+        let span = (end as i64 - start as i64) as usize;
+        if span > MAX_LOOP_ITERS {
+            return Err(CompileError {
+                position: pos,
+                message: format!(
+                    "for loop has {span} iterations, exceeding limit {MAX_LOOP_ITERS}"
+                ),
+            });
+        }
+        self.expect(&TokKind::LParen, "`(acc = init)`")?;
+        let acc_var = match self.next() {
+            Some(Token {
+                kind: TokKind::Ident(s),
+                ..
+            }) => s.clone(),
+            _ => return Err(self.err("expected accumulator identifier inside `for (...)`")),
+        };
+        if acc_var == iter_var {
+            return Err(CompileError {
+                position: pos,
+                message: format!(
+                    "for accumulator `{acc_var}` must differ from loop variable `{iter_var}`"
+                ),
+            });
+        }
+        self.expect(&TokKind::Eq, "`=`")?;
+        let init = self.parse_expr()?;
+        self.expect(&TokKind::RParen, "`)`")?;
+        let body = self.parse_braced_block()?;
+        Ok(Expr::For {
+            iter_var,
+            start,
+            end,
+            acc_var,
+            init: Box::new(init),
+            body,
+            pos,
+        })
+    }
+
+    fn parse_add(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let op = match self.peek().map(|t| &t.kind) {
+                Some(TokKind::Plus) => BinOp::Add,
+                Some(TokKind::Minus) => BinOp::Sub,
+                _ => break,
+            };
+            let pos = self.pos();
+            self.at += 1;
+            let rhs = self.parse_mul()?;
+            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs), pos);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_mul(&mut self) -> Result<Expr, CompileError> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = match self.peek().map(|t| &t.kind) {
+                Some(TokKind::Star) => BinOp::Mul,
+                Some(TokKind::Slash) => BinOp::Div,
+                _ => break,
+            };
+            let pos = self.pos();
+            self.at += 1;
+            let rhs = self.parse_unary()?;
+            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs), pos);
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, CompileError> {
+        if matches!(self.peek().map(|t| &t.kind), Some(TokKind::Minus)) {
+            self.at += 1;
+            self.enter()?;
+            let inner = self.parse_unary();
+            self.leave();
+            return Ok(Expr::Neg(Box::new(inner?)));
+        }
+        self.parse_postfix()
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, CompileError> {
+        let mut expr = self.parse_primary()?;
+        while matches!(self.peek().map(|t| &t.kind), Some(TokKind::Dot)) {
+            let pos = self.pos();
+            self.at += 1;
+            let field = match self.next() {
+                Some(Token {
+                    kind: TokKind::Ident(s),
+                    ..
+                }) => s.clone(),
+                _ => return Err(self.err("expected swizzle after `.`")),
+            };
+            expr = Expr::Swizzle(Box::new(expr), field, pos);
+        }
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, CompileError> {
+        let pos = self.pos();
+        match self.next().cloned() {
+            Some(Token {
+                kind: TokKind::Number(v),
+                ..
+            }) => Ok(Expr::Num(v)),
+            Some(Token {
+                kind: TokKind::Int(v),
+                ..
+            }) => Ok(Expr::Num(v as f32)),
+            Some(Token {
+                kind: TokKind::Ident(name),
+                ..
+            }) => {
+                if matches!(self.peek().map(|t| &t.kind), Some(TokKind::LParen)) {
+                    self.at += 1;
+                    let mut args = Vec::new();
+                    if !matches!(self.peek().map(|t| &t.kind), Some(TokKind::RParen)) {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if matches!(self.peek().map(|t| &t.kind), Some(TokKind::Comma)) {
+                                self.at += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&TokKind::RParen, "`)`")?;
+                    Ok(Expr::Call(name, args, pos))
+                } else {
+                    Ok(Expr::Ident(name, pos))
+                }
+            }
+            Some(Token {
+                kind: TokKind::LParen,
+                ..
+            }) => {
+                let inner = self.parse_expr()?;
+                self.expect(&TokKind::RParen, "`)`")?;
+                Ok(inner)
+            }
+            _ => Err(CompileError {
+                position: pos,
+                message: "expected expression".into(),
+            }),
+        }
+    }
+}
+
+// ------------------------------------------------------------------------- Typed SSA Lowering
+
+#[derive(Clone, Debug)]
+enum Val {
+    F1(Sym),
+    F2([Sym; 2]),
+    F3([Sym; 3]),
+    F4([Sym; 4]),
+}
+
+impl Val {
+    fn arity(&self) -> usize {
+        match self {
+            Self::F1(_) => 1,
+            Self::F2(_) => 2,
+            Self::F3(_) => 3,
+            Self::F4(_) => 4,
+        }
+    }
+
+    fn as_slice(&self) -> &[Sym] {
+        match self {
+            Self::F1(a) => std::slice::from_ref(a),
+            Self::F2(a) => a,
+            Self::F3(a) => a,
+            Self::F4(a) => a,
+        }
+    }
+
+    fn from_vec(v: Vec<Sym>, pos: usize) -> Result<Self, CompileError> {
+        match v.len() {
+            1 => Ok(Self::F1(v[0])),
+            2 => Ok(Self::F2([v[0], v[1]])),
+            3 => Ok(Self::F3([v[0], v[1], v[2]])),
+            4 => Ok(Self::F4([v[0], v[1], v[2], v[3]])),
+            n => Err(CompileError {
+                position: pos,
+                message: format!("invalid vector width {n}"),
+            }),
+        }
+    }
+
+    fn as_f1(&self, pos: usize, ctx: &str) -> Result<Sym, CompileError> {
+        match *self {
+            Self::F1(s) => Ok(s),
+            _ => Err(CompileError {
+                position: pos,
+                message: format!("{ctx} expects a scalar float, got vec{}", self.arity()),
+            }),
+        }
+    }
+
+    fn as_f2(&self, pos: usize, ctx: &str) -> Result<[Sym; 2], CompileError> {
+        match *self {
+            Self::F2(v) => Ok(v),
+            _ => Err(CompileError {
+                position: pos,
+                message: format!("{ctx} expects vec2, got vec{}", self.arity()),
+            }),
+        }
+    }
+
+    fn as_f3(&self, pos: usize, ctx: &str) -> Result<[Sym; 3], CompileError> {
+        match *self {
+            Self::F3(v) => Ok(v),
+            _ => Err(CompileError {
+                position: pos,
+                message: format!("{ctx} expects vec3, got vec{}", self.arity()),
+            }),
+        }
+    }
+
+    fn map1(&self, mut f: impl FnMut(Sym) -> Sym) -> Self {
+        match *self {
+            Self::F1(a) => Self::F1(f(a)),
+            Self::F2([a, b]) => Self::F2([f(a), f(b)]),
+            Self::F3([a, b, c]) => Self::F3([f(a), f(b), f(c)]),
+            Self::F4([a, b, c, d]) => Self::F4([f(a), f(b), f(c), f(d)]),
+        }
+    }
+
+    fn map2(
+        &self,
+        other: &Self,
+        pos: usize,
+        mut f: impl FnMut(Sym, Sym) -> Sym,
+    ) -> Result<Self, CompileError> {
+        let a = self.as_slice();
+        let b = other.as_slice();
+        let n = if a.len() == b.len() {
+            a.len()
+        } else if a.len() == 1 {
+            b.len()
+        } else if b.len() == 1 {
+            a.len()
+        } else {
+            return Err(CompileError {
+                position: pos,
+                message: format!("mismatched vector widths vec{} and vec{}", a.len(), b.len()),
+            });
+        };
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let sa = if a.len() == 1 { a[0] } else { a[i] };
+            let sb = if b.len() == 1 { b[0] } else { b[i] };
+            out.push(f(sa, sb));
+        }
+        Self::from_vec(out, pos)
+    }
+
+    fn map3(
+        &self,
+        b_val: &Self,
+        c_val: &Self,
+        pos: usize,
+        mut f: impl FnMut(Sym, Sym, Sym) -> Sym,
+    ) -> Result<Self, CompileError> {
+        let a = self.as_slice();
+        let b = b_val.as_slice();
+        let c = c_val.as_slice();
+        let n = a.len().max(b.len()).max(c.len());
+        if (a.len() != 1 && a.len() != n)
+            || (b.len() != 1 && b.len() != n)
+            || (c.len() != 1 && c.len() != n)
+        {
+            return Err(CompileError {
+                position: pos,
+                message: format!(
+                    "mismatched vector widths vec{}, vec{}, vec{}",
+                    a.len(),
+                    b.len(),
+                    c.len()
+                ),
+            });
+        }
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let sa = if a.len() == 1 { a[0] } else { a[i] };
+            let sb = if b.len() == 1 { b[0] } else { b[i] };
+            let sc = if c.len() == 1 { c[0] } else { c[i] };
+            out.push(f(sa, sb, sc));
+        }
+        Self::from_vec(out, pos)
+    }
+}
+
+struct Lowerer<'a> {
+    stage: usize,
+    env: HashMap<String, Val>,
+    mask: InputMask,
+    incoming_color: Option<[Sym; 4]>,
+    total_loop_iters: &'a mut usize,
+}
+
+impl Lowerer<'_> {
+    fn color_input(&mut self) -> [Sym; 4] {
+        self.mask = self.mask.union(InputMask::COLOR);
+        if let Some(prev) = self.incoming_color {
+            prev
+        } else {
+            [
+                Graph::input("c.x"),
+                Graph::input("c.y"),
+                Graph::input("c.z"),
+                Graph::input("c.w"),
+            ]
+        }
+    }
+
+    fn lower_block(&mut self, block: &Block) -> Result<[Sym; 4], CompileError> {
+        let val = self.lower_block_val(block)?;
+        match val {
+            Val::F4(v) => Ok(v),
+            Val::F3([r, g, b]) => {
+                let a = self.color_input()[3];
+                Ok([r, g, b, a])
+            }
+            other => Err(CompileError {
+                position: 0,
+                message: format!(
+                    "kernel must return vec4 (RGBA) or vec3 (RGB), got vec{}",
+                    other.arity()
+                ),
+            }),
+        }
+    }
+
+    fn lower_block_val(&mut self, block: &Block) -> Result<Val, CompileError> {
+        let saved = self.env.clone();
+        for (name, expr, _) in &block.lets {
+            let val = self.lower_expr(expr)?;
+            self.env.insert(name.clone(), val);
+        }
+        let out = self.lower_expr(&block.result);
+        self.env = saved;
+        out
+    }
+
+    fn lower_expr(&mut self, expr: &Expr) -> Result<Val, CompileError> {
+        match expr {
+            Expr::Num(v) => Ok(Val::F1(Sym::lit(*v))),
+            Expr::Ident(name, pos) => self.resolve_ident(name, *pos),
+            Expr::Neg(inner) => Ok(self.lower_expr(inner)?.map1(|s| -s)),
+            Expr::Bin(op, lhs, rhs, pos) => {
+                let a = self.lower_expr(lhs)?;
+                let b = self.lower_expr(rhs)?;
+                a.map2(&b, *pos, |x, y| match op {
+                    BinOp::Add => x + y,
+                    BinOp::Sub => x - y,
+                    BinOp::Mul => x * y,
+                    BinOp::Div => x / y,
+                })
+            }
+            Expr::Swizzle(base, field, pos) => {
+                let val = self.lower_expr(base)?;
+                let slice = val.as_slice();
+                if field.is_empty() || field.len() > 4 {
+                    return Err(CompileError {
+                        position: *pos,
+                        message: format!("invalid swizzle `.{field}`"),
+                    });
+                }
+                let mut comps = Vec::with_capacity(field.len());
+                for ch in field.chars() {
+                    let idx = match ch {
+                        'x' | 'r' => 0,
+                        'y' | 'g' => 1,
+                        'z' | 'b' => 2,
+                        'w' | 'a' => 3,
+                        _ => {
+                            return Err(CompileError {
+                                position: *pos,
+                                message: format!("unknown swizzle component `{ch}` in `.{field}`"),
+                            });
+                        }
+                    };
+                    if idx >= slice.len() {
+                        return Err(CompileError {
+                            position: *pos,
+                            message: format!(
+                                "swizzle `.{field}` out of range for vec{}",
+                                slice.len()
+                            ),
+                        });
+                    }
+                    comps.push(slice[idx]);
+                }
+                Val::from_vec(comps, *pos)
+            }
+            Expr::If {
+                lhs,
+                op,
+                rhs,
+                yes,
+                no,
+                pos,
+            } => {
+                let l = self.lower_expr(lhs)?.as_f1(*pos, "`if` lhs")?;
+                let r = self.lower_expr(rhs)?.as_f1(*pos, "`if` rhs")?;
+                let yv = self.lower_block_val(yes)?;
+                let nv = self.lower_block_val(no)?;
+                if yv.arity() != nv.arity() {
+                    return Err(CompileError {
+                        position: *pos,
+                        message: format!(
+                            "`if` branches have mismatched types vec{} vs vec{}",
+                            yv.arity(),
+                            nv.arity()
+                        ),
+                    });
+                }
+                let ys = yv.as_slice();
+                let ns = nv.as_slice();
+                let mut out = Vec::with_capacity(ys.len());
+                for i in 0..ys.len() {
+                    // Canonicalize all 4 comparisons onto `lhs <= rhs` (`if_at_most`).
+                    let sel = match op {
+                        CmpOp::Le => l.if_at_most(r, || [ys[i]], || [ns[i]])[0],
+                        CmpOp::Gt => l.if_at_most(r, || [ns[i]], || [ys[i]])[0],
+                        CmpOp::Ge => r.if_at_most(l, || [ys[i]], || [ns[i]])[0],
+                        CmpOp::Lt => r.if_at_most(l, || [ns[i]], || [ys[i]])[0],
+                    };
+                    out.push(sel);
+                }
+                Val::from_vec(out, *pos)
+            }
+            Expr::For {
+                iter_var,
+                start,
+                end,
+                acc_var,
+                init,
+                body,
+                pos,
+            } => {
+                let mut acc = self.lower_expr(init)?;
+                let saved = self.env.clone();
+                for step in *start..*end {
+                    *self.total_loop_iters += 1;
+                    if *self.total_loop_iters > MAX_TOTAL_LOOP_ITERS {
+                        self.env = saved;
+                        return Err(CompileError {
+                            position: *pos,
+                            message: format!(
+                                "total loop iterations exceed safety limit {MAX_TOTAL_LOOP_ITERS}"
+                            ),
+                        });
+                    }
+                    self.env
+                        .insert(iter_var.clone(), Val::F1(Sym::lit(step as f32)));
+                    self.env.insert(acc_var.clone(), acc.clone());
+                    let next = self.lower_block_val(body)?;
+                    if next.arity() != acc.arity() {
+                        self.env = saved;
+                        return Err(CompileError {
+                            position: *pos,
+                            message: format!(
+                                "`for` body returned vec{}, expected accumulator type vec{}",
+                                next.arity(),
+                                acc.arity()
+                            ),
+                        });
+                    }
+                    acc = next;
+                }
+                self.env = saved;
+                Ok(acc)
+            }
+            Expr::Call(name, args, pos) => self.lower_call(name, args, *pos),
+        }
+    }
+
+    fn resolve_ident(&mut self, name: &str, pos: usize) -> Result<Val, CompileError> {
+        if let Some(val) = self.env.get(name) {
+            return Ok(val.clone());
+        }
+        let base_slot = 2 + 4 * self.stage;
+        match name {
+            "pi" | "PI" => Ok(Val::F1(Sym::lit(std::f32::consts::PI))),
+            "tau" | "TAU" => Ok(Val::F1(Sym::lit(std::f32::consts::TAU))),
+            "e" | "E" => Ok(Val::F1(Sym::lit(std::f32::consts::E))),
+            "uv" => Ok(Val::F2([Graph::input("uv.x"), Graph::input("uv.y")])),
+            "px" => Ok(Val::F2([Graph::input("px.x"), Graph::input("px.y")])),
+            "size" => Ok(Val::F2([Graph::input("sz.x"), Graph::input("sz.y")])),
+            "time" | "t" => Ok(Val::F1(Graph::input("u.p[0u].x"))),
+            "u" => Ok(Val::F1(Graph::input("u.p[0u].y"))),
+            "onset" => {
+                self.mask = self.mask.union(InputMask::AUDIO);
+                Ok(Val::F1(Graph::input("u.p[0u].z")))
+            }
+            "audio" => {
+                self.mask = self.mask.union(InputMask::AUDIO);
+                Ok(Val::F4([
+                    Graph::input("u.p[1u].x"),
+                    Graph::input("u.p[1u].y"),
+                    Graph::input("u.p[1u].z"),
+                    Graph::input("u.p[1u].w"),
+                ]))
+            }
+            "color" | "a" => Ok(Val::F4(self.color_input())),
+            "b" => {
+                self.mask = self.mask.union(InputMask::AUX);
+                let uv = [Graph::input("uv.x"), Graph::input("uv.y")];
+                Ok(Val::F4(Graph::sample_2d(TEX_AUX, uv[0], uv[1])))
+            }
+            "p0" => Ok(Val::F1(Graph::input(format!("u.p[{base_slot}u].x")))),
+            "p1" => Ok(Val::F1(Graph::input(format!("u.p[{base_slot}u].y")))),
+            "p2" => Ok(Val::F1(Graph::input(format!("u.p[{base_slot}u].z")))),
+            "p3" => Ok(Val::F1(Graph::input(format!("u.p[{base_slot}u].w")))),
+            "p4" => Ok(Val::F1(Graph::input(format!("u.p[{}u].x", base_slot + 1)))),
+            "p5" => Ok(Val::F1(Graph::input(format!("u.p[{}u].y", base_slot + 1)))),
+            "p6" => Ok(Val::F1(Graph::input(format!("u.p[{}u].z", base_slot + 1)))),
+            "p7" => Ok(Val::F1(Graph::input(format!("u.p[{}u].w", base_slot + 1)))),
+            "c0" => {
+                let s = base_slot + 2;
+                Ok(Val::F4([
+                    Graph::input(format!("u.p[{s}u].x")),
+                    Graph::input(format!("u.p[{s}u].y")),
+                    Graph::input(format!("u.p[{s}u].z")),
+                    Graph::input(format!("u.p[{s}u].w")),
+                ]))
+            }
+            "c1" => {
+                let s = base_slot + 3;
+                Ok(Val::F4([
+                    Graph::input(format!("u.p[{s}u].x")),
+                    Graph::input(format!("u.p[{s}u].y")),
+                    Graph::input(format!("u.p[{s}u].z")),
+                    Graph::input(format!("u.p[{s}u].w")),
+                ]))
+            }
+            _ => Err(CompileError {
+                position: pos,
+                message: format!("unknown identifier `{name}`"),
+            }),
+        }
+    }
+
+    fn lower_call(&mut self, name: &str, args: &[Expr], pos: usize) -> Result<Val, CompileError> {
+        // Special form: `sample(tex_handle, uv)`
+        if name == "sample" {
+            if args.len() != 2 {
+                return Err(CompileError {
+                    position: pos,
+                    message: "`sample(tex, uv)` expects 2 arguments".into(),
+                });
+            }
+            let tex_name = match &args[0] {
+                Expr::Ident(s, _) => s.as_str(),
+                _ => {
+                    return Err(CompileError {
+                        position: pos,
+                        message: "first argument to `sample` must be an image handle (`color`, `a`, `b`, `depth`, `normal`, `velocity`)".into(),
+                    });
+                }
+            };
+            let (slot, flag) = match tex_name {
+                "color" | "a" => (TEX_COLOR, InputMask::COLOR.union(InputMask::SPATIAL)),
+                "b" | "aux" => (TEX_AUX, InputMask::AUX),
+                "depth" => (TEX_DEPTH, InputMask::DEPTH),
+                "normal" => (TEX_NORMAL, InputMask::NORMAL),
+                "velocity" => (TEX_VELOCITY, InputMask::VELOCITY),
+                other => {
+                    return Err(CompileError {
+                        position: pos,
+                        message: format!("unknown image handle `{other}` in `sample`"),
+                    });
+                }
+            };
+            self.mask = self.mask.union(flag);
+            let uv = self.lower_expr(&args[1])?.as_f2(pos, "`sample` uv")?;
+            return Ok(Val::F4(Graph::sample_2d(slot, uv[0], uv[1])));
+        }
+
+        // Convenience AOV decoders: `depth(uv)`, `normal(uv)`, `velocity(uv)`
+        // Kerf's `Pass::Depth`, `Pass::Normals`, and `Pass::Motion` store `srgb_to_linear(encoded)`
+        // in the linear working buffer so 8/16-bit PNG output lands at exact encoded values.
+        if name == "depth" {
+            if args.len() != 1 {
+                return Err(CompileError {
+                    position: pos,
+                    message: "`depth(uv)` expects 1 argument".into(),
+                });
+            }
+            self.mask = self.mask.union(InputMask::DEPTH);
+            let uv = self.lower_expr(&args[0])?.as_f2(pos, "`depth` uv")?;
+            let px = Graph::sample_2d(TEX_DEPTH, uv[0], uv[1]);
+            return Ok(Val::F1(px[0].max(Sym::lit(0.0)).linear_to_srgb()));
+        }
+        if name == "normal" {
+            if args.len() != 1 {
+                return Err(CompileError {
+                    position: pos,
+                    message: "`normal(uv)` expects 1 argument".into(),
+                });
+            }
+            self.mask = self.mask.union(InputMask::NORMAL);
+            let uv = self.lower_expr(&args[0])?.as_f2(pos, "`normal` uv")?;
+            let px = Graph::sample_2d(TEX_NORMAL, uv[0], uv[1]);
+            let zero = Sym::lit(0.0);
+            let one = Sym::lit(1.0);
+            let two = Sym::lit(2.0);
+            let cov = px[3].clamp(zero, one);
+            let nx = px[0].max(zero).linear_to_srgb() * two - one;
+            let ny = px[1].max(zero).linear_to_srgb() * two - one;
+            let nz = px[2].max(zero).linear_to_srgb() * two - one;
+            return Ok(Val::F3([nx * cov, ny * cov, (one - cov) + nz * cov]));
+        }
+        if name == "velocity" {
+            if args.len() != 1 {
+                return Err(CompileError {
+                    position: pos,
+                    message: "`velocity(uv)` expects 1 argument".into(),
+                });
+            }
+            self.mask = self.mask.union(InputMask::VELOCITY);
+            let uv = self.lower_expr(&args[0])?.as_f2(pos, "`velocity` uv")?;
+            let px = Graph::sample_2d(TEX_VELOCITY, uv[0], uv[1]);
+            // Matches `Pass::Motion` encoding: `to_linear(0.5 + delta / (2 * MOST_MOTION))` where
+            // `MOST_MOTION = 0.125 * H`, masked by alpha coverage so empty background stays still.
+            let zero = Sym::lit(0.0);
+            let one = Sym::lit(1.0);
+            let half = Sym::lit(0.5);
+            let scale = Sym::lit(0.25);
+            let cov = px[3].clamp(zero, one);
+            return Ok(Val::F2([
+                (px[0].max(zero).linear_to_srgb() - half) * scale * cov,
+                (px[1].max(zero).linear_to_srgb() - half) * scale * cov,
+            ]));
+        }
+
+        // Evaluate regular arguments
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(self.lower_expr(a)?);
+        }
+
+        match name {
+            "float" => {
+                check_arity(name, &vals, 1, pos)?;
+                Ok(Val::F1(vals[0].as_f1(pos, "`float`")?))
+            }
+            "vec2" => construct_vec(&vals, 2, pos),
+            "vec3" => construct_vec(&vals, 3, pos),
+            "vec4" => construct_vec(&vals, 4, pos),
+            // Unary element-wise
+            "abs" => unary(name, &vals, pos, Sym::abs),
+            "sqrt" => unary(name, &vals, pos, |x| x.max(Sym::lit(0.0)).sqrt()),
+            "sin" => unary(name, &vals, pos, Sym::sin),
+            "cos" => unary(name, &vals, pos, Sym::cos),
+            "tan" => unary(name, &vals, pos, Sym::tan),
+            "exp" => unary(name, &vals, pos, Sym::exp),
+            "ln" | "log" => unary(name, &vals, pos, |x| x.max(Sym::lit(1e-7)).ln()),
+            "log10" => unary(name, &vals, pos, |x| x.max(Sym::lit(1e-7)).log10()),
+            "floor" => unary(name, &vals, pos, Sym::floor),
+            "fract" => unary(name, &vals, pos, Sym::fract),
+            "sign" => unary(name, &vals, pos, |x| {
+                let z = Sym::lit(0.0);
+                let pos_or_zero = x.if_at_most(z, || [z], || [Sym::lit(1.0)])[0];
+                z.if_at_most(x, || [pos_or_zero], || [Sym::lit(-1.0)])[0]
+            }),
+            "lin_to_srgb" => unary(name, &vals, pos, |x| x.max(Sym::lit(0.0)).linear_to_srgb()),
+            "srgb_to_lin" => unary(name, &vals, pos, |x| x.max(Sym::lit(0.0)).srgb_to_linear()),
+            // Binary element-wise
+            "min" => binary(name, &vals, pos, Sym::min),
+            "max" => binary(name, &vals, pos, Sym::max),
+            "pow" => binary(name, &vals, pos, |a, b| a.max(Sym::lit(0.0)).powf(b)),
+            "mod" => binary(name, &vals, pos, |a, b| {
+                a.rem_euclid(b.abs().max(Sym::lit(1e-6)))
+            }),
+            "atan2" => binary(name, &vals, pos, Sym::atan2),
+            "hypot" => binary(name, &vals, pos, Sym::hypot),
+            "step" => binary(name, &vals, pos, |edge, x| {
+                edge.if_at_most(x, || [Sym::lit(1.0)], || [Sym::lit(0.0)])[0]
+            }),
+            // Ternary element-wise
+            "clamp" => {
+                check_arity(name, &vals, 3, pos)?;
+                vals[0].map3(&vals[1], &vals[2], pos, Sym::clamp)
+            }
+            "mix" | "lerp" => {
+                check_arity(name, &vals, 3, pos)?;
+                vals[0].map3(&vals[1], &vals[2], pos, |a, b, t| a + (b - a) * t)
+            }
+            "smoothstep" => {
+                check_arity(name, &vals, 3, pos)?;
+                vals[0].map3(&vals[1], &vals[2], pos, |e0, e1, x| {
+                    let denom = (e1 - e0).max(Sym::lit(1e-6));
+                    let t = ((x - e0) / denom).clamp(Sym::lit(0.0), Sym::lit(1.0));
+                    t * t * (Sym::lit(3.0) - Sym::lit(2.0) * t)
+                })
+            }
+            // Vector reductions & geometry
+            "dot" => {
+                check_arity(name, &vals, 2, pos)?;
+                let a = vals[0].as_slice();
+                let b = vals[1].as_slice();
+                if a.len() != b.len() {
+                    return Err(CompileError {
+                        position: pos,
+                        message: format!("`dot` width mismatch: vec{} vs vec{}", a.len(), b.len()),
+                    });
+                }
+                let mut acc = a[0] * b[0];
+                for i in 1..a.len() {
+                    acc = acc + a[i] * b[i];
+                }
+                Ok(Val::F1(acc))
+            }
+            "length" => {
+                check_arity(name, &vals, 1, pos)?;
+                let a = vals[0].as_slice();
+                let len = match a.len() {
+                    1 => a[0].abs(),
+                    2 => a[0].hypot(a[1]),
+                    _ => {
+                        let mut sum = a[0] * a[0];
+                        for &c in &a[1..] {
+                            sum = sum + c * c;
+                        }
+                        sum.sqrt()
+                    }
+                };
+                Ok(Val::F1(len))
+            }
+            "distance" => {
+                check_arity(name, &vals, 2, pos)?;
+                let diff = vals[0].map2(&vals[1], pos, |a, b| a - b)?;
+                let a = diff.as_slice();
+                let len = match a.len() {
+                    1 => a[0].abs(),
+                    2 => a[0].hypot(a[1]),
+                    _ => {
+                        let mut sum = a[0] * a[0];
+                        for &c in &a[1..] {
+                            sum = sum + c * c;
+                        }
+                        sum.sqrt()
+                    }
+                };
+                Ok(Val::F1(len))
+            }
+            "normalize" => {
+                check_arity(name, &vals, 1, pos)?;
+                let a = vals[0].as_slice();
+                let mut sum = a[0] * a[0];
+                for &c in &a[1..] {
+                    sum = sum + c * c;
+                }
+                let inv = Sym::lit(1.0) / sum.max(Sym::lit(1e-12)).sqrt();
+                Ok(vals[0].map1(|c| c * inv))
+            }
+            "cross" => {
+                check_arity(name, &vals, 2, pos)?;
+                let a = vals[0].as_f3(pos, "`cross` arg 1")?;
+                let b = vals[1].as_f3(pos, "`cross` arg 2")?;
+                Ok(Val::F3([
+                    a[1] * b[2] - a[2] * b[1],
+                    a[2] * b[0] - a[0] * b[2],
+                    a[0] * b[1] - a[1] * b[0],
+                ]))
+            }
+            "reflect" => {
+                check_arity(name, &vals, 2, pos)?;
+                let i_v = vals[0].as_slice();
+                let n_v = vals[1].as_slice();
+                if i_v.len() != n_v.len() {
+                    return Err(CompileError {
+                        position: pos,
+                        message: "`reflect` arguments must have matching vector widths".into(),
+                    });
+                }
+                let mut d = i_v[0] * n_v[0];
+                for k in 1..i_v.len() {
+                    d = d + i_v[k] * n_v[k];
+                }
+                let two_d = Sym::lit(2.0) * d;
+                vals[0].map2(&vals[1], pos, |i_c, n_c| i_c - two_d * n_c)
+            }
+            // Color utilities & procedural hash
+            "luma" => {
+                check_arity(name, &vals, 1, pos)?;
+                let s = vals[0].as_slice();
+                if s.len() < 3 {
+                    return Err(CompileError {
+                        position: pos,
+                        message: "`luma` expects vec3 or vec4".into(),
+                    });
+                }
+                Ok(Val::F1(
+                    s[0] * Sym::lit(0.2126) + s[1] * Sym::lit(0.7152) + s[2] * Sym::lit(0.0722),
+                ))
+            }
+            "rgb_to_hsv" => {
+                check_arity(name, &vals, 1, pos)?;
+                let [r, g, b] = vals[0].as_f3(pos, "`rgb_to_hsv`")?;
+                Ok(Val::F3(rgb_to_hsv_sym([r, g, b])))
+            }
+            "hsv_to_rgb" => {
+                check_arity(name, &vals, 1, pos)?;
+                let [h, s, v] = vals[0].as_f3(pos, "`hsv_to_rgb`")?;
+                Ok(Val::F3(hsv_to_rgb_sym([h, s, v])))
+            }
+            "hash21" => {
+                check_arity(name, &vals, 1, pos)?;
+                let [x, y] = vals[0].as_f2(pos, "`hash21`")?;
+                let d = x * Sym::lit(12.9898) + y * Sym::lit(78.233);
+                Ok(Val::F1((d.sin() * Sym::lit(43_758.547)).fract()))
+            }
+            _ => Err(CompileError {
+                position: pos,
+                message: format!("unknown kernel function `{name}`"),
+            }),
+        }
+    }
+}
+
+fn check_arity(name: &str, vals: &[Val], expected: usize, pos: usize) -> Result<(), CompileError> {
+    if vals.len() != expected {
+        return Err(CompileError {
+            position: pos,
+            message: format!(
+                "`{name}` expects {expected} argument(s), got {}",
+                vals.len()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn unary(
+    name: &str,
+    vals: &[Val],
+    pos: usize,
+    f: impl FnMut(Sym) -> Sym,
+) -> Result<Val, CompileError> {
+    check_arity(name, vals, 1, pos)?;
+    Ok(vals[0].map1(f))
+}
+
+fn binary(
+    name: &str,
+    vals: &[Val],
+    pos: usize,
+    f: impl FnMut(Sym, Sym) -> Sym,
+) -> Result<Val, CompileError> {
+    check_arity(name, vals, 2, pos)?;
+    vals[0].map2(&vals[1], pos, f)
+}
+
+fn construct_vec(vals: &[Val], target: usize, pos: usize) -> Result<Val, CompileError> {
+    if vals.len() == 1 && vals[0].arity() == 1 {
+        let s = vals[0].as_slice()[0];
+        return Val::from_vec(vec![s; target], pos);
+    }
+    let mut comps = Vec::with_capacity(target);
+    for v in vals {
+        comps.extend_from_slice(v.as_slice());
+    }
+    if comps.len() != target {
+        return Err(CompileError {
+            position: pos,
+            message: format!(
+                "`vec{target}` requires {target} components, got {}",
+                comps.len()
+            ),
+        });
+    }
+    Val::from_vec(comps, pos)
+}
+
+fn rgb_to_hsv_sym([r, g, b]: [Sym; 3]) -> [Sym; 3] {
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = max_c - min_c;
+    let eps = Sym::lit(1e-6);
+    let s = max_c.if_at_most(eps, || [Sym::lit(0.0)], || [delta / max_c.max(eps)])[0];
+    let safe_d = delta.max(eps);
+    let hr = ((g - b) / safe_d).rem_euclid(Sym::lit(6.0));
+    let hg = (b - r) / safe_d + Sym::lit(2.0);
+    let hb = (r - g) / safe_d + Sym::lit(4.0);
+    let h_gb = max_c.if_at_most(g, || [hg], || [hb])[0];
+    let h_raw = max_c.if_at_most(r, || [hr], || [h_gb])[0];
+    let h = delta.if_at_most(eps, || [Sym::lit(0.0)], || [h_raw / Sym::lit(6.0)])[0];
+    [h, s, max_c]
+}
+
+fn hsv_to_rgb_sym([h, s, v]: [Sym; 3]) -> [Sym; 3] {
+    let six = Sym::lit(6.0);
+    let one = Sym::lit(1.0);
+    let three = Sym::lit(3.0);
+    let k_r = (h * six + Sym::lit(0.0)).rem_euclid(six);
+    let k_g = (h * six + Sym::lit(4.0)).rem_euclid(six);
+    let k_b = (h * six + Sym::lit(2.0)).rem_euclid(six);
+    let chan = |k: Sym| {
+        let p = (k - three).abs() - one;
+        v * (one - s + s * p.clamp(Sym::lit(0.0), one))
+    };
+    [chan(k_r), chan(k_g), chan(k_b)]
+}

@@ -1100,6 +1100,65 @@ fn builtin_catalog() -> Catalog {
             bloom.engine = Engine::Kerf;
             bloom
         },
+        {
+            let mut kfx = FxDef::new(
+                "kernel.fx",
+                FxKind::Effect,
+                Domain::Video,
+                "Programmable pure kernel (CPU/GPU/AD E-Graph fused). Write Kerf Kernel DSL in `code` or pick a standard-library kernel in `stdlib` (e.g. `optics.depth_fog`, `optics.chromatic`, `optics.velocity_blur`, `grade.filmic`). On a `gen=camera` clip, reads 3D scene `depth`, `normal`, and `velocity` AOVs directly.",
+            )
+            .category("Kernel")
+            .param(
+                P::text("stdlib", "")
+                    .doc("Standard-library kernel id (e.g. `optics.depth_fog`, `optics.chromatic`, `grade.filmic`). Ignored when `code` is non-empty."),
+            )
+            .param(
+                P::text("code", "")
+                    .doc("Inline Kerf Kernel DSL expression returning `vec4` (RGBA) or `vec3` (RGB)."),
+            )
+            .param(P::number("p0", 0.0).doc("User parameter 0 (animatable)."))
+            .param(P::number("p1", 0.0).doc("User parameter 1 (animatable)."))
+            .param(P::number("p2", 0.0).doc("User parameter 2 (animatable)."))
+            .param(P::number("p3", 0.0).doc("User parameter 3 (animatable)."))
+            .param(P::number("p4", 0.0).doc("User parameter 4 (animatable)."))
+            .param(P::number("p5", 0.0).doc("User parameter 5 (animatable)."))
+            .param(P::number("p6", 0.0).doc("User parameter 6 (animatable)."))
+            .param(P::number("p7", 0.0).doc("User parameter 7 (animatable)."))
+            .param(P::color("c0", Rgba::WHITE).doc("Primary tint/color parameter `c0`."))
+            .param(P::color("c1", Rgba::BLACK).doc("Secondary color parameter `c1`."))
+            .param(P::number("mix", 1.0).range(0.0, 1.0).doc("Dry/wet blend weight."));
+            kfx.engine = Engine::Kerf;
+            kfx
+        },
+        {
+            let mut ktr = FxDef::new(
+                "kernel.transition",
+                FxKind::Transition,
+                Domain::Video,
+                "Programmable binary transition mixing outgoing `a` and incoming `b` by progress `u` (0..1) via inline `code` or `stdlib` (e.g. `transition.radial_wave`, `transition.luma_wipe`, `transition.whip_blur`).",
+            )
+            .category("Kernel")
+            .param(
+                P::text("stdlib", "transition.dissolve")
+                    .doc("Standard-library transition kernel id (used when `code` is empty)."),
+            )
+            .param(
+                P::text("code", "")
+                    .doc("Inline Kerf Kernel DSL expression combining `a`, `b`, and progress `u`."),
+            )
+            .param(P::number("p0", 0.0).doc("User parameter 0."))
+            .param(P::number("p1", 0.0).doc("User parameter 1."))
+            .param(P::number("p2", 0.0).doc("User parameter 2."))
+            .param(P::number("p3", 0.0).doc("User parameter 3."))
+            .param(P::number("p4", 0.0).doc("User parameter 4."))
+            .param(P::number("p5", 0.0).doc("User parameter 5."))
+            .param(P::number("p6", 0.0).doc("User parameter 6."))
+            .param(P::number("p7", 0.0).doc("User parameter 7."))
+            .param(P::color("c0", Rgba::WHITE).doc("Primary color parameter `c0`."))
+            .param(P::color("c1", Rgba::BLACK).doc("Secondary color parameter `c1`."));
+            ktr.engine = Engine::Kerf;
+            ktr
+        },
         FxDef::new(
             "audio.eq3",
             FxKind::Effect,

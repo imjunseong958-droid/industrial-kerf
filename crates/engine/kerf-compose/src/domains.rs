@@ -8,6 +8,9 @@ use kerf_draw::source::PictureSource;
 
 /// The effect with the catalog id `id`.
 pub(crate) fn effect(id: &str) -> Option<&'static dyn PictureEffect> {
+    if id == crate::draw::kernel::KERNEL_FX {
+        return Some(&crate::draw::kernel::KERNEL_EFFECT);
+    }
     kerf_image::EFFECTS
         .iter()
         .find(|effect| effect.id() == id)
@@ -45,9 +48,8 @@ mod tests {
     use kerf_model::{Catalog, Domain, FxKind, SHAPE_OUTLINE};
 
     fn all() -> impl Iterator<Item = &'static dyn PictureEffect> {
-        kerf_image::EFFECTS
-            .iter()
-            .copied()
+        std::iter::once(&crate::draw::kernel::KERNEL_EFFECT as &'static dyn PictureEffect)
+            .chain(kerf_image::EFFECTS.iter().copied())
             .chain(kerf_fx::picture::effects())
     }
 

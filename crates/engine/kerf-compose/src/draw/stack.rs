@@ -28,7 +28,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-type NestedMemoKey = (usize, usize, i64, u64, Option<Id>);
+type NestedMemoKey = (usize, Pass, usize, i64, u64, Option<Id>);
 
 struct CpuNestedMemo {
     depth: usize,
@@ -85,6 +85,7 @@ impl Drawing {
     ) -> Arc<Image> {
         let key: NestedMemoKey = (
             self as *const Drawing as usize,
+            self.current_pass(),
             index,
             at.flicks(),
             scale.to_bits(),
@@ -139,7 +140,40 @@ impl Drawing {
                 self.crossing(&mut canvas, plan, &crossing, &moment);
             }
         }
-        if self.captions && self.pass == Pass::Picture {
+        let pass = self.current_pass();
+        if pass == Pass::Picture
+            && let Some(camera) = plan.active_camera(at)
+            && !camera.effects.is_empty()
+        {
+            let mask = kernel::required_inputs(&camera.effects);
+            let depth_aov = mask
+                .contains(kerf_kernel::program::InputMask::DEPTH)
+                .then(|| self.with_pass(Pass::Depth, || self.draw_of(index, at, scale, angle)));
+            let normal_aov = mask
+                .contains(kerf_kernel::program::InputMask::NORMAL)
+                .then(|| self.with_pass(Pass::Normals, || self.draw_of(index, at, scale, angle)));
+            let velocity_aov = mask
+                .contains(kerf_kernel::program::InputMask::VELOCITY)
+                .then(|| {
+                    let mut motion =
+                        self.with_pass(Pass::Motion, || self.draw_of(index, at, scale, angle));
+                    output::whole_or_nothing(&mut motion);
+                    motion
+                });
+            self.camera_effects_cpu(
+                &mut canvas,
+                plan,
+                camera,
+                at,
+                scale,
+                (
+                    depth_aov.as_ref(),
+                    normal_aov.as_ref(),
+                    velocity_aov.as_ref(),
+                ),
+            );
+        }
+        if self.captions && pass == Pass::Picture {
             for caption in plan.captions.iter().filter(|caption| caption.shows(at)) {
                 let text_size = caption_size(plan, scale);
                 let text = caption_text(caption, text_size);
@@ -214,7 +248,7 @@ impl Drawing {
         size: (usize, usize),
     ) -> three_d::Scene {
         let mut scene = three_d::Scene::at(plan, at, size);
-        if self.pass != Pass::Picture {
+        if self.current_pass() != Pass::Picture {
             return scene.bare();
         }
         if scene.casts_shadows() {
@@ -516,7 +550,7 @@ impl Drawing {
                 None => self.layer(canvas, sequence, shown, moment, shown.plan.blend),
             }
         }
-        if self.pass != Pass::Picture {
+        if self.current_pass() != Pass::Picture {
             return;
         }
         for dip in track.dips.iter().filter(|dip| dip.shows(at)) {
@@ -566,11 +600,7 @@ impl Drawing {
             (true, true) => (Image::new(w, h), side(to)),
             (true, false) => (side(from), Image::new(w, h)),
         };
-        let Some(fx) = Fx::new(&pair.def, &pair.params) else {
-            return;
-        };
         let p = progress(at, pair.start, pair.end) as f32;
-        let mix = |a: &Image, b: &Image| apply_scaled(&fx, a, b, p, scale as f32);
         let lay = |canvas: &mut Image, mut mixed: Image| {
             if self.hard {
                 // Each pixel is the one of the two clips it is the more of.
@@ -595,6 +625,20 @@ impl Drawing {
             true => (clears(from), clears(from)),
             false => (clears(from), clears(to)),
         };
+        if pair.def.id.as_str() == kernel::KERNEL_TRANSITION {
+            if let Some(mut mixed) = kernel::run_transition_cpu(&pair.params, &a, &b, p, at) {
+                if a_clears && b_clears {
+                    clear_under(canvas, &mut mixed, self.hard);
+                } else {
+                    lay(canvas, mixed);
+                }
+            }
+            return;
+        }
+        let Some(fx) = Fx::new(&pair.def, &pair.params) else {
+            return;
+        };
+        let mix = |a: &Image, b: &Image| apply_scaled(&fx, a, b, p, scale as f32);
         match (a_clears, b_clears) {
             (false, false) => lay(canvas, mix(&a, &b)),
             (true, true) => clear_under(canvas, &mut mix(&a, &b), self.hard),
@@ -670,7 +714,7 @@ impl Drawing {
             return;
         }
         if matches!(plan.source, Source::Adjustment) {
-            if self.pass == Pass::Picture {
+            if self.current_pass() == Pass::Picture {
                 self.adjust(canvas, sequence, plan, at, scale);
             }
             return;
@@ -708,7 +752,7 @@ impl Drawing {
         let whole = Rect::new(0.0, 0.0, picture.w as f64, picture.h as f64);
         // A picture that moves while its shutter is open is smeared over where it goes; a pass,
         // which says one thing of each pixel, is not.
-        if self.pass == Pass::Picture {
+        if self.current_pass() == Pass::Picture {
             let kept = crop.unwrap_or(whole);
             if let Some(places) = sequence.smeared(plan, &placement, scale, kept) {
                 composite_smeared(canvas, &picture, &places, kept, opacity, blend);
@@ -724,7 +768,7 @@ impl Drawing {
             }
             crop => {
                 let crop = crop.unwrap_or(whole);
-                if self.pass == Pass::Picture {
+                if self.current_pass() == Pass::Picture {
                     composite_placed_ewa(canvas, &picture, &to_output, crop, opacity, blend);
                 } else {
                     composite_placed(canvas, &picture, &to_output, crop, opacity, blend);
@@ -770,7 +814,7 @@ impl Drawing {
         // way it faces, or by how far it goes in a frame, which is read from where the scene a
         // frame on has it, and the clip is then.
         let next;
-        let shade = match self.pass {
+        let shade = match self.current_pass() {
             Pass::Picture => three_d::mesh::Shade::Lit(&clip.id),
             Pass::Ids => {
                 let [r, g, b, _] = self.id_color(&clip.id);
@@ -792,7 +836,7 @@ impl Drawing {
                 )
             }
         };
-        let ink_opt = (self.pass == Pass::Picture)
+        let ink_opt = (self.current_pass() == Pass::Picture)
             .then(|| three_d::mesh::clip_ink(plan, time, size.1 as f64))
             .flatten();
         let (mut picture, depth, mut within) = if let Some((ink_px, ink_color)) = ink_opt {
@@ -810,7 +854,7 @@ impl Drawing {
             picture.mul_coverage(&covered);
         }
         // A pass says which clip a pixel is of and how near it is, which no effect changes.
-        if self.pass == Pass::Picture && !plan.effects.is_empty() {
+        if self.current_pass() == Pass::Picture && !plan.effects.is_empty() {
             let placed = Placed {
                 sequence,
                 at,

@@ -18,16 +18,16 @@
     reason = "carried from EffectCraft, whose pixel loops index several buffers by position"
 )]
 
-mod blur2;
-mod blur3;
-mod color2;
+mod blur_bilateral;
+mod blur_radial;
+mod color_curves;
 mod color_fx;
-mod distort2;
-mod distort3;
-mod distort4;
+mod distort_optics;
+mod distort_shutter;
+mod distort_upscale;
 mod generate;
 mod keying;
-mod keying2;
+mod keying_unmult;
 mod matte;
 mod noise;
 mod util;
@@ -43,7 +43,7 @@ pub use noise::GrainLook;
 /// The box passes a Gaussian blur is made of here, for a kernel that makes the same ones.
 pub use util::box_radii;
 // What a kernel reads of these effects' numbers, as the effects themselves read them.
-pub use color2::{sc_param_id, Curve, SC_IDS};
+pub use color_curves::{sc_param_id, Curve, SC_IDS};
 pub use color_fx::{huesat_ranges, HueRange, PHOTO_FILTERS, PHOTO_FILTER_CUSTOM};
 
 #[cfg(test)]
@@ -353,14 +353,14 @@ pub fn registry() -> &'static [EffectSpec] {
         v.extend(color_fx::specs());
         v.extend(keying::specs());
         v.extend(matte::specs());
-        v.extend(blur2::specs());
-        v.extend(color2::specs());
+        v.extend(blur_bilateral::specs());
+        v.extend(color_curves::specs());
         v.extend(noise::specs());
-        v.extend(distort2::specs());
-        v.extend(distort3::specs());
-        v.extend(keying2::specs());
-        v.extend(blur3::specs());
-        v.extend(distort4::specs());
+        v.extend(distort_optics::specs());
+        v.extend(distort_upscale::specs());
+        v.extend(keying_unmult::specs());
+        v.extend(blur_radial::specs());
+        v.extend(distort_shutter::specs());
         v.sort_by(|a, b| a.category.cmp(b.category).then(a.name.cmp(b.name)));
         v
     })

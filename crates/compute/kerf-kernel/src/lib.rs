@@ -7,7 +7,9 @@ pub mod dual;
 pub mod egraph;
 pub mod fusion;
 pub mod ir;
+pub mod program;
 pub mod spatial;
+pub mod stdlib;
 
 use std::cell::{Cell, RefCell};
 use std::ops::{Add, Div, Mul, Neg, Sub};
@@ -32,7 +34,14 @@ pub trait Num:
     /// This to a power the kernel is told, where [`Num::pow`] takes one it is written with.
     fn powf(self, power: Self) -> Self;
     fn exp(self) -> Self;
+    fn ln(self) -> Self;
     fn log10(self) -> Self;
+    fn sin(self) -> Self;
+    fn cos(self) -> Self;
+    fn tan(self) -> Self;
+    fn atan2(self, x: Self) -> Self;
+    fn floor(self) -> Self;
+    fn fract(self) -> Self;
     /// What is left of this once `by`, which is above 0, is taken from it as often as it goes.
     fn rem_euclid(self, by: Self) -> Self;
     /// `yes` where this is at most `limit`, else `no`. The CPU works out the one it takes, and WGSL both.
@@ -120,8 +129,36 @@ impl Num for f32 {
         f32::exp(self)
     }
     #[inline(always)]
+    fn ln(self) -> f32 {
+        f32::ln(self)
+    }
+    #[inline(always)]
     fn log10(self) -> f32 {
         f32::log10(self)
+    }
+    #[inline(always)]
+    fn sin(self) -> f32 {
+        f32::sin(self)
+    }
+    #[inline(always)]
+    fn cos(self) -> f32 {
+        f32::cos(self)
+    }
+    #[inline(always)]
+    fn tan(self) -> f32 {
+        f32::tan(self)
+    }
+    #[inline(always)]
+    fn atan2(self, x: f32) -> f32 {
+        f32::atan2(self, x)
+    }
+    #[inline(always)]
+    fn floor(self) -> f32 {
+        f32::floor(self)
+    }
+    #[inline(always)]
+    fn fract(self) -> f32 {
+        self - self.floor()
     }
     #[inline(always)]
     fn rem_euclid(self, by: f32) -> f32 {
@@ -254,6 +291,9 @@ impl Num for Traced {
     fn exp(self) -> Traced {
         Traced::of(&format!("exp({})", self.name()))
     }
+    fn ln(self) -> Traced {
+        Traced::of(&format!("log({})", self.name()))
+    }
     fn log10(self) -> Traced {
         // WGSL has the logarithm to 2 and none to 10.
         Traced::of(&format!(
@@ -261,6 +301,24 @@ impl Num for Traced {
             self.name(),
             std::f32::consts::LOG10_2
         ))
+    }
+    fn sin(self) -> Traced {
+        Traced::of(&format!("sin({})", self.name()))
+    }
+    fn cos(self) -> Traced {
+        Traced::of(&format!("cos({})", self.name()))
+    }
+    fn tan(self) -> Traced {
+        Traced::of(&format!("tan({})", self.name()))
+    }
+    fn atan2(self, x: Traced) -> Traced {
+        Traced::of(&format!("atan2({}, {})", self.name(), x.name()))
+    }
+    fn floor(self) -> Traced {
+        Traced::of(&format!("floor({})", self.name()))
+    }
+    fn fract(self) -> Traced {
+        Traced::of(&format!("fract({})", self.name()))
     }
     fn rem_euclid(self, by: Traced) -> Traced {
         let (a, b) = (self.name(), by.name());

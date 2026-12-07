@@ -47,11 +47,37 @@ impl Drawing {
             sequence.rate,
             sequence.drop_frame,
         );
-        for (index, effect) in plan.effects[..upto].iter().enumerate() {
+        let mut index = 0usize;
+        while index < upto {
+            if plan.effects[index].fx.as_str() == kernel::KERNEL_FX {
+                let mut end = index + 1;
+                while end < upto && plan.effects[end].fx.as_str() == kernel::KERNEL_FX {
+                    end += 1;
+                }
+                let (audio, onset) = kernel::sequence_audio_at(sequence, placed.at);
+                if let Some(batches) =
+                    kernel::fuse_kernel_run(&plan.effects[index..end], time, audio, onset)
+                {
+                    for batch in &batches {
+                        kernel::run_program_cpu(
+                            picture,
+                            &batch.program,
+                            &batch.uniforms,
+                            None,
+                            (None, None, None),
+                        );
+                    }
+                    index = end;
+                    continue;
+                }
+            }
+            let effect = &plan.effects[index];
             if video::instance::leaves_alone(effect, time, self.working()) {
+                index += 1;
                 continue;
             }
             let Some(code) = domains::effect(effect.fx.as_str()) else {
+                index += 1;
                 continue;
             };
             let held = self.hold_headroom(picture, effect);
@@ -87,6 +113,91 @@ impl Drawing {
             };
             code.apply(picture, effect, &run);
             held.put_back(picture);
+            index += 1;
+        }
+    }
+
+    /// Run a `gen=camera` clip's optical effect stack on the rendered sequence `canvas` with
+    /// optional 3D AOV planes (`depth`, `normal`, `velocity`) bound to `kernel.fx` stages.
+    pub(super) fn camera_effects_cpu(
+        &self,
+        canvas: &mut Image,
+        sequence: &SequencePlan,
+        camera: &ClipPlan,
+        at: Time,
+        scale: f64,
+        aovs: (Option<&Image>, Option<&Image>, Option<&Image>),
+    ) {
+        let time = camera.clip.time_at(at);
+        let placed = Placed {
+            sequence,
+            at,
+            scale,
+            to_output: Affine::IDENTITY,
+            per_source: scale,
+            env: false,
+            reach: None,
+        };
+        let per_canvas = scale;
+        let timecode = format_timecode(sequence.start + at, sequence.rate, sequence.drop_frame);
+        let mut index = 0usize;
+        while index < camera.effects.len() {
+            if camera.effects[index].fx.as_str() == kernel::KERNEL_FX {
+                let mut end = index + 1;
+                while end < camera.effects.len()
+                    && camera.effects[end].fx.as_str() == kernel::KERNEL_FX
+                {
+                    end += 1;
+                }
+                let (audio, onset) = kernel::sequence_audio_at(sequence, at);
+                if let Some(batches) =
+                    kernel::fuse_kernel_run(&camera.effects[index..end], time, audio, onset)
+                {
+                    for batch in &batches {
+                        kernel::run_program_cpu(
+                            canvas,
+                            &batch.program,
+                            &batch.uniforms,
+                            None,
+                            aovs,
+                        );
+                    }
+                    index = end;
+                    continue;
+                }
+            }
+            let effect = &camera.effects[index];
+            if video::instance::leaves_alone(effect, time, self.working()) {
+                index += 1;
+                continue;
+            }
+            let Some(code) = domains::effect(effect.fx.as_str()) else {
+                index += 1;
+                continue;
+            };
+            let held = self.hold_headroom(canvas, effect);
+            let run = EffectRun {
+                at: time,
+                sequence_at: at,
+                per_source: placed.per_source,
+                per_canvas,
+                index,
+                nested: false,
+                seed: kerf_core::raster::seed(camera.clip.id.as_str()).wrapping_add(index as u32),
+                masks: &camera.clip.masks,
+                frame_rate: sequence.rate.fps(),
+                duration: camera.clip.duration,
+                working: self.working(),
+                timecode: &timecode,
+                clip_name: &camera.name,
+                tracks: &sequence.track_ids,
+                sounds: &sequence.sound_ids,
+                files: &self.files,
+                host: None,
+            };
+            code.apply(canvas, effect, &run);
+            held.put_back(canvas);
+            index += 1;
         }
     }
 

@@ -28,7 +28,6 @@ mod dissolve;
 pub use kerf_draw::flow;
 pub mod gpu;
 mod grunge;
-mod legacy;
 mod lights;
 mod motion;
 mod special;
@@ -146,8 +145,9 @@ pub enum Side {
 
 /// The FilmCraft transition that draws Kerf's transition `id`, if Kerf's renderer draws it.
 pub fn filmcraft_id(id: &str) -> Option<String> {
-    // Kerf's renderer draws `stack` itself.
+    // Kerf's renderer draws `stack` and programmable `kernel.transition` itself.
     let known = id != kerf_model::look::STACK
+        && id != "kernel.transition"
         && kerf_model::Catalog::builtin().fx(id).is_some_and(|def| {
             def.engine == kerf_model::Engine::Kerf && def.kind == kerf_model::FxKind::Transition
         });
@@ -184,9 +184,6 @@ pub fn apply_scaled(e: &Fx, a: &Image, b: &Image, p: f32, scale: f32) -> Image {
     }
     if p >= 1.0 {
         return b.clone();
-    }
-    if let Some(img) = legacy::apply(e, a, b, p) {
-        return img;
     }
     let t = Tx {
         e,

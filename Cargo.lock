@@ -3807,6 +3807,7 @@ dependencies = [
  "kerf-geom",
  "kerf-gpu",
  "kerf-image",
+ "kerf-kernel",
  "kerf-lang",
  "kerf-model",
  "kerf-motion",
