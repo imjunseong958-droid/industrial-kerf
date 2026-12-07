@@ -160,9 +160,13 @@ impl Bezier {
         Self::cubic(y1, y2, self.along(t))
     }
 
-    /// The curve split where it is `t` across, as two curves that together draw it, or `None` when
-    /// a part neither rises nor falls and so has no curve of its own.
-    pub(crate) fn split(self, t: f64) -> Option<(Self, Self)> {
+    /// The curve split where it is `t` across, as two curves that together draw it. Each half
+    /// resolves independently: a flat half (where the value neither rises nor falls) returns
+    /// `None` without discarding the other half. Horizontal control points are clamped to `[0, 1]`
+    /// (guarding both floating-point rounding and steep S-curve sub-arcs), and vertical control
+    /// points that exceed [`BEZIER_REACH`] on a near-flat half are projected onto
+    /// `[-BEZIER_REACH, BEZIER_REACH]²` in the cubic Bernstein $L^2[0,1]$ metric.
+    pub(crate) fn split(self, t: f64) -> (Option<Self>, Option<Self>) {
         let [x1, y1, x2, y2] = self.points();
         let s = self.along(t);
         // De Casteljau on (0,0), (x1,y1), (x2,y2), (1,1).
@@ -174,17 +178,47 @@ impl Bezier {
         let (ex, ey) = (lerp(bx, cx), lerp(by, cy));
         let (mx, my) = (lerp(dx, ex), lerp(dy, ey));
         const FLAT: f64 = 1e-6;
-        if mx < FLAT || 1.0 - mx < FLAT || my.abs() < FLAT || (1.0 - my).abs() < FLAT {
-            return None;
-        }
-        let head = Self::new(ax / mx, ay / my, dx / mx, dy / my)?;
-        let tail = Self::new(
-            (ex - mx) / (1.0 - mx),
-            (ey - my) / (1.0 - my),
-            (cx - mx) / (1.0 - mx),
-            (cy - my) / (1.0 - my),
-        )?;
-        Some((head, tail))
+        // Exact L²[0,1] projection onto [-BEZIER_REACH, BEZIER_REACH]² for Bernstein basis
+        // B₁(s) = 3(1-s)²s, B₂(s) = 3(1-s)s², whose Gram matrix is proportional to [[4, 3], [3, 4]].
+        let project_y = |y1: f64, y2: f64| {
+            let reach = -BEZIER_REACH..=BEZIER_REACH;
+            if reach.contains(&y1) && reach.contains(&y2) {
+                return (y1, y2);
+            }
+            let clamp_y = |v: f64| v.clamp(-BEZIER_REACH, BEZIER_REACH);
+            let a1 = clamp_y(y1);
+            let a2 = clamp_y(y2 + 0.75 * (y1 - a1));
+            let b2 = clamp_y(y2);
+            let b1 = clamp_y(y1 + 0.75 * (y2 - b2));
+            let cost = |u1: f64, u2: f64| {
+                let d1 = u1 - y1;
+                let d2 = u2 - y2;
+                4.0 * d1 * d1 + 6.0 * d1 * d2 + 4.0 * d2 * d2
+            };
+            if cost(a1, a2) <= cost(b1, b2) {
+                (a1, a2)
+            } else {
+                (b1, b2)
+            }
+        };
+        let half = |x1: f64, y1: f64, x2: f64, y2: f64| {
+            let (y1, y2) = project_y(y1, y2);
+            Self::new(x1.clamp(0.0, 1.0), y1, x2.clamp(0.0, 1.0), y2)
+        };
+        let head = (mx >= FLAT && my.abs() >= FLAT)
+            .then(|| half(ax / mx, ay / my, dx / mx, dy / my))
+            .flatten();
+        let tail = (1.0 - mx >= FLAT && (1.0 - my).abs() >= FLAT)
+            .then(|| {
+                half(
+                    (ex - mx) / (1.0 - mx),
+                    (ey - my) / (1.0 - my),
+                    (cx - mx) / (1.0 - mx),
+                    (cy - my) / (1.0 - my),
+                )
+            })
+            .flatten();
+        (head, tail)
     }
 }
 
@@ -266,6 +300,21 @@ impl Interp {
             Self::Ease => t * t * (3.0 - 2.0 * t),
             Self::Bezier(curve) => curve.at(t),
         }
+    }
+
+    /// Split this interpolation at `t` across `(0, 1)` into `(head, tail)`.
+    /// Curves and named easings split via De Casteljau on each half independently
+    /// (a flat half falls back to [`Self::Linear`]); `Linear` and `Hold` stay as
+    /// they are on both sides.
+    pub(crate) fn split(self, t: f64) -> (Self, Self) {
+        let Some(curve) = self.as_curve() else {
+            return (self, self);
+        };
+        let (head, tail) = curve.split(t);
+        (
+            head.map_or(Self::Linear, Self::Bezier),
+            tail.map_or(Self::Linear, Self::Bezier),
+        )
     }
 }
 
@@ -380,10 +429,10 @@ impl Param {
         let interp = before.map_or(Interp::Linear, |key| key.interp);
         // A curve cut in two is two curves, which together draw it. So is a named easing, which is
         // a curve with a name.
-        let cut = match (before, after, interp.as_curve()) {
-            (Some(left), Some(right), Some(curve)) if left.at < at => {
+        let cut = match (before, after) {
+            (Some(left), Some(right)) if left.at < at => {
                 let span = (right.at - left.at).flicks() as f64;
-                curve.split((at - left.at).flicks() as f64 / span)
+                Some(interp.split((at - left.at).flicks() as f64 / span))
             }
             _ => None,
         };
@@ -394,11 +443,11 @@ impl Param {
         };
         let mut left: Vec<_> = keys.iter().filter(|key| key.at < at).cloned().collect();
         if let (Some((head, _)), Some(last)) = (cut, left.last_mut()) {
-            last.interp = Interp::Bezier(head);
+            last.interp = head;
         }
         left.push(boundary(at, interp));
-        let interp = cut.map_or(interp, |(_, tail)| Interp::Bezier(tail));
-        let mut right = vec![boundary(Time::ZERO, interp)];
+        let tail_interp = cut.map_or(interp, |(_, tail)| tail);
+        let mut right = vec![boundary(Time::ZERO, tail_interp)];
         right.extend(keys.iter().filter(|key| key.at > at).map(|key| Keyframe {
             at: key.at - at,
             ..key.clone()
@@ -699,5 +748,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn repeated_cuts_on_overshoot_ripple_keep_tail_exact() {
+        // Reproduces proptest seed where the second cut lands across the near-flat ripple of
+        // `0.3,1.3,0.7,0.9`: the head half's vertical handle overflows `BEZIER_REACH`, which must
+        // not discard the exact tail curve or revert either half to the unsplit curve.
+        let param = Param::Animated(vec![
+            Keyframe {
+                at: frames(0),
+                value: Value::Number(-4.4),
+                interp: curve("0.3,1.3,0.7,0.9"),
+            },
+            Keyframe {
+                at: frames(56),
+                value: Value::Number(0.0),
+                interp: Interp::Linear,
+            },
+        ]);
+        let keyed = param.keyed_at(&[frames(35), frames(51)]);
+        let Param::Animated(keys) = &keyed else {
+            unreachable!()
+        };
+        assert!(matches!(keys[2].interp, Interp::Bezier(_)));
+        for at in -4..=60 {
+            let was = param.value_at(frames(at)).as_number().unwrap();
+            let is = keyed.value_at(frames(at)).as_number().unwrap();
+            let limit = if (51..=56).contains(&at) { 1e-4 } else { 1e-2 };
+            assert!((was - is).abs() < limit, "at {at}: {was} became {is}");
+        }
+
+        // Splitting a curve at a flat-value crossing (`y(t) == 1.0`, `|1 - my| < FLAT`) falls
+        // back to `Linear` on the flat tail only, keeping the head curve exact and leaving the
+        // head's trailing boundary key with the original `interp`.
+        let crossing = Bezier::new(0.25, 1.5, 0.75, 1.0).unwrap();
+        let (mut lo, mut hi) = (0.1f64, 0.9f64);
+        for _ in 0..50 {
+            let mid = 0.5 * (lo + hi);
+            if crossing.at(mid) < 1.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let (head_curve, tail_curve) = crossing.split(0.5 * (lo + hi));
+        assert!(head_curve.is_some());
+        assert!(tail_curve.is_none());
+
+        let (left, right) = Param::Animated(vec![
+            Keyframe {
+                at: frames(0),
+                value: Value::Number(0.0),
+                interp: Interp::Ease,
+            },
+            Keyframe {
+                at: frames(24),
+                value: Value::Number(10.0),
+                interp: Interp::Linear,
+            },
+        ])
+        .split(frames(12));
+        let Param::Animated(left_keys) = left else {
+            unreachable!()
+        };
+        let Param::Animated(right_keys) = right else {
+            unreachable!()
+        };
+        assert_eq!(left_keys.last().unwrap().interp, Interp::Ease);
+        assert!(matches!(right_keys[0].interp, Interp::Bezier(_)));
     }
 }
