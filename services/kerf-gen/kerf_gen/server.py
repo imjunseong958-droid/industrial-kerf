@@ -7,7 +7,9 @@ import http.server
 import json
 import os
 import re
+import selectors
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -139,13 +141,20 @@ def refuse_request(request, models, store):
 class _JobMeta:
     """Thread-safe sidecar metadata attached to a completed job before terminal state publish."""
 
-    def __init__(self):
+    def __init__(self, max_items=1000):
         self._lock = threading.Lock()
         self._items = {}
+        self._order = []
+        self._max_items = max(1, int(max_items))
 
     def set(self, job_id, meta):
         with self._lock:
+            if job_id not in self._items:
+                self._order.append(job_id)
             self._items[job_id] = dict(meta)
+            while len(self._order) > self._max_items:
+                oldest = self._order.pop(0)
+                self._items.pop(oldest, None)
 
     def get(self, job_id):
         with self._lock:
@@ -479,6 +488,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(200, {"deleted": bank})
         self.refuse(404, "no such path in the Kerf generation API, version 1")
 
+    def _client_disconnected(self):
+        conn = getattr(self, "connection", None)
+        if conn is None:
+            return False
+        try:
+            if conn.fileno() < 0:
+                return True
+            with selectors.DefaultSelector() as sel:
+                sel.register(conn, selectors.EVENT_READ)
+                events = sel.select(timeout=0.0)
+            if not events:
+                return False
+            peek_flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+            if peek_flags == socket.MSG_PEEK:
+                prev_timeout = conn.gettimeout()
+                try:
+                    conn.settimeout(0.0)
+                    peek = conn.recv(1, peek_flags)
+                finally:
+                    conn.settimeout(prev_timeout)
+            else:
+                peek = conn.recv(1, peek_flags)
+            return len(peek) == 0
+        except (BlockingIOError, TimeoutError):
+            return False
+        except (OSError, ValueError):
+            return True
+
     def run_preview(self, request):
         """Synchronous low-latency neural preview path bypassing batch job queue polling."""
         req = dict(request)
@@ -493,12 +530,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             stats = None
             with self.gpu_lock:
+                if self._client_disconnected():
+                    raise Stopped()
                 model.generate(
                     with_paths(req, self.store),
                     out,
                     lambda progress=None, line=None: None,
-                    lambda: False,
+                    self._client_disconnected,
                 )
+                if self._client_disconnected():
+                    raise Stopped()
                 if hasattr(model, "last_stats"):
                     stats = model.last_stats()
             if not os.path.isfile(out) or os.path.getsize(out) == 0:
@@ -512,6 +553,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if sidecar_info is not None:
                 payload.update(sidecar_info)
             return self.answer(200, payload)
+        except Stopped:
+            self.close_connection = True
+            return self.refuse(499, "preview cancelled")
         except Exception as error:
             traceback.print_exc()
             return self.refuse(500, str(error))

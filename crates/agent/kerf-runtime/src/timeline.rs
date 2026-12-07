@@ -159,6 +159,15 @@ pub fn clip_properties() -> BTreeMap<String, Vec<ViewParamDef>> {
         .collect()
 }
 
+/// The built-in mask properties as `Catalog::mask_props()` defines them.
+pub fn mask_properties() -> Vec<ViewParamDef> {
+    Catalog::builtin()
+        .mask_props()
+        .iter()
+        .map(param_def_view)
+        .collect()
+}
+
 fn frames(rate: Rate, time: Time) -> i64 {
     rate.frames_round(time)
 }

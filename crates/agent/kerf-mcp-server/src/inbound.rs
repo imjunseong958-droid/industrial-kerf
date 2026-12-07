@@ -437,7 +437,7 @@ impl McpProcess {
             let initialized = process.request(
                 "initialize",
                 json!({
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": kerf_tools::docs::MCP_PROTOCOL_VERSION,
                     "capabilities": {},
                     "clientInfo": {"name": "kerf", "version": env!("CARGO_PKG_VERSION")}
                 }),

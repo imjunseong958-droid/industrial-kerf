@@ -1235,6 +1235,16 @@ pub fn catalog(keymap: &str) -> Value {
     })
 }
 
+/// Each command's id with why it is unavailable in `context`, or `None` when it is available.
+pub fn states_typed(
+    context: &Context,
+) -> std::collections::BTreeMap<&'static str, Option<&'static str>> {
+    COMMANDS
+        .iter()
+        .map(|command| (command.id, command.enabled(context).err()))
+        .collect()
+}
+
 /// Each command's id with why it is unavailable in `context`, or `null`
 /// when it is available.
 pub fn states(context: &Context) -> Value {

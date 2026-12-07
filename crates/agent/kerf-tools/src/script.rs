@@ -116,7 +116,13 @@ impl KerfMcpRouter {
                 ),
             }));
         }
-        execute(&self.dir, &shown, &input.args, input.timeout_seconds, None)
+        execute(
+            &self.dir,
+            &shown,
+            &input.args,
+            input.timeout_seconds,
+            Some(&self.cancel),
+        )
     }
 
     /// Keep `source` as `scripts/<name>.py`, and say where.
