@@ -22,6 +22,7 @@ mod proxy;
 mod readings;
 mod render;
 mod shots;
+mod stability;
 mod tools;
 mod track;
 

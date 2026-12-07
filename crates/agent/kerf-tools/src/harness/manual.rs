@@ -253,6 +253,32 @@ script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
 - `World.save()` writes the world into `project.kerf` (its clips and the `.glb` files they name), which `look(world=true)` reads.
 - `Project.save()` writes a standalone `project.kerf` from scratch (for batch/headless creation when no daemon is active).",
     },
+    Topic {
+        name: "stability",
+        summary: "Temporal stability (`flicker`: Watson TCSF, Lagrangian global/local shimmer, cuts) and L5 sensor matching (`matchSensor`).",
+        body: "\
+# `look(flicker=true | {...})` & `look(matchSensor={...})`
+
+Two physics-grounded verification and L5 finishing tools:
+
+## 1. Temporal stability (`flicker`)
+Measures temporal instability over `from`–`to` (default full sequence, up to `maxFrames` 3..=480, default 120):
+- Automatically excludes editorial cuts (`cuts`) so hard cuts never inflate flicker scores.
+- Compensates rigid camera pans via residual-gated PGL(3) homographies (`compensateCamera: true`, zero blur on static shots).
+- Decomposes perceptual lightness (CIE L*) curvature into exact orthogonal components (`total² == global² + local²`):
+  - `tcsfRmsLstar`: continuous-time Watson (1986) TCSF-weighted perceptual flicker (sampling-rate invariant across 24/30/60 fps).
+  - `robustGlobalLstar` / `globalRmsLstar`: coherent global exposure/lighting flicker (MAD-robust and L2).
+  - `localShimmerLstar`: orthogonal local texture boiling/shimmer (catches zero-mean generative boiling that region means miss).
+  - `excursions`: isolated single-frame pop/glitch frames (`> 3.5 σ_MAD`) inside continuous shots.
+  - `regions`: horizontal thirds (`top`/`middle`/`bottom`) breakdown plus `unrenderRmsU8` raw baseline.
+  - `verdict`: `stable`, `global_flicker`, `local_shimmer`, `mixed_instability`, or `isolated_glitches`.
+
+## 2. L5 camera sensor & optical matching (`matchSensor`)
+`look(matchSensor={\"clip\": \"<id>\", \"at\"?, \"targetAt\"?, \"targetMedia\"?, \"stage\"?})`:
+- Automatically selects non-clipped flat blocks (zero manual boxes) and coherent slanted edges on both source and target at native resolution.
+- Measures high-frequency/midband luma & R−B chroma noise, Gaussian-ACF grain correlation length, heteroscedastic Poisson–Gaussian NLF (`readSigmaU8`, `shotGainU8`, `zoneSigmaU8`), and 10–90% edge PSF sigma + halo overshoot.
+- Solves closed-form `blur.gaussian@1` (Gaussian semigroup), `blur.unsharp@2`, and `noise.addgrain@1` (`tweaking/intensity`, `tweaking/size`, `color/saturation`, tonal weights) and returns a ready-to-apply `script` (pair with `matchGrade` for complete L3–L5 CG-to-footage matching).",
+    },
 ];
 
 /// List every available on-demand help topic (static topics + dynamic `reference`).

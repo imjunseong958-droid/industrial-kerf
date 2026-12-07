@@ -5892,6 +5892,233 @@ sequence s1 rate=24 size=320x180 audio=48000
 }
 
 #[test]
+fn look_flicker_separates_cuts_from_global_flicker_and_local_shimmer() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two steady clips separated by a hard cut at frame 12: unrender's raw RMS spikes on the cut,
+    // while Kerf's cut-aware TCSF & Lagrangian decomposition stays stable.
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1
+project name=\"flicker_qc\"
+sequence s1 rate=24 size=160x90 audio=48000
+  track V1 video
+    clip dark gen=shape@1 at=0f dur=12f
+      set width=2 height=2 fill=#303030
+    clip bright gen=shape@1 at=12f dur=12f
+      set width=2 height=2 fill=#c8c8c8
+",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode: kerf_mcp::permissions::Mode::Auto,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+
+    let manual = ok(&router, "look", json!({"help": "stability"}));
+    assert_eq!(manual["topic"], "stability");
+
+    let clean = ok(&router, "look", json!({"flicker": true}));
+    let fl = &clean["flicker"];
+    assert_eq!(
+        fl["verdict"], "stable",
+        "hard cut must not trigger flicker: {clean}"
+    );
+    assert_eq!(
+        fl["cuts"],
+        json!([12]),
+        "editorial cut should be detected: {clean}"
+    );
+    assert!(
+        fl["unrenderRmsU8"].as_f64().unwrap() > 15.0,
+        "baseline unrender RMS should spike on hard cut: {clean}"
+    );
+    assert!(
+        fl["tcsfRmsLstar"].as_f64().unwrap() < 0.05,
+        "cut-aware TCSF should remain near zero: {clean}"
+    );
+
+    // Replace with a single oscillating brightness clip (global flicker at ~12 Hz).
+    let applied = ok(
+        &router,
+        "edit",
+        json!({
+            "script": "delete bright\ntrim dark out to=24f\nfx dark add color.brightnesscontrast@2 brightness={0f:-20 1f:20 2f:-20 3f:20 4f:-20 5f:20 6f:-20 7f:20 8f:-20 9f:20 10f:-20 11f:20 12f:-20 13f:20 14f:-20 15f:20 16f:-20 17f:20 18f:-20 19f:20 20f:-20 21f:20 22f:-20 23f:20}"
+        }),
+    );
+    assert_eq!(applied["status"], "accepted", "{applied}");
+
+    let flick = ok(&router, "look", json!({"flicker": {"maxFrames": 24}}));
+    let fl2 = &flick["flicker"];
+    assert_eq!(
+        fl2["verdict"], "global_flicker",
+        "oscillating clip must be flagged as global_flicker: {flick}"
+    );
+    assert!(
+        fl2["tcsfRmsLstar"].as_f64().unwrap() > 1.0,
+        "expected strong TCSF flicker response: {flick}"
+    );
+    assert!(
+        fl2["localShimmerLstar"].as_f64().unwrap() < 0.1,
+        "uniform global flicker must have near-zero orthogonal local shimmer: {flick}"
+    );
+
+    // Animated grain on a steady frame has zero global drift but strong orthogonal local shimmer.
+    let shimmer_edit = ok(
+        &router,
+        "edit",
+        json!({
+            "script": "fx dark remove color.brightnesscontrast\nfx dark add noise.addgrain@1 tweaking/intensity=1.0 tweaking/size=1.0 color/monochromatic=true application/blendingMode=add animation/animationSpeed=1"
+        }),
+    );
+    assert_eq!(shimmer_edit["status"], "accepted", "{shimmer_edit}");
+    let shim = ok(
+        &router,
+        "look",
+        json!({"flicker": {"maxFrames": 16, "compensateCamera": false}}),
+    );
+    let fl3 = &shim["flicker"];
+    assert_eq!(
+        fl3["verdict"], "local_shimmer",
+        "animated grain must be flagged as local_shimmer: {shim}"
+    );
+    assert!(fl3["localShimmerLstar"].as_f64().unwrap() > 1.25);
+
+    // `flicker: false` beside `help` should be stripped cleanly.
+    let help_with_false = ok(
+        &router,
+        "look",
+        json!({"help": "stability", "flicker": false}),
+    );
+    assert_eq!(help_with_false["topic"], "stability");
+}
+
+#[test]
+fn match_sensor_solves_psf_and_grain_and_closes_compositor_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    // `ref_clip` (0..24f) simulates filmed footage: optical blur (radius=3.0 => sigma=1.5 px) +
+    // sensor grain (`noise.addgrain@1`). `cg_clip` (24..48f) is clean synthetic CG of the same shape.
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1
+project name=\"sensor_match\"
+sequence s1 rate=24 size=320x240 audio=48000
+  track V1 video
+    clip bg_ref gen=shape@1 at=0f dur=24f
+      set width=2 height=2 fill=#3c3c3c
+    clip bg_cg gen=shape@1 at=24f dur=24f
+      set width=2 height=2 fill=#3c3c3c
+  track V2 video
+    clip ref_clip gen=shape@1 at=0f dur=24f
+      set width=0.55 height=0.85 rotation=12 fill=#c8c8c8
+      fx blur.gaussian@1 radius=3.0
+      fx noise.addgrain@1 tweaking/intensity=0.45 tweaking/size=1.0 color/saturation=0.8 application/blendingMode=add
+    clip cg_clip gen=shape@1 at=24f dur=24f
+      set width=0.55 height=0.85 rotation=12 fill=#c8c8c8
+",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode: kerf_mcp::permissions::Mode::Auto,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+
+    // Incompatible combination (`matchSensor` + `flicker`) must be rejected.
+    let bad = error(
+        &router,
+        "look",
+        json!({"matchSensor": {"clip": "cg_clip", "at": "36f", "targetAt": "12f"}, "flicker": true}),
+    );
+    assert_eq!(
+        bad["code"], "INVALID_ARGUMENTS",
+        "matchSensor + flicker must fail: {bad}"
+    );
+
+    // Apply grain to bg_ref as well so the full reference frame has camera sensor noise.
+    let prep = ok(
+        &router,
+        "edit",
+        json!({
+            "script": "fx bg_ref add noise.addgrain@1 tweaking/intensity=0.45 tweaking/size=1.0 color/saturation=0.8 application/blendingMode=add"
+        }),
+    );
+    assert_eq!(prep["status"], "accepted", "{prep}");
+
+    let before = ok(
+        &router,
+        "look",
+        json!({"matchSensor": {"clip": "cg_clip", "at": "36f", "targetAt": "12f"}}),
+    );
+    let script = before["script"].as_str().unwrap();
+    assert!(
+        script.contains("fx cg_clip add blur.gaussian@1 radius="),
+        "expected blur.gaussian@1 in sensor match script: {before}"
+    );
+    assert!(
+        script.contains("fx cg_clip add noise.addgrain@1"),
+        "expected noise.addgrain@1 in sensor match script: {before}"
+    );
+    let src_noise_before = before["source"]["lumaHighpassU8"].as_f64().unwrap();
+    let dst_noise = before["targetFingerprint"]["lumaHighpassU8"]
+        .as_f64()
+        .unwrap();
+    let src_psf_before = before["source"]["edge"]["psfSigmaPx"].as_f64().unwrap();
+    let dst_psf = before["targetFingerprint"]["edge"]["psfSigmaPx"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        dst_noise > src_noise_before + 2.0,
+        "expected clear initial noise gap: {before}"
+    );
+    assert!(
+        dst_psf > src_psf_before + 0.4,
+        "expected clear initial PSF blur gap: {before}"
+    );
+
+    // Apply the solved optical + grain stack to both cg_clip and bg_cg (for full-frame sensor check).
+    let bg_grain_line = script
+        .lines()
+        .find(|l| l.contains("noise.addgrain@1"))
+        .unwrap()
+        .replace("fx cg_clip ", "fx bg_cg ");
+    let full_script = format!("{script}\n{bg_grain_line}");
+    let applied = ok(&router, "edit", json!({"script": full_script}));
+    assert_eq!(applied["status"], "accepted", "{applied}");
+
+    let after = ok(
+        &router,
+        "look",
+        json!({"matchSensor": {"clip": "cg_clip", "at": "36f", "targetAt": "12f"}}),
+    );
+    let src_noise_after = after["source"]["lumaHighpassU8"].as_f64().unwrap();
+    let src_psf_after = after["source"]["edge"]["psfSigmaPx"].as_f64().unwrap();
+    let noise_gap_before = (dst_noise - src_noise_before).abs();
+    let noise_gap_after = (dst_noise - src_noise_after).abs();
+    let psf_gap_before = (dst_psf - src_psf_before).abs();
+    let psf_gap_after = (dst_psf - src_psf_after).abs();
+    assert!(
+        noise_gap_after < 0.35 * noise_gap_before,
+        "noise gap must drop sharply after applying matchSensor script: before={noise_gap_before:.2}, after={noise_gap_after:.2}\n{after}"
+    );
+    assert!(
+        psf_gap_after < 0.40 * psf_gap_before,
+        "PSF blur gap must drop sharply after applying matchSensor script: before={psf_gap_before:.2}, after={psf_gap_after:.2}\n{after}"
+    );
+
+    // Matching a clip against itself with `stage: true` emits an empty script and reports `unchanged`.
+    let noop = ok(
+        &router,
+        "look",
+        json!({"matchSensor": {"clip": "ref_clip", "at": "12f", "targetAt": "12f", "stage": true}}),
+    );
+    assert_eq!(noop["script"], "");
+    assert_eq!(noop["staged"]["status"], "unchanged", "{noop}");
+}
+
+#[test]
 fn tools_tolerate_null_optional_fields_and_single_string_lists() {
     let directory = TempDir::new().unwrap();
     std::fs::write(

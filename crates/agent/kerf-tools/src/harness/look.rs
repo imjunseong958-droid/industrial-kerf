@@ -1,7 +1,9 @@
 //! `look`: which reading its arguments ask for, refused where they do not go together, and
 //! what it reads beside the project: the catalog's effects and clip properties, and fonts.
 
-use super::tools::{input, strip_top_level_nulls, CutsWith, EyeWith, LookInput, PickInput, Toggle};
+use super::tools::{
+    input, strip_top_level_nulls, CutsWith, EyeWith, FlickerWith, LookInput, PickInput, Toggle,
+};
 use super::{program, program_position, MAX_LOOK_FRAMES, MAX_SHEET_FRAMES};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_lang::{print_document, Clock, PrintOptions};
@@ -21,12 +23,14 @@ const MAX_FOUND_PROPERTIES: usize = 6;
 impl KerfMcpRouter {
     pub(crate) fn look(&self, arguments: Value) -> Result<Value, McpError> {
         let mut arguments = strip_top_level_nulls(arguments);
-        // `world: false` asks for nothing, and is read as `world` not given: it is not an
-        // argument another is no longer used alone beside.
-        if let Some(given) = arguments.as_object_mut()
-            && given.get("world") == Some(&Value::Bool(false))
-        {
-            given.remove("world");
+        // `world: false` and `flicker: false` ask for nothing and are read as not given:
+        // neither should stop another argument from being accepted alone.
+        if let Some(given) = arguments.as_object_mut() {
+            for flag in ["world", "flicker"] {
+                if given.get(flag) == Some(&Value::Bool(false)) {
+                    given.remove(flag);
+                }
+            }
         }
         let preset_only = arguments.as_object().is_some_and(|o| o.len() == 1);
         let beside_eye = arguments.as_object().is_some_and(|given| {
@@ -36,6 +40,19 @@ impl KerfMcpRouter {
                     "eye" | "sequence" | "proposal" | "from" | "to"
                 )
             })
+        });
+        let beside_flicker = arguments.as_object().is_some_and(|given| {
+            given.keys().all(|name| {
+                matches!(
+                    name.as_str(),
+                    "flicker" | "sequence" | "proposal" | "from" | "to"
+                )
+            })
+        });
+        let beside_match_sensor = arguments.as_object().is_some_and(|given| {
+            given
+                .keys()
+                .all(|name| matches!(name.as_str(), "matchSensor" | "sequence" | "proposal"))
         });
         let beside_world = arguments.as_object().is_some_and(|given| {
             given
@@ -65,7 +82,14 @@ impl KerfMcpRouter {
                 "`pass` draws program frames or a contact sheet (`at` or `sheet`), not with named analysis queries",
             ));
         }
-        if let Some(read) = self.look_named(&input, beside_eye, beside_world, beside_pick)? {
+        if let Some(read) = self.look_named(
+            &input,
+            beside_eye,
+            beside_flicker,
+            beside_match_sensor,
+            beside_world,
+            beside_pick,
+        )? {
             return Ok(read);
         }
         asked_together(&input)?;
@@ -181,6 +205,8 @@ impl KerfMcpRouter {
         &self,
         input: &LookInput,
         beside_eye: bool,
+        beside_flicker: bool,
+        beside_match_sensor: bool,
         beside_world: bool,
         beside_pick: bool,
     ) -> Result<Option<Value>, McpError> {
@@ -227,6 +253,25 @@ impl KerfMcpRouter {
             let (revision, project) = self.project_at(input.proposal.as_deref())?;
             return self
                 .cuts_seen(&project, revision, input, &subjects)
+                .map(Some);
+        }
+        if let Some(flicker_opts) = flicker_asked(input.flicker.as_ref())? {
+            if !beside_flicker {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`flicker` measures temporal stability of a sequence, and is used alone, or with `sequence`, `proposal`, `from`, or `to`",
+                ));
+            }
+            let (revision, project) = self.project_at(input.proposal.as_deref())?;
+            return self
+                .look_flicker(
+                    &project,
+                    input.sequence.as_deref(),
+                    revision,
+                    input.from.as_deref(),
+                    input.to.as_deref(),
+                    flicker_opts,
+                )
                 .map(Some);
         }
         if input.cost {
@@ -397,6 +442,41 @@ impl KerfMcpRouter {
                     input.sequence.as_deref(),
                     input.proposal.as_deref(),
                 )?;
+            }
+            return Ok(Some(out));
+        }
+        if let Some(match_sensor) = &input.match_sensor {
+            if !beside_match_sensor {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`matchSensor` solves an L5 optical/grain match, and is used alone or with `sequence` or `proposal`",
+                ));
+            }
+            let (revision, project) = self.project_at(input.proposal.as_deref())?;
+            let mut out = self.match_sensor_clip(
+                &project,
+                input.sequence.as_deref(),
+                revision,
+                match_sensor,
+            )?;
+            if match_sensor.stage {
+                if let Some(script) = out
+                    .get("script")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                {
+                    self.stage_solver_script(
+                        &mut out,
+                        &script,
+                        &project,
+                        input.sequence.as_deref(),
+                        input.proposal.as_deref(),
+                    )?;
+                } else {
+                    out["staged"] = json!({"status": "unchanged"});
+                }
             }
             return Ok(Some(out));
         }
@@ -875,9 +955,25 @@ fn has_named_reading(input: &LookInput) -> bool {
         || input.direct.is_some()
         || input.proxy.is_some()
         || input.match_grade.is_some()
+        || input.match_sensor.is_some()
+        || !matches!(input.flicker, None | Some(Toggle::Off))
         || input.fit.is_some()
         || input.track_camera.is_some()
         || !input.sync.is_empty()
+}
+
+fn flicker_asked(
+    given: Option<&Toggle<FlickerWith>>,
+) -> Result<Option<Option<&FlickerWith>>, McpError> {
+    match given {
+        None | Some(Toggle::Off) => Ok(None),
+        Some(Toggle::On) => Ok(Some(None)),
+        Some(Toggle::With(with)) => Ok(Some(Some(with))),
+        Some(Toggle::Wrong) => Err(McpError::new(
+            McpCode::InvalidArguments,
+            "`flicker` takes `true`, `false`, or `{\"maxFrames\"?, \"compensateCamera\"?, \"regions\"?}`",
+        )),
+    }
 }
 
 /// Refuses a `look` at the sequence or a media whose arguments do not go together, before
@@ -913,7 +1009,7 @@ fn asked_together(input: &LookInput) -> Result<(), McpError> {
     if !ranged && (input.from.is_some() || input.to.is_some()) {
         return Err(McpError::new(
             McpCode::InvalidArguments,
-            "from and to choose a range for `transcript`, `sheet`, `contrast`, `cuts`, `eye`, or a media's onsets",
+            "from and to choose a range for `transcript`, `sheet`, `contrast`, `cuts`, `eye`, `flicker`, or a media's onsets",
         ));
     }
     if let Some(count) = input.sheet {

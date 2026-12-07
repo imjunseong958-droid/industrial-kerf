@@ -24,7 +24,7 @@ const GUIDE: &str = "You edit video in Kerf. A project is a `.kerf` text documen
 (`clay`/`depth`/`relative`/`normals`/`motion`/`ids`), numeric scopes, loudness, speech `cuts`, \
 `shows`/`stands`, `eye`, `track`, GRIC `trackCamera`, 7-DoF/4D adjoint `fit`, `sync`, `mesh`, \
 shot `graph`/`takes`/`follows`/`placed`/`held`, `proxy` (`autoBlock`), `direct`, `matchGrade`, \
-4D `world` sheet, effects/fonts/presets, plus on-demand `skill` playbooks and `help` manuals.
+`matchSensor`, `flicker`, 4D `world` sheet, effects/fonts/presets, plus on-demand `skill` playbooks and `help` manuals.
 - `edit`: run one edit script atomically as a reviewable proposal (returns diff, check findings, \
 `snapped` edge/speech adjustments, and before/after preview sheets). Supports `extend`, `revise`, \
 `forward`, `restoreTake`, `carry`, `cast`, `scopes`, and `.kerfpreset` save/apply.
@@ -43,7 +43,7 @@ the `run` tool and stage non-destructively with `Project.stage_proposal()` / \
 `World.stage_proposal()` (`look(help=\"python\")`).
 - Detailed field glossaries live on demand in `look(help=\"<topic>\")` (or `kerf://manual/<topic>`): \
 `cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, \
-`edit`, `presets`, `steps`, `handoff`, `python`, `reference`.
+`stability`, `edit`, `presets`, `steps`, `handoff`, `python`, `reference`.
 - Load matching editorial playbooks on demand via `look(skill=\"<name>\")` (or `kerf://skill/<name>`).
 
 ## Editorial standards
@@ -152,7 +152,7 @@ fn true_or_object(_: &mut SchemaGenerator) -> Schema {
 pub(super) struct LookInput {
     /// Load a full editorial playbook by exact name (or `""` to list all). Use alone.
     pub(super) skill: Option<String>,
-    /// Load a detailed tool/workflow manual (`cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, `edit`, `presets`, `steps`, `handoff`, `python`, `reference`; `""` lists topics). Use alone.
+    /// Load a detailed tool/workflow manual (`cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, `stability`, `edit`, `presets`, `steps`, `handoff`, `python`, `reference`; `""` lists topics). Use alone.
     pub(super) help: Option<String>,
     /// Inspect a `.kerfpreset` file (slots, `fits`, `made`). Use alone; see `help: "presets"`.
     pub(super) preset: Option<String>,
@@ -208,7 +208,7 @@ pub(super) struct LookInput {
     /// Contact sheet of N frames over `from`–`to` as one image (`media` or sequence, optional `pass`).
     #[schemars(range(min = 2, max = MAX_SHEET_FRAMES))]
     pub(super) sheet: Option<usize>,
-    #[schemars(description = format!("Range start (`transcript`, `sheet`, `contrast`, `eye`, `track`, `cuts`, media onsets). {TIME} {ANCHORS}"))]
+    #[schemars(description = format!("Range start (`transcript`, `sheet`, `contrast`, `eye`, `flicker`, `track`, `cuts`, media onsets). {TIME} {ANCHORS}"))]
     pub(super) from: Option<String>,
     /// Range end.
     pub(super) to: Option<String>,
@@ -254,6 +254,13 @@ pub(super) struct LookInput {
     /// Differentiable ASC CDL auto-grade solver (`clip`, `targetAt`/`targetMedia`) → `fx color.asccdl` script.
     #[serde(rename = "matchGrade")]
     pub(super) match_grade: Option<MatchGradeInput>,
+    /// L5 optical PSF & grain matcher (`clip`, `targetAt`/`targetMedia`) → `fx` script. See `help: "stability"`.
+    #[serde(rename = "matchSensor")]
+    pub(super) match_sensor: Option<MatchSensorInput>,
+    /// Temporal stability audit (`true` or `{"maxFrames"?, "compensateCamera"?, "regions"?}`) over `from`–`to`. See `help: "stability"`.
+    #[serde(default)]
+    #[schemars(schema_with = "true_or_object")]
+    pub(super) flicker: Option<Toggle<FlickerWith>>,
     /// Reynolds-Transport 7-DoF rigid or 4D trajectory adjoint fit (`clip` against `matte` or raw-video `box`). See `help: "proxy"`.
     pub(super) fit: Option<AdjointFitInput>,
     /// Zero-model GRIC SO(3)/SE(3) moving-camera tracker → `gen=camera@1` keyframes. See `help: "track"`.
@@ -459,6 +466,30 @@ pub(crate) struct MatchGradeInput {
     /// Stage the generated `fx color.asccdl` script immediately as a proposal.
     #[serde(default)]
     pub(crate) stage: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct MatchSensorInput {
+    pub(crate) clip: String,
+    pub(crate) at: Option<String>,
+    #[serde(rename = "targetAt")]
+    pub(crate) target_at: Option<String>,
+    #[serde(rename = "targetMedia")]
+    pub(crate) target_media: Option<String>,
+    #[serde(default)]
+    pub(crate) stage: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FlickerWith {
+    #[serde(rename = "maxFrames")]
+    pub(crate) max_frames: Option<usize>,
+    #[serde(rename = "compensateCamera")]
+    pub(crate) compensate_camera: Option<bool>,
+    pub(crate) regions: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

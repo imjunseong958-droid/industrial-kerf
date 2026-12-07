@@ -83,15 +83,11 @@ description: Block a shot in Kerf and have a video model film it, from a guide s
 - `look` lists the project's `cast` and `styles`: name them,
   `cast=Ada style=film`, and have the prompt say what they do, not how
   they look; `edit`'s `cast` adds one.
-- Mend what `toMake`'s `cannot` and `notes` say, then make it once with `make`,
-  with `why`, after the edit is accepted. Let through, it runs as a job you
-  `wait` for; asked, the person makes it. A making costs minutes and money:
-  never make one to see the guide, which `look` shows.
-- After a making, look at the take (`media` with `sheet`), not at the guide,
-  and say what the model kept and what it lost. Change one thing for the
-  next take: the guide for layout and motion, the words for the look, the
-  seed for a roll (`step <id> set 2 seed=8`). Any change
-  to the guide, one too small to see among them, brings other scenery with
-  it: judge a take against the one before for place, path, and size, and
-  keep a take that is wanted by leaving its guide as it is. A take that was
-  better is chosen again with its `use` line.
+- Mend what `toMake`'s `cannot` and `notes` say, then `make` once (`why`) after
+  accepting; `wait` when allowed. Never `make` just to inspect the guide (`look`
+  shows it).
+- After a making, inspect the take (`media` + `sheet`, plus `look(flicker=true)`
+  for exposure flicker, texture shimmer, or pop frames), not the guide. Change
+  one thing per roll: guide for layout/motion, words for look, `seed` for a
+  roll (`step <id> set 2 seed=8`). Leave the guide alone to keep a take's
+  scenery, and restore a better take with `use`.
