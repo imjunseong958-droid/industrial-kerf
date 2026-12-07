@@ -18,7 +18,7 @@ mod lint;
 mod making;
 mod media_facts;
 mod mesh_camera;
-pub mod permissions;
+pub use kerf_protocol::permissions;
 mod presets;
 pub mod qc;
 mod qc_full;

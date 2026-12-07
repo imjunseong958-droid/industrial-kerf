@@ -320,7 +320,10 @@ fn models_event() -> Event {
     models_value(kerf_generate::Generator::read(&file), &file)
 }
 
-fn models_value(read: kerf_engine::error::Result<kerf_generate::Generator>, file: &Path) -> Event {
+fn models_value(
+    read: kerf_generate::api::HostResult<kerf_generate::Generator>,
+    file: &Path,
+) -> Event {
     use kerf_engine::recipe::model::Generator as _;
     let (models, error) = match read {
         Ok(models) => (kerf_mcp::harness::models_listed(models.catalog()), None),

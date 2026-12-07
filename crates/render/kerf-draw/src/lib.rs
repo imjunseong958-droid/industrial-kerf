@@ -17,7 +17,7 @@
 //! - [`blur`]: Gaussian blur by box passes.
 //! - [`correct`]: `color.basic`, with the arithmetic of the graph's
 //!   filters.
-//! - [`text`]: titles and captions, laid out and drawn by FilmCraft's text
+//! - `text` (feature `text`): titles and captions, laid out and drawn by FilmCraft's text
 //!   engine.
 //! - [`wipe`]: the coverage of a linear wipe.
 
@@ -29,6 +29,7 @@ pub mod effect;
 pub mod image;
 pub mod mask;
 pub mod source;
+#[cfg(feature = "text")]
 pub mod text;
 pub mod wipe;
 

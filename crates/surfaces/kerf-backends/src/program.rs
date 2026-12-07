@@ -4,7 +4,7 @@
 //! own module.
 
 use kerf_agent::{summarize_tool_result, ToolResultSummary};
-use kerf_engine::process::sidecar::{Stopper, GRACE};
+use kerf_sidecar::{Stopper, GRACE};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;

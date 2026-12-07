@@ -81,4 +81,36 @@ impl EngineError {
     }
 }
 
+impl From<kerf_sidecar::RunError> for EngineError {
+    fn from(error: kerf_sidecar::RunError) -> Self {
+        match error {
+            kerf_sidecar::RunError::Cancelled => Self::Cancelled,
+            kerf_sidecar::RunError::Io(io) => Self::Io(io),
+            kerf_sidecar::RunError::Message(msg) => Self::Message(msg),
+        }
+    }
+}
+
+impl From<kerf_generate_api::GenerateError> for EngineError {
+    fn from(error: kerf_generate_api::GenerateError) -> Self {
+        match error {
+            kerf_generate_api::GenerateError::Message(msg) => Self::Message(msg),
+            kerf_generate_api::GenerateError::Cancelled => Self::Cancelled,
+            kerf_generate_api::GenerateError::Io(io) => Self::Io(io),
+            kerf_generate_api::GenerateError::Json(json) => Self::Json(json),
+            kerf_generate_api::GenerateError::NoModel {
+                name,
+                file,
+                have,
+                note,
+            } => Self::NoModel {
+                name,
+                file,
+                have,
+                note,
+            },
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, EngineError>;

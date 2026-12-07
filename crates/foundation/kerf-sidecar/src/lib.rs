@@ -37,6 +37,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod job;
+mod run;
+
+pub use run::{append_bounded, run, run_within, Finished, RunError};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How long a stopped sidecar has to end by itself once asked to, before it is killed.

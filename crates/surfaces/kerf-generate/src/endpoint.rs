@@ -2,12 +2,11 @@
 //! and kept in Kerf's cache folder so they are known when it cannot be reached, and a request,
 //! sent with the files it names and followed until its file is made.
 
-use kerf_engine::error::{EngineError, Result};
-use kerf_engine::recipe::model::Generation;
 use kerf_generate_api::{
     path, ApiError, Created, GenerateRequest, GenerationState, ModelList, NamedModel,
     PreviewResponse, Sha256, AUTHORIZATION,
 };
+use kerf_generate_api::{GenerateError, Generation, HostResult as Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256 as Hasher};
 use std::collections::BTreeMap;
@@ -95,8 +94,8 @@ fn refused(url: &str, response: &mut ureq::http::Response<ureq::Body>) -> String
 }
 
 /// An error of a server's, as the engine says it.
-fn failed(what: impl Into<String>) -> EngineError {
-    EngineError::msg(what.into())
+fn failed(what: impl Into<String>) -> GenerateError {
+    GenerateError::msg(what.into())
 }
 
 /// The models the server at `url` reaches, asked of it now with `key`.
@@ -417,7 +416,7 @@ pub(crate) fn preview(
             return Ok(sha256.clone());
         }
         if generation.cancellation.is_cancelled() {
-            return Err(EngineError::Cancelled);
+            return Err(GenerateError::Cancelled);
         }
         let sha256 = asking.send(Path::new(&file))?;
         sent.insert(file, sha256.clone());
@@ -434,7 +433,7 @@ pub(crate) fn preview(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "preview.mp4".to_owned());
     if generation.cancellation.is_cancelled() {
-        return Err(EngineError::Cancelled);
+        return Err(GenerateError::Cancelled);
     }
     on_line(&format!("previewing on {provider}/{model}"));
     let mut response = asking
@@ -456,7 +455,7 @@ pub(crate) fn preview(
         ))
     })?;
     if generation.cancellation.is_cancelled() {
-        return Err(EngineError::Cancelled);
+        return Err(GenerateError::Cancelled);
     }
     asking.fetch(&made, out)?;
     Ok(PreviewResult { elapsed_ms, stats })
@@ -489,7 +488,7 @@ pub(crate) fn generate(
             return Ok(sha256.clone());
         }
         if generation.cancellation.is_cancelled() {
-            return Err(EngineError::Cancelled);
+            return Err(GenerateError::Cancelled);
         }
         on_line(&format!(
             "sending {} to {provider}",
@@ -526,7 +525,7 @@ pub(crate) fn generate(
     loop {
         if generation.cancellation.is_cancelled() {
             asking.cancel(&id);
-            return Err(EngineError::Cancelled);
+            return Err(GenerateError::Cancelled);
         }
         let said = match asking.state(&id)? {
             GenerationState::Queued => format!("waiting at {provider}"),

@@ -661,7 +661,10 @@ impl KerfMcpRouter {
         let preview_res = generator
             .preview(&generation, &mut |_| {})
             .map_err(|error| {
-                McpError::new(McpCode::HandlerFailed, cannot_said(error, Some(&generator)))
+                McpError::new(
+                    McpCode::HandlerFailed,
+                    cannot_said(error.into(), Some(&generator)),
+                )
             })?;
 
         let warm_started = preview_res

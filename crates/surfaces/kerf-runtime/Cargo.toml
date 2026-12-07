@@ -12,7 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 kerf-collab = { path = "../../edit/kerf-collab" }
-kerf-engine = { path = "../../engine/kerf-engine" }
+kerf-engine = { path = "../../engine/kerf-engine", default-features = false }
 kerf-lang = { path = "../../foundation/kerf-lang" }
 kerf-model = { path = "../../foundation/kerf-model" }
 kerf-paths = { path = "../../foundation/kerf-paths" }

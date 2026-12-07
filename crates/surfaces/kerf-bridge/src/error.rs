@@ -53,6 +53,12 @@ impl From<String> for BridgeError {
     }
 }
 
+impl From<kerf_generate::api::GenerateError> for BridgeError {
+    fn from(error: kerf_generate::api::GenerateError) -> Self {
+        Self::Engine(error.into())
+    }
+}
+
 impl From<&str> for BridgeError {
     fn from(said: &str) -> Self {
         Self::Said(said.to_owned())

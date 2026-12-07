@@ -8,9 +8,9 @@ description = "What an agent behind a Kerf chat answers, and the agent CLIs that
 
 [dependencies]
 kerf-agent = { path = "../../surfaces/kerf-agent" }
-kerf-engine = { path = "../../engine/kerf-engine" }
-kerf-mcp = { path = "../../surfaces/kerf-mcp" }
 kerf-paths = { path = "../../foundation/kerf-paths" }
+kerf-protocol = { path = "../../foundation/kerf-protocol" }
+kerf-sidecar = { path = "../../foundation/kerf-sidecar" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 

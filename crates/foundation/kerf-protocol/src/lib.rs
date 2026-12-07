@@ -16,11 +16,15 @@ mod author;
 mod edit;
 mod error;
 mod named;
+pub mod permissions;
 mod render;
 mod request;
 mod state;
 mod status;
 mod view;
+
+/// The canonical agent tool names exposed by Kerf's harness and MCP server.
+pub const TOOL_NAMES: &[&str] = &["look", "edit", "render", "make", "run"];
 
 pub use author::{Author, AuthorKind};
 pub use edit::{

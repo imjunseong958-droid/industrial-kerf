@@ -15,6 +15,7 @@ mod preset_steps;
 mod qc;
 mod qc_full;
 mod shot_graph;
+#[cfg(feature = "bin")]
 mod stdio;
 
 /// Run `test` in a process of its own when `cargo test` shares one across tests; under
