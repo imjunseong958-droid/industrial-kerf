@@ -1041,10 +1041,10 @@ impl MediaBand {
         words: &str,
         icon: Icon,
         tip: &str,
-        states: &Value,
+        states: &std::collections::BTreeMap<&'static str, Option<&'static str>>,
         cx: &mut Context<Self>,
     ) -> ui::MenuItem {
-        let reason = editor_session::palette::unavailable(states, id).map(str::to_owned);
+        let reason = editor_session::palette::unavailable_typed(states, id).map(str::to_owned);
         let mut item = ui::MenuItem::new(words.to_owned())
             .icon(icon)
             .disabled(reason.is_some())
@@ -1069,7 +1069,7 @@ impl MediaBand {
         let this = cx.entity().downgrade();
         let session = self.session.read(cx);
         let connected = session.state.connection == editor_state::store::Connection::Connected;
-        let states = kerf_bridge::commands_states(&session.command_context());
+        let states = session.commands_states_typed();
         let source = match media {
             Some(media) => Some(session.timeline().source(media)?.clone()),
             None => None,
@@ -1102,9 +1102,10 @@ impl MediaBand {
                 &states,
                 cx,
             ));
-            let replace_reason = editor_session::palette::unavailable(&states, "media.replace")
-                .map(str::to_owned)
-                .or_else(|| making.then(|| format!("{} is being made", source.id)));
+            let replace_reason =
+                editor_session::palette::unavailable_typed(&states, "media.replace")
+                    .map(str::to_owned)
+                    .or_else(|| making.then(|| format!("{} is being made", source.id)));
             let replace = source.id.clone();
             let band = this.clone();
             items.push(
@@ -1273,12 +1274,12 @@ impl MediaBand {
         &self,
         source: &Source,
         making: bool,
-        states: &Value,
+        states: &std::collections::BTreeMap<&'static str, Option<&'static str>>,
         cx: &mut Context<Self>,
     ) -> ui::MenuItem {
         let this = cx.entity().downgrade();
         let replace_reason =
-            editor_session::palette::unavailable(states, "media.replace").map(str::to_owned);
+            editor_session::palette::unavailable_typed(states, "media.replace").map(str::to_owned);
         let can = replace_reason.is_none() && !making;
         let rows = source
             .takes
@@ -1808,9 +1809,9 @@ impl MediaBand {
 
     /// The strip: the tabs, Search, the view, Import and the close button.
     fn strip(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let states = kerf_bridge::commands_states(&self.session.read(cx).command_context());
+        let states = self.session.read(cx).commands_states_typed();
         let import_reason =
-            editor_session::palette::unavailable(&states, "file.import").map(str::to_owned);
+            editor_session::palette::unavailable_typed(&states, "file.import").map(str::to_owned);
         let search_key = self.shown_key("bin.search", cx);
         let view_key = self.shown_key("bin.toggleView", cx);
         let import_key = self.shown_key("file.import", cx);

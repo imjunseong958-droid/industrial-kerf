@@ -217,6 +217,14 @@ pub fn unavailable<'a>(states: &'a Value, id: &str) -> Option<&'a str> {
     states.get(id).and_then(Value::as_str)
 }
 
+/// Typed variant of [`unavailable`] for [`kerf_bridge::commands_states_typed`].
+pub fn unavailable_typed(
+    states: &std::collections::BTreeMap<&'static str, Option<&'static str>>,
+    id: &str,
+) -> Option<&'static str> {
+    states.get(id).copied().flatten()
+}
+
 impl Focusable for CommandPalette {
     fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
         self.query.read(cx).focus_handle(cx)

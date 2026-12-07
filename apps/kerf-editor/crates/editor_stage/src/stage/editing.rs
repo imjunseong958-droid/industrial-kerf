@@ -27,9 +27,9 @@ use std::time::{Duration, Instant};
 /// Points a press moves before it drags.
 pub(super) const DRAG_START: f64 = 3.0;
 /// How long an outline or a path let go waits where it was dropped for kerfd's answer.
-const HOLD: Duration = Duration::from_millis(1500);
+const HOLD: Duration = editor_ui::theme::motion::DROP_HOLD;
 /// How long a cage asked of the bridge is waited for before it is asked for again.
-const CAGE_ASKS_AGAIN: Duration = Duration::from_secs(2);
+const CAGE_ASKS_AGAIN: Duration = editor_ui::theme::motion::CAGE_RETRY;
 
 impl StageView {
     pub(super) fn set_cursor(&mut self, cursor: Option<CursorStyle>, cx: &mut Context<Self>) {

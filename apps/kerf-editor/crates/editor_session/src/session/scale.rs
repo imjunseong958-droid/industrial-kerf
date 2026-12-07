@@ -7,7 +7,7 @@
 //! light before uploading to the atlas eliminates minification aliasing while
 //! also shrinking atlas uploads during playback.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Fixed-point shift for 1D area weights (`sum == 1 << WEIGHT_SHIFT`).
 const WEIGHT_SHIFT: u32 = 16;
@@ -17,6 +17,9 @@ const WEIGHT_HALF: u32 = 1 << (WEIGHT_SHIFT - 1);
 /// Entries in the linear-to-sRGB encode table (14-bit index: `u16 >> 2`),
 /// large enough that every 8-bit sRGB value round-trips identically.
 const ENCODE_LEN: usize = 1 << 14;
+
+/// Maximum cached 1D `(src_len, dst_len)` kernels shared across playback frames.
+const KERNEL_CACHE_LIMIT: usize = 32;
 
 /// sRGB byte (`0..=255`) to 16-bit linear light (`0..=65535`).
 fn decode_table() -> &'static [u16; 256] {
@@ -119,6 +122,35 @@ impl AxisWeights {
         }
         Self { spans, weights }
     }
+
+    fn cached(src_len: usize, dst_len: usize) -> Arc<Self> {
+        type Entry = ((usize, usize), Arc<AxisWeights>);
+        static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(KERNEL_CACHE_LIMIT)));
+        let key = (src_len, dst_len);
+        if let Ok(mut entries) = cache.lock()
+            && let Some(pos) = entries.iter().position(|(k, _)| *k == key)
+        {
+            if pos != 0 {
+                let entry = entries.remove(pos);
+                entries.insert(0, entry);
+            }
+            return Arc::clone(&entries[0].1);
+        }
+        let built = Arc::new(Self::new(src_len, dst_len));
+        if let Ok(mut entries) = cache.lock() {
+            if let Some(pos) = entries.iter().position(|(k, _)| *k == key) {
+                let entry = entries.remove(pos);
+                entries.insert(0, entry);
+                return Arc::clone(&entries[0].1);
+            }
+            if entries.len() >= KERNEL_CACHE_LIMIT {
+                entries.pop();
+            }
+            entries.insert(0, (key, Arc::clone(&built)));
+        }
+        built
+    }
 }
 
 /// Horizontally area-averages one RGBA source row into `dst` (16-bit linear
@@ -175,8 +207,8 @@ pub fn resample_bgra(
     }
     let decode = decode_table();
     let encode = encode_table();
-    let x_kernel = AxisWeights::new(sw, dw);
-    let y_kernel = AxisWeights::new(sh, dh);
+    let x_kernel = AxisWeights::cached(sw, dw);
+    let y_kernel = AxisWeights::cached(sh, dh);
     let src_stride = sw * 4;
     let dst_stride = dw * 4;
     let mut out = vec![0u8; dw.checked_mul(dh)?.checked_mul(4)?];

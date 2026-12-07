@@ -109,7 +109,6 @@ use gpui::{
 use hover::{CanvasTip, Hover};
 use lanes::Lanes;
 use menus::OpenMenu;
-use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -213,7 +212,7 @@ pub struct TimelineView {
     add_hover: bool,
     /// Why each of the strip's transport controls cannot run, for the
     /// command context it was asked of (the playhead left out).
-    transport_asked: Option<(Value, HashMap<&'static str, String>)>,
+    transport_asked: Option<(kerf_bridge::CommandContext, HashMap<&'static str, String>)>,
     /// Whether the strip carries the transport, as the session last said,
     /// and how many times it has come: each time it fades in anew.
     strip_transport: (bool, u64),

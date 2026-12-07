@@ -16,7 +16,7 @@ use gpui::{
     div, prelude::*, px, AnimationExt, App, ClipboardItem, Context, DismissEvent, ElementId, Rgba,
     SharedString, Subscription, Window,
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Which of the conversation's menus is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,7 +162,7 @@ impl ChatView {
 
     pub(super) fn toggle_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
         let closed_by_this_press = self.menu_closed.take().is_some_and(|(closed, at)| {
-            closed == menu && at.elapsed() < Duration::from_millis(500)
+            closed == menu && at.elapsed() < editor_ui::theme::motion::MENU_REOPEN_GUARD
         });
         if self.menu.as_ref() == Some(&menu) {
             self.menu = None;

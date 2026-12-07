@@ -60,9 +60,9 @@ pub use tools::{mask_tool_id, MaskTool};
 pub use transport::{
     fit_3d_button_label, fit_3d_shape_label, meter_bar_fill, neural_button_label,
     neural_button_tip, neural_decode_label, neural_frame_mode_label, neural_lookdev_button_label,
-    next_volume_step, track_camera_button_label, transport_reasons, transport_tip,
-    viewer_pass_button_label, viewer_pass_label, volume_button_label, FIT_3D_SHAPES, TRANSPORT,
-    VIEWER_PASSES,
+    next_volume_step, track_camera_button_label, transport_reasons, transport_reasons_typed,
+    transport_tip, viewer_pass_button_label, viewer_pass_label, volume_button_label, FIT_3D_SHAPES,
+    TRANSPORT, VIEWER_PASSES,
 };
 
 use activity::{Hue, Said};
@@ -81,7 +81,6 @@ use kerf_bridge::event::{Check, Finding};
 use kerf_bridge::Event;
 use overlay::{Overlap, Pt};
 use picture::{place, FramePicture, Painting, Placement, ScaledPicture};
-use serde_json::Value;
 use shown::{Drag, Shown};
 use skim::forget_skim;
 use std::cell::{Cell, RefCell};
@@ -297,7 +296,7 @@ pub struct StageView {
     /// Why each transport control cannot run, and the command context
     /// (less the playhead) it was asked for: asked again only when that
     /// changes, not on every frame played.
-    transport_asked: Option<(Value, HashMap<&'static str, String>)>,
+    transport_asked: Option<(kerf_bridge::CommandContext, HashMap<&'static str, String>)>,
     /// The clips of a cut Kerf builds that have been seen placed, and the
     /// media of the newest: the picture stands in as that clip until its
     /// render comes (Cut builds).

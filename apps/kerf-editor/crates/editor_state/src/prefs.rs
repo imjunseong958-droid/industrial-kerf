@@ -906,8 +906,9 @@ fn keychain_provider() -> Option<Provider> {
     *FOUND.get_or_init(|| {
         let kept = |provider: Provider| {
             provider.secret_name().is_some_and(|name| {
-                kerf_bridge::secret(&serde_json::json!({"op": "get", "name": name}))["value"]
-                    .as_str()
+                kerf_bridge::secret_get(name)
+                    .ok()
+                    .flatten()
                     .is_some_and(|key| !key.trim().is_empty())
             })
         };

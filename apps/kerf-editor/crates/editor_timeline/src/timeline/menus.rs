@@ -16,7 +16,6 @@ use gpui::{
     point, prelude::*, px, App, Context, DismissEvent, Entity, Pixels, Point, SharedString,
     Subscription, Window,
 };
-use serde_json::Value;
 
 /// A menu open over the timeline, where it opened.
 pub(super) struct OpenMenu {
@@ -211,7 +210,7 @@ impl TimelineView {
         &self,
         id: &'static str,
         words: &'static str,
-        states: &Value,
+        states: &std::collections::BTreeMap<&'static str, Option<&'static str>>,
         cx: &App,
     ) -> ui::MenuItem {
         let mut item = ui::MenuItem::new(words)
@@ -219,7 +218,7 @@ impl TimelineView {
         if let Some(key) = self.keys_of(id, cx) {
             item = item.key(key);
         }
-        if let Some(reason) = editor_session::palette::unavailable(states, id) {
+        if let Some(reason) = editor_session::palette::unavailable_typed(states, id) {
             item = item.disabled(true).tip(reason.to_owned());
         }
         item
@@ -246,7 +245,7 @@ impl TimelineView {
         let states = self
             .session
             .read(cx)
-            .command_states(editor_session::session::cloud(cx));
+            .command_states_typed(editor_session::session::cloud(cx));
         let mut items = vec![self
             .command_item("ai.ask", "Ask Kerf…", &states, cx)
             .icon(Icon::Sparkle)];
@@ -442,7 +441,7 @@ impl TimelineView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let states = kerf_bridge::commands_states(&self.session.read(cx).command_context());
+        let states = self.session.read(cx).commands_states_typed();
         let items = vec![
             self.command_item("sequence.addVideoTrack", "Add video track", &states, cx),
             self.command_item("sequence.addAudioTrack", "Add audio track", &states, cx),

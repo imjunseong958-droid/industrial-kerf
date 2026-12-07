@@ -62,7 +62,7 @@ pub const MENUS: &[Menu] = &[
 ];
 
 /// The state of the editor a command reads: what the frontend shows.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Context {
     pub connected: bool,
@@ -103,7 +103,7 @@ pub struct Context {
 
 /// The project's Git standing, as the bridge's `collab` status reports it,
 /// with what the editor knows besides.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CollabState {
     /// The project folder is the top of a Git work tree.
@@ -127,7 +127,7 @@ pub struct CollabState {
     pub external_media: u32,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProposalState {
     pub id: String,
@@ -136,7 +136,7 @@ pub struct ProposalState {
 }
 
 /// A range of media for a source edit.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SourceRange {
     pub media: String,
@@ -147,7 +147,7 @@ pub struct SourceRange {
 }
 
 /// The selected clip, in frames of the sequence.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Selection {
     pub clip: String,

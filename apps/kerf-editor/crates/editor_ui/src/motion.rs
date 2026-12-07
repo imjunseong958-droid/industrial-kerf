@@ -12,7 +12,7 @@
 
 use crate::theme::motion;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The editor's own Reduce Motion (Settings ▸ Appearance).
@@ -25,17 +25,14 @@ static ENV: AtomicU8 = AtomicU8::new(0);
 
 /// Whether motion is off: `KERF_REDUCE_MOTION` if it is set, else the
 /// editor's own setting or the system's ([`resolve`]), as last read.
+/// Never blocks the UI thread: the background reader populates `SYSTEM`
+/// asynchronously.
 pub fn reduced() -> bool {
     let env = match ENV.load(Ordering::Relaxed) {
         1 => Some(false),
         2 => Some(true),
         _ => None,
     };
-    if env.is_none()
-        && let Some(reader) = READER.get()
-    {
-        reader.wait_first();
-    }
     resolve(
         env,
         SETTING.load(Ordering::Relaxed),
@@ -111,44 +108,16 @@ struct Reader {
     /// When the last read was done, in milliseconds from `since`.
     read_at: AtomicU64,
     since: Instant,
-    /// Whether the first read is done (it ends the wait for it).
-    first: Mutex<bool>,
-    first_read: Condvar,
-    first_seen: AtomicBool,
 }
 
 static READER: OnceLock<Reader> = OnceLock::new();
 
 impl Reader {
-    /// The first read, made as the editor starts: the first motion waits
-    /// for it (at most [`motion::SYSTEM_FIRST_WAIT`]), so a system with
-    /// motion off never shows one.
-    fn wait_first(&self) {
-        if self.first_seen.load(Ordering::Acquire) {
-            return;
-        }
-        if let Ok(first) = self.first.lock() {
-            // Read or not, the motion goes on once this has waited.
-            let _ = self
-                .first_read
-                .wait_timeout_while(first, motion::SYSTEM_FIRST_WAIT, |done| !*done);
-        }
-        self.first_seen.store(true, Ordering::Release);
-    }
-
     /// A read is done: the next is due `SYSTEM_POLL` from now.
     fn done(&self) {
         let millis = u64::try_from(self.since.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.read_at.store(millis, Ordering::Relaxed);
         self.reading.store(false, Ordering::Release);
-    }
-
-    /// The first read is done (or could not be made): no motion waits.
-    fn first_done(&self) {
-        if let Ok(mut done) = self.first.lock() {
-            *done = true;
-        }
-        self.first_read.notify_all();
     }
 }
 
@@ -159,10 +128,13 @@ fn ask_system() {
     let Some(reader) = READER.get() else {
         return;
     };
-    reader.wait_first();
+    let reading = reader.reading.load(Ordering::Acquire);
+    if reading {
+        return;
+    }
     let now = Instant::now();
     let last = reader.since + Duration::from_millis(reader.read_at.load(Ordering::Relaxed));
-    if !system_read_due(Some(last), now, reader.reading.load(Ordering::Acquire)) {
+    if !system_read_due(Some(last), now, false) {
         return;
     }
     if reader.reading.swap(true, Ordering::AcqRel) {
@@ -211,29 +183,21 @@ fn follow_system() {
         reading: AtomicBool::new(true),
         read_at: AtomicU64::new(0),
         since: Instant::now(),
-        first: Mutex::new(false),
-        first_read: Condvar::new(),
-        first_seen: AtomicBool::new(false),
     };
     if READER.set(reader).is_err() {
         return;
     }
-    let spawned = std::thread::Builder::new()
+    let _ = std::thread::Builder::new()
         .name("reduce-motion".into())
         .spawn(move || {
             let Some(reader) = READER.get() else {
                 return;
             };
-            let mut first = true;
             loop {
                 let value = read();
                 if let Some(reduced) = value {
                     SYSTEM.store(reduced, Ordering::Relaxed);
                     reader.done();
-                }
-                if first {
-                    reader.first_done();
-                    first = false;
                 }
                 // Unreadable, nothing more is asked: `reading` stays set.
                 if value.is_none() || asked.recv().is_err() {
@@ -241,12 +205,6 @@ fn follow_system() {
                 }
             }
         });
-    if spawned.is_err() {
-        // No reader: the first motion does not wait for one.
-        if let Some(reader) = READER.get() {
-            reader.first_seen.store(true, Ordering::Release);
-        }
-    }
 }
 
 /// The one easing curve, cubic-bezier(.22, 1, .36, 1), at `t` in 0..1.

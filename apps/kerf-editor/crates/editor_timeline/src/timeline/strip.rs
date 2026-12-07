@@ -19,7 +19,6 @@ use gpui::{
     canvas, div, prelude::*, px, AnimationExt, App, Context, ElementId, MouseButton,
     MouseDownEvent, MouseUpEvent,
 };
-use serde_json::Value;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -225,18 +224,16 @@ impl TimelineView {
             .as_ref()
             .is_none_or(|(asked, _)| *asked != context)
         {
-            let reasons = stage::transport_reasons(&context);
+            let reasons = stage::transport_reasons_typed(&context);
             self.transport_asked = Some((context, reasons));
         }
     }
 
     /// What the transport's reasons are asked of: the command context, the
     /// playhead left out.
-    fn transport_context(&self, cx: &App) -> Value {
-        let mut context = self.session.read(cx).command_context();
-        if let Some(context) = context.as_object_mut() {
-            context.remove("playheadFrame");
-        }
+    fn transport_context(&self, cx: &App) -> kerf_bridge::CommandContext {
+        let mut context = self.session.read(cx).command_context_typed();
+        context.playhead_frame = 0;
         context
     }
 

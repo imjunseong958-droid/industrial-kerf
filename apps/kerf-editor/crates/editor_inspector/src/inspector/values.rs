@@ -102,8 +102,12 @@ fn guessed_range(param: &Param) -> (f64, f64) {
                 }
             } else if unit == "×" && span > 10.0 {
                 (if min < 0.0 { -4.0 } else { min }, 4.0)
-            } else if unit == "px" && span > 200.0 {
-                (min, min + 100.0)
+            } else if matches!(unit, "px" | "pixels") && span > 200.0 {
+                if min < 0.0 {
+                    (-100.0, 100.0)
+                } else {
+                    (min, min + 100.0)
+                }
             } else {
                 (min, max)
             }
@@ -184,7 +188,7 @@ pub(super) fn unit_suffix(unit: Option<&str>) -> &'static str {
         "degrees" => "°",
         "×" => "×",
         "dB" | "dBFS" => "dB",
-        "px" => "px",
+        "px" | "pixels" => "px",
         "ms" => "ms",
         "Hz" => "Hz",
         "K" => "K",

@@ -26,17 +26,16 @@ impl Workspace {
             return;
         }
         let export = cx.new(|cx| ExportView::new(self.session.clone(), window, cx));
-        cx.subscribe(&export, |this, _, event: &ExportEvent, cx| match event {
+        let subscription = cx.subscribe(&export, |this, _, event: &ExportEvent, cx| match event {
             ExportEvent::Dismiss => {
                 this.export = None;
                 cx.notify();
             }
-        })
-        .detach();
+        });
         self.session.update(cx, |session, _| {
             session.send(Command::RenderQueue);
         });
-        self.export = Some(export);
+        self.export = Some((export, subscription));
         cx.notify();
     }
 
@@ -57,9 +56,9 @@ impl Workspace {
         let quality = session.export_quality;
         // What can be done now, as the registry says it (none of these is
         // Ask, so the keychain is not asked).
-        let states = kerf_bridge::commands_states(&session.command_context());
+        let states = session.commands_states_typed();
         let reason =
-            |id: &str| editor_session::palette::unavailable(&states, id).map(str::to_owned);
+            |id: &str| editor_session::palette::unavailable_typed(&states, id).map(str::to_owned);
         let (undo_reason, redo_reason, export_reason) = (
             reason("edit.undo"),
             reason("edit.redo"),
