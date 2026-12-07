@@ -59,6 +59,11 @@ impl CancellationToken {
         Self::default()
     }
 
+    /// Create a token backed by an existing shared atomic cancellation flag.
+    pub fn from_flag(cancelled: Arc<AtomicBool>) -> Self {
+        Self { cancelled }
+    }
+
     /// Request cancellation. The work's sidecar is asked to end at the
     /// work's next polling point, and killed if it has not by [`GRACE`] after.
     pub fn cancel(&self) {

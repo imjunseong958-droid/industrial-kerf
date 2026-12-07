@@ -1,0 +1,407 @@
+//! Variational physics optimization oracle contract (NeDO-compatible).
+//!
+//! Implicit variational integrators advance a mechanical state by minimizing the incremental
+//! potential
+//! $$E(q) = \frac{1}{2 h^2} \|M^{1/2}(q - \tilde{q})\|_2^2 + U_{\text{int}}(q) + U_{\text{contact}}(q)$$
+//! until the force residual vanishes ($\nabla E(q^*) = 0$).
+//!
+//! Neural Descent Optimizers (e.g. NeDO — learned iterative energy minimizers) accelerate stiff
+//! nonlinear equilibria by proposing low-energy updates $q^{(k+1)}$ directly from the state and
+//! residual gradient, while [`MonotoneGuardedOptimizer`] enforces the strict Lyapunov invariant
+//! $E(q_{\text{out}}) \le E(q_0)$ and pinned-DOF invariance with automatic deterministic fallback
+//! whenever a neural step fails to descend, mutates pinned DOFs, or produces non-finite values.
+
+use crate::{OracleBackendKind, OracleContext, OracleDescriptor, OracleError, OracleResult};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Generalized mechanical state for one variational time step.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VariationalState {
+    /// Current generalized coordinates $q \in \mathbb{R}^D$.
+    pub q: Vec<f64>,
+    /// Inertial prediction $\tilde{q} = q_n + h v_n + h^2 M^{-1} f_{\text{ext}}$.
+    pub q_tilde: Vec<f64>,
+    /// Per-DOF inverse mass ($0.0$ marks a pinned / static DOF).
+    pub inv_mass: Vec<f64>,
+    /// Substep size $h > 0$ in seconds.
+    pub dt: f64,
+}
+
+/// Scalar incremental potential $E(q)$ and its gradient residual $g = \nabla E(q)$.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnergyEvaluation {
+    pub energy: f64,
+    pub residual_grad: Vec<f64>,
+}
+
+impl EnergyEvaluation {
+    #[inline]
+    pub fn grad_norm(&self) -> f64 {
+        self.residual_grad
+            .iter()
+            .map(|&g| g * g)
+            .sum::<f64>()
+            .sqrt()
+    }
+
+    /// $\ell_2$ norm of the gradient projected onto free DOFs (`inv_mass[i] > 0.0`).
+    #[inline]
+    pub fn free_grad_norm(&self, inv_mass: &[f64]) -> f64 {
+        inv_mass
+            .iter()
+            .zip(&self.residual_grad)
+            .filter(|(w, _)| **w > 0.0)
+            .map(|(_, &g)| g * g)
+            .sum::<f64>()
+            .sqrt()
+    }
+}
+
+/// Exact analytical potential energy and gradient residual supplied by the physics engine.
+pub trait VariationalEnergy: Send + Sync {
+    fn evaluate(&self, q: &[f64]) -> EnergyEvaluation;
+}
+
+/// Stopping and safety controls for [`PhysicsOptimizer::minimize`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OptimizeConfig {
+    pub max_iters: usize,
+    /// Target $\ell_2$ norm of $\nabla E(q^*)$ over free DOFs.
+    pub grad_tol: f64,
+    /// When true, the returned state MUST satisfy $E(q_{\text{out}}) \le E(q_0)$.
+    pub require_monotone_descent: bool,
+}
+
+impl Default for OptimizeConfig {
+    fn default() -> Self {
+        Self {
+            max_iters: 32,
+            grad_tol: 1e-6,
+            require_monotone_descent: true,
+        }
+    }
+}
+
+/// Result of one variational equilibrium solve.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OptimizeOutcome {
+    pub q: Vec<f64>,
+    pub initial_energy: f64,
+    pub final_energy: f64,
+    pub grad_norm: f64,
+    pub iterations: usize,
+    pub converged: bool,
+    pub fallback_used: bool,
+    pub source: OracleDescriptor,
+}
+
+/// Pluggable solver that finds $\arg\min_q E(q)$ where $\nabla E(q^*) = 0$.
+///
+/// Implemented by deterministic analytical solvers (e.g. [`BacktrackingGradientOptimizer`] or
+/// XPBD/Newton solvers in `kerf-sim`) and by future neural descent accelerators (NeDO-class
+/// WGSL/ONNX GNN step predictors).
+pub trait PhysicsOptimizer: Send + Sync {
+    fn descriptor(&self) -> OracleDescriptor;
+
+    fn minimize(
+        &self,
+        state: &VariationalState,
+        energy: &dyn VariationalEnergy,
+        cfg: &OptimizeConfig,
+        ctx: &OracleContext,
+    ) -> OracleResult<OptimizeOutcome>;
+}
+
+fn validate_problem_inputs(state: &VariationalState, cfg: &OptimizeConfig) -> OracleResult<()> {
+    let d = state.q.len();
+    if state.q_tilde.len() != d || state.inv_mass.len() != d {
+        return Err(OracleError::InvalidInput(
+            "variational state vector lengths mismatch".to_owned(),
+        ));
+    }
+    if !(state.dt.is_finite() && state.dt > 0.0) {
+        return Err(OracleError::InvalidInput(
+            "variational state dt must be finite and positive".to_owned(),
+        ));
+    }
+    if !(cfg.grad_tol.is_finite() && cfg.grad_tol >= 0.0) {
+        return Err(OracleError::InvalidInput(
+            "optimize grad_tol must be finite and non-negative".to_owned(),
+        ));
+    }
+    if !state.q.iter().all(|v| v.is_finite())
+        || !state.q_tilde.iter().all(|v| v.is_finite())
+        || !state.inv_mass.iter().all(|v| v.is_finite() && *v >= 0.0)
+    {
+        return Err(OracleError::InvalidInput(
+            "variational state vectors must be finite (and inv_mass non-negative)".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Deterministic zero-model variational minimizer using mass-preconditioned Barzilai-Borwein
+/// step sizing with Armijo backtracking safeguard. Guaranteed monotone energy decrease
+/// ($E(q_{k+1}) \le E(q_k)$) on every smooth bounded-below potential, with pinned DOFs
+/// (`inv_mass[i] == 0.0`) held bitwise invariant.
+#[derive(Clone, Copy, Debug)]
+pub struct BacktrackingGradientOptimizer {
+    pub initial_step: f64,
+    pub armijo_c1: f64,
+    pub shrink: f64,
+    pub max_line_search: usize,
+}
+
+impl Default for BacktrackingGradientOptimizer {
+    fn default() -> Self {
+        Self {
+            initial_step: 1.0,
+            armijo_c1: 1e-4,
+            shrink: 0.5,
+            max_line_search: 24,
+        }
+    }
+}
+
+impl PhysicsOptimizer for BacktrackingGradientOptimizer {
+    fn descriptor(&self) -> OracleDescriptor {
+        OracleDescriptor {
+            id: "kerf.zero_model.armijo_variational".to_owned(),
+            name: "Armijo Backtracking Variational Optimizer".to_owned(),
+            kind: OracleBackendKind::ZeroModel,
+            deterministic: true,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+
+    fn minimize(
+        &self,
+        state: &VariationalState,
+        energy: &dyn VariationalEnergy,
+        cfg: &OptimizeConfig,
+        ctx: &OracleContext,
+    ) -> OracleResult<OptimizeOutcome> {
+        if ctx.is_cancelled() {
+            return Err(OracleError::Cancelled);
+        }
+        validate_problem_inputs(state, cfg)?;
+        if !(self.initial_step.is_finite() && self.initial_step > 0.0)
+            || !(self.armijo_c1.is_finite() && self.armijo_c1 >= 0.0 && self.armijo_c1 < 1.0)
+            || !(self.shrink.is_finite() && self.shrink > 0.0 && self.shrink < 1.0)
+        {
+            return Err(OracleError::InvalidInput(
+                "invalid BacktrackingGradientOptimizer hyperparameters".to_owned(),
+            ));
+        }
+
+        let d = state.q.len();
+        let mut q = state.q.clone();
+        let mut eval = energy.evaluate(&q);
+        if !eval.energy.is_finite() || eval.residual_grad.len() != d {
+            return Err(OracleError::InvalidInput(
+                "non-finite initial energy or mismatched gradient dimension".to_owned(),
+            ));
+        }
+        let initial_energy = eval.energy;
+        let mut q_trial = vec![0.0; d];
+        let mut prev_q = vec![0.0; d];
+        let mut prev_g = vec![0.0; d];
+        // Inertial curvature of E is M / h^2, so h^2 is the natural initial step in the M-metric.
+        let mut step_hint = (state.dt * state.dt).min(self.initial_step).max(1e-12);
+        let mut iters = 0;
+
+        while iters < cfg.max_iters {
+            if ctx.is_cancelled() {
+                return Err(OracleError::Cancelled);
+            }
+            // Project gradient onto free DOFs (`inv_mass > 0`).
+            let mut free_grad_sq = 0.0;
+            let mut directional_deriv = 0.0;
+            for i in 0..d {
+                let w = state.inv_mass[i];
+                if w > 0.0 {
+                    let g = eval.residual_grad[i];
+                    if !g.is_finite() {
+                        return Err(OracleError::ConvergenceFailed(
+                            "non-finite gradient on free DOF".to_owned(),
+                        ));
+                    }
+                    free_grad_sq += g * g;
+                    directional_deriv -= w * g * g;
+                }
+            }
+            let free_grad_norm = free_grad_sq.sqrt();
+            if free_grad_norm <= cfg.grad_tol {
+                return Ok(OptimizeOutcome {
+                    q,
+                    initial_energy,
+                    final_energy: eval.energy,
+                    grad_norm: free_grad_norm,
+                    iterations: iters,
+                    converged: true,
+                    fallback_used: false,
+                    source: self.descriptor(),
+                });
+            }
+
+            let mut alpha = step_hint;
+            let mut accepted = false;
+            for _ in 0..self.max_line_search {
+                if ctx.is_cancelled() {
+                    return Err(OracleError::Cancelled);
+                }
+                for i in 0..d {
+                    let w = state.inv_mass[i];
+                    q_trial[i] = if w > 0.0 {
+                        q[i] - alpha * w * eval.residual_grad[i]
+                    } else {
+                        q[i]
+                    };
+                }
+                let trial = energy.evaluate(&q_trial);
+                if trial.energy.is_finite()
+                    && trial.residual_grad.len() == d
+                    && trial.energy <= eval.energy + self.armijo_c1 * alpha * directional_deriv
+                {
+                    prev_q.copy_from_slice(&q);
+                    prev_g.copy_from_slice(&eval.residual_grad);
+                    q.copy_from_slice(&q_trial);
+                    eval = trial;
+                    // Barzilai-Borwein (BB1) step estimate in the M-metric:
+                    // alpha_BB = <s, s>_M / <s, y>.
+                    let mut ss_m = 0.0;
+                    let mut sy = 0.0;
+                    for i in 0..d {
+                        let w = state.inv_mass[i];
+                        if w > 0.0 {
+                            let s_i = q[i] - prev_q[i];
+                            let y_i = eval.residual_grad[i] - prev_g[i];
+                            ss_m += (s_i * s_i) / w;
+                            sy += s_i * y_i;
+                        }
+                    }
+                    step_hint = if sy > 1e-18 && ss_m.is_finite() {
+                        (ss_m / sy).clamp(1e-12, 1e6)
+                    } else {
+                        (alpha * 1.5).clamp(1e-12, 1e6)
+                    };
+                    accepted = true;
+                    break;
+                }
+                alpha *= self.shrink;
+            }
+            if !accepted {
+                break;
+            }
+            iters += 1;
+        }
+
+        let free_grad_norm = eval.free_grad_norm(&state.inv_mass);
+        Ok(OptimizeOutcome {
+            q,
+            initial_energy,
+            final_energy: eval.energy,
+            grad_norm: free_grad_norm,
+            iterations: iters,
+            converged: free_grad_norm <= cfg.grad_tol,
+            fallback_used: false,
+            source: self.descriptor(),
+        })
+    }
+}
+
+/// Wraps a fast neural/learned [`PhysicsOptimizer`] (such as a NeDO-class energy minimizer)
+/// with a deterministic analytical fallback and verifies:
+/// 1. Cooperative cancellation is propagated immediately (never swallowed by fallback).
+/// 2. All coordinates are finite and have the exact expected dimension.
+/// 3. Pinned DOFs (`inv_mass[i] <= 0.0`) remain bitwise unchanged (`out.q[i] == state.q[i]`).
+/// 4. Strict Lyapunov energy descent $E(q_{\text{out}}) \le E(q_0)$ holds against the
+///    authoritative analytical [`VariationalEnergy`] evaluator.
+pub struct MonotoneGuardedOptimizer {
+    primary: Arc<dyn PhysicsOptimizer>,
+    fallback: Arc<dyn PhysicsOptimizer>,
+}
+
+impl MonotoneGuardedOptimizer {
+    pub fn new(primary: Arc<dyn PhysicsOptimizer>, fallback: Arc<dyn PhysicsOptimizer>) -> Self {
+        Self { primary, fallback }
+    }
+}
+
+impl PhysicsOptimizer for MonotoneGuardedOptimizer {
+    fn descriptor(&self) -> OracleDescriptor {
+        let p = self.primary.descriptor();
+        let f = self.fallback.descriptor();
+        OracleDescriptor {
+            id: format!("kerf.guarded:{}+{}", p.id, f.id),
+            name: format!("Guarded({}) -> {}", p.name, f.name),
+            kind: OracleBackendKind::Composite,
+            deterministic: p.deterministic && f.deterministic,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        }
+    }
+
+    fn minimize(
+        &self,
+        state: &VariationalState,
+        energy: &dyn VariationalEnergy,
+        cfg: &OptimizeConfig,
+        ctx: &OracleContext,
+    ) -> OracleResult<OptimizeOutcome> {
+        if ctx.is_cancelled() {
+            return Err(OracleError::Cancelled);
+        }
+        validate_problem_inputs(state, cfg)?;
+        let initial_eval = energy.evaluate(&state.q);
+        if !initial_eval.energy.is_finite() || initial_eval.residual_grad.len() != state.q.len() {
+            return Err(OracleError::InvalidInput(
+                "non-finite initial energy or mismatched gradient dimension".to_owned(),
+            ));
+        }
+        let e0 = initial_eval.energy;
+
+        match self.primary.minimize(state, energy, cfg, ctx) {
+            Err(OracleError::Cancelled) => return Err(OracleError::Cancelled),
+            Ok(mut out) => {
+                if ctx.is_cancelled() {
+                    return Err(OracleError::Cancelled);
+                }
+                let finite_q = out.q.len() == state.q.len() && out.q.iter().all(|v| v.is_finite());
+                let pinned_preserved = finite_q
+                    && state
+                        .inv_mass
+                        .iter()
+                        .enumerate()
+                        .all(|(i, &w)| w > 0.0 || out.q[i].to_bits() == state.q[i].to_bits());
+                if pinned_preserved {
+                    // Re-evaluate against the authoritative analytical energy so a neural proposer
+                    // can never misreport its energy, gradient norm, or convergence.
+                    let verified = energy.evaluate(&out.q);
+                    let grad_ok = verified.residual_grad.len() == state.q.len();
+                    let descent_ok = !cfg.require_monotone_descent || verified.energy <= e0;
+                    if verified.energy.is_finite() && grad_ok && descent_ok {
+                        let free_grad_norm = verified.free_grad_norm(&state.inv_mass);
+                        if free_grad_norm.is_finite() {
+                            out.initial_energy = e0;
+                            out.final_energy = verified.energy;
+                            out.grad_norm = free_grad_norm;
+                            out.converged = free_grad_norm <= cfg.grad_tol;
+                            out.fallback_used = false;
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+
+        if ctx.is_cancelled() {
+            return Err(OracleError::Cancelled);
+        }
+        // Fallback to exact deterministic variational solver.
+        let mut fb = self.fallback.minimize(state, energy, cfg, ctx)?;
+        fb.fallback_used = true;
+        Ok(fb)
+    }
+}

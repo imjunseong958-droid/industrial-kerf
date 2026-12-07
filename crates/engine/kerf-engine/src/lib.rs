@@ -2,10 +2,12 @@
 //!
 //! Each subsystem lives in its own focused crate under `crates/engine/`
 //! (`kerf-media`, `kerf-decode`, `kerf-world`, `kerf-compose`, `kerf-render`,
-//! `kerf-recipe`, `kerf-solve`) and is re-exported here for a single coherent API.
+//! `kerf-recipe`, `kerf-solve`), alongside core oracle contracts (`kerf-oracle`),
+//! and is re-exported here for a single coherent API.
 
 pub use kerf_core::{overlay, program};
 pub use kerf_media::{error, media, process};
+pub use kerf_oracle as oracle;
 pub use kerf_recipe as recipe;
 pub use kerf_render as render;
 pub mod analysis;

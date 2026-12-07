@@ -2,9 +2,9 @@
 //! simulator and plans smooth $SE(3)$ camera trajectories tracking simulated entities.
 
 use crate::cache::WorldTimeline;
-use crate::solver::step_world;
+use crate::solver::{rollout_position_and_jacobian_v0, step_world};
 use crate::world::WorldSpec;
-use kerf_geom::lie::{Quat, Se3};
+use kerf_geom::lie::Se3;
 use kerf_model::Time;
 
 /// A spatiotemporal arrival goal: body `body` should reach `target_pos` at `arrive_at`.
@@ -36,6 +36,41 @@ fn simulate_body_at(spec: &WorldSpec, body_idx: usize, v0: [f64; 3], arrive_at: 
     state.bodies[body_idx].pose.trans
 }
 
+fn finite_diff_jacobian(
+    spec: &WorldSpec,
+    body_idx: usize,
+    v: [f64; 3],
+    arrive_at: Time,
+) -> [[f64; 3]; 3] {
+    let eps = 1e-4;
+    let mut jac = [[0.0; 3]; 3];
+    for col in 0..3 {
+        let mut vp = v;
+        let mut vm = v;
+        vp[col] += eps;
+        vm[col] -= eps;
+        let pp = simulate_body_at(spec, body_idx, vp, arrive_at);
+        let pm = simulate_body_at(spec, body_idx, vm, arrive_at);
+        for row in 0..3 {
+            jac[row][col] = (pp[row] - pm[row]) / (2.0 * eps);
+        }
+    }
+    jac
+}
+
+fn jacobian_is_usable(jac: &[[f64; 3]; 3]) -> bool {
+    let mut norm_sq = 0.0;
+    for row in jac {
+        for &entry in row {
+            if !entry.is_finite() {
+                return false;
+            }
+            norm_sq += entry * entry;
+        }
+    }
+    norm_sq > 1e-24
+}
+
 /// Solve a 3×3 linear system `A x = b` via Gaussian elimination with partial pivoting.
 fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
     for col in 0..3 {
@@ -47,7 +82,7 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
                 pivot = row;
             }
         }
-        if best < 1e-12 {
+        if !best.is_finite() || best < 1e-12 {
             return None;
         }
         if pivot != col {
@@ -69,14 +104,20 @@ fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
         for k in (i + 1)..3 {
             sum -= a[i][k] * x[k];
         }
-        x[i] = sum / a[i][i];
+        let val = sum / a[i][i];
+        if !val.is_finite() {
+            return None;
+        }
+        x[i] = val;
     }
     Some(x)
 }
 
 /// Solve for the initial linear velocity `v0` of `goal.body` so that under the full XPBD world
 /// dynamics (gravity, drag, constraints, and collisions) it arrives at `goal.target_pos` at
-/// `goal.arrive_at`. Uses Levenberg-Marquardt damped shooting over the exact simulator.
+/// `goal.arrive_at`. Uses Levenberg-Marquardt damped shooting with exact 1-pass `Jet64<3>`
+/// forward-mode automatic differentiation over the XPBD simulator (with central-difference
+/// fallback only at degenerate non-smooth contact kinks).
 pub fn solve_launch_velocity(
     spec: &WorldSpec,
     goal: &TrajectoryGoal,
@@ -95,8 +136,6 @@ pub fn solve_launch_velocity(
         (goal.target_pos[2] - p0[2]) / dt - 0.5 * spec.gravity[2] * dt,
     ];
     let mut damping = 1e-3;
-    let eps = 1e-4;
-    let mut best_pos = simulate_body_at(spec, goal.body, v, goal.arrive_at);
     let residual = |pos: [f64; 3]| {
         [
             pos[0] - goal.target_pos[0],
@@ -105,8 +144,15 @@ pub fn solve_launch_velocity(
         ]
     };
     let err_norm = |r: [f64; 3]| (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+
+    let (mut best_pos, mut jac) =
+        rollout_position_and_jacobian_v0(spec, goal.body, v, goal.arrive_at);
+    if !jacobian_is_usable(&jac) {
+        jac = finite_diff_jacobian(spec, goal.body, v, goal.arrive_at);
+    }
     let mut r = residual(best_pos);
     let mut best_err = err_norm(r);
+    let mut jac_current = true;
 
     for iter in 0..max_iters {
         if best_err <= tol {
@@ -117,18 +163,18 @@ pub fn solve_launch_velocity(
                 iterations: iter,
             });
         }
-        // Central-difference 3×3 Jacobian of terminal position w.r.t. initial velocity.
-        let mut jac = [[0.0; 3]; 3];
-        for col in 0..3 {
-            let mut vp = v;
-            let mut vm = v;
-            vp[col] += eps;
-            vm[col] -= eps;
-            let pp = simulate_body_at(spec, goal.body, vp, goal.arrive_at);
-            let pm = simulate_body_at(spec, goal.body, vm, goal.arrive_at);
-            for row in 0..3 {
-                jac[row][col] = (pp[row] - pm[row]) / (2.0 * eps);
-            }
+        if !jac_current {
+            let (pos_ad, jac_ad) =
+                rollout_position_and_jacobian_v0(spec, goal.body, v, goal.arrive_at);
+            best_pos = pos_ad;
+            r = residual(best_pos);
+            best_err = err_norm(r);
+            jac = if jacobian_is_usable(&jac_ad) {
+                jac_ad
+            } else {
+                finite_diff_jacobian(spec, goal.body, v, goal.arrive_at)
+            };
+            jac_current = true;
         }
         // Normal equations: (J^T J + λ I) Δv = -J^T r.
         let mut jtj = [[0.0; 3]; 3];
@@ -149,7 +195,7 @@ pub fn solve_launch_velocity(
             neg_jtr[i] = -g;
         }
         let Some(dv) = solve_3x3(jtj, neg_jtr) else {
-            damping *= 10.0;
+            damping = (damping * 10.0).min(1e12);
             continue;
         };
         let cand_v = [v[0] + dv[0], v[1] + dv[1], v[2] + dv[2]];
@@ -162,8 +208,9 @@ pub fn solve_launch_velocity(
             r = cand_r;
             best_err = cand_err;
             damping = (damping * 0.3).max(1e-9);
+            jac_current = false;
         } else {
-            damping *= 5.0;
+            damping = (damping * 5.0).min(1e12);
         }
     }
 
@@ -173,37 +220,6 @@ pub fn solve_launch_velocity(
         error: best_err,
         iterations: max_iters,
     })
-}
-
-/// Build an orthonormal right-handed Kerf camera pose (`x` right, `y` down, `z` forward) at `eye`
-/// looking directly at `target`.
-fn look_at_se3(eye: [f64; 3], target: [f64; 3]) -> Se3 {
-    let f = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
-    let f_len = (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt();
-    if f_len <= 1e-12 {
-        return Se3::from_translation(eye);
-    }
-    let forward = [f[0] / f_len, f[1] / f_len, f[2] / f_len];
-    // World down is +y in Kerf coordinates; right = down × forward (since x × y = z => y × z = x).
-    let world_down = [0.0, 1.0, 0.0];
-    let mut right = [
-        world_down[1] * forward[2] - world_down[2] * forward[1],
-        world_down[2] * forward[0] - world_down[0] * forward[2],
-        world_down[0] * forward[1] - world_down[1] * forward[0],
-    ];
-    let r_len = (right[0] * right[0] + right[1] * right[1] + right[2] * right[2]).sqrt();
-    if r_len <= 1e-9 {
-        right = [1.0, 0.0, 0.0];
-    } else {
-        right = [right[0] / r_len, right[1] / r_len, right[2] / r_len];
-    }
-    // down = forward × right (since z × x = y).
-    let down = [
-        forward[1] * right[2] - forward[2] * right[1],
-        forward[2] * right[0] - forward[0] * right[2],
-        forward[0] * right[1] - forward[1] * right[0],
-    ];
-    Se3::new(Quat::from_basis(right, down, forward), eye)
 }
 
 /// Plan a smooth gimbal-lock-free $SE(3)$ camera trajectory tracking `target_body` across `times`,
@@ -230,7 +246,7 @@ pub fn plan_tracking_camera(
             target[1] + offset_world[1],
             target[2] + offset_world[2],
         ];
-        let desired = look_at_se3(eye, target);
+        let desired = Se3::look_at(eye, target);
         let pose = match poses.last() {
             Some(prev) => prev.interpolate(&desired, alpha),
             None => desired,

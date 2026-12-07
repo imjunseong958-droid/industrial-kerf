@@ -125,7 +125,7 @@ pub struct WorldObserveReport {
 
 /// The distance at which a clip at z = 0 is its flat self, in frame heights.
 fn resting_distance() -> f64 {
-    0.5 / (Camera::RESTING_FOV.to_radians() / 2.0).tan()
+    Camera::resting_distance_norm()
 }
 
 // -- Pictures resized as Pillow resizes them --------------------------------------------------

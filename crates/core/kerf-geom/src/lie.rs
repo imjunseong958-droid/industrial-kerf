@@ -95,6 +95,44 @@ impl Quat {
         Self { w, x, y, z }
     }
 
+    /// Construct from glTF `[x, y, z, w]` quaternion storage order.
+    #[inline]
+    pub const fn from_xyzw([x, y, z, w]: [f64; 4]) -> Self {
+        Self { w, x, y, z }
+    }
+
+    /// Export to glTF `[x, y, z, w]` quaternion storage order.
+    #[inline]
+    pub const fn to_xyzw(self) -> [f64; 4] {
+        [self.x, self.y, self.z, self.w]
+    }
+
+    /// Conjugate by $C = \operatorname{diag}(1, -1, -1)$ (glTF ↔ Kerf World involution).
+    #[inline]
+    pub const fn conjugate_gltf_world(self) -> Self {
+        Self {
+            w: self.w,
+            x: self.x,
+            y: -self.y,
+            z: -self.z,
+        }
+    }
+
+    /// Build a unit quaternion from intrinsic ZYX (roll-yaw-pitch) Euler angles in degrees:
+    /// `R_z(rz) * R_y(ry) * R_x(rx)`.
+    pub fn from_euler_zyx_deg(rx_deg: f64, ry_deg: f64, rz_deg: f64) -> Self {
+        let (sx, cx) = (rx_deg.to_radians() * 0.5).sin_cos();
+        let (sy, cy) = (ry_deg.to_radians() * 0.5).sin_cos();
+        let (sz, cz) = (rz_deg.to_radians() * 0.5).sin_cos();
+        Self {
+            w: cx * cy * cz + sx * sy * sz,
+            x: sx * cy * cz - cx * sy * sz,
+            y: cx * sy * cz + sx * cy * sz,
+            z: cx * cy * sz - sx * sy * cz,
+        }
+        .normalized()
+    }
+
     /// Normalize to unit length, returning [`Self::IDENTITY`] for degenerate zero quaternions.
     pub fn normalized(self) -> Self {
         let len = (self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z).sqrt();
@@ -506,6 +544,42 @@ impl Se3 {
             rot,
             trans: [0.0; 3],
         }
+    }
+
+    /// Build an orthonormal right-handed Kerf camera pose (`+X` right, `+Y` down, `+Z` forward)
+    /// placed at `eye` and looking directly at `target`.
+    pub fn look_at(eye: Vector, target: Vector) -> Self {
+        let f = sub(target, eye);
+        let f_len = norm(f);
+        if f_len <= 1e-12 || !f_len.is_finite() {
+            return Self::from_translation(eye);
+        }
+        let forward = scale(f, 1.0 / f_len);
+        // World down is +Y in Kerf coordinates; right = down × forward (x × y = z => y × z = x).
+        let world_down = [0.0, 1.0, 0.0];
+        let mut right = cross(world_down, forward);
+        let r_len = norm(right);
+        if r_len <= 1e-9 || !r_len.is_finite() {
+            // Near vertical pole: pick a reference orthogonal to forward (world +Z) so the basis
+            // remains strictly orthonormal even for tiny non-zero horizontal components.
+            let alt = cross([0.0, 0.0, 1.0], forward);
+            let a_len = norm(alt);
+            right = if a_len > 1e-12 && a_len.is_finite() {
+                scale(alt, 1.0 / a_len)
+            } else {
+                [1.0, 0.0, 0.0]
+            };
+        } else {
+            right = scale(right, 1.0 / r_len);
+        }
+        let down_raw = cross(forward, right);
+        let d_len = norm(down_raw);
+        let down = if d_len > 1e-12 && d_len.is_finite() {
+            scale(down_raw, 1.0 / d_len)
+        } else {
+            down_raw
+        };
+        Self::new(Quat::from_basis(right, down, forward), eye)
     }
 
     /// Group product `self * rhs`: apply `rhs` first, then `self`.

@@ -54,7 +54,7 @@ impl AdjointCamera {
     /// (`-1.3737...` frame heights) while `focal_px` reflects `fov_deg`.
     pub fn resting(width: usize, height: usize, fov_deg: f64) -> Self {
         let h = height.max(1) as f64;
-        let rest_z = 0.5 / (kerf_geom::place::Camera::RESTING_FOV.to_radians() * 0.5).tan();
+        let rest_z = kerf_geom::place::Camera::resting_distance_norm();
         let f_norm = 0.5 / (fov_deg.clamp(5.0, 175.0).to_radians() * 0.5).tan();
         Self {
             width: width.max(1),
@@ -867,67 +867,8 @@ pub fn rasterize_zbuf(
     triangles: &[[u32; 3]],
     cam: &AdjointCamera,
 ) -> Vec<f64> {
-    let (w, h) = (cam.width, cam.height);
-    let wh = (w * h).max(1);
     let proj: Vec<Option<[f64; 3]>> = world_verts.iter().map(|&p| cam.project(p)).collect();
-    let mut zbuf = vec![f64::INFINITY; wh];
-    for &[ia, ib, ic] in triangles {
-        let (Some(a), Some(b), Some(c)) = (proj[ia as usize], proj[ib as usize], proj[ic as usize])
-        else {
-            continue;
-        };
-        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-        if area.abs() < 1e-6 {
-            continue;
-        }
-        let inv_area = 1.0 / area;
-        let max_x_f = a[0].max(b[0]).max(c[0]);
-        let min_x_f = a[0].min(b[0]).min(c[0]);
-        let max_y_f = a[1].max(b[1]).max(c[1]);
-        let min_y_f = a[1].min(b[1]).min(c[1]);
-        if max_x_f < 0.0 || min_x_f >= w as f64 || max_y_f < 0.0 || min_y_f >= h as f64 {
-            continue;
-        }
-        let min_x = min_x_f.floor().max(0.0) as usize;
-        let max_x = max_x_f.ceil().min((w - 1) as f64) as usize;
-        let min_y = min_y_f.floor().max(0.0) as usize;
-        let max_y = max_y_f.ceil().min((h - 1) as f64) as usize;
-        if min_x > max_x || min_y > max_y {
-            continue;
-        }
-        let (iz0, iz1, iz2) = (1.0 / a[2], 1.0 / b[2], 1.0 / c[2]);
-        let dw0_dx = -(c[1] - b[1]) * inv_area;
-        let dw0_dy = (c[0] - b[0]) * inv_area;
-        let dw1_dx = -(a[1] - c[1]) * inv_area;
-        let dw1_dy = (a[0] - c[0]) * inv_area;
-        let sx0 = min_x as f64 + 0.5;
-        let sy0 = min_y as f64 + 0.5;
-        let mut w0_row = ((c[0] - b[0]) * (sy0 - b[1]) - (c[1] - b[1]) * (sx0 - b[0])) * inv_area;
-        let mut w1_row = ((a[0] - c[0]) * (sy0 - c[1]) - (a[1] - c[1]) * (sx0 - c[0])) * inv_area;
-        for py in min_y..=max_y {
-            let row = py * w;
-            let mut w0 = w0_row;
-            let mut w1 = w1_row;
-            for px in min_x..=max_x {
-                let w2 = 1.0 - w0 - w1;
-                if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
-                    let iz = w0 * iz0 + w1 * iz1 + w2 * iz2;
-                    if iz > 1e-9 {
-                        let z = 1.0 / iz;
-                        let idx = row + px;
-                        if z < zbuf[idx] {
-                            zbuf[idx] = z;
-                        }
-                    }
-                }
-                w0 += dw0_dx;
-                w1 += dw1_dx;
-            }
-            w0_row += dw0_dy;
-            w1_row += dw1_dy;
-        }
-    }
-    zbuf
+    kerf_raster::zbuf::rasterize_zbuf_f64(&proj, triangles, cam.width, cam.height)
 }
 
 /// Rasterize `world_verts`/`triangles` through `cam`, evaluate the exact SDF area energy
@@ -949,70 +890,8 @@ pub fn eval_reynolds_adjoint(
     let proj: Vec<Option<[f64; 3]>> = world_verts.iter().map(|&p| cam.project(p)).collect();
 
     // 1. Software z-buffer rasterization keeping winning triangle ID per pixel.
-    const NO_TRI: u32 = u32::MAX;
-    let mut zbuf = vec![f64::INFINITY; wh];
-    let mut tbuf = vec![NO_TRI; wh];
-
-    for (ti, &[ia, ib, ic]) in triangles.iter().enumerate() {
-        let (Some(a), Some(b), Some(c)) = (proj[ia as usize], proj[ib as usize], proj[ic as usize])
-        else {
-            continue;
-        };
-        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-        if area.abs() < 1e-6 {
-            continue;
-        }
-        let inv_area = 1.0 / area;
-        let max_x_f = a[0].max(b[0]).max(c[0]);
-        let min_x_f = a[0].min(b[0]).min(c[0]);
-        let max_y_f = a[1].max(b[1]).max(c[1]);
-        let min_y_f = a[1].min(b[1]).min(c[1]);
-        if max_x_f < 0.0 || min_x_f >= w as f64 || max_y_f < 0.0 || min_y_f >= h as f64 {
-            continue;
-        }
-        let min_x = min_x_f.floor().max(0.0) as usize;
-        let max_x = max_x_f.ceil().min((w - 1) as f64) as usize;
-        let min_y = min_y_f.floor().max(0.0) as usize;
-        let max_y = max_y_f.ceil().min((h - 1) as f64) as usize;
-        if min_x > max_x || min_y > max_y {
-            continue;
-        }
-        let iz0 = 1.0 / a[2];
-        let iz1 = 1.0 / b[2];
-        let iz2 = 1.0 / c[2];
-        // Incremental edge-function stepping (replaces 6 muls/pixel with 2 adds/pixel).
-        let dw0_dx = -(c[1] - b[1]) * inv_area;
-        let dw0_dy = (c[0] - b[0]) * inv_area;
-        let dw1_dx = -(a[1] - c[1]) * inv_area;
-        let dw1_dy = (a[0] - c[0]) * inv_area;
-        let sx0 = min_x as f64 + 0.5;
-        let sy0 = min_y as f64 + 0.5;
-        let mut w0_row = ((c[0] - b[0]) * (sy0 - b[1]) - (c[1] - b[1]) * (sx0 - b[0])) * inv_area;
-        let mut w1_row = ((a[0] - c[0]) * (sy0 - c[1]) - (a[1] - c[1]) * (sx0 - c[0])) * inv_area;
-        for py in min_y..=max_y {
-            let row = py * w;
-            let mut w0 = w0_row;
-            let mut w1 = w1_row;
-            for px in min_x..=max_x {
-                let w2 = 1.0 - w0 - w1;
-                if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
-                    let iz = w0 * iz0 + w1 * iz1 + w2 * iz2;
-                    if iz > 1e-9 {
-                        let z = 1.0 / iz;
-                        let idx = row + px;
-                        if z < zbuf[idx] {
-                            zbuf[idx] = z;
-                            tbuf[idx] = ti as u32;
-                        }
-                    }
-                }
-                w0 += dw0_dx;
-                w1 += dw1_dx;
-            }
-            w0_row += dw0_dy;
-            w1_row += dw1_dy;
-        }
-    }
+    const NO_TRI: u32 = kerf_raster::zbuf::NO_TRI;
+    let (zbuf, tbuf) = kerf_raster::zbuf::rasterize_zbuf_with_tri_id(&proj, triangles, w, h);
 
     // 2. Exact SDF area integral E(theta) and rendered mask.
     let mut fg = vec![false; wh];

@@ -4,100 +4,9 @@ use crate::world::{
     Collider, Constraint, ParticleFieldSpec, RigidBody, SimParticle, TriangleMeshCollider,
     WorldSpec, WorldState, MAX_SIM_PARTICLES,
 };
+use kerf_geom::dual::{Jet64, SimScalar};
 use kerf_geom::lie::{Quat, Se3, Twist};
 use kerf_model::Time;
-use std::ops::{Add, Div, Mul, Neg, Sub};
-
-/// The scalar ring the substep code is written over. [`step_world`] runs it on `f64`, its only
-/// implementer; it stays a trait so a jet type can run the very same substep code for
-/// sensitivities without a second copy of the physics.
-trait SimScalar:
-    Copy
-    + Add<Output = Self>
-    + Sub<Output = Self>
-    + Mul<Output = Self>
-    + Div<Output = Self>
-    + Neg<Output = Self>
-{
-    const ZERO: Self;
-    const ONE: Self;
-
-    fn from_f64(v: f64) -> Self;
-    fn val(self) -> f64;
-    fn scale_f64(self, s: f64) -> Self;
-    fn sqrt(self) -> Self;
-    fn sin_cos(self) -> (Self, Self);
-    fn atan2(self, x: Self) -> Self;
-    fn exp(self) -> Self;
-    fn abs(self) -> Self;
-    fn clamp_scalar(self, lo: Self, hi: Self) -> Self;
-    /// `max(self, other)` with strict primal tie-breaking (`> other`) so inactive clamping
-    /// produces zero tangent.
-    fn max_f64(self, other: f64) -> Self;
-    /// Non-negative clamp (`>= 0.0`) preserving the right-hand derivative at `0.0` (used for
-    /// non-negative physical parameters such as damping).
-    fn max_nonneg(self) -> Self;
-}
-
-impl SimScalar for f64 {
-    const ZERO: Self = 0.0;
-    const ONE: Self = 1.0;
-
-    #[inline]
-    fn from_f64(v: f64) -> Self {
-        v
-    }
-
-    #[inline]
-    fn val(self) -> f64 {
-        self
-    }
-
-    #[inline]
-    fn scale_f64(self, s: f64) -> Self {
-        self * s
-    }
-
-    #[inline]
-    fn sqrt(self) -> Self {
-        f64::sqrt(self)
-    }
-
-    #[inline]
-    fn sin_cos(self) -> (Self, Self) {
-        f64::sin_cos(self)
-    }
-
-    #[inline]
-    fn atan2(self, x: Self) -> Self {
-        f64::atan2(self, x)
-    }
-
-    #[inline]
-    fn exp(self) -> Self {
-        f64::exp(self)
-    }
-
-    #[inline]
-    fn abs(self) -> Self {
-        f64::abs(self)
-    }
-
-    #[inline]
-    fn clamp_scalar(self, lo: Self, hi: Self) -> Self {
-        f64::clamp(self, lo, hi)
-    }
-
-    #[inline]
-    fn max_f64(self, other: f64) -> Self {
-        f64::max(self, other)
-    }
-
-    #[inline]
-    fn max_nonneg(self) -> Self {
-        f64::max(self, 0.0)
-    }
-}
 
 type Vec3<S = f64> = [S; 3];
 
@@ -2307,6 +2216,59 @@ pub fn step_world(spec: &WorldSpec, state: &mut WorldState) {
     state.time = Time::from_flicks(state.step as i64 * spec.step_flicks);
 }
 
+/// Roll out `spec` from its initial state to `arrive_at` with `bodies[body_idx].twist.v = v0`
+/// using forward-mode [`Jet64<3>`] arithmetic over the exact [`step_substep`] XPBD physics kernel.
+///
+/// Returns `(pos, jac)` where `pos` is the terminal world position of `body_idx` (primal
+/// bit-identical to `step_world` on `f64`) and `jac[row][col] = ∂pos[row] / ∂v0[col]`, computed
+/// in a single forward pass instead of 6 finite-difference rollouts.
+pub fn rollout_position_and_jacobian_v0(
+    spec: &WorldSpec,
+    body_idx: usize,
+    v0: [f64; 3],
+    arrive_at: Time,
+) -> ([f64; 3], [[f64; 3]; 3]) {
+    if body_idx >= spec.bodies.len() {
+        return ([0.0; 3], [[0.0; 3]; 3]);
+    }
+    let step_flicks = spec.step_flicks.max(1);
+    let target_step = (arrive_at.flicks().max(0) / step_flicks) as u64;
+    let substeps = spec.substeps.max(1);
+    let h = spec.dt_seconds() / f64::from(substeps);
+
+    let mut dyn_bodies: Vec<DynBody<'_, Jet64<3>>> =
+        spec.bodies.iter().map(DynBody::from_rigid_body).collect();
+    dyn_bodies[body_idx].v = [
+        Jet64::variable(v0[0], 0),
+        Jet64::variable(v0[1], 1),
+        Jet64::variable(v0[2], 2),
+    ];
+    let gravity_jet: Vec3<Jet64<3>> = vec3_from_f64(spec.gravity);
+    let mut scratch = SubstepScratch::default();
+
+    for step in 0..target_step {
+        let step_time_flicks = step as i64 * spec.step_flicks;
+        for sub_idx in 0..substeps {
+            let t_sub_flicks =
+                step_time_flicks + ((i64::from(sub_idx) * spec.step_flicks) / i64::from(substeps));
+            step_substep(
+                gravity_jet,
+                &spec.constraints,
+                &mut dyn_bodies,
+                h,
+                t_sub_flicks,
+                &mut scratch,
+            );
+        }
+    }
+
+    let p = dyn_bodies[body_idx].trans;
+    (
+        [p[0].val, p[1].val, p[2].val],
+        [p[0].grad, p[1].grad, p[2].grad],
+    )
+}
+
 /// Decoupled $SO(3) \times \mathbb{R}^3$ center-of-mass interpolation between two consecutive tick
 /// states `a` and `b` at `alpha ∈ [0, 1]` (linear COM translation + shortest-arc `Quat::slerp`),
 /// matching `step_world`'s decoupled COM rigid-body integration with zero helical drift.
@@ -2830,6 +2792,76 @@ mod tests {
                 bvh_hits.binary_search(ti).is_ok(),
                 "BVH missed overlapping triangle {ti}"
             );
+        }
+    }
+
+    #[test]
+    fn rollout_position_and_jacobian_v0_matches_f64_primal_and_finite_differences() {
+        // Two-body scene: dynamic sphere tethered by a compliant XPBD distance constraint
+        // to an anchor, launched under gravity + linear drag + ground plane.
+        let mut anchor = RigidBody::dynamic_sphere([0.0, -0.5, 0.0], [0.0; 3], 0.05, 1.0);
+        anchor.inv_mass = 0.0;
+        anchor.inv_inertia = [0.0; 3];
+        anchor.restitution = 0.4;
+        let mut ball = RigidBody::dynamic_sphere([0.4, -0.2, 0.1], [0.0; 3], 0.12, 1.5);
+        ball.linear_damping = 0.25;
+        ball.restitution = 0.6;
+        let floor = RigidBody::static_plane([0.0, -1.0, 0.0], -0.9);
+        let spec = WorldSpec {
+            gravity: [0.0, 9.81, 0.0],
+            step_flicks: crate::world::DEFAULT_STEP_FLICKS,
+            substeps: 4,
+            bodies: vec![anchor, ball, floor],
+            constraints: vec![Constraint::Distance {
+                a: 0,
+                b: 1,
+                rest_length: 0.6,
+                compliance: 0.02,
+            }],
+            particles: None,
+        };
+        let v0 = [1.3, -2.4, 0.7];
+        let arrive_at = Time::from_seconds(0.5).expect("0.5s is valid Time");
+
+        let (pos_ad, jac_ad) = rollout_position_and_jacobian_v0(&spec, 1, v0, arrive_at);
+
+        // 1. Primal matches f64 step_world rollout.
+        let run_f64 = |v: [f64; 3]| -> [f64; 3] {
+            let mut local = spec.clone();
+            local.bodies[1].twist.v = v;
+            let mut st = local.initial_state();
+            let target_step = (arrive_at.flicks() / local.step_flicks) as u64;
+            while st.step < target_step {
+                step_world(&local, &mut st);
+            }
+            st.bodies[1].pose.trans
+        };
+        let pos_f64 = run_f64(v0);
+        for axis in 0..3 {
+            assert_eq!(
+                pos_ad[axis].to_bits(),
+                pos_f64[axis].to_bits(),
+                "Jet64<3> primal must be bit-identical to f64 step_world on axis {axis}"
+            );
+        }
+
+        // 2. Jacobian matches central finite differences across the full XPBD + drag rollout.
+        let eps = 1e-6;
+        for col in 0..3 {
+            let mut vp = v0;
+            let mut vm = v0;
+            vp[col] += eps;
+            vm[col] -= eps;
+            let pp = run_f64(vp);
+            let pm = run_f64(vm);
+            for row in 0..3 {
+                let fd = (pp[row] - pm[row]) / (2.0 * eps);
+                assert!(
+                    (jac_ad[row][col] - fd).abs() < 1e-6,
+                    "Jacobian mismatch at ({row},{col}): AD={} vs FD={fd}",
+                    jac_ad[row][col]
+                );
+            }
         }
     }
 }

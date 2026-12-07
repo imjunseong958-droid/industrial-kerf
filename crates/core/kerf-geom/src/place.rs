@@ -416,7 +416,7 @@ impl Rigged {
 }
 
 /// A camera's own numbers at a moment.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Lens {
     /// Where it is from where it rests: across in frame widths, down and back in frame heights.
     pub at: Vector,
@@ -461,10 +461,34 @@ impl Camera {
     /// How near a camera sees, in frame heights.
     pub const NEAR: f64 = 0.001;
 
+    /// Focal length in pixels for a vertical field of view `fov_deg` on a frame of height `height`.
+    #[inline]
+    pub fn focal_for_fov(height: f64, fov_deg: f64) -> f64 {
+        height / 2.0 / (fov_deg.clamp(1.0, 170.0).to_radians() / 2.0).tan()
+    }
+
+    /// Normalized focal length (in frame heights) for vertical field of view `fov_deg`.
+    #[inline]
+    pub fn focal_norm_for_fov(fov_deg: f64) -> f64 {
+        0.5 / (fov_deg.clamp(1.0, 170.0).to_radians() / 2.0).tan()
+    }
+
+    /// Canonical resting camera distance (in frame heights) for [`Self::RESTING_FOV`].
+    #[inline]
+    pub fn resting_distance_norm() -> f64 {
+        Self::focal_norm_for_fov(Self::RESTING_FOV)
+    }
+
+    /// Canonical resting camera distance (in pixels) for [`Self::RESTING_FOV`] on a frame of height `height`.
+    #[inline]
+    pub fn resting_distance(height: f64) -> f64 {
+        Self::focal_for_fov(height, Self::RESTING_FOV)
+    }
+
     /// The camera of `lens` onto a picture `width` by `height`, where its parents take it,
     /// looking as they turn it.
     pub fn of(lens: &Lens, (width, height): (f64, f64), rigged: Option<&Rigged>) -> Self {
-        let distance = |fov: f64| height / 2.0 / (fov.clamp(1.0, 170.0).to_radians() / 2.0).tan();
+        let distance = |fov: f64| Self::focal_for_fov(height, fov);
         let eye = [
             lens.at[0] * width,
             lens.at[1] * height,

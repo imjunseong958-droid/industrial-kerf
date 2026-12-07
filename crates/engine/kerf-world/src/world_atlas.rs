@@ -440,61 +440,22 @@ fn rasterize_zbuffer(
     let aspect = width as f64 / height.max(1) as f64;
     let w_f = width as f64;
     let h_f = height as f64;
-    let projected: Vec<Option<(f64, f64, f64)>> = positions
+    let projected: Vec<Option<[f64; 3]>> = positions
         .iter()
         .map(|&p| {
             let pw = pose.transform_point(p);
             let (u, v, ahead) = project_with_camera(cam, pw, aspect)?;
-            Some((u * w_f - 0.5, v * h_f - 0.5, ahead))
+            Some([u * w_f - 0.5, v * h_f - 0.5, ahead])
         })
         .collect();
 
-    let mut zbuf = vec![f32::INFINITY; width * height];
-    for &[i0, i1, i2] in triangles {
-        let (Some(p0), Some(p1), Some(p2)) = (
-            projected.get(i0 as usize).copied().flatten(),
-            projected.get(i1 as usize).copied().flatten(),
-            projected.get(i2 as usize).copied().flatten(),
-        ) else {
-            continue;
-        };
-        let min_x = p0.0.min(p1.0).min(p2.0).floor().max(0.0) as i64;
-        let max_x = p0.0.max(p1.0).max(p2.0).ceil().min((width - 1) as f64) as i64;
-        let min_y = p0.1.min(p1.1).min(p2.1).floor().max(0.0) as i64;
-        let max_y = p0.1.max(p1.1).max(p2.1).ceil().min((height - 1) as f64) as i64;
-        if min_x > max_x || min_y > max_y {
-            continue;
-        }
-        let area = edge2d(p0.0, p0.1, p1.0, p1.1, p2.0, p2.1);
-        if area.abs() < 1e-8 {
-            continue;
-        }
-        let inv_area = 1.0 / area;
-        let inv_z0 = 1.0 / p0.2;
-        let inv_z1 = 1.0 / p1.2;
-        let inv_z2 = 1.0 / p2.2;
-        for py in min_y..=max_y {
-            let y = py as f64;
-            let row = py as usize * width;
-            for px in min_x..=max_x {
-                let x = px as f64;
-                let w0 = edge2d(p1.0, p1.1, p2.0, p2.1, x, y) * inv_area;
-                let w1 = edge2d(p2.0, p2.1, p0.0, p0.1, x, y) * inv_area;
-                let w2 = 1.0 - w0 - w1;
-                if w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 {
-                    let inv_z = w0 * inv_z0 + w1 * inv_z1 + w2 * inv_z2;
-                    if inv_z > 1e-9 {
-                        let depth = (1.0 / inv_z) as f32;
-                        let idx = row + px as usize;
-                        if depth < zbuf[idx] {
-                            zbuf[idx] = depth;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    zbuf
+    kerf_raster::zbuf::rasterize_zbuf_f32_with_config(
+        &projected,
+        triangles,
+        width,
+        height,
+        kerf_raster::zbuf::DepthRasterConfig::ATLAS,
+    )
 }
 
 /// Borrowed canonical mesh geometry passed into [`bake_multiframe_uv_atlas`].
