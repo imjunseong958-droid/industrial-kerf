@@ -440,10 +440,12 @@ vec4(mix(bg, color.xyz, matte), color.w)
         code: r#"
 let a = color.w;
 let rgb = color.xyz / max(a, 1e-5);
-let sloped = clamp(rgb * vec3(p0, p1, p2) + vec3(p3, p4, p5), vec3(0.0), vec3(1.0));
-let powered = pow(sloped, vec3(max(p6, 0.05)));
+let sloped = rgb * vec3(p0, p1, p2) + vec3(p3, p4, p5);
+let pw = vec3(max(p6, 0.05));
+let mag = abs(sloped);
+let powered = sign(sloped) * pow(max(mag, vec3(1e-7)), pw) * step(vec3(1e-7), mag);
 let lum = vec3(luma(powered));
-let out_rgb = clamp(mix(lum, powered, max(p7, 0.0)), vec3(0.0), vec3(1.0));
+let out_rgb = mix(lum, powered, max(p7, 0.0));
 vec4(out_rgb * a, a)
 "#,
     },

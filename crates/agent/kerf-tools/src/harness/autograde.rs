@@ -195,7 +195,7 @@ impl KerfMcpRouter {
             // both stages are `op=map` so Kerf's E-Graph fuses them into a single GPU pass.
             format!(
                 "fx {} add kernel.fx@1 stdlib=\"grade.cdl\" p0={} p1={} p2={} p3={} p4={} p5={} p6=1 p7=1\n\
-                 fx {} add kernel.fx@1 code=\"let a = color.w; let rgb = color.xyz / max(a, 1e-5); let p = pow(max(rgb, vec3(0.0)), vec3({}, {}, {})); vec4(clamp(mix(vec3(luma(p)), p, {}), vec3(0.0), vec3(1.0)) * a, a)\"",
+                 fx {} add kernel.fx@1 code=\"let a = color.w; let rgb = color.xyz / max(a, 1e-5); let p = pow(max(rgb, vec3(0.0)), vec3({}, {}, {})); vec4(max(mix(vec3(luma(p)), p, {}), vec3(0.0)) * a, a)\"",
                 req.clip,
                 round4(g.slope[0]),
                 round4(g.slope[1]),

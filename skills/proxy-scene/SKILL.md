@@ -29,7 +29,7 @@ Accept each layer before advancing to the next (whole-frame overlap hides local 
 - **Frame-0 camera moves**: `look` (`direct: {"cameraPath": "orbit"|"crane"|"whip", "degrees": ..., "rise": ..., "focusDepth": ...}`) emits a `geodesic=true` `gen=camera@1` script locked to Frame 0.
 - **Per-subject & per-part retiming**: key `seconds={...}`, `past_end=extrapolate|loop|hold|rest`, `parts="arms=1.6 legs=0.5 turn=0"`, and `morphs`/`morph_weight`.
 - **Multi-actor avoidance**: `look` (`direct: {"separate": ["a1", "a2", ...]}`) for CBF separation with Frame 0 locked.
-- **Parametric 3D VFX**: parametrize by `START`, `DURATION`, `STRENGTH` via scene queries; verify at 4 settings (`default`, `START+delta`, `STRENGTH=0.5`, both). Optical and scene-aware post effects run via `kernel.fx@1` (`op=map|blur|unsharp|bloom|bokeh|sdf_outline`, `stdlib`, or inline `code`), reading 3D scene `depth`, `normal`, `velocity`, and `ids` AOVs directly on `gen=camera@1`.
+- **Parametric 3D VFX**: parametrize by `START`, `DURATION`, `STRENGTH` via scene queries (verify 4 settings); camera/AOV post uses `kernel.fx@1` (`depth`/`normal`/`velocity`/`ids`) on `gen=camera@1`.
 
 ## 4. Select multi-view references, render, and pass L5 stability QC
 
