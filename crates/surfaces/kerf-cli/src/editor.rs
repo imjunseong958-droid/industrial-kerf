@@ -108,7 +108,7 @@ fn discover_editor() -> Result<PathBuf> {
         .find(|path| path.is_file())
         .ok_or_else(|| {
             anyhow!(
-                "editor not found; build it with `cargo build --manifest-path apps/kerf-editor/Cargo.toml` or set KERF_EDITOR_BIN"
+                "editor not found; build it with `cargo build -p kerf-editor --bin kerf-editor` or set KERF_EDITOR_BIN"
             )
         })
 }

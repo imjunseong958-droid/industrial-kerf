@@ -13,6 +13,7 @@
 //! quality and codec, an author's kind) are enums that keep a name this build does not know.
 
 mod author;
+mod canonical;
 mod edit;
 mod error;
 mod named;
@@ -27,6 +28,7 @@ mod view;
 pub const TOOL_NAMES: &[&str] = &["look", "edit", "render", "make", "run"];
 
 pub use author::{Author, AuthorKind};
+pub use canonical::{canonical_json, canonicalize_json, to_canonical_json_string};
 pub use edit::{
     EditKey, EditOp, EditParam, GeneratorSpec, MaskOutline, RateSpec, SpeedKeySpec, TrimSide,
 };

@@ -106,7 +106,18 @@ impl Signal {
     pub(crate) fn hash(&self) -> String {
         let mut hasher = Sha256::new();
         let asked = serde_json::to_value(self).expect("a name and numbers serialize");
-        hasher.update(asked.to_string());
+        let canonical = match asked {
+            serde_json::Value::Object(map) => {
+                let sorted: std::collections::BTreeMap<_, _> = map.into_iter().collect();
+                let mut out = serde_json::Map::with_capacity(sorted.len());
+                for (k, v) in sorted {
+                    out.insert(k, v);
+                }
+                serde_json::Value::Object(out)
+            }
+            other => other,
+        };
+        hasher.update(canonical.to_string());
         hex::encode(hasher.finalize())
     }
 }

@@ -368,11 +368,11 @@ fn last_used(directory: &Path) -> SystemTime {
 
 /// Return the deterministic SHA-256 key used for one derivative request.
 pub fn cache_key_for_values(kind: &str, identity: &Value, options: &Value) -> String {
-    let payload = json!({
+    let payload = normalize_json(&json!({
+        "identity": identity,
         "kind": kind,
-        "identity": normalize_json(identity),
-        "options": normalize_json(options),
-    });
+        "options": options,
+    }));
     let bytes =
         serde_json::to_vec(&payload).expect("a JSON value, whose keys are strings, serializes");
     let digest = Sha256::digest(bytes);

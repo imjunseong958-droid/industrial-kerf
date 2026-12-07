@@ -26,7 +26,7 @@ pub enum ProviderSettings {
     /// A program on the person's computer, and what it takes where that is said.
     Command {
         run: Vec<String>,
-        takes: Option<ModelSpec>,
+        takes: Option<Box<ModelSpec>>,
     },
 }
 
@@ -187,7 +187,7 @@ fn provider(name: &str, said: &Value) -> Result<ProviderSettings, String> {
             }
             let takes = match fields.get("takes") {
                 None | Some(Value::Null) => None,
-                Some(takes) => Some(ModelSpec::parse(takes).map_err(wrong)?),
+                Some(takes) => Some(Box::new(ModelSpec::parse(takes).map_err(wrong)?)),
             };
             Ok(ProviderSettings::Command { run, takes })
         }

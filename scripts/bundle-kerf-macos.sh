@@ -15,7 +15,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 editor="$1"
 app="$2"
-[ -x "$editor" ] || { echo "No editor at $editor: cargo build --release --manifest-path apps/kerf-editor/Cargo.toml" >&2; exit 1; }
+[ -x "$editor" ] || { echo "No editor at $editor: cargo build --release -p kerf-editor --bin kerf-editor" >&2; exit 1; }
 version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml")"
 
 rm -rf "$app"

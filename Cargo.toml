@@ -49,12 +49,13 @@ members = [
     "crates/surfaces/kerf-cloud",
     "crates/surfaces/kerf-shots",
     "crates/surfaces/kerf-generate",
+    # apps
+    "apps/kerf-editor",
+    "apps/kerf-editor/crates/*",
     # tools
     "tools/kerf-layers",
     "tools/kerf-icon",
 ]
-# The editor (apps/kerf-editor) is a workspace of its own: its manifest says why.
-exclude = ["apps/kerf-editor"]
 resolver = "2"
 
 [workspace.package]
@@ -64,27 +65,50 @@ license = "PolyForm-Noncommercial-1.0.0"
 # Nothing here goes to crates.io: every crate takes `publish.workspace = true`.
 publish = false
 
-# Every external dependency two or more crates use, declared once: a crate
-# takes it with `x.workspace = true` and names its own features.
+# Every external dependency two or more crates use (or shared with the editor),
+# declared once: a crate takes it with `x.workspace = true` and names its own features.
 [workspace.dependencies]
 anyhow = "1"
 async-channel = "2"
 base64 = "0.23"
 clap = "4"
+embed-resource = "3"
+env_logger = "0.11"
 ffmpeg-next = { version = "9.0", default-features = false }
+# runtime_shaders: on macOS GPUI otherwise compiles its Metal shaders as it
+# builds, with a `metal` only Xcode has; with it the editor compiles them as it
+# opens, and builds with the Command Line Tools alone. Elsewhere it does nothing.
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 hex = "0.4"
+# kerf:// links: a project named outside ASCII, as a browser's punycode
+# (xn--) or as NFD text, still finds its folder.
+idna = "1"
+# The version gpui draws pictures with: its RenderImage holds these frames
+# (and `--screenshot` writes its PNG with it).
+image = { version = "0.25", default-features = false }
+# "Edited … ago" counts days on the person's own calendar: the system's
+# time zone (its zoneinfo on Unix; on Windows the zone's rules come bundled).
+jiff = { version = "1", default-features = false }
 kurbo = "0.13"
-libc = "0.2"
+# gpui 0.2.2 pulls xattr 0.2.3 (via zed-async-tar), which references libc::ENOATTR removed
+# on Linux in libc 0.2.190; hold libc below 0.2.190 until gpui moves past xattr 0.2.3.
+libc = ">=0.2, <0.2.190"
 linesweeper = "0.5"
 log = "0.4"
-# The allocator of whatever draws frames in its own process: kerf-engine, kerf-mcp and kerf
-# here, and the editor, which names it in its own workspace. A frame is made of pictures the
-# size of the frame, and the system's allocator gives memory that large back to the system
-# as each is dropped, to be handed out new, and paid for a page at a time, for the next: a
-# 4K frame with an effect on it took 1.5 to 2.4 times as long under it. kerfd draws nothing
-# and keeps the system's.
+# The allocator of whatever draws frames in its own process: kerf-engine, kerf-mcp, kerf,
+# and kerf-editor. A frame is made of pictures the size of the frame, and the system's
+# allocator gives memory that large back to the system as each is dropped, to be handed
+# out new, and paid for a page at a time, for the next: a 4K frame with an effect on it
+# took 1.5 to 2.4 times as long under it. kerfd draws nothing and keeps the system's.
 mimalloc = { version = "0.1", default-features = false }
+# On macOS a project's window represents its project.kerf (the title bar's proxy icon),
+# and a drag on the toolbar moves the window: AppKit through its safe bindings at the
+# versions gpui already brings, and the window's view through raw-window-handle.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false }
+objc2-foundation = { version = "0.3", default-features = false }
 proptest = "1"
+raw-window-handle = "0.6"
 rayon = "1"
 # The input schema kerf-mcp shows an agent for each tool, derived from the type
 # the tool reads its arguments into: a field, its type and its description are
@@ -96,8 +120,14 @@ sha2 = "0.10"
 signal-hook = "0.3"
 tempfile = "3"
 thiserror = "2"
+toml = "1"
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
 ureq = "3"
 windows-sys = "0.61"
+# `--screenshot` reads the window back from the X server (a GPUI window on X11 gives
+# no raw handle of its own), with the x11rb gpui already brings.
+x11rb = "0.13"
 
 # Every crate takes these with `[lints] workspace = true`. Unsafe code is
 # denied, not forbidden, so the few places that need it (calls into the

@@ -509,7 +509,7 @@ fn tests_off(manifest: &Table) -> bool {
 }
 
 /// Every break of the rule, in words.
-fn violations(crates: &BTreeMap<String, Crate>) -> Vec<String> {
+fn violations(crates: &BTreeMap<String, Crate>, workspace: &Table) -> Vec<String> {
     let mut found = Vec::new();
     // Each module's crate, to find what a path names; main.rs names them all from the library.
     let mut home: BTreeMap<&str, &str> = BTreeMap::new();
@@ -524,14 +524,6 @@ fn violations(crates: &BTreeMap<String, Crate>) -> Vec<String> {
         .iter()
         .map(|(name, krate)| (krate.package.as_str(), name.as_str()))
         .collect();
-    // What the crates take from the workspace (`x.workspace = true`), declared at the root.
-    let workspace = crates
-        .get("kerf_editor")
-        .and_then(|root| root.manifest.get("workspace"))
-        .and_then(|workspace| workspace.get("dependencies"))
-        .and_then(Value::as_table)
-        .cloned()
-        .unwrap_or_default();
     for (name, krate) in crates {
         let manifest = format!("{}Cargo.toml", krate.at);
         let Some(level) = crate_layer(name) else {
@@ -540,7 +532,7 @@ fn violations(crates: &BTreeMap<String, Crate>) -> Vec<String> {
             ));
             continue;
         };
-        for dependency in dependencies(&krate.manifest, &workspace) {
+        for dependency in dependencies(&krate.manifest, workspace) {
             let named = packages.get(dependency.as_str()).copied();
             match named.and_then(crate_layer) {
                 Some(up) if up > level => found.push(format!(
@@ -633,6 +625,16 @@ fn the_editor_keeps_its_layers() {
     assert!(crates.len() > 5, "found {} crates", crates.len());
     let modules: usize = crates.values().map(|krate| krate.modules.len()).sum();
     assert!(modules > 30, "found {modules} modules");
-    let found = violations(&crates);
+    let workspace_manifest: Table = fs::read_to_string(root.join("../../Cargo.toml"))
+        .expect("the workspace Cargo.toml reads")
+        .parse()
+        .expect("the workspace Cargo.toml parses");
+    let workspace = workspace_manifest
+        .get("workspace")
+        .and_then(|workspace| workspace.get("dependencies"))
+        .and_then(Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    let found = violations(&crates, &workspace);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }

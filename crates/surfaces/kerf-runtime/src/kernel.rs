@@ -544,7 +544,16 @@ pub(crate) struct Edited {
 
 impl Edit {
     pub fn fingerprint(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+        match self {
+            Self::Script { .. } => serde_json::to_string(self).unwrap_or_default(),
+            Self::Ops { ops } => {
+                let mut canonical = ops.clone();
+                for op in &mut canonical {
+                    op.canonicalize_json();
+                }
+                serde_json::to_string(&Self::Ops { ops: canonical }).unwrap_or_default()
+            }
+        }
     }
 
     /// Run a canonical (already macro-expanded / `print_ops`-serialized) script on `project`

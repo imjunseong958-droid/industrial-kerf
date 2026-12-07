@@ -140,7 +140,7 @@ try {
         # GPUI passes over a GPUI_FXC_PATH that is not there.
         if (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PATH)) { $env:GPUI_FXC_PATH = Find-Fxc }
         Write-Host "GPUI's shaders are compiled with $env:GPUI_FXC_PATH"
-        Invoke-Tool cargo build --release --manifest-path apps/kerf-editor/Cargo.toml
+        Invoke-Tool cargo build --release -p kerf-editor --bin kerf-editor
         Invoke-Tool cargo build --release -p kerf-cli --bin kerf
         Invoke-Tool cargo build --release -p kerf-runtime --bin kerfd
         Invoke-Tool cargo build --release -p kerf-mcp --bin kerf-mcp

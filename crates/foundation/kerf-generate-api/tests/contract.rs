@@ -78,11 +78,29 @@ fn samples() -> Value {
     })
 }
 
+fn canonical_json(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.into_iter().map(canonical_json).collect()),
+        Value::Object(map) => {
+            let sorted: std::collections::BTreeMap<String, Value> = map
+                .into_iter()
+                .map(|(k, v)| (k, canonical_json(v)))
+                .collect();
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
 #[test]
 fn what_a_server_is_sent_and_answers_is_the_file_its_tests_read() {
     let file = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../services/kerf-gen/tests/contract.json");
-    let written = serde_json::to_string_pretty(&samples()).unwrap() + "\n";
+    let written = serde_json::to_string_pretty(&canonical_json(samples())).unwrap() + "\n";
     if std::env::var_os("KERF_BLESS").is_some() {
         std::fs::write(&file, &written).unwrap();
         return;

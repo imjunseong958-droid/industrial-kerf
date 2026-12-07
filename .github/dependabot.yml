@@ -6,16 +6,14 @@
 # applies to them.
 version: 2
 updates:
-  # Each workspace keeps its own Cargo.lock, so each has its own entry (the
-  # editor's manifest says why it is a workspace of its own).
+  # Single unified Cargo workspace (runtime, CLI, MCP, and GPUI editor share one Cargo.lock).
   #
   # GitHub's docs say Dependabot reads every version as major.minor.patch, which
   # makes going from 0.13 to 0.14 "minor", where Cargo counts it as breaking, as
   # it counts 1.x to 2.0. Most crates Kerf names are 0.x, so only patch releases,
-  # which Cargo counts as compatible either way, are grouped: one pull request a
-  # week for each workspace. Every other release comes alone, to be taken or
-  # closed on its own. The font crates are the exception: each of their
-  # releases, patch or not, comes in a group of their own (below).
+  # which Cargo counts as compatible either way, are grouped. Every other release
+  # comes alone, to be taken or closed on its own. The font crates are the
+  # exception: each of their releases, patch or not, comes in a group of their own.
   - package-ecosystem: cargo
     directory: /
     schedule:
@@ -34,34 +32,11 @@ updates:
         applies-to: version-updates
         patterns: ["*"]
         update-types: [patch]
-
-  - package-ecosystem: cargo
-    directory: /apps/kerf-editor
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 3
-    groups:
-      # The editor builds kerf-text too, by path, so its lock moves the three
-      # together as well. gpui's swash keeps an older skrifa and read-fonts of
-      # its own beside them; moving the three together keeps that at two copies.
-      editor-fonts:
-        applies-to: version-updates
-        patterns: ["skrifa", "harfrust", "read-fonts"]
-      editor-compatible:
-        applies-to: version-updates
-        patterns: ["*"]
-        update-types: [patch]
     # The editor takes image, the objc2 crates, raw-window-handle and x11rb at
     # the versions gpui brings, so gpui chooses them: a release of theirs that
     # Cargo counts as breaking would come in as a second copy beside gpui's, not
     # in its place. gpui's own breaking release moves them and the editor's code
-    # along with it, a change a person makes. So of these only compatible releases
-    # are proposed (GitHub's docs apply an ignore rule to security updates too).
-    # Whatever is held back here, CI's deny job still fails on an advisory
-    # against it.
-    # The rest of gpui's tree needs no rule: version updates propose only the
-    # crates a manifest names, and a security update moves a crate only as far
-    # as what depends on it allows, or says on the alert why it cannot.
+    # along with it, a change a person makes.
     ignore:
       - dependency-name: gpui
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
@@ -77,13 +52,12 @@ updates:
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: x11rb
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      # libc is named by Kerf crates the editor builds by path (kerf-engine,
-      # kerf-mcp, kerf-runtime), and gpui 0.2.2's tree holds it back: gpui
-      # takes xattr 0.2.3 through zed-async-tar, and xattr 0.2.3 names
-      # libc::ENOATTR, which libc took off Linux in 0.2.190, so a newer libc
-      # stops the editor building on Linux. Patches included, then, until a
-      # gpui release moves past that xattr.
+      # gpui 0.2.2 pulls xattr 0.2.3 through zed-async-tar, and xattr 0.2.3 names
+      # libc::ENOATTR, which libc removed on Linux in 0.2.190 (and mio 1.2.5 requires
+      # libc >= 0.2.190). Hold libc at 0.2.189 and mio at 1.2.4 until gpui moves past xattr 0.2.3.
       - dependency-name: libc
+        update-types: ["version-update:semver-patch", "version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: mio
         update-types: ["version-update:semver-patch", "version-update:semver-minor", "version-update:semver-major"]
 
   # The actions the workflows use, and those the composite actions under

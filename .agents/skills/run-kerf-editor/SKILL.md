@@ -16,7 +16,7 @@ Wayland and Windows it says on stderr that it cannot, so take the picture from o
 Each as its own command, with nothing heavy alongside on a small machine:
 
 ```bash
-cargo build -q --manifest-path apps/kerf-editor/Cargo.toml
+cargo build -q -p kerf-editor --bin kerf-editor
 cargo build -q -p kerf-runtime --bin kerfd
 ```
 

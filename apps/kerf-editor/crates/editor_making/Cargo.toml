@@ -10,13 +10,13 @@ description = "The editor's makings, a shot's graph, and the Media band"
 path = "src/editor_making.rs"
 
 [dependencies]
-editor_state.workspace = true
-editor_ui.workspace = true
-editor_session.workspace = true
-editor_launcher.workspace = true
-editor_stage.workspace = true
-kerf-bridge.workspace = true
-kerf-sidecar.workspace = true
+editor_state = { path = "../editor_state" }
+editor_ui = { path = "../editor_ui" }
+editor_session = { path = "../editor_session" }
+editor_launcher = { path = "../editor_launcher" }
+editor_stage = { path = "../editor_stage" }
+kerf-bridge = { path = "../../../../crates/surfaces/kerf-bridge" }
+kerf-sidecar = { path = "../../../../crates/foundation/kerf-sidecar" }
 gpui.workspace = true
 log.workspace = true
 serde_json.workspace = true

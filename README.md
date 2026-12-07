@@ -98,7 +98,7 @@ playbooks are data in `skills/*/SKILL.md`.
 
 ```bash
 cargo build --release -p kerf-runtime --bin kerfd
-cargo build --release --manifest-path apps/kerf-editor/Cargo.toml
+cargo build --release -p kerf-editor --bin kerf-editor
 cargo build --release -p kerf-cli --bin kerf
 cargo build --release -p kerf-mcp --bin kerf-mcp
 ```
@@ -112,9 +112,8 @@ Line Tools have it.
 
 The editor is one Rust binary, `kerf-editor` (`apps/kerf-editor`), drawn with
 [GPUI](https://www.gpui.rs); it links `kerf-bridge` and FFmpeg as kerfd does,
-and needs no toolkit. It is a Cargo workspace of its own, built with
-`--manifest-path`, so that GPUI's features never reach kerfd, `kerf` or
-`kerf-mcp` (its manifest says why); it builds into the same `target`. On Linux GPUI builds against xkbcommon, xcb, Wayland,
+and needs no toolkit. It is a member of the root Cargo workspace and builds into the
+same `target`. On Linux GPUI builds against xkbcommon, xcb, Wayland,
 fontconfig and freetype, and draws with Vulkan, and playback plays through ALSA; on
 Debian and Ubuntu:
 
@@ -153,7 +152,7 @@ target/release/kerf --dir ./my-project
 `kerf` finds the editor beside itself, then on macOS in the installed app,
 then in `target/debug` and `target/release`; run from the checkout, it tries
 the checkout's build before the app. `KERF_EDITOR_BIN` overrides it. It finds
-`kerfd` beside itself or in `target`. `cargo run --manifest-path apps/kerf-editor/Cargo.toml -- [project]`
+`kerfd` beside itself or in `target`. `cargo run -p kerf-editor -- [project]`
 runs the debug editor directly, with kerfd from `KERFD_BIN`.
 
 The editor is dark only (one graphite ramp and one blue accent) and fills the
@@ -614,11 +613,8 @@ without one, that check is skipped.
 
 ```bash
 cargo fmt --all --check
-cargo fmt --manifest-path apps/kerf-editor/Cargo.toml --all --check
 cargo clippy --workspace --all-targets --no-deps -- -D warnings
 cargo test --workspace
-cargo clippy --manifest-path apps/kerf-editor/Cargo.toml --workspace --all-targets -- -D warnings
-cargo test --manifest-path apps/kerf-editor/Cargo.toml --workspace
 ```
 
 CI runs these on Linux, and also runs the workspace's clippy on Windows, for code only
@@ -637,25 +633,20 @@ KERF_BIN="$PWD/target/debug/kerf" KERFD_BIN="$PWD/target/debug/kerfd" python3 -m
 python3 -m unittest discover -s services/kerf-gen -t services/kerf-gen
 ```
 
-CI also holds both workspaces' dependencies to `deny.toml`, with
+CI also holds the unified workspace's dependencies to `deny.toml`, with
 [cargo-deny](https://github.com/EmbarkStudios/cargo-deny): none with a known
 vulnerability or a withdrawn release, each under a license the file names, all
 from crates.io. To run it locally (with cargo-deny installed; it fetches the advisories
 each time):
 
 ```bash
-cargo deny check
-cargo deny --manifest-path apps/kerf-editor/Cargo.toml --workspace check
+cargo deny --workspace check
 ```
 
-Dependabot (`.github/dependabot.yml`) proposes newer crates for both workspaces, and
+Dependabot (`.github/dependabot.yml`) proposes newer crates for the workspace, and
 newer actions for the workflows, in weekly pull requests that CI checks like any other.
 Like `cargo update -p`, such a pull request can move crates in `Cargo.lock` that it
-does not name, so read the lock file's diff, not only the list of updates. One that
-changes a requirement in the repository's workspace leaves the editor's lock file
-behind, since the editor builds most of those crates too and nothing in CI reads its
-lock file with `--locked`; on its branch,
-`cargo update --manifest-path apps/kerf-editor/Cargo.toml --workspace` brings it along.
+does not name, so read the lock file's diff, not only the list of updates.
 
 The release gate also includes a manual window check: open a project, edit
 it, restart it, enter Korean text, play/seek media, verify captions/mute, and
