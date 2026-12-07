@@ -7,7 +7,8 @@
 //! - `compute` (layer 1): low-level GPU/CPU/OpenCL kernels, rasterizer, draw, physics (`Base`),
 //!   and isolated media domains (`effects`, `motion`, `vfx`, `image`, `color`) that may not
 //!   depend on each other.
-//! - `engine` (layer 2): compositor, playback, and the high-level engine.
+//! - `engine` (layer 2): leaf I/O/decode, pure 4D world, compositor, playback, render,
+//!   recipe, 4D solvers, and engine facade, ordered in rows ([`ENGINE_ROWS`]).
 //! - `agent` (layer 3): runtime, services, providers, QC, tools, MCP server library, and bridge,
 //!   ordered in rows ([`AGENT_ROWS`]).
 //!
@@ -133,6 +134,27 @@ pub fn compute_allowed(from: ComputeSlot, to: ComputeSlot) -> bool {
         ) => d_from == d_to && r_to < r_from,
         (ComputeSlot::Base(_), ComputeSlot::Domain { .. }) => false,
     }
+}
+
+/// The crates of `engine`, in rows: one may depend on those in the rows before its own, and
+/// on none in its row or after.
+///
+/// - Row 0: leaf I/O & codec crates (`kerf-media`, `kerf-decode`)
+/// - Row 1: pure 4D world (`kerf-world`) and the compositor (`kerf-compose`)
+/// - Row 2: render pipeline (`kerf-render`) and live playback (`kerf-playback`)
+/// - Row 3: multi-step recipes (`kerf-recipe`) and 4D inverse solvers (`kerf-solve`)
+/// - Row 4: thin engine facade (`kerf-engine`)
+pub const ENGINE_ROWS: [&[&str]; 5] = [
+    &["kerf-media", "kerf-decode"],
+    &["kerf-world", "kerf-compose"],
+    &["kerf-render", "kerf-playback"],
+    &["kerf-recipe", "kerf-solve"],
+    &["kerf-engine"],
+];
+
+/// The row of [`ENGINE_ROWS`] a crate is in.
+pub fn engine_row(name: &str) -> Option<usize> {
+    ENGINE_ROWS.iter().position(|row| row.contains(&name))
 }
 
 /// The crates of `agent`, in rows: one may depend on those in the rows before its own, and
@@ -368,6 +390,11 @@ pub fn violations(crates: &BTreeMap<String, (String, String)>) -> Vec<String> {
                 "{name} (compute) has no slot in COMPUTE_SLOTS; give it one in kerf-layers"
             ));
         }
+        if folder == "engine" && engine_row(name).is_none() {
+            found.push(format!(
+                "{name} (engine) is in no row of ENGINE_ROWS; give it one in kerf-layers"
+            ));
+        }
         if folder == "agent" && agent_row(name).is_none() {
             found.push(format!(
                 "{name} (agent) is in no row of AGENT_ROWS; give it one in kerf-layers"
@@ -413,6 +440,14 @@ pub fn violations(crates: &BTreeMap<String, (String, String)>) -> Vec<String> {
                 found.push(format!(
                     "{name} (compute) may not depend on {dependency} (compute): violates COMPUTE_SLOTS domain isolation"
                 ));
+            } else if folder == "engine"
+                && to == "engine"
+                && let (Some(from), Some(to)) = (engine_row(name), engine_row(&dependency))
+                && to >= from
+            {
+                found.push(format!(
+                    "{name} may not depend on {dependency}, which is not before it in ENGINE_ROWS"
+                ));
             } else if folder == "agent"
                 && to == "agent"
                 && let (Some(from), Some(to)) = (agent_row(name), agent_row(&dependency))
@@ -427,8 +462,9 @@ pub fn violations(crates: &BTreeMap<String, (String, String)>) -> Vec<String> {
     found
 }
 
-/// Heavy dependencies that lightweight crates (`core/*`, `kerf-providers`, `kerf-generate`,
-/// `kerf-mcp-server`, `kerf-gpu`) must never pull through `[dependencies]` or `[build-dependencies]`.
+/// Heavy dependencies that lightweight crates (`core/*`, `kerf-world`, `kerf-media`, `kerf-compose`,
+/// `kerf-providers`, `kerf-generate`, `kerf-mcp-server`, `kerf-gpu`) must never pull through
+/// `[dependencies]` or `[build-dependencies]`.
 const CORE_FORBIDDEN: &[&str] = &[
     "ffmpeg-next",
     "wgpu",
@@ -443,6 +479,11 @@ const CORE_FORBIDDEN: &[&str] = &[
 
 const PROVIDERS_FORBIDDEN: &[&str] = &[
     "kerf-engine",
+    "kerf-decode",
+    "kerf-render",
+    "kerf-playback",
+    "kerf-recipe",
+    "kerf-solve",
     "kerf-qc",
     "kerf-tools",
     "kerf-mcp-server",
@@ -462,6 +503,11 @@ const PROVIDERS_FORBIDDEN: &[&str] = &[
 
 const GENERATE_FORBIDDEN: &[&str] = &[
     "kerf-engine",
+    "kerf-decode",
+    "kerf-render",
+    "kerf-playback",
+    "kerf-recipe",
+    "kerf-solve",
     "kerf-compose",
     "kerf-runtime",
     "kerf-shots",
@@ -528,6 +574,47 @@ fn forwards_feature(manifest: &Table, dep_key: &str, feature: &str) -> bool {
         .any(|entry| entry == direct || entry == weak)
 }
 
+const WORLD_FORBIDDEN: &[&str] = &[
+    "ffmpeg-next",
+    "wgpu",
+    "opencl3",
+    "naga",
+    "gpui",
+    "cpal",
+    "clap",
+    "mimalloc",
+    "ureq",
+    "kerf-compose",
+    "kerf-decode",
+    "kerf-gpu",
+    "kerf-gpu-cl",
+    "kerf-fx",
+    "kerf-draw",
+];
+
+const MEDIA_FORBIDDEN: &[&str] = &[
+    "ffmpeg-next",
+    "wgpu",
+    "opencl3",
+    "naga",
+    "gpui",
+    "cpal",
+    "clap",
+    "mimalloc",
+    "ureq",
+    "kerf-compose",
+    "kerf-gpu",
+    "kerf-gpu-cl",
+    "kerf-fx",
+    "kerf-draw",
+];
+
+const COMPOSE_FORBIDDEN: &[&str] = &["ffmpeg-next", "gpui", "clap", "mimalloc"];
+
+const DECODE_FORBIDDEN: &[&str] = &["gpui", "cpal", "clap", "mimalloc"];
+
+const ENGINE_HEAVY_FORBIDDEN: &[&str] = &["ffmpeg-next", "gpui", "cpal", "clap", "mimalloc"];
+
 /// Every break of the heavy-dependency isolation rule, in words.
 pub fn heavy_dep_violations(crates: &BTreeMap<String, (String, String)>) -> Vec<String> {
     let mut found = Vec::new();
@@ -538,6 +625,16 @@ pub fn heavy_dep_violations(crates: &BTreeMap<String, (String, String)>) -> Vec<
         let deps = direct_dependencies(&manifest);
         let forbidden: &[&str] = if folder == "core" {
             CORE_FORBIDDEN
+        } else if name == "kerf-world" {
+            WORLD_FORBIDDEN
+        } else if name == "kerf-media" {
+            MEDIA_FORBIDDEN
+        } else if name == "kerf-compose" {
+            COMPOSE_FORBIDDEN
+        } else if name == "kerf-decode" {
+            DECODE_FORBIDDEN
+        } else if matches!(name.as_str(), "kerf-render" | "kerf-recipe" | "kerf-solve") {
+            ENGINE_HEAVY_FORBIDDEN
         } else if name == "kerf-providers" {
             PROVIDERS_FORBIDDEN
         } else if name == "kerf-generate" {
@@ -723,6 +820,17 @@ mod tests {
                 > 1
             {
                 found.push(format!("COMPUTE_SLOTS names {name} in two places"));
+            }
+        }
+        let engine_rows = ENGINE_ROWS.iter().copied().flatten();
+        for name in engine_rows.clone() {
+            if !matches!(crates.get(*name), Some((folder, _)) if folder == "engine") {
+                found.push(format!(
+                    "ENGINE_ROWS names {name}, which is not a crate of engine"
+                ));
+            }
+            if engine_rows.clone().filter(|other| *other == name).count() > 1 {
+                found.push(format!("ENGINE_ROWS names {name} in two places"));
             }
         }
         let rows = AGENT_ROWS.iter().copied().flatten();
@@ -988,6 +1096,29 @@ mod tests {
     }
 
     #[test]
+    fn engine_rows_stay_acyclic() {
+        let crates = BTreeMap::from([
+            krate("kerf-media", "engine", &[]),
+            krate("kerf-world", "engine", &["../kerf-media"]),
+            // Illegal upward edge: render depending on solve.
+            krate("kerf-render", "engine", &["../kerf-solve"]),
+            // Illegal peer-row edge: solve depending on recipe.
+            krate("kerf-recipe", "engine", &[]),
+            krate("kerf-solve", "engine", &["../kerf-recipe"]),
+            // Unknown engine crate.
+            krate("kerf-mystery", "engine", &[]),
+        ]);
+        assert_eq!(
+            violations(&crates),
+            [
+                "kerf-mystery (engine) is in no row of ENGINE_ROWS; give it one in kerf-layers",
+                "kerf-render may not depend on kerf-solve, which is not before it in ENGINE_ROWS",
+                "kerf-solve may not depend on kerf-recipe, which is not before it in ENGINE_ROWS",
+            ]
+        );
+    }
+
+    #[test]
     fn an_agent_crate_may_depend_only_on_those_before_it() {
         let crates = BTreeMap::from([
             krate("kerf-skills", "agent", &[]),
@@ -1110,6 +1241,27 @@ mod tests {
                 ),
             ),
             (
+                "kerf-world".to_owned(),
+                (
+                    "engine".to_owned(),
+                    "[dependencies]\nkerf-fx = { path = \"../../compute/kerf-fx\" }\n".to_owned(),
+                ),
+            ),
+            (
+                "kerf-media".to_owned(),
+                (
+                    "engine".to_owned(),
+                    "[dependencies]\nffmpeg-next = \"9\"\n".to_owned(),
+                ),
+            ),
+            (
+                "kerf-compose".to_owned(),
+                (
+                    "engine".to_owned(),
+                    "[dependencies]\nffmpeg-next = \"9\"\n".to_owned(),
+                ),
+            ),
+            (
                 "kerf-runtime".to_owned(),
                 (
                     "agent".to_owned(),
@@ -1122,13 +1274,16 @@ mod tests {
         assert_eq!(
             found,
             [
+                "kerf-compose (engine) may not depend on heavy crate `ffmpeg-next`",
                 "kerf-generate (agent) may not depend on heavy crate `kerf-compose`",
                 "kerf-gpu may not enable `kerf-draw`'s `text` feature",
                 "kerf-gpu may not depend on `kerf-text`",
                 "kerf-mcp-server (agent) may not depend on heavy crate `mimalloc`",
+                "kerf-media (engine) may not depend on heavy crate `ffmpeg-next`",
                 "kerf-protocol (core) may not depend on heavy crate `ffmpeg-next`",
                 "kerf-providers (agent) may not depend on heavy crate `kerf-engine`",
                 "kerf-runtime must take `kerf-engine` with `default-features = false` so it does not pull `clap`/`mimalloc`",
+                "kerf-world (engine) may not depend on heavy crate `kerf-fx`",
             ]
         );
     }

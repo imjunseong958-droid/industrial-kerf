@@ -5,6 +5,7 @@
 //! does the same for where the camera went.
 
 pub mod camera;
+pub mod homography_motion;
 pub mod planar;
 pub mod roto;
 pub mod shot;

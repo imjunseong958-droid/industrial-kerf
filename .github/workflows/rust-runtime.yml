@@ -386,21 +386,21 @@ jobs:
       - name: Build daemon and Windows tests
         shell: pwsh
         run: |
-          cargo nextest run --no-run --locked -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-engine -p kerf-bridge
+          cargo nextest run --no-run --locked -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-media -p kerf-bridge
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path target\debug\kerfd.exe)) { throw "target\debug\kerfd.exe was not built" }
       # The kernel, durable runtime (starting real kerfd daemons over the named
       # pipe), and sidecar supervision (job objects).
       - name: Test kernel, runtime, and sidecars
         shell: pwsh
-        run: cargo nextest run --no-fail-fast -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-engine -p kerf-bridge -E 'package(kerf-model) | package(kerf-lang) | package(kerf-interchange) | package(kerf-runtime) | package(kerfd) | package(kerf-sidecar) | (package(kerf-engine) & kind(lib) & test(sidecar::))'
+        run: cargo nextest run --no-fail-fast -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-media -p kerf-bridge -E 'package(kerf-model) | package(kerf-lang) | package(kerf-interchange) | package(kerf-runtime) | package(kerfd) | package(kerf-sidecar) | (package(kerf-media) & kind(lib) & test(sidecar::))'
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here Credential Manager, which
       # also refuses a value over 1280 UTF-16 units.
       - name: Test the system keychain
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: cargo nextest run -j 1 -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-engine -p kerf-bridge --run-ignored only -E 'package(kerf-bridge) & kind(lib) & test(real_keychain)'
+        run: cargo nextest run -j 1 -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-media -p kerf-bridge --run-ignored only -E 'package(kerf-bridge) & kind(lib) & test(real_keychain)'
       # The editor's bridge starts kerfd and edits through the pipe beside
       # another client. On Windows it also fails on any access violation,
       # handled or not; it runs a few times, since a crash once came and
@@ -411,7 +411,7 @@ jobs:
         shell: pwsh
         run: |
           for ($run = 1; $run -le 5; $run++) {
-            cargo nextest run --no-capture -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-engine -p kerf-bridge -E 'package(kerf-bridge) & binary(connection)'
+            cargo nextest run --no-capture -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-media -p kerf-bridge -E 'package(kerf-bridge) & binary(connection)'
             if ($LASTEXITCODE -ne 0) { "failed on run $run"; exit 1 }
           }
       # Clippy as linux-lint runs it, for what only Windows compiles and so

@@ -27,9 +27,15 @@ members = [
     "crates/compute/kerf-track",
     "crates/compute/kerf-image",
     "crates/compute/kerf-scopes",
-    # engine (Layer 2: 4D compositor, playback, render/analysis/recipe engine)
+    # engine (Layer 2: 4D world, decode, media, compositor, playback, render, recipe, 4D solvers, facade)
+    "crates/engine/kerf-media",
+    "crates/engine/kerf-decode",
+    "crates/engine/kerf-world",
     "crates/engine/kerf-compose",
+    "crates/engine/kerf-render",
     "crates/engine/kerf-playback",
+    "crates/engine/kerf-recipe",
+    "crates/engine/kerf-solve",
     "crates/engine/kerf-engine",
     # agent (Layer 3: runtime library, providers, QC, shots, tools, MCP server library, bridge)
     "crates/agent/kerf-cloud",
@@ -198,6 +204,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.kerf-sim]
+opt-level = 2
+
+[profile.dev.package.kerf-decode]
 opt-level = 2
 
 [profile.dev.package.kerf-compose]

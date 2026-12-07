@@ -1,16 +1,14 @@
-//! Kerf media engine. Probe, encode, compile, render, proxy, and transcription.
+//! Kerf media engine facade: media, world, render, recipe, and 4D solvers.
+//!
+//! Each subsystem lives in its own focused crate under `crates/engine/`
+//! (`kerf-media`, `kerf-decode`, `kerf-world`, `kerf-compose`, `kerf-render`,
+//! `kerf-recipe`, `kerf-solve`) and is re-exported here for a single coherent API.
 
-// Timeline compilation is kept in the lightweight `kerf-core` crate. Re-export
-// its modules from the engine crate so Rust consumers have one coherent API
-// while media changes do not rebuild the compiler.
 pub use kerf_core::{overlay, program};
+pub use kerf_media::{error, media, process};
+pub use kerf_recipe as recipe;
+pub use kerf_render as render;
 pub mod analysis;
-pub mod error;
-pub mod media;
-pub mod process;
-pub mod recipe;
-pub mod render;
-mod said;
 
 pub use analysis::loudness::{measure_file, measure_program, Loudness};
 pub use analysis::qc::{picture_qc, PictureCheck, PictureQc, QcRange};

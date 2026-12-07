@@ -1008,6 +1008,27 @@ pub fn file_name(name: &str) -> bool {
             .all(|character| character.is_ascii_alphanumeric() || "._-".contains(character))
 }
 
+/// Whether the guides of `sequence` of `project` are drawn of only what a model films of
+/// it: every `render` step of the project's media that draws it says so (`only=filmed`),
+/// and one draws it. What holds a take to its guide is asked of a sequence and not of a media,
+/// and draws the guide so; where a project draws one sequence both ways, it draws it whole.
+pub fn guide_only_filmed(project: &crate::Project, sequence: &str) -> bool {
+    let mut drawn = project
+        .media
+        .iter()
+        .flat_map(|media| &media.steps)
+        .filter_map(|step| match step {
+            Step::Render {
+                sequence: drawn,
+                only_filmed,
+                ..
+            } if drawn == sequence => Some(*only_filmed),
+            _ => None,
+        })
+        .peekable();
+    drawn.peek().is_some() && drawn.all(|only| only)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
