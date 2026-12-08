@@ -404,6 +404,43 @@ fn all_stdlib_kernels_compile_valid_gpu_compute_pipelines() {
         32,
         "expected all 32 stdlib kernels"
     );
+    assert_eq!(
+        kerf_model::kernel_stdlib::ALL.len(),
+        kerf_kernel::stdlib::ALL.len(),
+        "kerf_model::kernel_stdlib::ALL drifted from kerf_kernel::stdlib::ALL"
+    );
+    for (meta, k) in kerf_model::kernel_stdlib::ALL
+        .iter()
+        .zip(kerf_kernel::stdlib::ALL.iter())
+    {
+        assert_eq!(meta.id, k.id, "stdlib id mismatch");
+        assert_eq!(
+            meta.summary, k.summary,
+            "stdlib summary mismatch for {}",
+            k.id
+        );
+        assert_eq!(
+            meta.defaults, k.defaults,
+            "stdlib defaults mismatch for {}",
+            k.id
+        );
+        let expected_kind = match k.kind {
+            kerf_kernel::stdlib::StdlibKind::Optics => {
+                kerf_model::kernel_stdlib::KernelStdlibKind::Optics
+            }
+            kerf_kernel::stdlib::StdlibKind::Effect => {
+                kerf_model::kernel_stdlib::KernelStdlibKind::Effect
+            }
+            kerf_kernel::stdlib::StdlibKind::Transition => {
+                kerf_model::kernel_stdlib::KernelStdlibKind::Transition
+            }
+        };
+        assert_eq!(
+            meta.kind, expected_kind,
+            "stdlib kind mismatch for {}",
+            k.id
+        );
+    }
     let Some(gpu) = kerf_gpu::shared() else {
         return;
     };

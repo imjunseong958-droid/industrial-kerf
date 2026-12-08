@@ -475,3 +475,213 @@ fn parser_and_numeric_edge_cases() {
         "non-finite rgb_to_hsv dual: {dual:?}"
     );
 }
+
+#[test]
+fn hardened_semantics_nan_depth_nearest_ids_velocity_and_hdr_grain() {
+    let base_img = vec![0.5f32; 4 * 4 * 4];
+    let uniforms = ProgramUniforms::default();
+
+    // 1. IEEE-754 runtime NaN comparisons (`NaN < x`, `NaN > x`, `NaN <= NaN`) must be false (`else`).
+    let nan_img = [f32::NAN, 0.5, 0.5, 1.0];
+    let ctx_nan = EvalContext {
+        color: ImageView::new(&nan_img, 1, 1),
+        aux: None,
+        depth: None,
+        normal: None,
+        velocity: None,
+        ids: None,
+        uniforms: &uniforms,
+    };
+    let p_gt = CompiledProgram::compile(
+        "if color.x > 0.0 { vec4(1.0, 0.0, 0.0, 1.0) } else { vec4(0.0, 1.0, 0.0, 1.0) }",
+    )
+    .expect("compile runtime NaN > 0");
+    let p_lt = CompiledProgram::compile(
+        "if color.x < 0.0 { vec4(1.0, 0.0, 0.0, 1.0) } else { vec4(0.0, 1.0, 0.0, 1.0) }",
+    )
+    .expect("compile runtime NaN < 0");
+    let p_le_self = CompiledProgram::compile(
+        "if color.x <= color.x { vec4(1.0, 0.0, 0.0, 1.0) } else { vec4(0.0, 1.0, 0.0, 1.0) }",
+    )
+    .expect("compile runtime NaN <= NaN");
+    assert_eq!(p_gt.eval_pixel(&ctx_nan, 0, 0), [0.0, 1.0, 0.0, 1.0]);
+    assert_eq!(p_lt.eval_pixel(&ctx_nan, 0, 0), [0.0, 1.0, 0.0, 1.0]);
+    assert_eq!(p_le_self.eval_pixel(&ctx_nan, 0, 0), [0.0, 1.0, 0.0, 1.0]);
+
+    // 1b. Distinct uniform slots (`p0` vs `p4`, `c0` vs `c1`) must never collide on fingerprint().
+    let fp_p0 = CompiledProgram::compile("vec4(color.xyz * p0, color.w)")
+        .unwrap()
+        .fingerprint();
+    let fp_p4 = CompiledProgram::compile("vec4(color.xyz * p4, color.w)")
+        .unwrap()
+        .fingerprint();
+    let fp_c0 = CompiledProgram::compile("vec4(c0.xyz, color.w)")
+        .unwrap()
+        .fingerprint();
+    let fp_c1 = CompiledProgram::compile("vec4(c1.xyz, color.w)")
+        .unwrap()
+        .fingerprint();
+    assert_ne!(
+        fp_p0, fp_p4,
+        "p0 and p4 must produce distinct GPU cache fingerprints"
+    );
+    assert_ne!(
+        fp_c0, fp_c1,
+        "c0 and c1 must produce distinct GPU cache fingerprints"
+    );
+
+    // 2. Long left-associative chains must respect MAX_AST_DEPTH instead of recursing unboundedly.
+    let chain = std::iter::repeat_n("p0", 128)
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let long_src = format!("vec4({chain}, 0.0, 0.0, 1.0)");
+    assert!(
+        CompiledProgram::compile(&long_src).is_err(),
+        "128-term addition chain must exceed MAX_AST_DEPTH"
+    );
+
+    // 3. `ids(uv)` must use nearest-neighbor sampling (never blend two adjacent IDs).
+    let mut ids_buf = vec![0.0f32; 4 * 2 * 4];
+    for y in 0..2 {
+        for x in 0..4 {
+            let base = (y * 4 + x) * 4;
+            let px = if x < 2 {
+                [1.0, 0.0, 0.0, 1.0]
+            } else {
+                [0.0, 0.0, 1.0, 1.0]
+            };
+            ids_buf[base..base + 4].copy_from_slice(&px);
+        }
+    }
+    let p_ids = CompiledProgram::compile("ids(vec2(0.49, 0.5))").unwrap();
+    let ctx_ids = EvalContext {
+        color: ImageView::new(&base_img, 4, 2),
+        aux: None,
+        depth: None,
+        normal: None,
+        velocity: None,
+        ids: Some(ImageView::new(&ids_buf, 4, 2)),
+        uniforms: &uniforms,
+    };
+    assert_eq!(p_ids.eval_pixel(&ctx_ids, 0, 0), [1.0, 0.0, 0.0, 1.0]);
+
+    // 4. `optics.id_isolate` separates adjacent dark-ring sRGB ID colors (125/255 vs 135/255).
+    let srgb_to_lin = |v: f32| -> f32 {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let target_lin = srgb_to_lin(125.0 / 255.0);
+    let neighbor_lin = srgb_to_lin(135.0 / 255.0);
+    let color_buf = [0.8, 0.2, 0.1, 1.0, 0.8, 0.2, 0.1, 1.0];
+    let id_pair = [target_lin, 0.0, 0.0, 1.0, neighbor_lin, 0.0, 0.0, 1.0];
+    let iso_k = stdlib::get("optics.id_isolate").unwrap();
+    let p_iso = CompiledProgram::compile(iso_k.code).unwrap();
+    let mut iso_stage = StageParams {
+        p: iso_k.defaults,
+        c0: [target_lin, 0.0, 0.0, 1.0],
+        c1: [0.0, 0.0, 0.0, 1.0],
+    };
+    iso_stage.p[1] = 1.0; // full desat on background
+    iso_stage.p[2] = 0.9; // strong dim on background
+    let iso_u = ProgramUniforms::single(iso_stage);
+    let ctx_iso = EvalContext {
+        color: ImageView::new(&color_buf, 2, 1),
+        aux: None,
+        depth: None,
+        normal: None,
+        velocity: None,
+        ids: Some(ImageView::new(&id_pair, 2, 1)),
+        uniforms: &iso_u,
+    };
+    let hit = p_iso.eval_pixel(&ctx_iso, 0, 0);
+    let miss = p_iso.eval_pixel(&ctx_iso, 1, 0);
+    assert!(
+        (hit[0] - 0.8).abs() < 1e-4,
+        "target ID must stay full color: {hit:?}"
+    );
+    assert!(
+        miss[0] < 0.15,
+        "adjacent sRGB ID (135 vs 125) must be suppressed: {miss:?}"
+    );
+
+    // 5. `velocity(uv)` unpremultiplies by coverage so zero motion at cov=0.5 stays 0.0.
+    let zero_vel_lin = srgb_to_lin(0.5);
+    let cov = 0.5f32;
+    let vel_buf = [zero_vel_lin * cov, zero_vel_lin * cov, cov, cov];
+    let p_vel = CompiledProgram::compile("let v = velocity(uv); vec4(v.x, v.y, 0.0, 1.0)").unwrap();
+    let ctx_vel = EvalContext {
+        color: ImageView::new(&base_img[..4], 1, 1),
+        aux: None,
+        depth: None,
+        normal: None,
+        velocity: Some(ImageView::new(&vel_buf, 1, 1)),
+        ids: None,
+        uniforms: &uniforms,
+    };
+    let v_out = p_vel.eval_pixel(&ctx_vel, 0, 0);
+    assert!(
+        v_out[0].abs() < 1e-4 && v_out[1].abs() < 1e-4,
+        "semi-covered zero velocity must decode to ~0, got {v_out:?}"
+    );
+
+    // 6. `grade.film_grain` changes every 60fps frame and preserves HDR > 1.0 & negative BT.2020.
+    let grain_k = stdlib::get("grade.film_grain").unwrap();
+    let p_grain = CompiledProgram::compile(grain_k.code).unwrap();
+    let hdr_px = [2.4f32, -0.08, 0.5, 1.0];
+    let mut g_u0 = ProgramUniforms::single(StageParams {
+        p: [0.08, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0],
+        ..StageParams::default()
+    });
+    g_u0.time = 0.0;
+    let mut g_u1 = g_u0.clone();
+    g_u1.time = 1.0 / 60.0;
+    let ctx_g0 = EvalContext {
+        color: ImageView::new(&hdr_px, 1, 1),
+        aux: None,
+        depth: None,
+        normal: None,
+        velocity: None,
+        ids: None,
+        uniforms: &g_u0,
+    };
+    let ctx_g1 = EvalContext {
+        uniforms: &g_u1,
+        ..ctx_g0
+    };
+    let out0 = p_grain.eval_pixel(&ctx_g0, 0, 0);
+    let out1 = p_grain.eval_pixel(&ctx_g1, 0, 0);
+    assert!(out0[0] > 2.0, "HDR headroom must be preserved: {out0:?}");
+    assert!(
+        out0[1] < -0.05,
+        "negative BT.2020 channel must be preserved: {out0:?}"
+    );
+    assert!(
+        (out0[2] - out1[2]).abs() > 1e-5,
+        "60fps consecutive frames must produce distinct grain: {out0:?} vs {out1:?}"
+    );
+
+    // 7. `mix = 0.0` short-circuits in `eval_dual` (zero param derivative, unit color derivative).
+    let p_gain = CompiledProgram::compile("vec4(color.xyz * p0, color.w)").unwrap();
+    let mut u_zero_mix = ProgramUniforms::single(StageParams {
+        p: [3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ..StageParams::default()
+    });
+    u_zero_mix.mix = 0.0;
+    let ctx_zm = EvalContext {
+        color: ImageView::new(&base_img, 4, 4),
+        aux: None,
+        depth: None,
+        normal: None,
+        velocity: None,
+        ids: None,
+        uniforms: &u_zero_mix,
+    };
+    let d_param = p_gain.eval_dual(&ctx_zm, 0, 0, DualSeed::Param { stage: 0, index: 0 });
+    let d_col = p_gain.eval_dual(&ctx_zm, 0, 0, DualSeed::ColorChannel(0));
+    assert_eq!(d_param[0].value, 0.5);
+    assert_eq!(d_param[0].deriv, 0.0);
+    assert_eq!(d_col[0].deriv, 1.0);
+}

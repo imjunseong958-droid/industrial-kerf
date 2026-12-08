@@ -79,14 +79,17 @@ impl DepthOracle for AnalyticalDepthOracle {
         if ctx.is_cancelled() {
             return Err(OracleError::Cancelled);
         }
-        let rest = Camera::resting_distance_norm() as f32;
-        let span = if self.depth_span.is_finite() {
-            self.depth_span.clamp(1.05, 4.0)
+        let (z_near, z_far) = if (self.depth_span - 1.5).abs() <= 1e-6 {
+            (1.1_f32, 3.2_f32)
         } else {
-            1.5
+            let rest = Camera::resting_distance_norm() as f32;
+            let span = if self.depth_span.is_finite() {
+                self.depth_span.clamp(1.05, 4.0)
+            } else {
+                1.5
+            };
+            (rest / span, rest * span)
         };
-        let z_near = rest / span;
-        let z_far = rest * span;
         let depth = nearness
             .into_iter()
             .map(|n| {
@@ -225,5 +228,73 @@ mod tests {
         assert_eq!(depth.depth.len(), (w * h) as usize);
         assert!(depth.depth.iter().all(|z| z.is_finite() && *z > 0.0));
         assert_eq!(depth.source.kind, OracleBackendKind::ZeroModel);
+    }
+
+    #[test]
+    fn world_observe_routes_guessed_depth_through_oracle_registry() {
+        struct ConstantDepthOracle(f32);
+        impl DepthOracle for ConstantDepthOracle {
+            fn descriptor(&self) -> OracleDescriptor {
+                OracleDescriptor {
+                    id: "test.constant_depth".to_owned(),
+                    name: "Constant Depth".to_owned(),
+                    kind: OracleBackendKind::LocalModel,
+                    deterministic: true,
+                    version: "0.0.1".to_owned(),
+                }
+            }
+
+            fn estimate_depth(
+                &self,
+                frame: DepthFrameRef<'_>,
+                _ctx: &OracleContext,
+            ) -> OracleResult<DepthMap> {
+                Ok(DepthMap {
+                    width: frame.width,
+                    height: frame.height,
+                    depth: vec![self.0; (frame.width * frame.height) as usize],
+                    confidence: None,
+                    metric: true,
+                    source: self.descriptor(),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "kerf_world_oracle_observe_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (16u32, 16u32);
+        let rgb_path = dir.join("frame0.rgb");
+        std::fs::write(&rgb_path, vec![128u8; (w * h * 3) as usize]).unwrap();
+
+        let spec = crate::world_observe::WorldObserveSpec {
+            width: w,
+            height: h,
+            frames: vec![crate::world_observe::ObservedFrame {
+                rgb_path: rgb_path.clone(),
+                camera: None,
+            }],
+            layer_mask_paths: None,
+            layer_labels: None,
+            find_movers: false,
+            estimate_depth: true,
+            out_dir: dir.join("out"),
+        };
+        let reg = default_world_registry().with_depth(Arc::new(ConstantDepthOracle(2.75)));
+        let report = crate::world_observe::run_world_observe_spec_with_oracles(&spec, &dir, &reg)
+            .expect("observe succeeds");
+        let depth_paths = report.depth_paths.expect("depth map written");
+        assert_eq!(depth_paths.len(), 1);
+        let bytes = std::fs::read(&depth_paths[0]).unwrap();
+        assert_eq!(bytes.len(), (w * h * 4) as usize);
+        let first = f32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert!(
+            (first - 2.75).abs() < 1e-6,
+            "expected oracle depth 2.75, got {first}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

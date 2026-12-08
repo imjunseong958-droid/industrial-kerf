@@ -86,7 +86,11 @@ fn does_nothing(sequence: &Sequence, findings: &mut Vec<Finding>) {
         let fx = generator.map(|(fx, _)| fx);
         let draws_nothing = matches!(fx, Some("camera" | "light" | "null" | kerf_model::SIGNAL));
         if draws_nothing {
-            if !clip.masks.is_empty() || !clip.effects.is_empty() {
+            if fx == Some("camera") {
+                if !clip.masks.is_empty() {
+                    says("masks on a camera do nothing, since it draws nothing (attach effects for camera-space 3D optics)".to_owned());
+                }
+            } else if !clip.masks.is_empty() || !clip.effects.is_empty() {
                 says("masks and effects on it do nothing, since it draws nothing".to_owned());
             }
             if fx == Some("null") {
@@ -2135,6 +2139,31 @@ sequence s1 rate=24 size=1920x1080
         assert_eq!(
             flashes(&format!("{mixed}set o3 scale=0.5")),
             ["2 frames of `c1` show at 00:00:03:22, between `o1` ending and the cut to `c2`"]
+        );
+    }
+
+    #[test]
+    fn camera_effects_are_allowed_while_camera_masks_still_warn() {
+        let with_fx = "track add V2 video\n\
+                       overwrite gen=camera@1 at=00:00:00:00 dur=00:00:02:00 on=V2 as=cam\n\
+                       fx cam add kernel.fx@1 stdlib=\"optics.depth_fog\"\n";
+        let fx_warnings: Vec<_> = codes(with_fx, &[])
+            .into_iter()
+            .filter(|(code, _)| code == NO_EFFECT)
+            .collect();
+        assert!(
+            fx_warnings.is_empty(),
+            "camera 3D optics effects must not trigger no_effect: {fx_warnings:?}"
+        );
+
+        let with_mask = "track add V2 video\n\
+                         overwrite gen=camera@1 at=00:00:00:00 dur=00:00:02:00 on=V2 as=cam\n\
+                         mask cam add m ellipse=0.5,0.5,0.4,0.4\n";
+        assert!(
+            codes(with_mask, &[])
+                .iter()
+                .any(|(code, _)| code == NO_EFFECT),
+            "masks on a camera should still warn"
         );
     }
 }

@@ -70,10 +70,11 @@ vec4(col, color.w)
         defaults: [0.5, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         code: r#"
 let z = depth(uv);
+let aspect = vec2(size.y / max(size.x, 1.0), 1.0);
 let coc = abs(z - p0) * p1 * 0.025;
 let acc = for i in 0..8 (sum = sample(color, uv)) {
     let ang = float(i) * (tau / 8.0);
-    let off = vec2(cos(ang), sin(ang)) * coc;
+    let off = vec2(cos(ang), sin(ang)) * aspect * coc;
     sum + sample(color, uv + off)
 };
 acc / 9.0
@@ -85,7 +86,8 @@ acc / 9.0
         summary: "Camera/object motion blur driven by the 3D Velocity AOV (p0=shutter_scale).",
         defaults: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         code: r#"
-let v = velocity(uv) * p0;
+let aspect = vec2(size.y / max(size.x, 1.0), 1.0);
+let v = velocity(uv) * aspect * p0;
 let acc = for i in -3..4 (sum = vec4(0.0, 0.0, 0.0, 0.0)) {
     sum + sample(color, uv + v * (float(i) / 6.0))
 };
@@ -141,10 +143,11 @@ sample(color, vec2(0.5, 0.5) + d * scale)
         summary: "Warm red-orange cinema film halation bloom around bright highlights (p0=threshold, p1=strength, p2=radius).",
         defaults: [0.8, 0.45, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         code: r#"
+let aspect = vec2(size.y / max(size.x, 1.0), 1.0);
 let rad = max(p2, 0.1) * 0.012;
 let glow = for i in 0..8 (acc = vec3(0.0)) {
     let ang = float(i) * (tau / 8.0);
-    let s = sample(color, uv + vec2(cos(ang), sin(ang)) * rad).xyz;
+    let s = sample(color, uv + vec2(cos(ang), sin(ang)) * aspect * rad).xyz;
     let hi = max(s - vec3(p0), vec3(0.0));
     acc + hi
 };
@@ -203,11 +206,13 @@ vec4(mix(vec3(y), lin, max(p2, 0.0)) * a, a)
         summary: "Split-tone cinema teal shadows / warm amber highlights (p0=strength).",
         defaults: [0.55, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         code: r#"
-let y = clamp(luma(color.xyz), 0.0, 1.0);
+let a = color.w;
+let rgb = color.xyz / max(a, 1e-5);
+let y = clamp(luma(rgb), 0.0, 1.0);
 let shadow_tint = vec3(0.75, 0.96, 1.08);
 let hi_tint = vec3(1.12, 1.0, 0.84);
 let split = mix(shadow_tint, hi_tint, smoothstep(0.15, 0.85, y));
-vec4(mix(color.xyz, color.xyz * split, clamp(p0, 0.0, 1.0)), color.w)
+vec4(mix(color.xyz, color.xyz * split, clamp(p0, 0.0, 1.0)), a)
 "#,
     },
     StdlibKernel {
@@ -231,7 +236,7 @@ vec4(color.xyz * falloff, color.w)
 let a = color.w;
 let rgb = color.xyz / max(a, 1e-5);
 let y = lin_to_srgb(clamp(luma(rgb), 0.0, 1.0));
-let fseed = floor(time * 24.0);
+let fseed = floor(time * 120.0 + 0.5);
 let g = (hash21(px + vec2(fseed * 13.0, fseed * 7.0)) - 0.5) * p1;
 let c = clamp((y - 0.5) * max(p0, 0.1) + 0.5 + g, 0.0, 1.0);
 let lin = srgb_to_lin(c);
@@ -295,7 +300,8 @@ mix(sample(a, uv), sample(b, uv), smoothstep(0.0, 1.0, u))
         code: r#"
 let ca = sample(a, uv);
 let cb = sample(b, uv);
-let lum = clamp(lin_to_srgb(clamp(luma(ca.xyz), 0.0, 1.0)), 0.0, 1.0);
+let rgb_a = ca.xyz / max(ca.w, 1e-5);
+let lum = clamp(lin_to_srgb(clamp(luma(rgb_a), 0.0, 1.0)), 0.0, 1.0);
 let s = max(p0, 0.01);
 let m = smoothstep(u * (1.0 + s) - s, u * (1.0 + s), lum);
 mix(cb, ca, m)
@@ -421,12 +427,13 @@ vec4(base.xyz + c0.xyz * (rim * 1.8), base.w)
         id: "optics.id_isolate",
         kind: StdlibKind::Optics,
         summary: "Exact O(1) 3D object/clip matte isolation via the camera Pass::Ids AOV (c0=target_id_color, p0=tolerance, p1=desat_bg, p2=dim_bg).",
-        defaults: [0.08, 0.85, 0.35, 0.0, 0.0, 0.0, 0.0, 0.0],
+        defaults: [0.025, 0.85, 0.35, 0.0, 0.0, 0.0, 0.0, 0.0],
         code: r#"
 let id_px = ids(uv);
 let id_rgb = id_px.xyz / max(id_px.w, 1e-5);
-let dist = length(id_rgb - c0.xyz);
-let tol = max(p0, 0.01);
+let d = abs(lin_to_srgb(id_rgb) - lin_to_srgb(c0.xyz));
+let dist = max(d.x, max(d.y, d.z));
+let tol = max(p0, 0.005);
 let matte = (1.0 - smoothstep(tol * 0.5, tol * 1.5, dist)) * step(0.5, id_px.w);
 let lum = vec3(luma(color.xyz));
 let bg = mix(color.xyz, lum, clamp(p1, 0.0, 1.0)) * clamp(1.0 - p2, 0.0, 1.0);
@@ -477,7 +484,7 @@ let g = px / max(p1, 1.0);
 let i = floor(g);
 let f = g - i;
 let u = f * f * (vec2(3.0, 3.0) - f * 2.0);
-let tseed = floor(time * 24.0) * 17.0;
+let tseed = floor(time * 120.0 + 0.5) * 17.0;
 let o00 = vec2(0.0, 0.0);
 let o10 = vec2(1.0, 0.0);
 let o01 = vec2(0.0, 1.0);
@@ -493,13 +500,16 @@ let sat = 1.0 - clamp(p2, 0.0, 1.0);
 let n_rgb = mix(vec3(mono), vec3(nr, ng, nb), sat);
 let a = color.w;
 let rgb = color.xyz / max(a, 1e-5);
-let srgb = pow(max(rgb, vec3(0.0)), vec3(1.0 / 2.2));
+let base = clamp(rgb, vec3(0.0), vec3(1.0));
+let hdr_head = max(rgb - vec3(1.0), vec3(0.0));
+let neg_tail = min(rgb, vec3(0.0));
+let srgb = lin_to_srgb(base);
 let lum = clamp(luma(srgb), 0.0, 1.0);
 let sh = 1.0 - smoothstep(0.0, 0.5, lum);
 let hi = smoothstep(0.5, 1.0, lum);
 let weight = p3 * sh + p4 * (1.0 - sh - hi) + p5 * hi;
 let noisy = clamp(srgb + n_rgb * (max(p0, 0.0) * weight), vec3(0.0), vec3(1.0));
-vec4(pow(noisy, vec3(2.2)) * a, a)
+vec4((srgb_to_lin(noisy) + hdr_head + neg_tail) * a, a)
 "#,
     },
     StdlibKernel {

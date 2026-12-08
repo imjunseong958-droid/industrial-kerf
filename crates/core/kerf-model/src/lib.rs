@@ -10,6 +10,7 @@ pub mod expr;
 mod features;
 pub mod handles;
 pub mod id;
+pub mod kernel_stdlib;
 pub mod making;
 pub mod model;
 pub mod ops;

@@ -541,7 +541,7 @@ pub fn interpolate(a: &Image, b: &Image, t: f32) -> Image {
     let ft = flow_at(ga, gb, &f01, &f10, t);
     let sf = s as f32;
     let to_work = |v: f32| v / sf - 0.5;
-    let mut out = Image::new(a.w, a.h);
+    let mut out = Image::with_encoding(a.w, a.h, a.encoding);
     out.px
         .par_chunks_mut(a.w * 4)
         .enumerate()

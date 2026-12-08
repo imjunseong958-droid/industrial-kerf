@@ -2,9 +2,10 @@
 //! simulator and plans smooth $SE(3)$ camera trajectories tracking simulated entities.
 
 use crate::cache::WorldTimeline;
-use crate::solver::{rollout_position_and_jacobian_v0, step_world};
+use crate::solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
 use crate::world::WorldSpec;
 use kerf_geom::lie::Se3;
+use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
 
 /// A spatiotemporal arrival goal: body `body` should reach `target_pos` at `arrive_at`.
@@ -29,11 +30,21 @@ fn simulate_body_at(spec: &WorldSpec, body_idx: usize, v0: [f64; 3], arrive_at: 
     local_spec.bodies[body_idx].twist.v = v0;
     let mut state = local_spec.initial_state();
     let step_flicks = local_spec.step_flicks.max(1);
-    let target_step = (arrive_at.flicks().max(0) / step_flicks) as u64;
+    let flicks = arrive_at.flicks().max(0);
+    let target_step = (flicks / step_flicks) as u64;
+    let rem = flicks % step_flicks;
     while state.step < target_step {
         step_world(&local_spec, &mut state);
     }
-    state.bodies[body_idx].pose.trans
+    if rem == 0 {
+        return state.bodies[body_idx].pose.trans;
+    }
+    let lo = state.clone();
+    step_world(&local_spec, &mut state);
+    let alpha = rem as f64 / step_flicks as f64;
+    interpolate_state(&lo, &state, alpha).bodies[body_idx]
+        .pose
+        .trans
 }
 
 fn finite_diff_jacobian(
@@ -127,7 +138,12 @@ pub fn solve_launch_velocity(
     if goal.body >= spec.bodies.len() || !spec.bodies[goal.body].is_dynamic() {
         return None;
     }
-    let dt = goal.arrive_at.seconds().max(spec.dt_seconds());
+    let spawn_flicks = spec.bodies[goal.body].spawn_flicks.max(0);
+    let flight_flicks = goal.arrive_at.flicks().saturating_sub(spawn_flicks);
+    if flight_flicks <= 0 {
+        return None;
+    }
+    let dt = (flight_flicks as f64 / FLICKS_PER_SECOND as f64).max(spec.dt_seconds());
     let p0 = spec.bodies[goal.body].pose.trans;
     // Closed-form ballistic guess under constant gravity as warm start.
     let mut v = [

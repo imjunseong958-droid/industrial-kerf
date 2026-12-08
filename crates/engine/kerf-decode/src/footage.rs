@@ -444,16 +444,13 @@ impl Pictures {
                 };
                 match clip.deep {
                     Some(input) => Picture::from_yuv16(planes, |code| input.convert(code)),
-                    None => {
-                        let decode = kerf_raster::transfer::decode_table();
-                        Picture::from_yuv16(planes, |code| {
-                            [
-                                decode[((code[0] * 255.0).round() as usize).min(255)],
-                                decode[((code[1] * 255.0).round() as usize).min(255)],
-                                decode[((code[2] * 255.0).round() as usize).min(255)],
-                            ]
-                        })
-                    }
+                    None => Picture::from_yuv16(planes, |code| {
+                        [
+                            kerf_raster::transfer::to_linear(code[0]),
+                            kerf_raster::transfer::to_linear(code[1]),
+                            kerf_raster::transfer::to_linear(code[2]),
+                        ]
+                    }),
                 }
             } else {
                 let (w, h) = (decoded.width() as usize, decoded.height() as usize);

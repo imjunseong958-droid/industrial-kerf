@@ -444,11 +444,8 @@ impl FxDef {
             };
         }
         match self.id.as_str().split('.').next().unwrap_or_default() {
-            "color" | "channel" => Area::Color,
-            "image" => Area::Image,
-            "kernel" | "blur" | "distort" | "key" | "light" | "matte" | "noise" | "stylize"
-            | "time" | "vr" => Area::Vfx,
-            "generate" | "mesh" | "perspective" | "shape" | "text" | "transform" => Area::Motion,
+            "kernel" => Area::Vfx,
+            "shape" => Area::Motion,
             _ => Area::Edit,
         }
     }
@@ -815,7 +812,7 @@ fn builtin_catalog() -> Catalog {
                     &["map", "blur", "unsharp", "bloom", "bokeh", "sdf_outline"],
                 )
                 .doc(
-                    "Unified 5-operator basis: `map` (E-Graph-fused pure Kernel DSL reading color+depth+normal+velocity+ids), `blur` (multiscale Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (multiscale HDR anamorphic bloom), `bokeh` (SVD low-rank polygonal optical bokeh), `sdf_outline` (JFA distance-field outline).",
+                    "Unified 6-operator basis: `map` (E-Graph-fused pure Kernel DSL reading color+depth+normal+velocity+ids), `blur` (multiscale Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (multiscale HDR anamorphic bloom), `bokeh` (SVD low-rank polygonal optical bokeh), `sdf_outline` (JFA distance-field outline).",
                 ),
             )
             .param(

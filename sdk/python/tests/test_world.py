@@ -2411,6 +2411,12 @@ class PoseNumbers(unittest.TestCase):
             with self.subTest(case=case, tilt=tilt):
                 self.assertTrue(_pose_close(pose, back, self.TIGHT))
 
+    def test_kernel_code_prop_is_always_quoted(self):
+        from kerf.project import _fmt_value
+
+        self.assertEqual(_fmt_value("(color * 2.0)", key="code"), '"(color * 2.0)"')
+        self.assertEqual(_fmt_value("optics.depth_fog", key="stdlib"), "optics.depth_fog")
+
 
 if __name__ == "__main__":
     unittest.main()

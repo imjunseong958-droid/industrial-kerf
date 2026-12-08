@@ -1205,10 +1205,41 @@ fn effect_reference(catalog: &kerf_model::Catalog, id: &str) -> Result<Value, Mc
         None => (id.to_owned(), None),
     };
     let id = id.as_str();
+    if version.is_none()
+        && let Some(entry) = kerf_model::kernel_stdlib::get(id)
+    {
+        let host_fx = entry.kind.host_fx();
+        let reference = format!(
+            "{} (via `{host_fx} stdlib={}`)\n  {}\n  defaults: p0={} p1={} p2={} p3={} p4={} p5={} p6={} p7={}",
+            entry.id,
+            entry.id,
+            entry.summary,
+            entry.defaults[0],
+            entry.defaults[1],
+            entry.defaults[2],
+            entry.defaults[3],
+            entry.defaults[4],
+            entry.defaults[5],
+            entry.defaults[6],
+            entry.defaults[7],
+        );
+        return Ok(json!({
+            "effect": entry.id,
+            "host_fx": host_fx,
+            "stdlib": entry.id,
+            "kind": entry.kind.name(),
+            "category": "Kernel stdlib",
+            "area": entry.area().name(),
+            "engine": "kerf",
+            "defaults": entry.defaults,
+            "reference": reference,
+        }));
+    }
     let fx = catalog.fx(id).ok_or_else(|| {
         let names = catalog
             .all()
             .map(|fx| fx.id.as_str())
+            .chain(kerf_model::kernel_stdlib::ALL.iter().map(|entry| entry.id))
             .chain(clip_properties().map(|param| param.name.as_str()));
         let message = match kerf_model::catalog::nearest(id, names) {
             Some(near) => {
@@ -1231,7 +1262,7 @@ fn effect_reference(catalog: &kerf_model::Catalog, id: &str) -> Result<Value, Mc
     }))
 }
 
-/// Catalog entries matching `words`, by how many of the words their id,
+/// Catalog and kernel-stdlib entries matching `words`, by how many of the words their id,
 /// category, and doc contain, then in catalog order.
 fn find_fx(
     catalog: &kerf_model::Catalog,
@@ -1243,7 +1274,27 @@ fn find_fx(
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect();
-    let mut found: Vec<(usize, &kerf_model::FxDef)> = catalog
+    let score_text = |haystack: &str| -> usize {
+        let whole: Vec<&str> = haystack
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .collect();
+        // A word found whole counts twice what one found inside another
+        // does: `glow` over `glowing`.
+        words
+            .iter()
+            .map(|word| {
+                if whole.contains(&word.as_str()) {
+                    2
+                } else if haystack.contains(word.as_str()) {
+                    1
+                } else {
+                    0
+                }
+            })
+            .sum()
+    };
+    let mut found: Vec<(usize, Value)> = catalog
         .all()
         .filter(|fx| area.is_none_or(|area| fx.area() == area))
         .filter_map(|fx| {
@@ -1254,40 +1305,54 @@ fn find_fx(
                 .map(|param| format!(" {} {}", param.name, param.doc))
                 .collect();
             let haystack = format!("{} {} {}{params}", fx.id, fx.category, fx.doc).to_lowercase();
-            let whole: Vec<&str> = haystack
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|word| !word.is_empty())
-                .collect();
-            // A word found whole counts twice what one found inside another
-            // does: `glow` over `glowing`.
-            let score: usize = words
-                .iter()
-                .map(|word| {
-                    if whole.contains(&word.as_str()) {
-                        2
-                    } else if haystack.contains(word.as_str()) {
-                        1
-                    } else {
-                        0
-                    }
-                })
-                .sum();
-            (score > 0).then_some((score, fx))
+            let score = score_text(&haystack);
+            (score > 0).then(|| {
+                (
+                    score,
+                    json!({
+                        "id": fx.id.as_str(),
+                        "kind": fx.kind.name(),
+                        "category": fx.category,
+                        "area": fx.area().name(),
+                        "doc": fx.doc,
+                    }),
+                )
+            })
         })
         .collect();
+    for entry in kerf_model::kernel_stdlib::ALL
+        .iter()
+        .filter(|entry| area.is_none_or(|area| entry.area() == area))
+    {
+        let haystack = format!(
+            "{} {} {} kernel stdlib {}",
+            entry.id,
+            entry.kind.name(),
+            entry.kind.host_fx(),
+            entry.summary
+        )
+        .to_lowercase();
+        let score = score_text(&haystack);
+        if score > 0 {
+            found.push((
+                score,
+                json!({
+                    "id": entry.id,
+                    "kind": entry.kind.name(),
+                    "host_fx": entry.kind.host_fx(),
+                    "stdlib": entry.id,
+                    "category": "Kernel stdlib",
+                    "area": entry.area().name(),
+                    "doc": entry.summary,
+                }),
+            ));
+        }
+    }
     found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     found
         .into_iter()
         .take(MAX_FOUND_FX)
-        .map(|(_, fx)| {
-            json!({
-                "id": fx.id.as_str(),
-                "kind": fx.kind.name(),
-                "category": fx.category,
-                "area": fx.area().name(),
-                "doc": fx.doc,
-            })
-        })
+        .map(|(_, entry)| entry)
         .collect()
 }
 

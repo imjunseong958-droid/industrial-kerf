@@ -80,6 +80,7 @@ impl<'a> Builder<'a> {
             physics,
             physics_digest,
             audio_digest: None,
+            audio_table: None,
             name: sequence.name.clone(),
             width,
             height,

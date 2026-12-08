@@ -74,6 +74,12 @@ pub(crate) enum Op {
         yes: u32,
         no: u32,
     },
+    SelectLess {
+        lhs: u32,
+        rhs: u32,
+        yes: u32,
+        no: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -109,6 +115,7 @@ enum OpKey {
     Lut1D(u32, u8, u16),
     Sample2D(u8, u32, u32, u8),
     SelectAtMost(u32, u32, u32, u32),
+    SelectLess(u32, u32, u32, u32),
 }
 
 fn canon_bits(v: f32) -> u32 {
@@ -152,6 +159,7 @@ fn op_key(op: &Op) -> OpKey {
         Op::Lut1D { x, channel, row } => OpKey::Lut1D(*x, *channel, *row),
         Op::Sample2D { tex, u, v, channel } => OpKey::Sample2D(*tex, *u, *v, *channel),
         Op::SelectAtMost { lhs, rhs, yes, no } => OpKey::SelectAtMost(*lhs, *rhs, *yes, *no),
+        Op::SelectLess { lhs, rhs, yes, no } => OpKey::SelectLess(*lhs, *rhs, *yes, *no),
     }
 }
 
@@ -282,7 +290,7 @@ impl Graph {
                     stack.push(*a);
                     stack.push(*b);
                 }
-                Op::SelectAtMost { lhs, rhs, yes, no } => {
+                Op::SelectAtMost { lhs, rhs, yes, no } | Op::SelectLess { lhs, rhs, yes, no } => {
                     stack.push(*lhs);
                     stack.push(*rhs);
                     stack.push(*yes);
@@ -320,7 +328,7 @@ impl Graph {
                 self.is_non_negative(*a)
             }
             Op::Lut1D { .. } => true,
-            Op::SelectAtMost { yes, no, .. } => {
+            Op::SelectAtMost { yes, no, .. } | Op::SelectLess { yes, no, .. } => {
                 self.is_non_negative(*yes) && self.is_non_negative(*no)
             }
             _ => false,
@@ -346,7 +354,7 @@ impl Graph {
                 self.is_at_most_one(*a)
             }
             Op::Lut1D { .. } => true,
-            Op::SelectAtMost { yes, no, .. } => {
+            Op::SelectAtMost { yes, no, .. } | Op::SelectLess { yes, no, .. } => {
                 self.is_at_most_one(*yes) && self.is_at_most_one(*no)
             }
             _ => false,
@@ -901,10 +909,6 @@ impl Graph {
             self.stats.algebraic_rewrites += 1;
             return Sym(yes);
         }
-        if lhs == rhs {
-            self.stats.algebraic_rewrites += 1;
-            return Sym(yes);
-        }
         if self.as_lit(lhs) == Some(0.0) && self.is_non_negative(rhs) {
             self.stats.algebraic_rewrites += 1;
             return Sym(yes);
@@ -914,6 +918,23 @@ impl Graph {
             return Sym(if l <= r { yes } else { no });
         }
         self.intern_node(Op::SelectAtMost { lhs, rhs, yes, no })
+    }
+
+    fn select_less(&mut self, lhs: u32, rhs: u32, yes: u32, no: u32) -> Sym {
+        self.stats.raw_ops += 1;
+        if yes == no {
+            self.stats.algebraic_rewrites += 1;
+            return Sym(yes);
+        }
+        if lhs == rhs {
+            self.stats.algebraic_rewrites += 1;
+            return Sym(no);
+        }
+        if let (Some(l), Some(r)) = (self.as_lit(lhs), self.as_lit(rhs)) {
+            self.stats.folded_constants += 1;
+            return Sym(if l < r { yes } else { no });
+        }
+        self.intern_node(Op::SelectLess { lhs, rhs, yes, no })
     }
 
     /// Evaluate the SSA graph generically over any [`Num`] (`f32` for CPU execution, `Dual` for
@@ -978,14 +999,113 @@ impl Graph {
                     );
                     out
                 }
+                Op::SelectLess { lhs, rhs, yes, no } => {
+                    let [out] = vals[*lhs as usize].if_less(
+                        vals[*rhs as usize],
+                        || [vals[*yes as usize]],
+                        || [vals[*no as usize]],
+                    );
+                    out
+                }
             };
         }
         roots.iter().map(|s| vals[s.0 as usize]).collect()
     }
 
+    /// Compile `roots` into a dense, dead-code-eliminated, zero-allocation CPU bytecode plan
+    /// ([`CpuPlan`]) with pre-resolved input slots, pre-indexed sample caches, and a 128-bit
+    /// content fingerprint.
+    pub(crate) fn compile_cpu_plan(&self, roots: [Sym; 4]) -> CpuPlan {
+        let live = self.live_mask(&roots);
+        let mut remap = vec![0u32; self.nodes.len()];
+        let mut ops = Vec::with_capacity(self.nodes.len());
+        let mut sample_map: HashMap<(u8, u32, u32), u16> = HashMap::new();
+
+        for (idx, op) in self.nodes.iter().enumerate() {
+            if !live[idx] {
+                continue;
+            }
+            let new_idx = ops.len() as u32;
+            remap[idx] = new_idx;
+            let cpu_op = match op {
+                Op::Lit(v) => CpuOp::Lit(*v),
+                Op::Input(name) => CpuOp::Input(InputSlot::parse(name)),
+                Op::Add(a, b) => CpuOp::Add(remap[*a as usize], remap[*b as usize]),
+                Op::Sub(a, b) => CpuOp::Sub(remap[*a as usize], remap[*b as usize]),
+                Op::Mul(a, b) => CpuOp::Mul(remap[*a as usize], remap[*b as usize]),
+                Op::Div(a, b) => CpuOp::Div(remap[*a as usize], remap[*b as usize]),
+                Op::Neg(a) => CpuOp::Neg(remap[*a as usize]),
+                Op::Min(a, b) => CpuOp::Min(remap[*a as usize], remap[*b as usize]),
+                Op::Max(a, b) => CpuOp::Max(remap[*a as usize], remap[*b as usize]),
+                Op::Sqrt(a) => CpuOp::Sqrt(remap[*a as usize]),
+                Op::Abs(a) => CpuOp::Abs(remap[*a as usize]),
+                Op::Hypot(a, b) => CpuOp::Hypot(remap[*a as usize], remap[*b as usize]),
+                Op::PowConst(a, p) => CpuOp::PowConst(remap[*a as usize], *p),
+                Op::Pow(a, b) => CpuOp::Pow(remap[*a as usize], remap[*b as usize]),
+                Op::Exp(a) => CpuOp::Exp(remap[*a as usize]),
+                Op::Ln(a) => CpuOp::Ln(remap[*a as usize]),
+                Op::Log10(a) => CpuOp::Log10(remap[*a as usize]),
+                Op::Sin(a) => CpuOp::Sin(remap[*a as usize]),
+                Op::Cos(a) => CpuOp::Cos(remap[*a as usize]),
+                Op::Tan(a) => CpuOp::Tan(remap[*a as usize]),
+                Op::Atan2(a, b) => CpuOp::Atan2(remap[*a as usize], remap[*b as usize]),
+                Op::Floor(a) => CpuOp::Floor(remap[*a as usize]),
+                Op::Fract(a) => CpuOp::Fract(remap[*a as usize]),
+                Op::RemEuclid(a, b) => CpuOp::RemEuclid(remap[*a as usize], remap[*b as usize]),
+                Op::Hash21(a, b) => CpuOp::Hash21(remap[*a as usize], remap[*b as usize]),
+                Op::LinearToSrgb(a) | Op::LinearToSrgbExact(a) => {
+                    CpuOp::LinearToSrgb(remap[*a as usize])
+                }
+                Op::SrgbToLinear(a) => CpuOp::SrgbToLinear(remap[*a as usize]),
+                Op::Lut1D { x, .. } => CpuOp::ClampUnit(remap[*x as usize]),
+                Op::Sample2D { tex, u, v, channel } => {
+                    let ru = remap[*u as usize];
+                    let rv = remap[*v as usize];
+                    let key = (*tex, ru, rv);
+                    let next_slot = u16::try_from(sample_map.len()).unwrap_or(u16::MAX);
+                    let slot = *sample_map.entry(key).or_insert(next_slot);
+                    CpuOp::Sample2D {
+                        tex: *tex,
+                        u: ru,
+                        v: rv,
+                        channel: (*channel).min(3),
+                        slot,
+                    }
+                }
+                Op::SelectAtMost { lhs, rhs, yes, no } => CpuOp::SelectAtMost {
+                    lhs: remap[*lhs as usize],
+                    rhs: remap[*rhs as usize],
+                    yes: remap[*yes as usize],
+                    no: remap[*no as usize],
+                },
+                Op::SelectLess { lhs, rhs, yes, no } => CpuOp::SelectLess {
+                    lhs: remap[*lhs as usize],
+                    rhs: remap[*rhs as usize],
+                    yes: remap[*yes as usize],
+                    no: remap[*no as usize],
+                },
+            };
+            ops.push(cpu_op);
+        }
+
+        let roots = [
+            remap[roots[0].0 as usize],
+            remap[roots[1].0 as usize],
+            remap[roots[2].0 as usize],
+            remap[roots[3].0 as usize],
+        ];
+        let fingerprint = fingerprint_cpu_plan(&ops, roots);
+        CpuPlan {
+            ops,
+            sample_slots: sample_map.len().min(u16::MAX as usize),
+            roots,
+            fingerprint,
+        }
+    }
+
     /// Emit dead-code-eliminated WGSL statements computing `roots`, returning `(body, root_exprs, stats)`.
     /// Expects `kpow`, `lin_to_srgb`, and `srgb_to_lin` helpers in scope (plus `sample_lut1d_{r,g,b}`
-    /// when any `ToneLut1D` op is present, and `sample_2d_{src,aux,depth,normal,velocity}` when
+    /// when any `ToneLut1D` op is present, and `sample_2d_{src,aux,depth,normal,velocity,ids}` when
     /// `Sample2D` ops are present).
     pub fn emit_wgsl_body(&self, roots: &[Sym], indent: &str) -> (String, Vec<String>, GraphStats) {
         let live = self.live_mask(roots);
@@ -1089,6 +1209,13 @@ impl Graph {
                     atom(*lhs),
                     atom(*rhs)
                 ),
+                Op::SelectLess { lhs, rhs, yes, no } => format!(
+                    "select({}, {}, {} < {})",
+                    atom(*no),
+                    atom(*yes),
+                    atom(*lhs),
+                    atom(*rhs)
+                ),
             };
             live_nodes += 1;
             body.push_str(indent);
@@ -1099,6 +1226,430 @@ impl Graph {
         stats.live_nodes = live_nodes;
         (body, root_exprs, stats)
     }
+}
+
+/// Pre-resolved input operand for zero-allocation CPU bytecode evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum InputSlot {
+    Color(u8),
+    Px(u8),
+    Size(u8),
+    Uv(u8),
+    Uniform { slot: u16, comp: u8 },
+    Zero,
+}
+
+impl InputSlot {
+    fn parse(name: &str) -> Self {
+        match name {
+            "c.x" => Self::Color(0),
+            "c.y" => Self::Color(1),
+            "c.z" => Self::Color(2),
+            "c.w" => Self::Color(3),
+            "px.x" => Self::Px(0),
+            "px.y" => Self::Px(1),
+            "sz.x" => Self::Size(0),
+            "sz.y" => Self::Size(1),
+            "uv.x" => Self::Uv(0),
+            "uv.y" => Self::Uv(1),
+            _ => {
+                if let Some(rest) = name.strip_prefix("u.p[")
+                    && let Some((slot_str, tail)) = rest.split_once("u].")
+                    && let Ok(slot) = slot_str.parse::<u16>()
+                {
+                    let comp = match tail {
+                        "x" => 0,
+                        "y" => 1,
+                        "z" => 2,
+                        "w" => 3,
+                        _ => return Self::Zero,
+                    };
+                    return Self::Uniform { slot, comp };
+                }
+                Self::Zero
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn eval(
+        self,
+        src_px: [f32; 4],
+        px: [f32; 2],
+        size: [f32; 2],
+        uv: [f32; 2],
+        packed: &[[f32; 4]],
+    ) -> f32 {
+        match self {
+            Self::Color(c) => src_px[c as usize],
+            Self::Px(c) => px[c as usize],
+            Self::Size(c) => size[c as usize],
+            Self::Uv(c) => uv[c as usize],
+            Self::Uniform { slot, comp } => {
+                packed.get(slot as usize).map_or(0.0, |v| v[comp as usize])
+            }
+            Self::Zero => 0.0,
+        }
+    }
+}
+
+/// Dense, dead-code-eliminated CPU bytecode instruction.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CpuOp {
+    Lit(f32),
+    Input(InputSlot),
+    Add(u32, u32),
+    Sub(u32, u32),
+    Mul(u32, u32),
+    Div(u32, u32),
+    Neg(u32),
+    Min(u32, u32),
+    Max(u32, u32),
+    Sqrt(u32),
+    Abs(u32),
+    Hypot(u32, u32),
+    PowConst(u32, f32),
+    Pow(u32, u32),
+    Exp(u32),
+    Ln(u32),
+    Log10(u32),
+    Sin(u32),
+    Cos(u32),
+    Tan(u32),
+    Atan2(u32, u32),
+    Floor(u32),
+    Fract(u32),
+    RemEuclid(u32, u32),
+    Hash21(u32, u32),
+    LinearToSrgb(u32),
+    SrgbToLinear(u32),
+    ClampUnit(u32),
+    Sample2D {
+        tex: u8,
+        u: u32,
+        v: u32,
+        channel: u8,
+        slot: u16,
+    },
+    SelectAtMost {
+        lhs: u32,
+        rhs: u32,
+        yes: u32,
+        no: u32,
+    },
+    SelectLess {
+        lhs: u32,
+        rhs: u32,
+        yes: u32,
+        no: u32,
+    },
+}
+
+/// Per-pixel coordinate and source color inputs passed to [`CpuPlan::eval_f32`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CpuPixelInput {
+    pub(crate) src_px: [f32; 4],
+    pub(crate) px: [f32; 2],
+    pub(crate) size: [f32; 2],
+    pub(crate) uv: [f32; 2],
+}
+
+/// Reusable per-thread scratch workspace for zero-allocation CPU kernel execution.
+#[derive(Clone, Debug, Default)]
+pub struct CpuScratch {
+    vals: Vec<f32>,
+    sample_epoch: Vec<u32>,
+    samples: Vec<[f32; 4]>,
+    epoch: u32,
+}
+
+impl CpuScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Pre-compacted, zero-allocation CPU bytecode plan built once at [`crate::program::CompiledProgram`]
+/// compile time, together with a 128-bit content fingerprint for collision-free GPU pipeline caching.
+#[derive(Clone, Debug)]
+pub(crate) struct CpuPlan {
+    ops: Vec<CpuOp>,
+    sample_slots: usize,
+    roots: [u32; 4],
+    fingerprint: (u64, u64),
+}
+
+impl CpuPlan {
+    #[inline]
+    pub(crate) fn fingerprint(&self) -> (u64, u64) {
+        self.fingerprint
+    }
+
+    #[inline(always)]
+    pub(crate) fn eval_f32(
+        &self,
+        scratch: &mut CpuScratch,
+        input: CpuPixelInput,
+        packed: &[[f32; 4]],
+        mut sample: impl FnMut(u8, f32, f32) -> [f32; 4],
+    ) -> [f32; 4] {
+        if scratch.vals.len() < self.ops.len() {
+            scratch.vals.resize(self.ops.len(), 0.0);
+        }
+        if scratch.samples.len() < self.sample_slots {
+            scratch.samples.resize(self.sample_slots, [0.0; 4]);
+            scratch.sample_epoch.resize(self.sample_slots, 0);
+        }
+        scratch.epoch = scratch.epoch.wrapping_add(1);
+        if scratch.epoch == 0 {
+            scratch.sample_epoch.fill(0);
+            scratch.epoch = 1;
+        }
+        let epoch = scratch.epoch;
+        let vals = &mut scratch.vals;
+
+        for (idx, op) in self.ops.iter().enumerate() {
+            vals[idx] = match *op {
+                CpuOp::Lit(v) => v,
+                CpuOp::Input(slot) => {
+                    slot.eval(input.src_px, input.px, input.size, input.uv, packed)
+                }
+                CpuOp::Add(a, b) => vals[a as usize] + vals[b as usize],
+                CpuOp::Sub(a, b) => vals[a as usize] - vals[b as usize],
+                CpuOp::Mul(a, b) => vals[a as usize] * vals[b as usize],
+                CpuOp::Div(a, b) => vals[a as usize] / vals[b as usize],
+                CpuOp::Neg(a) => -vals[a as usize],
+                CpuOp::Min(a, b) => vals[a as usize].min(vals[b as usize]),
+                CpuOp::Max(a, b) => vals[a as usize].max(vals[b as usize]),
+                CpuOp::Sqrt(a) => vals[a as usize].sqrt(),
+                CpuOp::Abs(a) => vals[a as usize].abs(),
+                CpuOp::Hypot(a, b) => vals[a as usize].hypot(vals[b as usize]),
+                CpuOp::PowConst(a, p) => vals[a as usize].powf(p),
+                CpuOp::Pow(a, b) => vals[a as usize].powf(vals[b as usize]),
+                CpuOp::Exp(a) => vals[a as usize].exp(),
+                CpuOp::Ln(a) => vals[a as usize].ln(),
+                CpuOp::Log10(a) => vals[a as usize].log10(),
+                CpuOp::Sin(a) => vals[a as usize].sin(),
+                CpuOp::Cos(a) => vals[a as usize].cos(),
+                CpuOp::Tan(a) => vals[a as usize].tan(),
+                CpuOp::Atan2(a, b) => vals[a as usize].atan2(vals[b as usize]),
+                CpuOp::Floor(a) => vals[a as usize].floor(),
+                CpuOp::Fract(a) => {
+                    let v = vals[a as usize];
+                    v - v.floor()
+                }
+                CpuOp::RemEuclid(a, b) => vals[a as usize].rem_euclid(vals[b as usize]),
+                CpuOp::Hash21(a, b) => crate::hash21_bits(vals[a as usize], vals[b as usize]),
+                CpuOp::LinearToSrgb(a) => vals[a as usize].linear_to_srgb(),
+                CpuOp::SrgbToLinear(a) => vals[a as usize].srgb_to_linear(),
+                CpuOp::ClampUnit(a) => vals[a as usize].clamp(0.0, 1.0),
+                CpuOp::Sample2D {
+                    tex,
+                    u,
+                    v,
+                    channel,
+                    slot,
+                } => {
+                    let s = slot as usize;
+                    let fetched =
+                        if s < scratch.sample_epoch.len() && scratch.sample_epoch[s] == epoch {
+                            scratch.samples[s]
+                        } else {
+                            let px_s = sample(tex, vals[u as usize], vals[v as usize]);
+                            if s < scratch.sample_epoch.len() {
+                                scratch.samples[s] = px_s;
+                                scratch.sample_epoch[s] = epoch;
+                            }
+                            px_s
+                        };
+                    fetched[channel as usize]
+                }
+                CpuOp::SelectAtMost { lhs, rhs, yes, no } => {
+                    if vals[lhs as usize] <= vals[rhs as usize] {
+                        vals[yes as usize]
+                    } else {
+                        vals[no as usize]
+                    }
+                }
+                CpuOp::SelectLess { lhs, rhs, yes, no } => {
+                    if vals[lhs as usize] < vals[rhs as usize] {
+                        vals[yes as usize]
+                    } else {
+                        vals[no as usize]
+                    }
+                }
+            };
+        }
+
+        [
+            vals[self.roots[0] as usize],
+            vals[self.roots[1] as usize],
+            vals[self.roots[2] as usize],
+            vals[self.roots[3] as usize],
+        ]
+    }
+}
+
+fn fingerprint_cpu_plan(ops: &[CpuOp], roots: [u32; 4]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut mix = |v: u64| {
+        h1 ^= v;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_add(v.rotate_left(17));
+        h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    };
+    mix(ops.len() as u64);
+    for r in roots {
+        mix(u64::from(r));
+    }
+    for op in ops {
+        match *op {
+            CpuOp::Lit(v) => {
+                mix(1);
+                mix(u64::from(canon_bits(v)));
+            }
+            CpuOp::Input(slot) => {
+                mix(2);
+                match slot {
+                    InputSlot::Color(c) => mix((1u64 << 24) | u64::from(c)),
+                    InputSlot::Px(c) => mix((2u64 << 24) | u64::from(c)),
+                    InputSlot::Size(c) => mix((3u64 << 24) | u64::from(c)),
+                    InputSlot::Uv(c) => mix((4u64 << 24) | u64::from(c)),
+                    InputSlot::Uniform { slot, comp } => {
+                        mix((5u64 << 24) | (u64::from(slot) << 8) | u64::from(comp))
+                    }
+                    InputSlot::Zero => mix(6u64 << 24),
+                }
+            }
+            CpuOp::Add(a, b) => {
+                mix(3);
+                mix((u64::from(a) << 32) | u64::from(b));
+            }
+            CpuOp::Sub(a, b) => {
+                mix(4);
+                mix((u64::from(a) << 32) | u64::from(b));
+            }
+            CpuOp::Mul(a, b) => {
+                mix(5);
+                mix((u64::from(a) << 32) | u64::from(b));
+            }
+            CpuOp::Div(a, b) => {
+                mix(6);
+                mix((u64::from(a) << 32) | u64::from(b));
+            }
+            CpuOp::Neg(a) => {
+                mix(7);
+                mix(u64::from(a));
+            }
+            CpuOp::Min(a, b) => {
+                mix(8);
+                mix((u64::from(a) << 32) | u64::from(b));
+            }
+            CpuOp::Max(a, b) => {
+                mix(9);
+                mix((u64::from(a) << 32) | u64::from(b));
+            }
+            CpuOp::Sqrt(a) => {
+                mix(10);
+                mix(u64::from(a));
+            }
+            CpuOp::Abs(a) => {
+                mix(11);
+                mix(u64::from(a));
+            }
+            CpuOp::Hypot(a, b) => {
+                mix(12);
+                mix((u64::from(a) << 32) | u64::from(b));
+            }
+            CpuOp::PowConst(a, p) => {
+                mix(13);
+                mix((u64::from(a) << 32) | u64::from(canon_bits(p)));
+            }
+            CpuOp::Pow(a, b) => {
+                mix(14);
+                mix((u64::from(a) << 32) | u64::from(b));
+            }
+            CpuOp::Exp(a) => {
+                mix(15);
+                mix(u64::from(a));
+            }
+            CpuOp::Ln(a) => {
+                mix(16);
+                mix(u64::from(a));
+            }
+            CpuOp::Log10(a) => {
+                mix(17);
+                mix(u64::from(a));
+            }
+            CpuOp::Sin(a) => {
+                mix(18);
+                mix(u64::from(a));
+            }
+            CpuOp::Cos(a) => {
+                mix(19);
+                mix(u64::from(a));
+            }
+            CpuOp::Tan(a) => {
+                mix(20);
+                mix(u64::from(a));
+            }
+            CpuOp::Atan2(a, b) => {
+                mix(21);
+                mix((u64::from(a) << 32) | u64::from(b));
+            }
+            CpuOp::Floor(a) => {
+                mix(22);
+                mix(u64::from(a));
+            }
+            CpuOp::Fract(a) => {
+                mix(23);
+                mix(u64::from(a));
+            }
+            CpuOp::RemEuclid(a, b) => {
+                mix(24);
+                mix((u64::from(a) << 32) | u64::from(b));
+            }
+            CpuOp::Hash21(a, b) => {
+                mix(25);
+                mix((u64::from(a) << 32) | u64::from(b));
+            }
+            CpuOp::LinearToSrgb(a) => {
+                mix(26);
+                mix(u64::from(a));
+            }
+            CpuOp::SrgbToLinear(a) => {
+                mix(27);
+                mix(u64::from(a));
+            }
+            CpuOp::ClampUnit(a) => {
+                mix(28);
+                mix(u64::from(a));
+            }
+            CpuOp::Sample2D {
+                tex,
+                u,
+                v,
+                channel,
+                slot,
+            } => {
+                mix(29);
+                mix((u64::from(tex) << 40) | (u64::from(channel) << 32) | u64::from(slot));
+                mix((u64::from(u) << 32) | u64::from(v));
+            }
+            CpuOp::SelectAtMost { lhs, rhs, yes, no } => {
+                mix(30);
+                mix((u64::from(lhs) << 32) | u64::from(rhs));
+                mix((u64::from(yes) << 32) | u64::from(no));
+            }
+            CpuOp::SelectLess { lhs, rhs, yes, no } => {
+                mix(31);
+                mix((u64::from(lhs) << 32) | u64::from(rhs));
+                mix((u64::from(yes) << 32) | u64::from(no));
+            }
+        }
+    }
+    (h1, h2)
 }
 
 impl Add for Sym {
@@ -1213,6 +1764,18 @@ impl Num for Sym {
         ACTIVE.with(|cell| {
             let mut graph = cell.borrow_mut();
             std::array::from_fn(|at| graph.select_at_most(self.0, limit.0, yes[at].0, no[at].0))
+        })
+    }
+    fn if_less<const N: usize>(
+        self,
+        limit: Self,
+        yes: impl FnOnce() -> [Self; N],
+        no: impl FnOnce() -> [Self; N],
+    ) -> [Self; N] {
+        let (yes, no) = (yes(), no());
+        ACTIVE.with(|cell| {
+            let mut graph = cell.borrow_mut();
+            std::array::from_fn(|at| graph.select_less(self.0, limit.0, yes[at].0, no[at].0))
         })
     }
     fn sample_lut1d(

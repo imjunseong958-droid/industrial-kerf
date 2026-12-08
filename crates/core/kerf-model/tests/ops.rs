@@ -2336,3 +2336,52 @@ fn audit_regressions_parent_cycle_linked_move_slide_and_replace_media_sync() {
     let (replaced, _) = apply(&sync_proj, catalog, &[Op::ReplaceMedia(repl)]).unwrap();
     assert_eq!(replaced.media[0].sync, sync_proj.media[0].sync);
 }
+
+#[test]
+fn kernel_stdlib_validation_rejects_unknown_and_wrong_kind() {
+    let catalog = Catalog::builtin();
+    let mut bad_typo = scene();
+    let mut params = kerf_model::Params::new();
+    params.insert(
+        "stdlib".into(),
+        Param::Static(Value::Text("optics.depth_fogg".into())),
+    );
+    bad_typo.sequences[0].tracks[0].clips[0]
+        .effects
+        .push(kerf_model::Effect {
+            fx: id("kernel.fx"),
+            version: 1,
+            enabled: true,
+            params,
+        });
+    let diags = validate(&bad_typo, catalog);
+    let err = diags
+        .iter()
+        .find(|d| d.code == "kernel.stdlib_unknown")
+        .expect("unknown stdlib must fail validation");
+    assert!(
+        err.message.contains("optics.depth_fog"),
+        "expected typo suggestion in: {}",
+        err.message
+    );
+
+    let mut wrong_kind = scene();
+    let mut tr_params = kerf_model::Params::new();
+    tr_params.insert(
+        "stdlib".into(),
+        Param::Static(Value::Text("transition.dissolve".into())),
+    );
+    wrong_kind.sequences[0].tracks[0].clips[0]
+        .effects
+        .push(kerf_model::Effect {
+            fx: id("kernel.fx"),
+            version: 1,
+            enabled: true,
+            params: tr_params,
+        });
+    let diags2 = validate(&wrong_kind, catalog);
+    assert!(
+        diags2.iter().any(|d| d.code == "kernel.stdlib_kind"),
+        "transition stdlib on kernel.fx must fail with kernel.stdlib_kind: {diags2:?}"
+    );
+}

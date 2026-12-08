@@ -1089,6 +1089,58 @@ impl Validator<'_> {
                 }
             }
         }
+        if matches!(fx.as_str(), "kernel.fx" | "kernel.transition")
+            && let Some(Param::Static(Value::Text(stdlib_id))) = params.get("stdlib")
+        {
+            let trimmed = stdlib_id.trim();
+            if !trimmed.is_empty() {
+                match crate::kernel_stdlib::get(trimmed) {
+                    None => {
+                        let wants_transition = fx.as_str() == "kernel.transition";
+                        let hint = crate::catalog::nearest(
+                            trimmed,
+                            crate::kernel_stdlib::ALL
+                                .iter()
+                                .filter(|entry| {
+                                    (entry.kind
+                                        == crate::kernel_stdlib::KernelStdlibKind::Transition)
+                                        == wants_transition
+                                })
+                                .map(|entry| entry.id),
+                        )
+                        .map(|s| format!("; did you mean `{s}`?"))
+                        .unwrap_or_default();
+                        self.error(
+                            "kernel.stdlib_unknown",
+                            owner,
+                            format!("`{owner}` {fx}: unknown kernel stdlib `{trimmed}`{hint}"),
+                        );
+                    }
+                    Some(entry) => {
+                        let is_transition_kernel =
+                            entry.kind == crate::kernel_stdlib::KernelStdlibKind::Transition;
+                        if fx.as_str() == "kernel.transition" && !is_transition_kernel {
+                            self.error(
+                                "kernel.stdlib_kind",
+                                owner,
+                                format!(
+                                    "`{owner}` `kernel.transition` cannot use {} stdlib `{trimmed}`; use `kernel.fx@1` instead",
+                                    entry.kind.name()
+                                ),
+                            );
+                        } else if fx.as_str() == "kernel.fx" && is_transition_kernel {
+                            self.error(
+                                "kernel.stdlib_kind",
+                                owner,
+                                format!(
+                                    "`{owner}` `kernel.fx` cannot use transition stdlib `{trimmed}`; use `kernel.transition@1` instead",
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Dimensional (Buckingham Π-group) and unit-consistency semantic warnings for a clip.

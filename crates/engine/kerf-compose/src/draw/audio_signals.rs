@@ -468,8 +468,14 @@ fn analyze_sound_plan(sound_plan: &SoundPlan, duration_s: f64, sounds: &Sounds) 
 pub(crate) fn bind_sequence_audio(sequence: &mut SequencePlan, sounds: &Sounds) {
     let mut needed = BTreeSet::new();
     collect_sequence_tracks(sequence, &mut needed);
+    if !sequence.sounds.is_empty() && sequence_has_audio_kernel(sequence) {
+        for sound in &sequence.sounds {
+            needed.insert(sound.id.clone());
+        }
+    }
     if needed.is_empty() {
         sequence.audio_digest = None;
+        sequence.audio_table = None;
         return;
     }
 
@@ -493,6 +499,40 @@ pub(crate) fn bind_sequence_audio(sequence: &mut SequencePlan, sounds: &Sounds) 
     let table = Arc::new(AudioTable::new(tracks, digest));
     bind_sequence_table(sequence, &table);
     sequence.audio_digest = Some(digest);
+    sequence.audio_table = Some(table);
+}
+
+fn sequence_has_audio_kernel(sequence: &SequencePlan) -> bool {
+    let effects_read_audio = |effects: &[kerf_model::Effect]| {
+        effects.iter().any(|fx| {
+            fx.enabled
+                && fx.fx == super::kernel::KERNEL_FX
+                && super::kernel::params_read_audio(&fx.params, false)
+        })
+    };
+    for track in &sequence.tracks {
+        for shown in &track.shown {
+            if effects_read_audio(&shown.plan.clip.effects)
+                || shown.plan.effects.iter().any(|fx| {
+                    fx.fx == super::kernel::KERNEL_FX
+                        && super::kernel::params_read_audio(&fx.params, false)
+                })
+            {
+                return true;
+            }
+        }
+        for pair in &track.pairs {
+            if pair.def.id == super::kernel::KERNEL_TRANSITION
+                && super::kernel::params_read_audio(&pair.params, true)
+            {
+                return true;
+            }
+        }
+    }
+    sequence
+        .rigs
+        .values()
+        .any(|rig| effects_read_audio(&rig.clip.effects))
 }
 
 fn collect_params_tracks(params: &Params, out: &mut BTreeSet<String>) {
