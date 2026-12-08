@@ -757,7 +757,7 @@ impl BakedSpecular<'_> {
     ///
     /// The picture is read where the part's own is, at the size its own texels ask
     /// ([`analytical_mip_lod`]); where a triangle has no area on the screen to ask by, at the
-    /// size the part's own picture is read at, the two being one size as a bake writes them.
+    /// size the part's own picture is read at, the two taken to be one size.
     fn at(
         &self,
         part: &Part,

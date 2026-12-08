@@ -4,8 +4,8 @@
 //! `KERF_BLESS=1 cargo test -p kerf-generate-api --test contract`, and review the diff.
 
 use kerf_generate_api::{
-    path, reads, serves, ApiError, ApiInfo, Created, GenerateRequest, GenerationState, ModelList, ModelSpec,
-    Moves, NamedModel, PreviewResponse, Region, Sha256, Signal,
+    path, reads, serves, ApiError, ApiInfo, Created, GenerateRequest, GenerationState, ModelList,
+    ModelSpec, Moves, NamedModel, PreviewResponse, Region, Sha256, Signal,
 };
 use kerf_model::making::Pass;
 use serde_json::{json, Value};
