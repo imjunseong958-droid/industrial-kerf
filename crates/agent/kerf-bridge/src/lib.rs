@@ -158,9 +158,12 @@ pub use standalone::{
     about, clip_properties, commands_catalog, commands_resolve, commands_resolve_typed,
     commands_run, commands_states, commands_states_typed, crash_install, crash_reports, ffmpeg_bin,
     forward_termination_signals, fx_catalog_all, keychain_off, mask_properties, preset_inspect,
-    project_inspect, secret, secret_delete, secret_get, secret_set, serve_mcp, update_check, About,
-    CommandCollabState, CommandContext, CommandProposalState, CommandSelection, CommandSourceRange,
-    CrashReport, CrashReports, UpdateCheck, REPOSITORY,
+    project_inspect, secret, secret_delete, secret_get, secret_set, serve_mcp,
+    update_can_self_update, update_check, update_check_with_etag, update_download_and_verify,
+    update_install_kind, update_stage_and_install, About, CheckOutcome, CommandCollabState,
+    CommandContext, CommandProposalState, CommandSelection, CommandSourceRange, CrashReport,
+    CrashReports, DownloadProgress, DownloadedUpdate, InstallKind, ReleaseAsset, UpdateCheck,
+    UpdateRelease, REPOSITORY,
 };
 pub use tasks::{CheckedFile, PresetCheck, ProjectInfo, Task, TaskDone, TaskStatus};
 pub use tracks::{Follow as ShotFollow, Of as ShotOf};

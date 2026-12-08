@@ -195,6 +195,8 @@ impl LauncherView {
                 }
             }),
         );
+        subscriptions
+            .push(cx.observe_global::<editor_session::session::UpdateGlobal>(|_, cx| cx.notify()));
 
         // The recent projects show at once by their folders; their names,
         // branches and presets follow, since finding them reads files and
@@ -615,6 +617,8 @@ impl Render for LauncherView {
         let mode = self.mode;
         let settings = self.settings_over(window);
         let form = mode.map(|mode| self.form(mode, window, cx));
+        let update = crate::settings::update_button("launcher-update", None, cx);
+        let bottom_pad = if update.is_some() { 96.0 } else { 48.0 };
         let column = div()
             .id("launcher")
             .size_full()
@@ -631,7 +635,7 @@ impl Render for LauncherView {
                     .max_w(px(COLUMN + 2.0 * theme::space::S16))
                     .px(px(theme::space::S16))
                     .pt(px(TOP))
-                    .pb(px(48.0))
+                    .pb(px(bottom_pad))
                     .flex()
                     .flex_col()
                     .child(self.head(window, cx))
@@ -661,6 +665,16 @@ impl Render for LauncherView {
             .relative()
             .size_full()
             .child(self.with_keys(column, cx))
+            .when_some(update, |root, button| {
+                root.child(
+                    div()
+                        .absolute()
+                        .bottom(px(theme::space::S16))
+                        .left(px(theme::space::S16))
+                        .w(px(248.0))
+                        .child(button),
+                )
+            })
             .children(settings)
     }
 }

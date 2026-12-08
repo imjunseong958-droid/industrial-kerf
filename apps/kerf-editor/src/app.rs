@@ -9,7 +9,9 @@
 
 use crate::workspace::Workspace;
 use editor_launcher::launcher::{LauncherEvent, LauncherView};
-use editor_session::session::{hear_cloud, started_kerfd, BridgeEvent, Session};
+use editor_session::session::{
+    hear_cloud, start_update_watcher, started_kerfd, BridgeEvent, Session,
+};
 use editor_state::folders::same_folder;
 use editor_state::prefs::Prefs;
 use editor_state::store::Change;
@@ -22,7 +24,7 @@ use gpui::{
     PromptHandle, PromptLevel, PromptResponse, RenderablePromptHandle, TitlebarOptions, WeakEntity,
     Window, WindowBounds, WindowHandle, WindowOptions,
 };
-use kerf_bridge::{CrashReport, Event, UpdateCheck};
+use kerf_bridge::{CrashReport, Event};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -1172,22 +1174,17 @@ pub fn crash_notice_text(reports: &[CrashReport]) -> String {
     text
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|since| since.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 /// The window a notice goes over: the one in front, else the first.
 fn front_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
     cx.active_window().or_else(|| cx.windows().first().copied())
 }
 
-/// What Kerf says on its own at launch, once a window is open: a crash
-/// since the last notice, then, with update notices on and the last
-/// question to GitHub 20 h ago or more, a newer release not skipped.
+/// What Kerf does on its own at launch, once a window is open: surfaces a
+/// crash notice if Kerf stopped unexpectedly since the last launch, and
+/// starts the background updater (which silently downloads and verifies
+/// newer releases and shows the bottom-UI restart button once ready).
 pub fn launch_notices(cx: &mut App) {
+    start_update_watcher(cx);
     cx.spawn(async move |cx| {
         if let Ok(Some((answer, folder))) = cx.update(crash_notice)
             && matches!(answer.await, Ok(1))
@@ -1201,42 +1198,6 @@ pub fn launch_notices(cx: &mut App) {
                 }
                 cx.reveal_path(&folder);
             });
-        }
-        let due = cx
-            .update(|_| {
-                let mut prefs = Prefs::load();
-                let now = now_ms();
-                if !prefs.update_due(now) {
-                    return false;
-                }
-                // Counted when asked, so a failing network is not asked again all day.
-                prefs.update_checked_ms = now;
-                prefs.save();
-                true
-            })
-            .unwrap_or(false);
-        if !due {
-            return;
-        }
-        let answer = cx
-            .background_executor()
-            .spawn(async { kerf_bridge::update_check() })
-            .await;
-        let Ok(Some((answer, version, url))) = cx.update(|cx| offer_update(&answer, cx)) else {
-            return;
-        };
-        match answer.await {
-            Ok(0) => {
-                let _ = cx.update(|cx| cx.open_url(&url));
-            }
-            Ok(1) => {
-                let _ = cx.update(|_| {
-                    let mut prefs = Prefs::load();
-                    prefs.update_skipped = version;
-                    prefs.save();
-                });
-            }
-            _ => {}
         }
     })
     .detach();
@@ -1277,39 +1238,6 @@ fn crash_notice(
         })
         .ok()?;
     Some((answer, folder))
-}
-
-/// Offers the release `answer` names when it is newer and not skipped:
-/// Download (0), Skip This Version (1) or Not Now (2).
-fn offer_update(
-    answer: &Result<UpdateCheck, String>,
-    cx: &mut App,
-) -> Option<(
-    impl std::future::Future<Output = Result<usize, impl Sized + use<>>> + use<>,
-    String,
-    String,
-)> {
-    let (version, url) = Prefs::load().update_offer(answer)?;
-    let window = front_window(cx)?;
-    let detail = format!(
-        "Industrial Kerf {version} is available. Download it from its release page, and unpack it over this one or beside it."
-    );
-    let answer = window
-        .update(cx, |_, window, cx| {
-            window.prompt(
-                PromptLevel::Info,
-                "A newer Kerf is out",
-                Some(&detail),
-                &[
-                    PromptButton::ok("Download"),
-                    PromptButton::new("Skip This Version"),
-                    PromptButton::cancel("Not Now"),
-                ],
-                cx,
-            )
-        })
-        .ok()?;
-    Some((answer, version, url))
 }
 
 // ---------------------------------------------------------------- prompts

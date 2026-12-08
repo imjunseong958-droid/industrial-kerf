@@ -6,7 +6,10 @@ use crate::event::{ViewFxDef, ViewParamDef};
 use crate::registry;
 use crate::tasks::{PresetCheck, ProjectInfo};
 use crate::{secrets, tasks, Command, SERVE_MCP};
-pub use kerf_cloud::updates::UpdateCheck;
+pub use kerf_cloud::updates::{
+    CheckOutcome, DownloadProgress, DownloadedUpdate, InstallKind, ReleaseAsset, UpdateCheck,
+    UpdateRelease,
+};
 pub use kerf_runtime::crash::Report as CrashReport;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -41,6 +44,38 @@ pub fn about() -> About {
 /// 10 s, so call it off the UI thread.
 pub fn update_check() -> Result<UpdateCheck, String> {
     kerf_cloud::updates::check()
+}
+
+/// Conditional release check with optional `If-None-Match` ETag, returning release assets.
+pub fn update_check_with_etag(etag: Option<&str>) -> Result<CheckOutcome, String> {
+    kerf_cloud::updates::check_with_etag(etag)
+}
+
+/// How this running copy of Kerf is installed.
+pub fn update_install_kind() -> InstallKind {
+    kerf_cloud::updates::detect_install_kind()
+}
+
+/// Whether this release has a verified self-update package for `install`.
+pub fn update_can_self_update(release: &UpdateRelease, install: &InstallKind) -> bool {
+    kerf_cloud::updates::can_self_update(release, install)
+}
+
+/// Download the release package matching `install` into Kerf's cache and verify its SHA-256.
+pub fn update_download_and_verify(
+    release: &UpdateRelease,
+    install: &InstallKind,
+    on_progress: impl FnMut(DownloadProgress),
+) -> Result<DownloadedUpdate, String> {
+    kerf_cloud::updates::download_and_verify(release, install, on_progress)
+}
+
+/// Stage the verified download and spawn the platform swapper/relauncher.
+pub fn update_stage_and_install(
+    downloaded: &DownloadedUpdate,
+    relaunch_project: Option<&Path>,
+) -> Result<(), String> {
+    kerf_cloud::updates::stage_and_install(downloaded, relaunch_project)
 }
 
 // ---- FFmpeg -----------------------------------------------------------------------

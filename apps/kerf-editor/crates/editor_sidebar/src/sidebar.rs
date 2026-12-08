@@ -224,6 +224,7 @@ impl SidebarView {
                     cx.notify();
                 }
             }),
+            cx.observe_global::<editor_session::session::UpdateGlobal>(|_, cx| cx.notify()),
             cx.subscribe_in(&search, window, |this, field, event: &InputEvent, _, cx| {
                 match event {
                     InputEvent::Changed => {
@@ -392,11 +393,13 @@ impl Render for SidebarView {
         let key_down_after_choice = self.held_keys(window, cx);
         let session = self.session.read(cx);
         let project = session.project_name();
+        let project_path = session.project.clone();
         let new_chosen = session.conversation.is_none();
         // Who chat runs on, at the foot.
         let (account_title, account_below, _) = account_of(session, cx);
         let list = self.conversations(cx);
         let heading = self.folder_heading(project, cx);
+        let update = editor_launcher::settings::update_button("sidebar-update", project_path, cx);
         let foot = self.foot(account_title, account_below, cx);
         let edge = self.edge(cx);
 
@@ -419,6 +422,15 @@ impl Render for SidebarView {
             // Over the list: a fade where a row is cut at its top, and at
             // its foot while there is more.
             .child(ui::scroll_fade(&self.list_scroll, theme::sidebar()))
+            .when_some(update, |sidebar, button| {
+                sidebar.child(
+                    div()
+                        .flex_none()
+                        .px(px(theme::space::S6))
+                        .py(px(theme::space::S6))
+                        .child(button),
+                )
+            })
             .child(foot)
             .child(edge)
             .on_mouse_down(MouseButton::Right, |_, _, _| {})
