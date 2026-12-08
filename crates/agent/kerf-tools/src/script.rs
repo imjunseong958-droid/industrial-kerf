@@ -473,6 +473,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     ),
     ("glb.py", include_str!("../../../../sdk/python/kerf/glb.py")),
     (
+        "kernel.py",
+        include_str!("../../../../sdk/python/kerf/kernel.py"),
+    ),
+    (
         "project.py",
         include_str!("../../../../sdk/python/kerf/project.py"),
     ),
