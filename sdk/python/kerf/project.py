@@ -532,6 +532,59 @@ def read_project(path: str | Path | None = None) -> dict[str, Any]:
     return json.loads(json.dumps(_read_document(text, str(target.resolve().parent))))
 
 
+def look(
+    query: dict[str, Any] | None = None,
+    *,
+    dir: str | Path | None = None,
+    from_: str | None = None,
+    pass_: str | None = None,
+    include_images: bool = False,
+    kerfd: str | Path | None = None,
+    kerf_bin: str | Path | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Call Kerf's built-in `look` analyzers and Rust solvers from Python and return structured JSON.
+
+    Exposes `scopes`, `shows`, `stands`, `matchGrade`, `matchSensor`, `trackCamera`, `direct`,
+    `fit`, `flicker`, `cuts`, `sync`, `signal`, `pick`, `world`, `proxy`, `effect`, `effects`,
+    and every other `look` option directly so Python/NumPy scripts can compose Rust solver outputs
+    into custom `Kernel` / `Transition` / `Scene3D` authoring.
+
+    Pass arguments either as a dict (`look({"from": "0f", "to": "48f", "flicker": True})`) or as
+    keyword arguments (`look(at=["24f"], scopes=True)`, using `from_="0f"` for `from` and
+    `pass_="depth"` for `pass`). Runs against `dir` (defaults to `KERF_PROJECT_DIR`, else `"."`).
+    """
+    payload: dict[str, Any] = {}
+    if query is not None:
+        if not isinstance(query, dict):
+            raise TypeError(f"look() query must be a dict or None, got {type(query).__name__}")
+        payload.update(query)
+    if from_ is not None:
+        if "from" in payload or "from" in kwargs:
+            raise ValueError("look() received both `from_` and `from`")
+        payload["from"] = from_
+    if pass_ is not None:
+        if "pass" in payload or "pass" in kwargs:
+            raise ValueError("look() received both `pass_` and `pass`")
+        payload["pass"] = pass_
+    for k, v in kwargs.items():
+        if v is not None:
+            payload[k] = v
+
+    project_dir = Path(dir) if dir is not None else Path(os.environ.get("KERF_PROJECT_DIR") or ".")
+    cmd: list[str] = ["--dir", str(project_dir)]
+    kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
+    if kerfd_bin:
+        cmd.extend(["--kerfd", kerfd_bin])
+    cmd.extend(["look", "-"])
+    if include_images:
+        cmd.append("--images")
+
+    kerf = _spoken_for(kerf_bin) if kerf_bin is not None else _find_kerf_bin()
+    res = _kerf_ran(kerf, cmd, input_text=json.dumps(payload))
+    return json.loads(res.stdout)
+
+
 def _is_document(text: str) -> bool:
     """Whether `text` is a whole document (it opens with its `kerf <version>` line) and not
     an edit script."""
@@ -1625,6 +1678,34 @@ class Project:
             cmd.append("--fix")
         res = self._run_kerf(cmd)
         return json.loads(res.stdout)
+
+    def look(
+        self,
+        query: dict[str, Any] | None = None,
+        *,
+        from_: str | None = None,
+        pass_: str | None = None,
+        include_images: bool = False,
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Kerf's built-in `look` analyzers and Rust solvers against this project's `self.dir`.
+
+        Reads the live project state owned by `kerfd`: call `save()` to seed a fresh project before
+        `kerfd` starts, or pass `proposal=receipt["proposalId"]` to inspect edits staged with
+        `stage_proposal()`.
+        """
+        return look(
+            query,
+            dir=self.dir,
+            from_=from_,
+            pass_=pass_,
+            include_images=include_images,
+            kerfd=kerfd,
+            kerf_bin=kerf_bin,
+            **kwargs,
+        )
 
     def inspect(
         self,

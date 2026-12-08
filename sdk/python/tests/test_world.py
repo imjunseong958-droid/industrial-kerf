@@ -2512,6 +2512,73 @@ class KernelAuthoringTests(unittest.TestCase):
             compile_check("mix(a, b, unknown_var)", kind="transition", kerf_bin=kerf_bin)
         self.assertIn("unknown_var", str(tr_err.exception))
 
+    def test_look_bridge_feeds_rust_solver_results_into_python_kernel(self):
+        import socket
+        from kerf import Kernel, Project, look
+        from kerf.project import _locate_kerf_bin
+
+        with self.assertRaises(TypeError):
+            look(["not-a-dict"])  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            look({"from": "0f"}, from_="12f")
+        with self.assertRaises(ValueError):
+            look({"pass": "depth"}, pass_="normals")
+
+        if not hasattr(socket, "AF_UNIX"):
+            self.skipTest("kerfd IPC requires Unix domain sockets")
+        try:
+            kerf_bin = _locate_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("kerf binary not built")
+        kerfd_env = os.environ.get("KERFD_BIN")
+        kerfd_cand = (
+            Path(kerfd_env)
+            if kerfd_env and Path(kerfd_env).is_file()
+            else Path(kerf_bin).with_name("kerfd" + Path(kerf_bin).suffix)
+        )
+        if not kerfd_cand.is_file():
+            self.skipTest(f"kerfd not built beside {kerf_bin}")
+
+        prev_idle = os.environ.get("KERFD_IDLE_TIMEOUT")
+        os.environ["KERFD_IDLE_TIMEOUT"] = "2"
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                proj = Project("look_bridge", dir=td)
+                seq = proj.sequence("s1", rate=24, size=(128, 72))
+                c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#cc4422")
+                seq.solid("c2", track="V1", at="24f", dur="24f", color="#4488cc")
+                proj.save()
+
+                scopes = proj.look(at=["4f"], scopes=True, kerfd=kerfd_cand, kerf_bin=kerf_bin)
+                self.assertEqual(len(scopes["readings"]), 1)
+
+                # Dict form + `from_` keyword form both work cleanly.
+                by_dict = look({"effect": "optics.depth_fog"}, dir=td, kerfd=kerfd_cand, kerf_bin=kerf_bin)
+                self.assertEqual(by_dict["stdlib"], "optics.depth_fog")
+
+                grade = look(
+                    matchGrade={"clip": "c1", "targetAt": "28f"},
+                    dir=td,
+                    kerfd=kerfd_cand,
+                    kerf_bin=kerf_bin,
+                )
+                cdl = grade["cdl"]
+                blended_slope = [0.5 * float(s) + 0.5 for s in cdl["slope"]]
+                c1.fx(
+                    Kernel.cdl(
+                        slope=blended_slope,
+                        offset=cdl["offset"],
+                        power=cdl["power"],
+                        saturation=float(cdl["saturation"]),
+                    )
+                )
+                self.assertTrue(proj.check()["ok"])
+        finally:
+            if prev_idle is None:
+                os.environ.pop("KERFD_IDLE_TIMEOUT", None)
+            else:
+                os.environ["KERFD_IDLE_TIMEOUT"] = prev_idle
+
 
 if __name__ == "__main__":
     unittest.main()

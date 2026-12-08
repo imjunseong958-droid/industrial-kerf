@@ -31,7 +31,7 @@ from .kernel import (
     Transition,
     compile_check,
 )
-from .project import ClipRef, DocumentError, EngineUnavailable, Project, Sequence, read_project
+from .project import ClipRef, DocumentError, EngineUnavailable, Project, Sequence, look, read_project
 from .vision import (
     analyze_video_beats_and_cuts,
     estimate_depth_proxy,
@@ -85,6 +85,7 @@ __all__ = [
     "estimate_depth_proxy",
     "extract_foreground_mask",
     "extract_instance_crop",
+    "look",
     "mold_frame_to_glb",
     "read_glb",
     "read_project",

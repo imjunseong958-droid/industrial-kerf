@@ -30,7 +30,7 @@ WORLD_OBJECT_SCHEMA = "kerf.world.object.v1"
 WORLD_SHEET_SCHEMA = "kerf.world.sheet.v1"
 """What a world's matrix sheet names itself by."""
 
-REQUIRES = ("errors-json", "proposals-json", "index", "world-build", "world-observe", "picture", "world-frames", "world-build-sizes", "world-cage", "scene", "worker", "view-written", "edit-view", "scene-png", "view-lines", "view-pose-keys")
+REQUIRES = ("errors-json", "proposals-json", "index", "world-build", "world-observe", "picture", "world-frames", "world-build-sizes", "world-cage", "scene", "worker", "view-written", "edit-view", "scene-png", "view-lines", "view-pose-keys", "look")
 """What this package relies on that a `kerf` of this contract's version may be too early to
 have, by the names `kerf contract` lists as `features`: failures as JSON (`--errors json`),
 proposals read and answered as JSON (`--json`), a media file read by the engine
@@ -44,9 +44,9 @@ commands answered by one process that stays (`kerf worker`), a document's keyed
 parameters as it writes them, read even where it is refused (`kerf check --view`),
 what an edit script sets, as the engine runs it (`kerf edit --view`), a picture's
 pixels written as a PNG (`kerf scene`, op `png`), each line of a document as the
-engine's lexer takes it apart (`lines` of `kerf check --view`), and a clip's pose numbers
+engine's lexer takes it apart (`lines` of `kerf check --view`), a clip's pose numbers
 keyed frame by frame, on a world's own frames where it asks (`poseKeys` of the same view,
-`--view-fps`)."""
+`--view-fps`), and direct access to built-in `look` analyzers and Rust solvers (`kerf look`)."""
 
 SCHEMAS = (WORLD_ANCHOR_SCHEMA, WORLD_OBJECT_SCHEMA, WORLD_SHEET_SCHEMA)
 """Every schema this package writes or reads by name."""
