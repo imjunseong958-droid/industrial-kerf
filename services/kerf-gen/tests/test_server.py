@@ -3,6 +3,7 @@ import hashlib
 import http.client
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import time
@@ -61,6 +62,8 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(status, 401)
             self.assertIn("API key", said["error"])
         self.assertEqual(self.ask("GET", "/v1/models")[0], 200)
+        # Which version of the API it speaks is asked first, with the key.
+        self.assertEqual(self.ask("GET", "/v1"), (200, server.api_info()))
         # One made while it runs is taken at once.
         later = keys.add(self.data, "later")
         self.assertEqual(self.ask("GET", "/v1/models", key=later)[0], 200)
@@ -85,6 +88,28 @@ class ServerTest(unittest.TestCase):
             status, said = self.ask("POST", "/v1/generations", self.request(out=bad_out))
             self.assertEqual(status, 400, f"expected 400 for out={bad_out!r}")
             self.assertIn("`out`", said["error"])
+
+    def test_a_still_preview_of_a_still_guide_answers_a_picture(self):
+        folder = tempfile.mkdtemp()
+        guide = os.path.join(folder, "guide.png")
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+             "-i", "testsrc2=size=320x192:rate=1", "-frames:v", "1", guide],
+            check=True,
+        )
+        with open(guide, "rb") as file:
+            data = file.read()
+        sha256 = hashlib.sha256(data).hexdigest()
+        self.assertEqual(self.ask("PUT", f"/v1/files/{sha256}", data)[0], 201)
+        status, said = self.ask(
+            "POST", "/v1/preview", self.request(guide=sha256, out="still.png", more={"preview": "true"})
+        )
+        self.assertEqual(status, 200, said)
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        connection.request("GET", f"/v1/files/{said['out']}", headers={"Authorization": f"Bearer {self.key}"})
+        made = connection.getresponse().read()
+        connection.close()
+        self.assertEqual(made[1:4], b"PNG")
 
     def test_a_request_stopped_while_it_runs_ends_cancelled_and_stays_so(self):
         status, created = self.ask("POST", "/v1/generations", self.request(more={"hold": "30"}))

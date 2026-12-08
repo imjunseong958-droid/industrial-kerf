@@ -3,8 +3,8 @@
 //! sent with the files it names and followed until its file is made.
 
 use kerf_generate_api::{
-    path, ApiError, Created, GenerateRequest, GenerationState, ModelList, NamedModel,
-    PreviewResponse, Sha256, AUTHORIZATION,
+    path, ApiError, ApiInfo, Created, GenerateRequest, GenerationState, ModelList, NamedModel,
+    PreviewResponse, Sha256, API_VERSION, AUTHORIZATION,
 };
 use kerf_generate_api::{GenerateError, Generation, HostResult as Result};
 use serde::{Deserialize, Serialize};
@@ -98,8 +98,41 @@ fn failed(what: impl Into<String>) -> GenerateError {
     GenerateError::msg(what.into())
 }
 
+/// Whether the server at `url` speaks the version of the API this Kerf does: what it answers
+/// at `GET /v1`, or, where it answers 404, version 1, as a server from before that was asked.
+fn speaks_this_api(url: &str, key: Option<&str>) -> std::result::Result<(), String> {
+    let mut asked = agent(Some(LISTING)).get(format!("{url}{}", path::INFO));
+    if let Some(key) = key {
+        asked = asked.header(AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let mut response = asked
+        .call()
+        .map_err(|error| format!("cannot reach {url}: {error}"))?;
+    match response.status().as_u16() {
+        404 => Ok(()),
+        status if (200..300).contains(&status) => {
+            let info = response
+                .body_mut()
+                .read_json::<ApiInfo>()
+                .map_err(|error| {
+                    format!("{url} said which API it speaks in a way Kerf does not read: {error}")
+                })?;
+            if info.api == API_VERSION {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{url} speaks version {} of the Kerf generation API, and this Kerf speaks version {API_VERSION}: use a Kerf and a server of one version",
+                    info.api
+                ))
+            }
+        }
+        _ => Err(refused(url, &mut response)),
+    }
+}
+
 /// The models the server at `url` reaches, asked of it now with `key`.
 pub fn models(url: &str, key: Option<&str>) -> std::result::Result<Vec<NamedModel>, String> {
+    speaks_this_api(url, key)?;
     let mut asked = agent(Some(LISTING)).get(format!("{url}{}", path::MODELS));
     if let Some(key) = key {
         asked = asked.header(AUTHORIZATION, format!("Bearer {key}"));

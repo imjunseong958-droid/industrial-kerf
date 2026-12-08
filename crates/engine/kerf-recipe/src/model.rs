@@ -29,34 +29,6 @@ pub use kerf_generate_api::{
 };
 pub use kerf_model::making::{names_a_guide, Ask, Source, FILES, MOVES, REGIONS, SIGNAL};
 
-// What a line hands a model is named once in the language and once in the API a server reads:
-// the two say the same names.
-const _: () = {
-    const fn same(a: &str, b: &str) -> bool {
-        let (a, b) = (a.as_bytes(), b.as_bytes());
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut at = 0;
-        while at < a.len() {
-            if a[at] != b[at] {
-                return false;
-            }
-            at += 1;
-        }
-        true
-    }
-    use kerf_generate_api::reads;
-    assert!(same(REGIONS, reads::REGIONS));
-    assert!(same(SIGNAL, reads::SIGNAL));
-    assert!(same(MOVES, reads::MOVES));
-    let mut at = 0;
-    while at < FILES.len() {
-        assert!(same(FILES[at], reads::FILES[at]));
-        at += 1;
-    }
-};
-
 /// The request a model is asked of what `ask` asks, with every file where it is:
 /// `file` says where one of the project is, and `made` where one a step
 /// made is, the one this writes among them. `signals` and `moves` are the ones it

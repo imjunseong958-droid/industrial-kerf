@@ -79,6 +79,30 @@ pub enum Pass {
 }
 
 impl Pass {
+    /// Every pass, in the order they are declared.
+    pub const ALL: [Self; 7] = [
+        Self::Picture,
+        Self::Ids,
+        Self::Depth,
+        Self::Relative,
+        Self::Normals,
+        Self::Motion,
+        Self::Clay,
+    ];
+
+    /// Whether a single frame has it: motion is between frames.
+    pub fn in_a_still(self) -> bool {
+        match self {
+            Self::Motion => false,
+            Self::Picture
+            | Self::Ids
+            | Self::Depth
+            | Self::Relative
+            | Self::Normals
+            | Self::Clay => true,
+        }
+    }
+
     /// The pass a step's `pass=` names.
     pub fn parse(name: &str) -> Option<Self> {
         match name {
@@ -271,8 +295,17 @@ pub struct Ask {
     pub out: String,
 }
 
+/// The file a `generate` step hands a model to follow.
+pub const GUIDE: &str = "guide";
+/// The first frame a `generate` step hands a model.
+pub const FIRST: &str = "first";
+/// The last frame a `generate` step hands a model.
+pub const LAST: &str = "last";
+/// A picture a `generate` step hands a model to look like.
+pub const REF: &str = "ref";
+
 /// The files a `generate` step hands a model, by the names it gives them.
-pub const FILES: [&str; 4] = ["guide", "first", "last", "ref"];
+pub const FILES: [&str; 4] = [GUIDE, FIRST, LAST, REF];
 
 /// The name a `generate` step hands a model a signal by.
 pub const SIGNAL: &str = "signal";

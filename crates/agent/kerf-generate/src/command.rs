@@ -67,6 +67,25 @@ pub(crate) fn generate(
     }
 }
 
+/// The names of the blanks a program's command `words` hold (`{steps}` is `steps`).
+pub(crate) fn blanks(words: &[String]) -> Vec<String> {
+    let mut names = Vec::new();
+    for word in words {
+        let mut rest = word.as_str();
+        while let Some(open) = rest.find('{') {
+            rest = &rest[open + 1..];
+            if let Some((name, tail)) = rest
+                .split_once('}')
+                .filter(|(name, _)| kerf_model::making::file_name(name))
+            {
+                names.push(name.to_owned());
+                rest = tail;
+            }
+        }
+    }
+    names
+}
+
 /// A number as a blank is filled with it: a whole one without a point.
 fn number_text(number: &serde_json::Number) -> String {
     match number.as_f64() {

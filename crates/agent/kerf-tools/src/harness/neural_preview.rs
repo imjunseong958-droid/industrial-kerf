@@ -345,6 +345,7 @@ impl KerfMcpRouter {
         }
 
         let model_reads = generator.model_reads(&model);
+        let model_more = generator.model_more(&model);
         let catalog = self.catalog();
         let prompt_override = pv
             .prompt
@@ -360,6 +361,7 @@ impl KerfMcpRouter {
             spec: &spec,
             model: &model,
             model_reads: &model_reads,
+            model_more: &model_more,
             still,
             still_at,
             seconds,
@@ -381,10 +383,9 @@ impl KerfMcpRouter {
         // Reserve one preview slot right before invoking the external/local preview model.
         self.authorize_preview(true)?;
 
-        let request_file = work_dir.join("request.json");
         let generation = Generation {
             request: &prepared.request,
-            file: &request_file,
+            file: &prepared.request_file,
             directory: &self.dir,
             cancellation: &self.cancel,
         };
@@ -407,13 +408,15 @@ impl KerfMcpRouter {
             .and_then(|s| s.get("warm_started"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // How it decoded, as the server says, else as it was asked: none where the model
+        // takes no `decode`, so was never asked one.
         let decode_mode = preview_res
             .stats
             .as_ref()
             .and_then(|s| s.get("decode_mode"))
             .and_then(Value::as_str)
-            .unwrap_or(&decode)
-            .to_owned();
+            .map(str::to_owned)
+            .or_else(|| prepared.request.more.get("decode").cloned());
 
         let mut preview_json = json!({
             "model": model,
@@ -426,6 +429,10 @@ impl KerfMcpRouter {
         });
         if let Some(rel) = saved_rel {
             preview_json["savedTo"] = json!(rel);
+        }
+        // The session the server keeps warm, which is also the branch its checkpoints are by.
+        if let Some(session) = prepared.request.more.get("session") {
+            preview_json["session"] = json!(session);
         }
         if let Some(ref rep) = prepared.bundle_report {
             preview_json["bundlePasses"] = json!(rep.passes);

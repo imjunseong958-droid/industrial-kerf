@@ -986,6 +986,7 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
     assert_eq!(said["cli"], 2);
     assert_eq!(said["ipc"], 1);
     assert_eq!(said["mcp"], "2024-11-05");
+    assert_eq!(said["generation"], kerf_generate::api::API_VERSION);
     let schemas: Vec<&str> = said["schemas"]
         .as_array()
         .expect("schemas")

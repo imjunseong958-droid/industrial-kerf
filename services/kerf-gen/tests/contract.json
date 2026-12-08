@@ -5,6 +5,14 @@
   "error": {
     "error": "no such request"
   },
+  "info": {
+    "api": 1,
+    "serves": [
+      "preview",
+      "checkpoints",
+      "memory"
+    ]
+  },
   "models": {
     "models": [
       {
@@ -34,6 +42,20 @@
     "stats": {
       "warm_started": true
     }
+  },
+  "reads": {
+    "files": [
+      "guide",
+      "first",
+      "last",
+      "ref"
+    ],
+    "guide": "^guide_[a-z0-9]+$",
+    "others": [
+      "signal",
+      "moves",
+      "regions"
+    ]
   },
   "request": {
     "first": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",

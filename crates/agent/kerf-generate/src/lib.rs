@@ -122,18 +122,31 @@ impl Generator {
     /// Return the declared `reads` list for `model` (e.g. `["guide", "guide_depth", ...]`), or empty
     /// when unknown.
     pub fn model_reads(&self, model: &str) -> Vec<String> {
-        let found = if let Some((provider, name)) = model.split_once('/') {
-            self.catalog
-                .models
-                .iter()
-                .find(|m| m.provider == provider && m.name == name)
-        } else {
-            self.catalog.models.iter().find(|m| m.name == model)
-        };
-        found
-            .and_then(|m| m.spec.as_ref())
+        self.catalog
+            .spec(model)
             .and_then(|s| s.reads.clone())
             .unwrap_or_default()
+    }
+
+    /// The names `model` says a line can set for it (`takes.more`), and for a program on this
+    /// computer the blanks its command names too (`{steps}`), or none when unknown.
+    pub fn model_more(&self, model: &str) -> Vec<String> {
+        let Ok(found) = self.catalog.find(model) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = found
+            .spec
+            .iter()
+            .flat_map(|spec| spec.more.keys().cloned())
+            .collect();
+        if let Some((_, ProviderSettings::Command { run, .. })) = self
+            .settings
+            .providers()
+            .find(|(name, _)| *name == found.provider)
+        {
+            names.extend(command::blanks(run));
+        }
+        names
     }
 
     /// Pick the first configured guide-following model suitable for live neural preview

@@ -846,7 +846,7 @@ pub(crate) struct AdjointFitInput {
 pub(crate) struct BundleInput {
     /// Project-relative `.kpb` output file path.
     pub(crate) out: String,
-    /// G-buffer passes to pack (`clay`, `depth`, `normals`, `ids`, `motion`).
+    /// G-buffer passes to pack (`clay`, `depth`, `relative`, `normals`, `ids`, `motion`, `picture`).
     #[serde(default)]
     pub(crate) passes: Vec<String>,
     /// Output width in pixels.
