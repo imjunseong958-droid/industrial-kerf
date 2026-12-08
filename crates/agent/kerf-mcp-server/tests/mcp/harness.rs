@@ -9939,7 +9939,7 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
         eprintln!("skipping: ffmpeg is not installed");
         return;
     }
-    let scene = |crate_x: f64| {
+    let scene = |crate_x: f64, crate_width: f64| {
         format!(
             "kerf 1\nproject name=\"match\"\nsequence s1 rate=12 size=320x180\n  \
              track V1 video\n    clip floor gen=shape@1 at=0f dur=12f\n      \
@@ -9947,13 +9947,13 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
              track V2 video\n    clip back gen=shape@1 at=0f dur=12f\n      \
              set width=10 height=5 fill=#33557a three_d=true y=-1.5 z=9\n  \
              track V3 video\n    clip crate gen=mesh@1 at=0f dur=12f\n      \
-             set kind=box width=0.4 height=0.4 length=0.4 color=#c84020 x={crate_x} y=0.3 z=2.5\n  \
+             set kind=box width={crate_width} height=0.4 length=0.4 color=#c84020 x={crate_x} y=0.3 z=2.5\n  \
              track V4 video\n    clip card gen=shape@1 at=0f dur=12f\n      \
              set width=0.8 height=0.8 fill=#e0d040 three_d=true x=-0.25 y=-0.3 z=1.5\n"
         )
     };
     let dir = TempDir::new().unwrap();
-    let truth = kerf_lang::parse_document(&scene(0.2), kerf_model::Catalog::builtin())
+    let truth = kerf_lang::parse_document(&scene(0.2, 0.4), kerf_model::Catalog::builtin())
         .unwrap()
         .project;
     kerf_engine::render::still::write_guide_mp4(
@@ -9966,7 +9966,7 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
         &dir.path().join("ref.mp4"),
     )
     .unwrap();
-    std::fs::write(dir.path().join("project.kerf"), scene(0.0)).unwrap();
+    std::fs::write(dir.path().join("project.kerf"), scene(0.0, 0.4)).unwrap();
     let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
     let router = router_on(dir.path(), Some(&kerfd));
     let at = json!(["0f", "6f", "11f"]);
@@ -10047,4 +10047,24 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
         json!({"proxy": {"compare": {"reference": "short.mp4", "at": ["11f"]}}}),
     );
     assert_eq!(short["code"], "INVALID_ARGUMENTS", "{short}");
+
+    // A crate drawn too narrow is widened back by its own size, to within the pixel either side
+    // that a compared frame 108 high resolves (about 0.07 of a width this small), and the fit
+    // shows itself.
+    let narrow = TempDir::new().unwrap();
+    std::fs::copy(dir.path().join("ref.mp4"), narrow.path().join("ref.mp4")).unwrap();
+    std::fs::write(narrow.path().join("project.kerf"), scene(0.2, 0.3)).unwrap();
+    let router = router_on(narrow.path(), Some(&kerfd));
+    let widened = ok(
+        &router,
+        "look",
+        json!({"proxy": {"fitScene": {"reference": "ref.mp4", "at": at, "numbers": [{"clip": "crate", "params": ["width"]}], "overlay": "fit.png"}}}),
+    )["fitScene"]
+        .clone();
+    let by = widened["moves"][0]["by"].as_f64().expect("a move");
+    assert!(
+        (by - 0.1).abs() < 0.08,
+        "the crate goes back to width 0.4: {widened}"
+    );
+    assert!(narrow.path().join("fit.png").is_file(), "{widened}");
 }

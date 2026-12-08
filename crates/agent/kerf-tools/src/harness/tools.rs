@@ -664,6 +664,8 @@ pub(crate) struct FitSceneInput {
     /// Most scenes the coarse search draws, the fine one half as many again (`10..=2000`, default 600).
     #[schemars(range(min = 10, max = 2000))]
     pub(crate) evals: Option<usize>,
+    /// Project-relative `.png` to write the fitted scene's worst frame to, its region boundaries in red over the reference: the check after a fit, in the same call.
+    pub(crate) overlay: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -672,9 +674,9 @@ pub(crate) struct FitSceneInput {
 pub(crate) struct FitNumbersInput {
     /// The clip's id.
     pub(crate) clip: String,
-    /// Which of `x`, `y`, `z`, `scale`, `rotate_y` to move.
+    /// Which of `x`, `y`, `z`, `scale`, `rotate_y`, and the sizes its generator says (`width`, `height`, `length`), to move.
     pub(crate) params: Vec<String>,
-    /// It stands on something: as its `scale` moves, its `y` moves so its bottom stays where it is (needs a `height`).
+    /// It stands on something: as its `scale` or `height` moves, its `y` moves so its bottom stays where it is (needs a `height`).
     #[serde(default)]
     pub(crate) stand: bool,
 }
@@ -687,7 +689,7 @@ pub(crate) struct ProxyInput {
     pub(crate) matte: Option<String>,
     /// How well the authored scene reproduces a reference video, with no matte: how far the scene's region boundaries sit from the reference's edges (`edgePx`, the measure to lower) and the bits a pixel the reference costs under the scene's regions (`bitsPerPx`, which tells a scene far off from one near), frame by frame; with `weigh`, which numbers the picture does not fix; with `overlay`, a picture of the worst frame.
     pub(crate) compare: Option<CompareInput>,
-    /// Move the named numbers of authored clips (`x`, `y`, `z`, `scale`, `rotate_y`; a keyed one moves every key alike) so the scene's region boundaries sit on the reference video's edges (`compare`'s `edgePx`), each held near where it is; returns the before/after match and a `script` of `set` lines.
+    /// Move the named numbers of authored clips (`x`, `y`, `z`, `scale`, `rotate_y`, and sizes `width`/`height`/`length`; a keyed one moves every key alike) so the scene's region boundaries sit on the reference video's edges (`compare`'s `edgePx`), each held near where it is; returns the before/after match and a `script` of `set` lines.
     #[serde(rename = "fitScene")]
     pub(crate) fit_scene: Option<FitSceneInput>,
     /// Subset of 3D proxy clip ids to evaluate (default: all 3D clips).

@@ -23,7 +23,8 @@
 //!
 //! [`fit_scene`] moves the numbers an author names coarse to fine: the code length leads a draft far
 //! off back near, kept only where the edge distance ([`edge_cost`], to the reference's colour
-//! edges) clearly agrees, and the edge distance then settles it to within a compared pixel. On
+//! edges) and the code length together agree, and their sum then settles it: the edge distance
+//! where it can tell scenes apart, the code length within the pixel where it cannot. On
 //! authored scenes with known depth both measures tell a scene far off from one near by a wide
 //! margin, and neither tells apart versions a pixel or so apart. Each number is held near where
 //! the author put it by a Gaussian prior, so a direction the picture does not decide stays as the
@@ -56,15 +57,28 @@ const EDGE_STEEP: f64 = 60.0;
 /// for a step, is one the picture does not fix.
 const FLAT_PX: f64 = 0.1;
 
-/// The numbers of a clip a fit may move and [`unconstrained`] weighs: where it is and how big.
-pub const FITTABLE: [&str; 5] = ["x", "y", "z", "scale", "rotate_y"];
+/// The numbers of a clip a fit may move: where it is, how it turns and how big, by its scale or by
+/// the sizes of what its generator makes (a box's `width`, `height` and `length`, a person's
+/// `height`, a shape's `width` and `height`).
+pub const FITTABLE: [&str; 8] = [
+    "x", "y", "z", "scale", "rotate_y", "width", "height", "length",
+];
+
+/// The numbers [`unconstrained`] weighs for a clip named to it: where it is, how it turns, and its
+/// scale.
+pub const WEIGHED: [&str; 5] = ["x", "y", "z", "scale", "rotate_y"];
+
+/// Whether `param` is a size of what a clip's generator makes, which only a clip that says it has.
+fn is_size(param: &str) -> bool {
+    matches!(param, "width" | "height" | "length")
+}
 
 /// A step of `param`: about what moves a thing in front of the camera by a pixel at the size the
 /// scene is compared at.
 fn step_of(param: &str) -> f64 {
     match param {
         "z" => 0.05,
-        "scale" => 0.02,
+        "scale" | "width" | "height" | "length" => 0.02,
         "rotate_y" => 1.0,
         _ => 0.01,
     }
@@ -75,6 +89,7 @@ fn prior_width(param: &str) -> f64 {
     match param {
         "z" => 0.5,
         "scale" => 0.1,
+        "width" | "height" | "length" => 0.2,
         "rotate_y" => 10.0,
         _ => 0.1,
     }
@@ -400,11 +415,6 @@ fn code_bits_of(reference: &Reference, counts: &[f64]) -> f64 {
     nats / std::f64::consts::LN_2
 }
 
-/// How much a coarse move must lower the edge distance, in compared pixels, to be kept: below it
-/// the edge distance does not tell two scenes apart, and a coarse move it does not clearly back is
-/// drift.
-const EDGE_MARGIN: f64 = 0.05;
-
 /// Past this far from the reference's nearest edge, in compared pixels, a boundary is as wrong as
 /// it gets: a stray edge in the reference cannot pull a fit from across the frame.
 const EDGE_CAP: f64 = 6.0;
@@ -654,10 +664,12 @@ fn param_of<'a>(clip: &'a Clip, key: &str) -> Option<&'a Param> {
     })
 }
 
-/// Whether `number` can be moved: a number, or keys of one, or not said at all.
+/// Whether `number` can be moved: a number, or keys of one, or a place the clip does not say (a
+/// size it does not say is not one it has).
 fn movable(seq: &Sequence, number: &ClipNumber) -> bool {
     match clip_of(seq, &number.clip).and_then(|clip| param_of(clip, &number.param)) {
-        None | Some(Param::Static(Value::Number(_))) => true,
+        None => !is_size(&number.param),
+        Some(Param::Static(Value::Number(_))) => true,
         Some(Param::Animated(keys)) => keys.iter().all(|k| matches!(k.value, Value::Number(_))),
         Some(_) => false,
     }
@@ -699,9 +711,20 @@ fn shift(project: &mut Project, seq_id: &str, number: &ClipNumber, delta: f64) -
     Ok(())
 }
 
-/// How far below its pivot a standing clip's bottom is for each unit of scale: its `height` at
-/// rest times how far its pivot (`anchor_y`, clip heights from its middle) is above its bottom.
-fn bottom_of(seq: &Sequence, clip: &str) -> Result<f64> {
+/// A clip that stands: what holds its bottom where it is as its size moves.
+#[derive(Clone, Debug)]
+struct Stance {
+    clip: String,
+    /// Its `height` and `scale` at rest.
+    height: f64,
+    scale: f64,
+    /// How far its pivot (`anchor_y`, clip heights from its middle) is above its bottom, in its
+    /// heights.
+    lift: f64,
+}
+
+/// How `clip` stands: its `height` (which it must have), `scale` and `anchor_y` at rest.
+fn stance_of(seq: &Sequence, clip: &str) -> Result<Stance> {
     let found = clip_of(seq, clip);
     let number = |key: &str| {
         found
@@ -713,17 +736,22 @@ fn bottom_of(seq: &Sequence, clip: &str) -> Result<f64> {
             "`{clip}` is said to stand but has no `height` to keep its bottom by"
         ))
     })?;
-    Ok(height * (0.5 - number("anchor_y").unwrap_or(0.0)))
+    Ok(Stance {
+        clip: clip.to_owned(),
+        height,
+        scale: number("scale").unwrap_or(1.0),
+        lift: 0.5 - number("anchor_y").unwrap_or(0.0),
+    })
 }
 
 /// The sequence `seq_id` of `project` with each of `numbers` moved by its `deltas`, and each of
-/// `standing` (clip, [`bottom_of`]) whose scale moved moved up or down so its bottom stays.
+/// `standing` whose scale or height moved moved up or down so its bottom stays.
 fn moved(
     project: &Project,
     seq_id: &str,
     numbers: &[ClipNumber],
     deltas: &[f64],
-    standing: &[(String, f64)],
+    standing: &[Stance],
 ) -> Result<Project> {
     let mut project = project.clone();
     for (number, delta) in numbers.iter().zip(deltas) {
@@ -731,19 +759,24 @@ fn moved(
             shift(&mut project, seq_id, number, *delta)?;
         }
     }
-    for (clip, height) in standing {
-        let grew: f64 = numbers
-            .iter()
-            .zip(deltas)
-            .filter(|(n, _)| n.clip == *clip && n.param == "scale")
-            .map(|(_, d)| d)
-            .sum();
-        if grew != 0.0 {
+    for stance in standing {
+        let grew = |param: &str| -> f64 {
+            numbers
+                .iter()
+                .zip(deltas)
+                .filter(|(n, _)| n.clip == stance.clip && n.param == param)
+                .map(|(_, d)| d)
+                .sum()
+        };
+        let (taller, bigger) = (grew("height"), grew("scale"));
+        if taller != 0.0 || bigger != 0.0 {
+            let reach =
+                (stance.height + taller) * (stance.scale + bigger) - stance.height * stance.scale;
             let y = ClipNumber {
-                clip: clip.clone(),
+                clip: stance.clip.clone(),
                 param: "y".to_owned(),
             };
-            shift(&mut project, seq_id, &y, -height * grew)?;
+            shift(&mut project, seq_id, &y, -reach * stance.lift)?;
         }
     }
     Ok(project)
@@ -929,6 +962,8 @@ pub fn unconstrained(
 pub struct SceneFit {
     pub before: SceneMatch,
     pub after: SceneMatch,
+    /// The project with the moves made.
+    pub fitted: Project,
     /// Each number, with how far the fit moved it.
     pub moves: Vec<(ClipNumber, f64)>,
     pub script: String,
@@ -987,7 +1022,7 @@ fn pattern_search(
 }
 
 /// Move `numbers` of the scene of `sequence` to match `reference`, coarse to fine: a search on the
-/// code length a pixel first, kept only where it lowers the edge distance ([`edge_cost`]) too, then
+/// code length a pixel first, of where things are and how they turn alone, kept only where it lowers the edge distance ([`edge_cost`]) too, then
 /// a search on the edge distance, in pixels. Each number is held to where it is by a Gaussian
 /// prior of weight `prior` (pixels of edge distance for a move of one [`prior_width`]; the coarse
 /// search, in bits a pixel, holds it a hundredth as hard, so a draft far off can travel); each
@@ -1013,9 +1048,9 @@ pub fn fit_scene(
     let drawn = Drawn::new(project, catalog, sequence)?;
     let seq = kerf_core::program::program_sequence(project, sequence)?;
     check_numbers(numbers, seq).map_err(EngineError::msg)?;
-    let standing: Vec<(String, f64)> = standing
+    let standing: Vec<Stance> = standing
         .iter()
-        .map(|clip| Ok((clip.clone(), bottom_of(seq, clip)?)))
+        .map(|clip| stance_of(seq, clip))
         .collect::<Result<_>>()?;
     let times: Vec<Time> = reference.frames.iter().map(|f| f.at).collect();
     let evaluations = std::cell::Cell::new(0usize);
@@ -1039,17 +1074,46 @@ pub fn fit_scene(
         ))
     };
     let n = numbers.len();
+    // What the fine search lowers: the edge distance, and within the pixel where it cannot tell
+    // two scenes apart (it is 0 there), the code length.
+    let settled = |(bits, edges): (f64, f64)| edges + bits;
     let still = vec![0.0; n];
     // Coarse: the code length leads a scene far off back near; what it reaches is kept only if
     // the edge distance, the measure that ranks a scene's versions as their depth does, agrees.
-    let coarse = pattern_search(
-        numbers,
-        &still,
-        |deltas| Ok(measure(deltas)?.0 + prior / 100.0 * held(deltas)),
-        &evaluations,
-        max_evals,
-    )?;
-    let start = if coarse != still && measure(&coarse)?.1 < measure(&still)?.1 - EDGE_MARGIN {
+    // The coarse search moves where things are and how they turn, never how big: held this loosely,
+    // a size would slide along the distance against size that the picture does not decide (a
+    // person grown and moved back looks the same), so sizes wait for the fine search's prior.
+    let placing: Vec<usize> = (0..n)
+        .filter(|k| {
+            !matches!(
+                numbers[*k].param.as_str(),
+                "scale" | "width" | "height" | "length"
+            )
+        })
+        .collect();
+    let spread = |placed: &[f64]| -> Vec<f64> {
+        let mut deltas = vec![0.0; n];
+        for (k, delta) in placing.iter().zip(placed) {
+            deltas[*k] = *delta;
+        }
+        deltas
+    };
+    let placed: Vec<ClipNumber> = placing.iter().map(|k| numbers[*k].clone()).collect();
+    let coarse = if placed.is_empty() {
+        still.clone()
+    } else {
+        spread(&pattern_search(
+            &placed,
+            &vec![0.0; placed.len()],
+            |placed| {
+                let deltas = spread(placed);
+                Ok(measure(&deltas)?.0 + prior / 100.0 * held(&deltas))
+            },
+            &evaluations,
+            max_evals,
+        )?)
+    };
+    let start = if coarse != still && settled(measure(&coarse)?) < settled(measure(&still)?) {
         coarse
     } else {
         still
@@ -1061,7 +1125,7 @@ pub fn fit_scene(
         &start,
         |deltas| {
             let from_start: Vec<f64> = deltas.iter().zip(&start).map(|(d, s)| d - s).collect();
-            Ok(measure(deltas)?.1 + prior * held(&from_start))
+            Ok(settled(measure(deltas)?) + prior * held(&from_start))
         },
         &evaluations,
         max_evals + max_evals / 2,
@@ -1070,9 +1134,9 @@ pub fn fit_scene(
     let fitted = moved(project, &drawn.sequence, numbers, &deltas, &standing)?;
     let after = compare_scene(&fitted, catalog, sequence, reference)?;
     let mut said = numbers.to_vec();
-    for (clip, _) in &standing {
+    for stance in &standing {
         let y = ClipNumber {
-            clip: clip.clone(),
+            clip: stance.clip.clone(),
             param: "y".to_owned(),
         };
         if !said.contains(&y) {
@@ -1083,6 +1147,7 @@ pub fn fit_scene(
     Ok(SceneFit {
         before,
         after,
+        fitted,
         moves: numbers.iter().cloned().zip(deltas).collect(),
         script,
         evaluations: evaluations.get(),

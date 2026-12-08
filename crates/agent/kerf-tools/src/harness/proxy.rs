@@ -17,7 +17,7 @@ use kerf_engine::analysis::proxy::{
 };
 use kerf_engine::analysis::scene_match::{
     check_numbers, compare_scene, fit_scene, match_size, overlay, unconstrained, ClipNumber,
-    Reference, SceneMatch, FITTABLE,
+    Reference, SceneMatch, WEIGHED,
 };
 use kerf_model::{Project, Sequence, Time};
 use serde_json::{json, Value};
@@ -517,7 +517,7 @@ impl KerfMcpRouter {
                 .weigh
                 .iter()
                 .flat_map(|clip| {
-                    FITTABLE.iter().map(move |param| ClipNumber {
+                    WEIGHED.iter().map(move |param| ClipNumber {
                         clip: clip.clone(),
                         param: (*param).to_owned(),
                     })
@@ -644,7 +644,7 @@ impl KerfMcpRouter {
                 engine_error(error)
             }
         })?;
-        Ok(json!({
+        let mut said = json!({
             "before": scene_match_json(&fit.before),
             "after": scene_match_json(&fit.after),
             "moves": fit.moves.iter().map(|(n, by)| json!({
@@ -653,7 +653,24 @@ impl KerfMcpRouter {
             "script": fit.script,
             "evaluations": fit.evaluations,
             "elapsedMs": fit.elapsed_ms,
-        }))
+        });
+        if let Some(rel) = &req.overlay {
+            let path = safe_project_output(&self.dir, "fitScene.overlay", rel)?;
+            let worst = fit.after.frames[fit.after.worst_frame].at;
+            let frame =
+                overlay(&fit.fitted, &catalog, seq_id, &video, worst).map_err(engine_error)?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    McpError::new(
+                        McpCode::HandlerFailed,
+                        format!("cannot write `{rel}`: {error}"),
+                    )
+                })?;
+            }
+            kerf_engine::render::still::write_png(&frame, &path).map_err(engine_error)?;
+            said["overlay"] = json!(rel);
+        }
+        Ok(said)
     }
 
     /// Handle `look(fit=...)`: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit.
