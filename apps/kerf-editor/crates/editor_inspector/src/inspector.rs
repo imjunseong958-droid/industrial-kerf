@@ -44,7 +44,7 @@ use gpui::{
 };
 use kerf_bridge::{Command, EditOp, Event};
 use number::{Drag, Pending, Typing};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -93,6 +93,8 @@ pub struct InspectorView {
     fx_thumbs: HashMap<String, Arc<RenderImage>>,
     /// The body's scroll, back at the top for each clip chosen.
     scroll: ScrollHandle,
+    /// Where the playhead was on the clip last inspected ([`Inspected::at`]).
+    at_drawn: Cell<Option<f64>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -105,8 +107,14 @@ impl InspectorView {
         let playhead = session.read(cx).playhead.clone();
         let subscriptions = vec![
             cx.observe(&session, Self::session_notified),
-            // What the clip is at the playhead.
-            cx.observe(&playhead, |_, _, cx| cx.notify()),
+            // What the clip is at the playhead: drawn again only when the
+            // playhead is at another of the clip's frames, not for each of
+            // playback's frames with no clip chosen or the playhead off it.
+            cx.observe(&playhead, |this, _, cx| {
+                if this.clip_time(cx) != this.at_drawn.get() {
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&session, Self::bridge_event),
             cx.subscribe_in(
                 &name,
@@ -165,6 +173,7 @@ impl InspectorView {
             fx_preview_key: None,
             fx_thumbs: HashMap::new(),
             scroll: ScrollHandle::new(),
+            at_drawn: Cell::new(None),
             _subscriptions: subscriptions,
         }
     }
@@ -228,6 +237,13 @@ impl InspectorView {
             session.state.position,
             session.selection.len(),
         )
+    }
+
+    /// Where the playhead is on the clip inspected, as [`Inspected::at`]
+    /// says it; None with no clip.
+    fn clip_time(&self, cx: &Context<Self>) -> Option<f64> {
+        let position = self.session.read(cx).state.position;
+        clip::time_on(self.timeline.as_ref()?, self.clip.as_deref()?, position)
     }
 
     fn edit_ops(&mut self, ops: Vec<EditOp>, cx: &mut Context<Self>) {
@@ -341,7 +357,9 @@ impl Render for InspectorView {
             .flex_col()
             .overflow_hidden()
             .bg(theme::chrome());
-        let Some(clip) = self.inspected(cx) else {
+        let clip = self.inspected(cx);
+        self.at_drawn.set(clip.as_ref().map(|clip| clip.at));
+        let Some(clip) = clip else {
             // Its clip gone, a choice's menu has no button to stay under.
             self.close_choice(window, cx);
             let words = if self.timeline.is_none() {

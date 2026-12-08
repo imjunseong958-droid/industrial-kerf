@@ -91,7 +91,7 @@ pub use pointer::extend;
 pub use signal::{signal_at, signal_points};
 pub use strip::{active_sequence_label, strip_has_transport, StripFit};
 pub use tools::Tool;
-pub use viewport::{edge_pan_velocity, page_left, zoom_of_share, zoom_share};
+pub use viewport::{edge_pan_velocity, page_left, wheel_seek, zoom_of_share, zoom_share};
 pub use watch::{watch_look, watched_clips, ClipWatch, WatchLook};
 
 use drag::{Gesture, Pending};

@@ -225,6 +225,8 @@ impl SidebarView {
                 }
             }),
             cx.observe_global::<editor_session::session::UpdateGlobal>(|_, cx| cx.notify()),
+            // Signed in or out in another window: this one's foot says so too.
+            editor_session::session::follow_cloud(cx),
             cx.subscribe_in(&search, window, |this, field, event: &InputEvent, _, cx| {
                 match event {
                     InputEvent::Changed => {

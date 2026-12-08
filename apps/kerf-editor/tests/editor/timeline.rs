@@ -11,8 +11,9 @@ use kerf_editor::theme::{layout, motion};
 use kerf_editor::timeline::{
     activity_label, add_gain_key, band_line, drawn_along, edge_pan_velocity, extend, gain_at,
     gain_y, page_left, shown_version, signal_at, signal_points, stepped_height,
-    strip_has_transport, watch_look, watched_clips, zoom_of_share, zoom_share, ClipWatch, StripFit,
-    Tool, WatchLook, GAIN_CEILING, GAIN_FLOOR, TRACK_LEAST, TRACK_MOST, TRACK_STEPS,
+    strip_has_transport, watch_look, watched_clips, wheel_seek, zoom_of_share, zoom_share,
+    ClipWatch, StripFit, Tool, WatchLook, GAIN_CEILING, GAIN_FLOOR, TRACK_LEAST, TRACK_MOST,
+    TRACK_STEPS,
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -952,6 +953,30 @@ proptest! {
         let left = max_left * left_share;
         let next = page_left(true, left, width, pps, end, position, follow);
         prop_assert!(next >= 0.0 && next <= max_left + 1e-9, "{next} outside 0..={max_left}");
+    }
+
+    #[test]
+    fn the_wheel_moves_the_playhead_at_the_fit_and_leaves_it_while_zoomed(
+        width in 120.0f32..2000.0,
+        end in 2.0f64..600.0,
+        pos_share in 0.0f64..=1.0,
+        points in -400.0f32..400.0,
+        zoom_factor in 1.1f32..20.0,
+    ) {
+        let fit = (width - 20.0) / end as f32;
+        let position = end * pos_share;
+        // Zoomed in, the wheel pans the lanes: the playhead is not its to move.
+        prop_assert_eq!(wheel_seek(true, position, points, fit * zoom_factor, end), None);
+        // At the fit it goes the way the wheel turns, as far as the lanes would have
+        // moved under the pointer, and stops at the sequence's ends.
+        let to = wheel_seek(false, position, points, fit, end).expect("moved at the fit");
+        prop_assert!((0.0..=end).contains(&to), "{to} outside 0..={end}");
+        let asked = position + f64::from(points / fit);
+        if (0.0..=end).contains(&asked) {
+            prop_assert!((to - asked).abs() < 1e-9, "{to} for {asked}");
+        } else {
+            prop_assert_eq!(to, if asked < 0.0 { 0.0 } else { end });
+        }
     }
 
     #[test]

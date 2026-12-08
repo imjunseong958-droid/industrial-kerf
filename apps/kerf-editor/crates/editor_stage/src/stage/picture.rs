@@ -333,14 +333,19 @@ impl StageView {
                         .round()
                         .max(1.0) as u32,
                 );
-                session.read(cx).set_picture_target(target_px);
                 let framed = frame.is_some();
+                if !framed || covering {
+                    session.read(cx).set_picture_target(target_px);
+                }
                 let display = if let (Some(frame), false) = (frame, covering) {
                     let card = snap_bounds(contain(target_rect, frame.width, frame.height), scale);
                     let card_px = (
                         (f32::from(card.size.width) * scale).round().max(1.0) as u32,
                         (f32::from(card.size.height) * scale).round().max(1.0) as u32,
                     );
+                    // The session scales the frames to come to the card this one is
+                    // drawn in, pixel for pixel, so none is scaled again here.
+                    session.read(cx).set_picture_target(card_px);
                     let wanted =
                         editor_session::session::fitted_size((frame.width, frame.height), card_px);
                     let image = if frame.shown_size == wanted {

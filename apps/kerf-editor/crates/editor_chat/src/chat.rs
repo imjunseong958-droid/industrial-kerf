@@ -130,6 +130,11 @@ pub enum ChatEvent {
 
 // ---------------------------------------------------------------- the view
 
+/// What the conversation draws of the playhead: the open proposals nearest
+/// it first (the first is pinned), and the time the composer's stamp says
+/// struck through while requests go without it.
+type PlayheadShown = (Vec<String>, Option<String>);
+
 pub struct ChatView {
     session: Entity<Session>,
     composer: Entity<TextInput>,
@@ -143,6 +148,8 @@ pub struct ChatView {
     /// The version a card shows where it is not the newest, by proposal id.
     shown: HashMap<String, String>,
     book: ProposalBook,
+    /// What the conversation last drew of the playhead ([`Self::playhead_shown`]).
+    playhead_drawn: PlayheadShown,
     /// A request written while Kerf worked, to go when the turn ends, and
     /// the playhead time it goes with.
     queued: Queued,
@@ -243,8 +250,14 @@ impl ChatView {
         let playhead = session.read(cx).playhead.clone();
         let subscriptions = vec![
             // The card pinned is the one nearest the playhead, and the
-            // composer's struck-through stamp says its time.
-            cx.observe(&playhead, |_, _, cx| cx.notify()),
+            // composer's struck-through stamp says its time: drawn again
+            // only when either is another, not for each of playback's
+            // frames (the whole conversation is laid out each time).
+            cx.observe(&playhead, |this, _, cx| {
+                if this.playhead_shown(cx) != this.playhead_drawn {
+                    cx.notify();
+                }
+            }),
             // What the view follows of the session, followed as it changes.
             cx.observe(&session, |this, _, cx| {
                 this.follow_session(cx);
@@ -296,6 +309,7 @@ impl ChatView {
             folds: HashMap::new(),
             shown: HashMap::new(),
             book: ProposalBook::default(),
+            playhead_drawn: PlayheadShown::default(),
             queued: Queued::default(),
             stopping: false,
             copied: None,
@@ -611,10 +625,31 @@ impl Focusable for ChatView {
     }
 }
 
+impl ChatView {
+    /// What the conversation would draw of the playhead where it is now.
+    fn playhead_shown(&self, cx: &App) -> PlayheadShown {
+        let session = self.session.read(cx);
+        let snapshot = &session.state.snapshot;
+        let pins = pin_order(
+            &snapshot.proposals,
+            &self.book,
+            session.timeline(),
+            snapshot.proposal_timeline.as_ref(),
+            session.state.position,
+        );
+        let unstamped =
+            (!session.prefs.send_playhead && session.picture_open != Some(false)).then(|| {
+                editor_state::model::timecode(session.state.position, session.timeline().rate())
+            });
+        (pins, unstamped)
+    }
+}
+
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_newest(cx);
         self.follow_clock(cx);
+        self.playhead_drawn = self.playhead_shown(cx);
         // What is laid out this frame says again where it is.
         self.selections.borrow_mut().begin_frame();
         self.pictures.borrow_mut().clear();
