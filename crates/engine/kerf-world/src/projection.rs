@@ -48,10 +48,11 @@ pub use spec::{
 pub use specular::evaluate_rank2_atlas;
 
 use hole_fill::{fill_holes_anisotropic, fill_holes_isotropic};
+use kerf_kernel::spatial::{sample_ewa_taps, PullbackMetric};
 use math::{
-    camera_pullback_metric, clamp_metric_f32, compute_trust_u8, cross3, dot3, edge2d,
-    fuse_multiview_huber, linear_to_srgb_u8, luma709, norm3, sub3, triangle_uv_tangents, unit3,
-    SRGB_TO_LINEAR_LUT,
+    camera_pullback_jacobian, clamp_metric_f32, compute_trust_u8, cross3, dot3, edge2d,
+    fuse_multiview_huber, linear_to_srgb_u8, luma709, metric_from_jacobian, norm3, sub3,
+    triangle_uv_tangents, unit3, SRGB_TO_LINEAR_LUT,
 };
 use sheaf::{solve_sheaf_exposure, OverlapSample};
 use specular::{fit_global_specular_lobe, fit_texel_rank2_nnls, multi_view_angular_spread_deg};
@@ -1059,8 +1060,10 @@ fn sample_texel_observations(
 
         let ow = prep.width;
         let oh = prep.height;
-        let fx = u * ow as f64 - 0.5;
-        let fy = v * oh as f64 - 0.5;
+        let uu = u * ow as f64;
+        let vv = v * oh as f64;
+        let fx = uu - 0.5;
+        let fy = vv - 0.5;
         let ix = fx.round().clamp(0.0, (ow - 1) as f64) as usize;
         let iy = fy.round().clamp(0.0, (oh - 1) as f64) as usize;
 
@@ -1069,6 +1072,15 @@ fn sample_texel_observations(
         if z_ref.is_finite() && ahead > f64::from(z_ref) * (1.0 + slope_tol) + tol.depth_tol_abs {
             continue;
         }
+        let z_anchor = if z_ref.is_finite() {
+            f64::from(z_ref).min(ahead)
+        } else {
+            ahead
+        };
+        // Floor depth tolerance by a few f32 ULPs so `depth_tol_rel == 0 && depth_tol_abs == 0`
+        // does not reject on-surface EWA taps purely from f32 z-buffer quantization.
+        let depth_margin_base = (z_anchor * slope_tol + tol.depth_tol_abs)
+            .max(4.0 * f64::from(f32::EPSILON) * z_anchor.max(1.0));
 
         let x0 = fx.floor().clamp(0.0, (ow - 1) as f64) as usize;
         let y0 = fy.floor().clamp(0.0, (oh - 1) as f64) as usize;
@@ -1083,19 +1095,6 @@ fn sample_texel_observations(
             continue;
         }
 
-        let wx = (fx - x0 as f64).clamp(0.0, 1.0);
-        let wy = (fy - y0 as f64).clamp(0.0, 1.0);
-        let c00 = prep.linear_rgb[y0 * ow + x0];
-        let c10 = prep.linear_rgb[y0 * ow + x1];
-        let c01 = prep.linear_rgb[y1 * ow + x0];
-        let c11 = prep.linear_rgb[y1 * ow + x1];
-        let inv_g = if apply_gain { prep.inv_gain } else { [1.0; 3] };
-        let rgb = [0, 1, 2].map(|ch| {
-            let top = f64::from(c00[ch]) * (1.0 - wx) + f64::from(c10[ch]) * wx;
-            let bot = f64::from(c01[ch]) * (1.0 - wx) + f64::from(c11[ch]) * wx;
-            ((top * (1.0 - wy) + bot * wy) * inv_g[ch]).max(0.0)
-        });
-
         let border_u = u.min(1.0 - u).clamp(0.0, 0.05) / 0.05;
         let border_v = v.min(1.0 - v).clamp(0.0, 0.05) / 0.05;
         let border_w = 0.25 + 0.75 * border_u.min(border_v);
@@ -1104,10 +1103,28 @@ fn sample_texel_observations(
             continue;
         }
 
-        let metric = if let Some((du_l, dv_l)) = local_tangents {
+        let bilinear_at =
+            |sx0: usize, sy0: usize, sx1: usize, sy1: usize, wx: f64, wy: f64| -> [f64; 3] {
+                let c00 = prep.linear_rgb[sy0 * ow + sx0];
+                let c10 = prep.linear_rgb[sy0 * ow + sx1];
+                let c01 = prep.linear_rgb[sy1 * ow + sx0];
+                let c11 = prep.linear_rgb[sy1 * ow + sx1];
+                [0, 1, 2].map(|ch| {
+                    let top = f64::from(c00[ch]) * (1.0 - wx) + f64::from(c10[ch]) * wx;
+                    let bot = f64::from(c01[ch]) * (1.0 - wx) + f64::from(c11[ch]) * wx;
+                    top * (1.0 - wy) + bot * wy
+                })
+            };
+        let wx0 = (fx - x0 as f64).clamp(0.0, 1.0);
+        let wy0 = (fy - y0 as f64).clamp(0.0, 1.0);
+        let center_rgb = || bilinear_at(x0, y0, x1, y1, wx0, wy0);
+
+        let (jac, dz_tx, dz_ty) = if let Some((du_l, dv_l)) = local_tangents {
             let du_w = prep.pose.transform_vector(du_l);
             let dv_w = prep.pose.transform_vector(dv_l);
-            camera_pullback_metric(
+            let dz_u = dot3(du_w, prep.cam.forward) / (tol.atlas_size.0.max(1) as f64);
+            let dz_v = dot3(dv_w, prep.cam.forward) / (tol.atlas_size.1.max(1) as f64);
+            let j = camera_pullback_jacobian(
                 &prep.cam,
                 p_w,
                 du_w,
@@ -1115,10 +1132,106 @@ fn sample_texel_observations(
                 (ow, oh),
                 tol.atlas_size,
                 prep.aspect,
+            );
+            (
+                j,
+                if dz_u.is_finite() { dz_u } else { 0.0 },
+                if dz_v.is_finite() { dz_v } else { 0.0 },
             )
         } else {
-            [0.0; 3]
+            (None, 0.0, 0.0)
         };
+        let metric = jac.map_or([0.0; 3], metric_from_jacobian);
+
+        // When a reference view minifies an atlas texel (`lambda_max > 1 + 1e-4`), integrate over
+        // the exact Riemannian pullback ellipse `G = J^T J` via Heckbert EWA, gating ALL
+        // nonzero-weight bilinear corners of each tap against `valid_mask` and two-sided
+        // tangent-plane predicted depth `z_pred` so occluders and background voids never bleed.
+        // Unit/magnifying views reduce identically to the center bilinear tap.
+        let f32_cap = f64::from(f32::MAX) * 0.5;
+        let raw_rgb = if let Some(j) = jac
+            && j[0][0].abs() < f32_cap
+            && j[0][1].abs() < f32_cap
+            && j[1][0].abs() < f32_cap
+            && j[1][1].abs() < f32_cap
+        {
+            let ewa_metric = PullbackMetric::from_jacobian([
+                [j[0][0] as f32, j[0][1] as f32],
+                [j[1][0] as f32, j[1][1] as f32],
+            ]);
+            if ewa_metric.is_unit_or_magnifying() {
+                center_rgb()
+            } else {
+                let ow_f = ow as f64;
+                let oh_f = oh as f64;
+                let vmax = [
+                    f64::from(ewa_metric.v_max[0]),
+                    f64::from(ewa_metric.v_max[1]),
+                ];
+                let vmin = [-vmax[1], vmax[0]];
+                // Half-pixel tangent depth slack for bilinear corners offset up to 1 source pixel
+                // from `(px, py)` on tilted surfaces.
+                let corner_dz = 0.5 * dz_tx.hypot(dz_ty)
+                    / f64::from(ewa_metric.major_uv[0].hypot(ewa_metric.major_uv[1])).max(1.0);
+                let tap_margin = depth_margin_base
+                    + if corner_dz.is_finite() {
+                        corner_dz
+                    } else {
+                        0.0
+                    };
+                let z_ok = |cx: usize, cy: usize, z_pred: f64| -> bool {
+                    let zt = prep.zbuf[cy * ow + cx];
+                    zt.is_finite() && (f64::from(zt) - z_pred).abs() <= tap_margin
+                };
+                sample_ewa_taps(uu as f32, vv as f32, &ewa_metric, |px_f, py_f, ti, tj| {
+                    let px = f64::from(px_f);
+                    let py = f64::from(py_f);
+                    if !(px.is_finite()
+                        && py.is_finite()
+                        && px >= 0.0
+                        && py >= 0.0
+                        && px <= ow_f
+                        && py <= oh_f)
+                    {
+                        return None;
+                    }
+                    let sfx = px - 0.5;
+                    let sfy = py - 0.5;
+                    let sx0 = sfx.floor().clamp(0.0, (ow - 1) as f64) as usize;
+                    let sy0 = sfy.floor().clamp(0.0, (oh - 1) as f64) as usize;
+                    let sx1 = (sx0 + 1).min(ow - 1);
+                    let sy1 = (sy0 + 1).min(oh - 1);
+                    let wx = (sfx - sx0 as f64).clamp(0.0, 1.0);
+                    let wy = (sfy - sy0 as f64).clamp(0.0, 1.0);
+                    if let Some(mask) = prep.valid_mask
+                        && (mask[sy0 * ow + sx0] == 0
+                            || mask[sy0 * ow + sx1] == 0
+                            || mask[sy1 * ow + sx0] == 0
+                            || mask[sy1 * ow + sx1] == 0)
+                    {
+                        return None;
+                    }
+                    let dt_u = vmax[0] * f64::from(ti) + vmin[0] * f64::from(tj);
+                    let dt_v = vmax[1] * f64::from(ti) + vmin[1] * f64::from(tj);
+                    let z_pred = ahead + dz_tx * dt_u + dz_ty * dt_v;
+                    if !z_pred.is_finite()
+                        || !z_ok(sx0, sy0, z_pred)
+                        || (wx > 0.0 && !z_ok(sx1, sy0, z_pred))
+                        || (wy > 0.0 && !z_ok(sx0, sy1, z_pred))
+                        || (wx > 0.0 && wy > 0.0 && !z_ok(sx1, sy1, z_pred))
+                    {
+                        return None;
+                    }
+                    Some(bilinear_at(sx0, sy0, sx1, sy1, wx, wy))
+                })
+                .unwrap_or_else(center_rgb)
+            }
+        } else {
+            center_rgb()
+        };
+
+        let inv_g = if apply_gain { prep.inv_gain } else { [1.0; 3] };
+        let rgb = [0, 1, 2].map(|ch| (raw_rgb[ch] * inv_g[ch]).max(0.0));
 
         out.push(TexelSample {
             frame: frame_idx,
@@ -1373,7 +1486,7 @@ pub fn project_multiframe_uv(
                     sample_texel_observations(
                         triangles[ti],
                         owner_bary[idx].map(f64::from),
-                        None,
+                        canon_tangents[ti],
                         uvs,
                         positions,
                         nrms,
@@ -1597,7 +1710,7 @@ pub fn project_multiframe_uv(
                     sample_texel_observations(
                         triangles[ti],
                         owner_bary[idx].map(f64::from),
-                        None,
+                        canon_tangents[ti],
                         uvs,
                         positions,
                         nrms,
@@ -1694,7 +1807,7 @@ pub fn project_multiframe_uv(
                                 sample_texel_observations(
                                     triangles[ti_u],
                                     owner_bary[idx].map(f64::from),
-                                    None,
+                                    canon_tangents[ti_u],
                                     uvs,
                                     positions,
                                     nrms,
@@ -2744,5 +2857,200 @@ mod tests {
         let fused = fuse_multiview_huber(&samples, &mut eff_w);
         let sum_w: f64 = eff_w.iter().sum();
         assert!((sum_w - fused.precision).abs() <= 1e-30);
+    }
+
+    #[test]
+    fn ewa_pullback_suppresses_minification_aliasing_without_occluder_bleed() {
+        // High-resolution 256x256 frame projecting a vertical 1-px black/white stripe pattern onto
+        // a 32x32 atlas (~5x minification per atlas texel), with a bright red closer card occluding
+        // the left half so depth-gated EWA must not bleed red across the silhouette.
+        let positions = vec![
+            // Back textured quad at z = 2.0 (uv in [0, 1] x [0, 1])
+            [-0.8, -0.8, 2.0],
+            [0.8, -0.8, 2.0],
+            [0.8, 0.8, 2.0],
+            [-0.8, 0.8, 2.0],
+            // Front occluder quad at z = 1.0 covering x <= 0.0 (mapped off to tiny corner UV)
+            [-0.8, -0.8, 1.0],
+            [0.0, -0.8, 1.0],
+            [0.0, 0.8, 1.0],
+            [-0.8, 0.8, 1.0],
+        ];
+        let uvs = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [0.0, 0.0],
+            [0.01, 0.0],
+            [0.01, 0.01],
+            [0.0, 0.01],
+        ];
+        let triangles = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+        let (ow, oh) = (256usize, 256usize);
+        let mut rgb = vec![0u8; ow * oh * 3];
+        for y in 0..oh {
+            for x in 0..ow {
+                let i = (y * ow + x) * 3;
+                if x < ow / 2 {
+                    // Occluder region: saturated red.
+                    rgb[i] = 255;
+                    rgb[i + 1] = 0;
+                    rgb[i + 2] = 0;
+                } else {
+                    // Alternating 1-px vertical white/black stripes (linear mean = 0.5).
+                    let v = if x % 2 == 0 { 255 } else { 0 };
+                    rgb[i] = v;
+                    rgb[i + 1] = v;
+                    rgb[i + 2] = v;
+                }
+            }
+        }
+        let obs = FrameObservation {
+            width: ow as u32,
+            height: oh as u32,
+            rgb_u8: rgb,
+            valid_mask: None,
+            camera: WorldCameraKey {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                pan: 0.0,
+                tilt: 0.0,
+                roll: 0.0,
+                fov: 50.0,
+            },
+            object_pose: None,
+            deformed_positions: None,
+        };
+        let mesh = ProjectionMeshRef {
+            positions: &positions,
+            normals: None,
+            uvs: &uvs,
+            triangles: &triangles,
+        };
+        let res = project_multiframe_uv(mesh, &[obs], 32, 32, &ProjectionConfig::default())
+            .expect("projection succeeds");
+        let mut vals: Vec<f64> = Vec::new();
+        for ty in 6..26usize {
+            for tx in 16..28usize {
+                let idx = ty * 32 + tx;
+                if res.precision[idx] > 0.0 {
+                    let [r, g, b] = res.linear_rgb[idx].map(f64::from);
+                    // Depth-discontinuity gate keeps neutral grey stripes free of red bleed even
+                    // right next to the occluder edge (`tx = 16`).
+                    assert!(
+                        (r - g).abs() < 0.05 && (g - b).abs() < 0.05,
+                        "red occluder bled into ({tx},{ty}): rgb=({r:.3},{g:.3},{b:.3})"
+                    );
+                    if tx >= 18 {
+                        vals.push(r);
+                    }
+                }
+            }
+        }
+        assert!(vals.len() >= 100, "expected >=100 observed interior texels");
+        let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+        let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / vals.len() as f64;
+        // Raw point-sampled 0/1 stripes have variance ~0.25; EWA integrates near 0.5 with tiny variance.
+        assert!(
+            (mean - 0.5).abs() < 0.08,
+            "expected EWA linear mean near 0.5, got {mean:.4}"
+        );
+        assert!(
+            var < 0.02,
+            "expected EWA to strongly suppress stripe moire variance (<0.02), got {var:.5}"
+        );
+    }
+
+    #[test]
+    fn ewa_bilinear_corner_zbuf_gate_blocks_half_pixel_occluder_bleed() {
+        // Place a saturated red foreground occluder whose silhouette edge sits at a non-grid
+        // horizontal offset so EWA taps at moderate (~2x) minification straddle the depth boundary
+        // across fractional bilinear corners. Verify zero red bleed and that explicit zero depth
+        // tolerances still accept valid interior texels via the ULP precision floor.
+        let positions = vec![
+            [-0.8, -0.8, 2.0],
+            [0.8, -0.8, 2.0],
+            [0.8, 0.8, 2.0],
+            [-0.8, 0.8, 2.0],
+            [-0.8, -0.8, 1.0],
+            [0.004, -0.8, 1.0],
+            [0.004, 0.8, 1.0],
+            [-0.8, 0.8, 1.0],
+        ];
+        let uvs = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [0.0, 0.0],
+            [0.01, 0.0],
+            [0.01, 0.01],
+            [0.0, 0.01],
+        ];
+        let triangles = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+        let cam = WorldCameraKey {
+            fov: 50.0,
+            ..Default::default()
+        };
+        let (ow, oh) = (128usize, 128usize);
+        let kerf_cam = cam.to_kerf_camera(1.0);
+        let (occ_u, _, _) = project_with_camera(&kerf_cam, [0.004, 0.0, 1.0], 1.0).unwrap();
+        let edge_px = occ_u * ow as f64;
+        let mut rgb = vec![0u8; ow * oh * 3];
+        for y in 0..oh {
+            for x in 0..ow {
+                let i = (y * ow + x) * 3;
+                if (x as f64 + 0.5) <= edge_px {
+                    rgb[i] = 255;
+                    rgb[i + 1] = 0;
+                    rgb[i + 2] = 0;
+                } else {
+                    rgb[i] = 180;
+                    rgb[i + 1] = 180;
+                    rgb[i + 2] = 180;
+                }
+            }
+        }
+        let obs = FrameObservation {
+            width: ow as u32,
+            height: oh as u32,
+            rgb_u8: rgb,
+            valid_mask: None,
+            camera: cam,
+            object_pose: None,
+            deformed_positions: None,
+        };
+        let mesh = ProjectionMeshRef {
+            positions: &positions,
+            normals: None,
+            uvs: &uvs,
+            triangles: &triangles,
+        };
+        let cfg = ProjectionConfig {
+            depth_tol_rel: 0.0,
+            depth_tol_abs: 0.0,
+            ..Default::default()
+        };
+        let res = project_multiframe_uv(mesh, &[obs], 48, 48, &cfg).expect("projection succeeds");
+        let mut observed = 0usize;
+        for ty in 8..40usize {
+            for tx in 20..42usize {
+                let idx = ty * 48 + tx;
+                if res.precision[idx] > 0.0 {
+                    observed += 1;
+                    let [r, g, b] = res.linear_rgb[idx];
+                    assert!(
+                        (r - g).abs() <= 1e-6 && (g - b).abs() <= 1e-6,
+                        "bilinear corner bled occluder red at ({tx},{ty}): rgb=({r:.6},{g:.6},{b:.6})"
+                    );
+                }
+            }
+        }
+        assert!(
+            observed >= 120,
+            "expected valid interior texels with zero depth tolerance, got {observed}"
+        );
     }
 }

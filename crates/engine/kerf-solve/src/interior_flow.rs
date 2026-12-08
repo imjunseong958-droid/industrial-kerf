@@ -27,6 +27,13 @@ pub struct DenseFlowField {
 impl DenseFlowField {
     #[inline]
     pub fn sample(&self, u_px: f64, v_px: f64) -> Option<(f64, f64, f64)> {
+        if self.width < 2 || self.height < 2 || !u_px.is_finite() || !v_px.is_finite() {
+            return None;
+        }
+        let needed = self.width.checked_mul(self.height)?;
+        if self.u.len() < needed || self.v.len() < needed || self.conf.len() < needed {
+            return None;
+        }
         let x = u_px - 0.5;
         let y = v_px - 0.5;
         if x < 0.0 || y < 0.0 || x >= (self.width - 1) as f64 || y >= (self.height - 1) as f64 {
@@ -43,7 +50,8 @@ impl DenseFlowField {
             let bot = f64::from(buf[r1]) + (f64::from(buf[r1 + 1]) - f64::from(buf[r1])) * fx;
             top + (bot - top) * fy
         };
-        Some((bilerp(&self.u), bilerp(&self.v), bilerp(&self.conf)))
+        let res = (bilerp(&self.u), bilerp(&self.v), bilerp(&self.conf));
+        (res.0.is_finite() && res.1.is_finite() && res.2.is_finite()).then_some(res)
     }
 }
 
@@ -62,10 +70,31 @@ impl NormalizedLuma {
     /// followed by O(1)-per-pixel integral-image `13x13` local mean/std normalization (which
     /// cancels regional lighting/exposure shifts while preserving limb-vs-torso & fur contrast).
     pub fn from_luma(luma: &[f32], w: usize, h: usize) -> Self {
+        let Some(total) = w.checked_mul(h) else {
+            return Self {
+                width: 0,
+                height: 0,
+                vals: Vec::new(),
+            };
+        };
+        if total == 0 || luma.len() < total {
+            return Self {
+                width: 0,
+                height: 0,
+                vals: Vec::new(),
+            };
+        }
         let blurred = blur_3x3(&blur_3x3(luma, w, h), w, h);
         let sw = w + 1;
-        let mut sat = vec![0.0f64; sw * (h + 1)];
-        let mut sat2 = vec![0.0f64; sw * (h + 1)];
+        let Some(sat_len) = sw.checked_mul(h + 1) else {
+            return Self {
+                width: 0,
+                height: 0,
+                vals: Vec::new(),
+            };
+        };
+        let mut sat = vec![0.0f64; sat_len];
+        let mut sat2 = vec![0.0f64; sat_len];
         for y in 0..h {
             let mut row_s = 0.0f64;
             let mut row_s2 = 0.0f64;
@@ -73,14 +102,15 @@ impl NormalizedLuma {
             let r_prev = y * sw;
             let r_cur = (y + 1) * sw;
             for x in 0..w {
-                let v = f64::from(blurred[r_in + x]);
+                let raw = blurred[r_in + x];
+                let v = if raw.is_finite() { f64::from(raw) } else { 0.0 };
                 row_s += v;
                 row_s2 += v * v;
                 sat[r_cur + x + 1] = sat[r_prev + x + 1] + row_s;
                 sat2[r_cur + x + 1] = sat2[r_prev + x + 1] + row_s2;
             }
         }
-        let mut vals = vec![0.0f32; w * h];
+        let mut vals = vec![0.0f32; total];
         const RAD: usize = 6;
         for y in 0..h {
             let y0 = y.saturating_sub(RAD);
@@ -96,8 +126,14 @@ impl NormalizedLuma {
                 let mu = s / cnt;
                 let var = (s2 / cnt - mu * mu).max(0.0);
                 let denom = (var + 0.05 * 0.05).sqrt();
-                let norm = ((f64::from(blurred[y * w + x]) - mu) / denom).clamp(-3.0, 3.0);
-                vals[y * w + x] = norm as f32;
+                let raw = blurred[y * w + x];
+                let center = if raw.is_finite() { f64::from(raw) } else { mu };
+                let norm = (center - mu) / denom;
+                vals[y * w + x] = if norm.is_finite() {
+                    norm.clamp(-3.0, 3.0) as f32
+                } else {
+                    0.0
+                };
             }
         }
         Self {
@@ -111,6 +147,13 @@ impl NormalizedLuma {
     /// `AdjointCamera::project` (`pixel (0, 0)` center sits at `(0.5, 0.5)`).
     #[inline]
     pub fn sample_with_grad(&self, u_px: f64, v_px: f64) -> Option<(f64, f64, f64)> {
+        if self.width < 2 || self.height < 2 || !u_px.is_finite() || !v_px.is_finite() {
+            return None;
+        }
+        let needed = self.width.checked_mul(self.height)?;
+        if self.vals.len() < needed {
+            return None;
+        }
         let x = u_px - 0.5;
         let y = v_px - 0.5;
         if x < 0.0 || y < 0.0 || x >= (self.width - 1) as f64 || y >= (self.height - 1) as f64 {
@@ -126,12 +169,15 @@ impl NormalizedLuma {
         let v10 = f64::from(self.vals[r0 + 1]);
         let v01 = f64::from(self.vals[r1]);
         let v11 = f64::from(self.vals[r1 + 1]);
+        if !(v00.is_finite() && v10.is_finite() && v01.is_finite() && v11.is_finite()) {
+            return None;
+        }
         let top = v00 + (v10 - v00) * fx;
         let bot = v01 + (v11 - v01) * fx;
         let val = top + (bot - top) * fy;
         let du = (1.0 - fy) * (v10 - v00) + fy * (v11 - v01);
         let dv = (1.0 - fx) * (v01 - v00) + fx * (v11 - v10);
-        Some((val, du, dv))
+        (val.is_finite() && du.is_finite() && dv.is_finite()).then_some((val, du, dv))
     }
 }
 
@@ -318,13 +364,22 @@ fn sample_visible_surface_anchors(
 }
 
 fn blur_3x3(src: &[f32], w: usize, h: usize) -> Vec<f32> {
-    let mut tmp = vec![0.0f32; w * h];
+    let Some(total) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    if total == 0 || src.len() < total {
+        return Vec::new();
+    }
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let mut tmp = vec![0.0f32; total];
     for y in 0..h {
         let row = y * w;
         for x in 0..w {
             let xm = x.saturating_sub(1);
             let xp = (x + 1).min(w - 1);
-            tmp[row + x] = 0.25 * src[row + xm] + 0.5 * src[row + x] + 0.25 * src[row + xp];
+            tmp[row + x] = 0.25 * finite(src[row + xm])
+                + 0.5 * finite(src[row + x])
+                + 0.25 * finite(src[row + xp]);
         }
     }
     let mut out = vec![0.0f32; w * h];
@@ -760,5 +815,74 @@ pub fn eval_interior_motion_adjoint_scaled(
         grad,
         active_samples,
         mean_flow_err_px: flow_err_sum * inv_w,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_singleton_truncated_and_nonfinite_samples_return_none() {
+        for (w, h) in [(0, 0), (0, 4), (4, 0), (1, 1), (1, 5), (5, 1)] {
+            let flow = DenseFlowField {
+                width: w,
+                height: h,
+                u: vec![0.0; w * h],
+                v: vec![0.0; w * h],
+                conf: vec![1.0; w * h],
+            };
+            assert!(flow.sample(0.5, 0.5).is_none());
+            let luma = NormalizedLuma::from_luma(&vec![0.5; w * h], w, h);
+            assert!(luma.sample_with_grad(0.5, 0.5).is_none());
+        }
+        // Truncated buffers must not panic.
+        let bad_flow = DenseFlowField {
+            width: 4,
+            height: 4,
+            u: vec![0.0; 2],
+            v: vec![0.0; 16],
+            conf: vec![1.0; 16],
+        };
+        assert!(bad_flow.sample(1.5, 1.5).is_none());
+        let bad_luma = NormalizedLuma {
+            width: 4,
+            height: 4,
+            vals: vec![0.0; 3],
+        };
+        assert!(bad_luma.sample_with_grad(1.5, 1.5).is_none());
+        assert_eq!(NormalizedLuma::from_luma(&[0.5; 2], 4, 4).width, 0);
+
+        // Non-finite coordinates return None on valid fields.
+        let good = NormalizedLuma::from_luma(&[0.3; 16], 4, 4);
+        assert!(good.sample_with_grad(1.5, 1.5).is_some());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(good.sample_with_grad(bad, 1.5).is_none());
+            assert!(good.sample_with_grad(1.5, bad).is_none());
+        }
+
+        // Single NaN/Inf pixel must not poison the bottom-right integral-image quadrant.
+        let mut noisy = vec![0.4f32; 16 * 16];
+        noisy[2 * 16 + 2] = f32::NAN;
+        noisy[3 * 16 + 5] = f32::INFINITY;
+        let norm = NormalizedLuma::from_luma(&noisy, 16, 16);
+        assert!(norm.vals.iter().all(|v| v.is_finite()));
+        assert!(norm.sample_with_grad(12.5, 12.5).is_some());
+
+        // Manually injected non-finite entry in NormalizedLuma/DenseFlowField returns None.
+        let poisoned_luma = NormalizedLuma {
+            width: 2,
+            height: 2,
+            vals: vec![0.0, f32::NAN, 0.0, 0.0],
+        };
+        assert!(poisoned_luma.sample_with_grad(0.5, 0.5).is_none());
+        let poisoned_flow = DenseFlowField {
+            width: 2,
+            height: 2,
+            u: vec![0.0, f32::INFINITY, 0.0, 0.0],
+            v: vec![0.0; 4],
+            conf: vec![1.0; 4],
+        };
+        assert!(poisoned_flow.sample(0.5, 0.5).is_none());
     }
 }

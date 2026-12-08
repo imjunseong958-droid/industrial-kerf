@@ -1159,6 +1159,48 @@ fn pullback_metric_ewa_matches_dual_ad_unit_scale_and_suppresses_aliasing() {
     let shader = compile_spatial(&sig);
     assert!(shader.wgsl.contains("fn sample_ewa("));
     assert!(shader.wgsl.contains("fn fused("));
+
+    // 5. Prescaling keeps PullbackMetric finite, unit-length v_max, and scale-invariant across
+    //    extreme Jacobians (`1e-5` up to `1e20`) where naive `j^4` overflows `f32::MAX`.
+    for j in [
+        [[4e9f32, 4e9], [0.0, 0.0]],
+        [[1e10, 1e10], [0.0, 0.0]],
+        [[1e20, 0.0], [0.0, 1e20]],
+        [[1e-5, 1e-5], [0.0, 0.0]],
+    ] {
+        let m = PullbackMetric::from_jacobian(j);
+        let vn = m.v_max[0].hypot(m.v_max[1]);
+        assert!((vn - 1.0).abs() < 1e-5, "j={j:?} v_max={:?}", m.v_max);
+        assert!(m.major_uv[0].is_finite() && m.major_uv[1].is_finite());
+        assert!(m.minor_uv[0].is_finite() && m.minor_uv[1].is_finite());
+        assert!(m.anisotropy.is_finite());
+    }
+    let tiny = PullbackMetric::from_jacobian([[1e-5, 1e-5], [0.0, 0.0]]);
+    assert!(
+        (tiny.v_max[0].abs() - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4,
+        "expected diagonal eigenvector at 1e-5, got {:?}",
+        tiny.v_max
+    );
+    let huge = PullbackMetric::from_jacobian([[1e20, 0.0], [0.0, 1e20]]);
+    assert!(!huge.is_unit_or_magnifying());
+    // Degenerate near-horizon homography produces finite output (never NaN or i32 overflow).
+    let near_horizon = Homography3 {
+        m: [[1.1e4, 1.1e4, -1.1e4], [0.0, 0.0, 0.0], [0.0, 0.0, 1.1e-6]],
+    };
+    let nh_out = eval_spatial_fused(
+        &img,
+        w,
+        h,
+        &SpatialOp::HomographyEwa {
+            h: near_horizon,
+            rect: [0, 4, 0, 4],
+            opacity: 1.0,
+            valid: true,
+            full_rect: false,
+        },
+        &[],
+    );
+    assert!(nh_out.iter().flatten().all(|v| v.is_finite()));
 }
 
 #[test]

@@ -87,9 +87,35 @@ impl AdjointCamera {
         self.width as f64 / self.height.max(1) as f64
     }
 
+    /// Build the Euclidean $\mathrm{Sim}(3)$ projective viewing-ray scale-depth
+    /// [`kerf_geom::gauge::GaugeConnection`] on `[x, y, z, scale]` (generator
+    /// `[r_x / aspect, r_y, r_z, scale]` where `r = p - eye`), together with its smooth damping
+    /// taper factor `0.85 * min(norm_sq / 1e-12, 1.0)`.
+    #[inline]
+    pub(super) fn ray_gauge_connection(
+        &self,
+        cur_x: f64,
+        cur_y: f64,
+        cur_z: f64,
+        cur_s: f64,
+    ) -> (kerf_geom::gauge::GaugeConnection, f64) {
+        let aspect = self.aspect().max(1e-6);
+        let rx = (cur_x * aspect - self.eye[0]) / aspect;
+        let ry = cur_y - self.eye[1];
+        let rz = cur_z - self.eye[2];
+        let norm_sq = rx * rx + ry * ry + rz * rz + cur_s * cur_s;
+        if !norm_sq.is_finite() || norm_sq == 0.0 {
+            return (kerf_geom::gauge::GaugeConnection::trivial(4), 0.0);
+        }
+        let gamma = 0.85 * (norm_sq / 1e-12).min(1.0);
+        (
+            kerf_geom::gauge::GaugeConnection::euclidean(4, [vec![rx, ry, rz, cur_s]]),
+            gamma,
+        )
+    }
+
     /// Project out the $\mathrm{Sim}(3)$ projective viewing-ray scale-depth nullspace generator
-    /// `[r_x / aspect, r_y, r_z, scale]` (where `r = p - eye`) from `grad[0..4]` so scale and
-    /// depth along the camera ray cannot co-drift under ANY camera orientation or position.
+    /// from cotangent gradient `grad[0..4]` with damping `0.85`.
     #[inline]
     pub(super) fn project_gauge_orthogonal(
         &self,
@@ -99,18 +125,29 @@ impl AdjointCamera {
         cur_s: f64,
         grad: &mut [f64],
     ) {
-        let aspect = self.aspect().max(1e-6);
-        let rx = (cur_x * aspect - self.eye[0]) / aspect;
-        let ry = cur_y - self.eye[1];
-        let rz = cur_z - self.eye[2];
-        let norm = (rx * rx + ry * ry + rz * rz + cur_s * cur_s)
-            .sqrt()
-            .max(1e-6);
-        let u = [rx / norm, ry / norm, rz / norm, cur_s / norm];
-        let g_par = grad[0] * u[0] + grad[1] * u[1] + grad[2] * u[2] + grad[3] * u[3];
-        for (k, &uk) in u.iter().enumerate() {
-            grad[k] -= 0.85 * g_par * uk;
+        if grad.len() < 4 {
+            return;
         }
+        let (conn, gamma) = self.ray_gauge_connection(cur_x, cur_y, cur_z, cur_s);
+        conn.project_gradient_damped(grad, gamma);
+    }
+
+    /// Project out the $\mathrm{Sim}(3)$ projective viewing-ray scale-depth nullspace generator
+    /// from tangent parameter step `step[0..4]` with damping `0.85`.
+    #[inline]
+    pub(super) fn project_gauge_step_orthogonal(
+        &self,
+        cur_x: f64,
+        cur_y: f64,
+        cur_z: f64,
+        cur_s: f64,
+        step: &mut [f64],
+    ) {
+        if step.len() < 4 {
+            return;
+        }
+        let (conn, gamma) = self.ray_gauge_connection(cur_x, cur_y, cur_z, cur_s);
+        conn.project_step_damped(step, gamma);
     }
 
     /// Keep world center `(x * aspect, y, z)` strictly in front of the camera (`cz in [cz_lo, cz_hi]`)
@@ -1489,7 +1526,7 @@ fn fit_rigid_adjoint_inner(
             step[k] = lrs[k] * decay * m_hat / (v_hat.sqrt() + eps);
         }
         // Preserve Sim(3) ray-gauge orthogonality after Adam's diagonal per-coordinate rescaling.
-        cam.project_gauge_orthogonal(cur[0], cur[1], cur[2], cur[3], &mut step);
+        cam.project_gauge_step_orthogonal(cur[0], cur[1], cur[2], cur[3], &mut step);
 
         let mut cand = cur;
         for k in 0..7 {
@@ -3088,9 +3125,13 @@ fn solve_rigid_4d_observations(
     init_poses: &[RigidPose7],
     allow_tilt_roll: bool,
     iterations: usize,
-) -> (Vec<RigidPose7>, Vec<MaskScore>, Vec<MaskScore>, bool) {
+) -> (
+    Vec<RigidPose7>,
+    Vec<MaskScore>,
+    Vec<MaskScore>,
+    Vec<Option<InteriorMotionPair>>,
+) {
     let interior_pairs = build_interior_pairs(obs, cut_before);
-    let interior_flow_active = interior_pairs.iter().any(Option::is_some);
 
     let k_n = obs.len();
     let mut poses: Vec<RigidPose7> = Vec::with_capacity(k_n);
@@ -3223,7 +3264,7 @@ fn solve_rigid_4d_observations(
         }
     }
 
-    (poses, befores, afters, interior_flow_active)
+    (poses, befores, afters, interior_pairs)
 }
 
 /// A clip's keyframes observed and their rigid poses solved: what [`fit_clip_rigid_4d`] writes
@@ -3242,6 +3283,7 @@ struct ClipRigid4dSolve<'p> {
     afters: Vec<MaskScore>,
     motion_carved: bool,
     homography_stabilized: bool,
+    interior_pairs: Vec<Option<InteriorMotionPair>>,
     interior_flow_active: bool,
     recoveries: usize,
     /// Why the clip has no cage to fit, where one was asked for and it has none.
@@ -3331,7 +3373,7 @@ fn solve_clip_rigid_4d<'p>(
     let lod_holder =
         (local_mesh.triangles.len() > 1_800).then(|| local_mesh.decimate_for_fit(1_800));
     let fit_mesh = lod_holder.unwrap_or(local_mesh);
-    let (poses, befores, afters, interior_flow_active) = solve_rigid_4d_observations(
+    let (poses, befores, afters, interior_pairs) = solve_rigid_4d_observations(
         &fit_mesh,
         spec.clip_id,
         clip_height,
@@ -3341,6 +3383,7 @@ fn solve_clip_rigid_4d<'p>(
         spec.allow_tilt_roll,
         spec.iterations,
     );
+    let interior_flow_active = interior_pairs.iter().any(Option::is_some);
     Ok(ClipRigid4dSolve {
         seq,
         clip,
@@ -3354,6 +3397,7 @@ fn solve_clip_rigid_4d<'p>(
         afters,
         motion_carved,
         homography_stabilized,
+        interior_pairs,
         interior_flow_active,
         recoveries,
         no_cage,
@@ -3539,7 +3583,7 @@ pub fn fit_clip_cage_4d(
         rigid_scores: &solve.afters,
         allow_tilt_roll: spec.allow_tilt_roll,
         iterations: spec.iterations,
-        pairs: &build_interior_pairs(&solve.obs, &solve.cut_before),
+        pairs: &solve.interior_pairs,
     })
     .filter(|cage| {
         cage.handles

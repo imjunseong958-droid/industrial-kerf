@@ -659,8 +659,12 @@ pub(crate) struct FitSceneInput {
     pub(crate) frames: Option<usize>,
     /// The numbers to move, by clip: `[{"clip": "box0", "params": ["x", "z"]}]`.
     pub(crate) numbers: Vec<FitNumbersInput>,
-    /// Weight of the prior holding each number near where it is, in pixels of edge distance for a move of its prior width (`x`, `y`, `scale` 0.1, `z` 0.5, `rotate_y` 10); default 0.01.
+    /// Weight of the prior holding each number near where it is, in pixels of edge distance for a move of its prior width (`x`, `y`, `scale` 0.1, `width`, `height`, `length` 0.2, `z` 0.5, `rotate_x`, `rotate_y`, `rotation`, `pan`, `tilt`, `roll`, `fov` 10); default 0.01.
     pub(crate) prior: Option<f64>,
+    /// Optional weight of multi-frame interior normalized-luma projection consistency (`0..=10`, default 0.0); breaks silhouette-only ambiguity on rotating or parallax-viewed textured surfaces when at least 2 frames are fitted.
+    #[serde(rename = "photoWeight")]
+    #[schemars(range(min = 0.0, max = 10.0))]
+    pub(crate) photo_weight: Option<f64>,
     /// Most scenes the coarse search draws, the fine one half as many again (`10..=2000`, default 600).
     #[schemars(range(min = 10, max = 2000))]
     pub(crate) evals: Option<usize>,
@@ -674,7 +678,7 @@ pub(crate) struct FitSceneInput {
 pub(crate) struct FitNumbersInput {
     /// The clip's id.
     pub(crate) clip: String,
-    /// Which of `x`, `y`, `z`, `scale`, `rotate_y`, and the sizes its generator says (`width`, `height`, `length`), to move.
+    /// Which of `x`, `y`, `z`, `scale`, `rotate_x`, `rotate_y`, `rotation`, the sizes its generator says (`width`, `height`, `length`), or a camera clip's `pan`, `tilt`, `roll`, `fov` to move.
     pub(crate) params: Vec<String>,
     /// It stands on something: as its `scale` or `height` moves, its `y` moves so its bottom stays where it is (needs a `height`).
     #[serde(default)]
@@ -689,7 +693,7 @@ pub(crate) struct ProxyInput {
     pub(crate) matte: Option<String>,
     /// How well the authored scene reproduces a reference video, with no matte: how far the scene's region boundaries sit from the reference's edges (`edgePx`, the measure to lower) and the bits a pixel the reference costs under the scene's regions (`bitsPerPx`, which tells a scene far off from one near), frame by frame; with `weigh`, which numbers the picture does not fix; with `overlay`, a picture of the worst frame.
     pub(crate) compare: Option<CompareInput>,
-    /// Move the named numbers of authored clips (`x`, `y`, `z`, `scale`, `rotate_y`, and sizes `width`/`height`/`length`; a keyed one moves every key alike) so the scene's region boundaries sit on the reference video's edges (`compare`'s `edgePx`), each held near where it is; returns the before/after match and a `script` of `set` lines.
+    /// Move the named numbers of authored clips (`x`, `y`, `z`, `scale`, `rotate_x`, `rotate_y`, `rotation`, sizes `width`/`height`/`length`, and camera `pan`/`tilt`/`roll`/`fov`; a keyed one moves every key alike) so the scene's region boundaries sit on the reference video's edges (`compare`'s `edgePx`), each held near where it is and projected off coupled Fisher nullspace directions; returns `before`/`after`, `moves`, `gaugeRank`, optional `photoBefore`/`photoAfter` (when `photoWeight > 0`), and a `script` of `set` lines (staged when `stage: true`).
     #[serde(rename = "fitScene")]
     pub(crate) fit_scene: Option<FitSceneInput>,
     /// Subset of 3D proxy clip ids to evaluate (default: all 3D clips).

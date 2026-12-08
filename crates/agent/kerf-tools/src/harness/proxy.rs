@@ -16,8 +16,8 @@ use kerf_engine::analysis::proxy::{
     TrackObservation,
 };
 use kerf_engine::analysis::scene_match::{
-    check_numbers, compare_scene, fit_scene, match_size, overlay, unconstrained, ClipNumber,
-    Reference, SceneMatch, WEIGHED,
+    check_numbers, compare_scene, fit_scene_with_options, match_size, overlay, unconstrained,
+    ClipNumber, Reference, SceneFitOptions, SceneMatch, WEIGHED,
 };
 use kerf_model::{Project, Sequence, Time};
 use serde_json::{json, Value};
@@ -615,26 +615,36 @@ impl KerfMcpRouter {
                 "`fitScene.prior` is a number of 0 or more",
             ));
         }
+        let photo_weight = req.photo_weight.unwrap_or(0.0);
+        if !photo_weight.is_finite() || !(0.0..=10.0).contains(&photo_weight) {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`fitScene.photoWeight` must be a finite number in `0..=10`",
+            ));
+        }
         check_numbers(&numbers, seq).map_err(|why| {
             McpError::new(McpCode::InvalidArguments, format!("`fitScene`: {why}"))
         })?;
-        let standing: Vec<String> = req
-            .numbers
-            .iter()
-            .filter(|n| n.stand)
-            .map(|n| n.clip.clone())
-            .collect();
+        let mut standing: Vec<String> = Vec::new();
+        for entry in &req.numbers {
+            if entry.stand && !standing.contains(&entry.clip) {
+                standing.push(entry.clip.clone());
+            }
+        }
         let seq_id = Some(seq.id.as_str());
         let reference = read_reference(resolved, &catalog, seq, &video, &times)?;
-        let fit = fit_scene(
+        let fit = fit_scene_with_options(
             resolved,
             &catalog,
             seq_id,
             &numbers,
             &standing,
             &reference,
-            prior,
-            req.evals.unwrap_or(600).clamp(10, 2000),
+            SceneFitOptions {
+                prior,
+                photo_weight,
+                max_evals: req.evals.unwrap_or(600).clamp(10, 2000),
+            },
         )
         .map_err(|error| {
             let said = error.to_string();
@@ -651,9 +661,16 @@ impl KerfMcpRouter {
                 "clip": n.clip, "param": n.param, "by": round4(*by),
             })).collect::<Vec<_>>(),
             "script": fit.script,
+            "gaugeRank": fit.gauge_rank,
             "evaluations": fit.evaluations,
             "elapsedMs": fit.elapsed_ms,
         });
+        if let Some(before) = fit.photo_before {
+            said["photoBefore"] = json!(round4(before));
+        }
+        if let Some(after) = fit.photo_after {
+            said["photoAfter"] = json!(round4(after));
+        }
         if let Some(rel) = &req.overlay {
             let path = safe_project_output(&self.dir, "fitScene.overlay", rel)?;
             let worst = fit.after.frames[fit.after.worst_frame].at;
