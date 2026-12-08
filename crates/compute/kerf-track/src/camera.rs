@@ -26,6 +26,8 @@ pub mod cuts;
 mod follow;
 mod gric;
 mod math;
+/// The eigenvalues of a symmetric matrix, smallest first, with their eigenvectors (cyclic Jacobi).
+pub use math::symmetric_eigen;
 mod reconstruct;
 #[doc(hidden)]
 pub mod scene;

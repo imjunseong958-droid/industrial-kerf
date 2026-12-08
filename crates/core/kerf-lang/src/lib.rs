@@ -38,4 +38,4 @@ pub use script::{
     expand_script_for, print_op, print_ops, sequence_position, Applied,
 };
 pub use sound::{EdgeSound, Heard, Sound};
-pub use text::{parse_fx_ref, Clock};
+pub use text::{parse_fx_ref, print_param, Clock};

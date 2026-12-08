@@ -44,7 +44,8 @@ the `run` tool and stage non-destructively with `Project.stage_proposal()` / \
 `World.stage_proposal()` (`look(help=\"python\")`).
 - A shot that follows a reference video is one loop: measure the reference (`trackCamera`, \
 scene cuts, mattes, `proxy` `horizon`, `matchGrade`, `matchSensor`), author a 3D scene, render \
-its passes, compare them with the measurements (`proxy` `matte`/`fit`/`fitTrack`, `fit`), \
+its passes, compare them with the reference (`proxy` `compare`, then `fitScene` for the numbers; \
+`matte`/`fit`/`fitTrack`, `fit` with a matte), \
 refine, then a model makes the pixels (`make`). Measurements are targets to fit, never the \
 result (`look(skill=\"proxy-scene\")`).
 - Detailed field glossaries live on demand in `look(help=\"<topic>\")` (or `kerf://manual/<topic>`): \
@@ -255,7 +256,7 @@ pub(super) struct LookInput {
     pub(super) takes: Option<String>,
     /// Physics/camera/avoidance solver (`clip`+`target`+`at`, `follow`, `cameraPath`, or `separate`). See `help: "direct"`.
     pub(super) direct: Option<DirectInput>,
-    /// Fit an authored 3D proxy to the reference and check it (`autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`/`fitTrack`, `refs`, `trustOut`). See `help: "proxy"`.
+    /// Fit an authored 3D proxy to the reference and check it (`compare`, `fitScene`, `autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`/`fitTrack`, `refs`, `trustOut`). See `help: "proxy"`.
     pub(super) proxy: Option<ProxyInput>,
     /// Differentiable ASC CDL auto-grade solver (`clip`, `targetAt`/`targetMedia`) → `fx kernel.fx@1 stdlib="grade.cdl"` script.
     #[serde(rename = "matchGrade")]
@@ -628,9 +629,64 @@ pub(crate) struct AutoBlockInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
+pub(crate) struct CompareInput {
+    /// Project-relative reference video or media id, its first frame at the sequence's start.
+    pub(crate) reference: String,
+    /// Sequence positions to compare at (`"0f"`, `"1.5s"`); without them, `frames` evenly spaced.
+    #[serde(default)]
+    pub(crate) at: Vec<String>,
+    /// Evenly spaced frames to compare when `at` is not given (`1..=24`, default 6).
+    #[schemars(range(min = 1, max = 24))]
+    pub(crate) frames: Option<usize>,
+    /// Clip ids whose `x`, `y`, `z`, `scale` and `rotate_y` are weighed: how far a step of each moves the picture (`sensitivity`), and the combinations it does not fix (`unconstrained`).
+    #[serde(default)]
+    pub(crate) weigh: Vec<String>,
+    /// Project-relative `.png` to write the worst frame to, the reference with the scene's region boundaries over it in red.
+    pub(crate) overlay: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct FitSceneInput {
+    /// Project-relative reference video or media id, its first frame at the sequence's start.
+    pub(crate) reference: String,
+    /// Sequence positions to fit at; without them, `frames` evenly spaced.
+    #[serde(default)]
+    pub(crate) at: Vec<String>,
+    /// Evenly spaced frames to fit at when `at` is not given (`1..=24`, default 6).
+    #[schemars(range(min = 1, max = 24))]
+    pub(crate) frames: Option<usize>,
+    /// The numbers to move, by clip: `[{"clip": "box0", "params": ["x", "z"]}]`.
+    pub(crate) numbers: Vec<FitNumbersInput>,
+    /// Weight of the prior holding each number near where it is, in bits a pixel for a move of its prior width (`x`, `y`, `scale` 0.1, `z` 0.5, `rotate_y` 10); default 0.0001.
+    pub(crate) prior: Option<f64>,
+    /// Most scenes the search draws (`10..=2000`, default 300).
+    #[schemars(range(min = 10, max = 2000))]
+    pub(crate) evals: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct FitNumbersInput {
+    /// The clip's id.
+    pub(crate) clip: String,
+    /// Which of `x`, `y`, `z`, `scale`, `rotate_y` to move.
+    pub(crate) params: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
 pub(crate) struct ProxyInput {
     /// Project-relative matte video or media id to compare proxies against.
     pub(crate) matte: Option<String>,
+    /// How well the authored scene reproduces a reference video, with no matte: the bits a pixel the reference costs under the scene's regions (`bitsPerPx`, the loss to lower), how far the scene's region boundaries sit from the reference's edges (`edgePx`), frame by frame; with `weigh`, which numbers the picture does not fix; with `overlay`, a picture of the worst frame.
+    pub(crate) compare: Option<CompareInput>,
+    /// Move the named numbers of authored clips (`x`, `y`, `z`, `scale`, `rotate_y`; a keyed one moves every key alike) to lower `compare`'s loss against a reference video, each held near where it is; returns the before/after match and a `script` of `set` lines.
+    #[serde(rename = "fitScene")]
+    pub(crate) fit_scene: Option<FitSceneInput>,
     /// Subset of 3D proxy clip ids to evaluate (default: all 3D clips).
     #[serde(default)]
     pub(crate) clips: Vec<String>,

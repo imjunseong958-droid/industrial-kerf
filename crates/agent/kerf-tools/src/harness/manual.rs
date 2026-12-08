@@ -141,13 +141,15 @@ Aligns recordings of the same event by audio against the first media:
     },
     Topic {
         name: "proxy",
-        summary: "Fitting an authored 3D proxy to a reference video: autoBlock, horizon, matte IoU/Chamfer, lift, fit/fitTrack, adjoint `fit`, coverage, refs, trustOut, and `.kpb` `bundle`.",
+        summary: "Fitting an authored 3D proxy to a reference video: compare/fitScene with no matte, autoBlock, horizon, matte IoU/Chamfer, lift, fit/fitTrack, adjoint `fit`, coverage, refs, trustOut, and `.kpb` `bundle`.",
         body: "\
 # `look(proxy={...})`, `look(fit={...})`, & `render(bundle={...})`
 
 Fit an authored 3D proxy to measurements of the reference video, and check it. A measurement (horizon, matte, tracked contacts) is a target to fit, never the result: the passes of the authored scene guide a model, which makes the pixels (`make`). All zero-model:
 - `proxy.autoBlock`: places a built-in `kind` proxy and fits it to the reference in one call (`kind`: `car|human|box|room`, `inside`/`outside`/`box`, `from`/`to`, `groundY`, `smooth`, `knots`, `refine`, `addRoom`, `matteOut`, `trustOut`) — measures the horizon, tracks the subject's silhouette, lifts its ground contacts into a path, fits the proxy to the silhouette, and returns the `script`.
 - `proxy.horizon: true` (optional `at`): measures the horizon from the vanishing lines of the program frame at `at`: `v` (row, `0` top .. `1` bottom), `tiltDeg` (camera pitch; roll is not measured), `confidence`, `pairs`, and `suggestedGroundY`.
+- `proxy.compare` (`reference` video or media id, `at` or `frames`, optional `weigh`, `overlay`): with no matte, how well the scene reproduces the reference: `bitsPerPx`, the bits a pixel of the reference costs said region by region under the scene's regions (the loss: lower is better, comparable between versions of one scene, not between scenes), and `edgePx`, how far its region boundaries sit from the reference's edges, each frame by frame with `worstFrame`. `weigh: [clip ids]` adds `sensitivity` (pixels a step of `x`/`y`/`z`/`scale`/`rotate_y` moves the picture) and `unconstrained` (combinations the picture does not fix, as distance against size: pin them by a floor contact or a known size, never by the loss). `overlay` writes the worst frame with the scene's boundaries in red.
+- `proxy.fitScene` (`reference`, `at`/`frames`, `numbers: [{clip, params}]`, `prior`, `evals`): you decide what is there and roughly where; it moves the named numbers (a keyed one as a whole) to lower `compare`'s loss in seconds, each held near where you put it so an `unconstrained` direction stays yours, and returns `before`/`after`, `moves`, and a `script` of `set` lines to apply.
 - `proxy.matte` (+ optional `clips`): silhouette IoU & Chamfer score of the rendered proxies against a matte video (white on black).
 - `proxy.coverage: true` (optional `at`, `focusDepth`, default 2): how much of the frame the 3D set covers from orbit ±45°, orbit +90°, and crane views about `focusDepth` (`minCovered`, `worstView`); flat backdrops out of depth do not count.
 - `proxy.lift`: projects tracked 2D foot/wheel contacts `(frame, u, v, heightShare)` onto `groundY` via projective Gauss-Newton smoothing → returns 3D `set` script.

@@ -2,7 +2,7 @@
 //! Bilevel continuous pose/scale fitting (`fit_proxy_video`), submodular multi-view reference
 //! frame selection (`select_refs`), and epistemic precision trust video generation (`guide_trust`).
 
-use super::tools::{AdjointFitInput, ProxyInput};
+use super::tools::{AdjointFitInput, CompareInput, FitSceneInput, ProxyInput};
 use super::{program, program_position, resolve_project_source_path};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::analysis::adjoint_fit::{
@@ -15,7 +15,11 @@ use kerf_engine::analysis::proxy::{
     write_epistemic_trust_video, AutoBlockSpec, HorizonEstimate, MaskScore, SilhouetteReport,
     TrackObservation,
 };
-use kerf_model::{Project, Time};
+use kerf_engine::analysis::scene_match::{
+    compare_scene, fit_scene, match_size, overlay, unconstrained, ClipNumber, Reference,
+    SceneMatch, FITTABLE,
+};
+use kerf_model::{Project, Sequence, Time};
 use serde_json::{json, Value};
 use std::path::{Component, Path, PathBuf};
 
@@ -33,18 +37,75 @@ fn silhouette_json(r: &SilhouetteReport) -> Value {
 }
 
 fn resolve_matte_path(project: &Project, dir: &Path, matte: &str) -> Result<PathBuf, McpError> {
-    let path = if let Some(media) = project.media(matte) {
+    resolve_video_path(project, dir, "matte", matte)
+}
+
+/// The file a video argument names, a media id or a project-relative path, said by `field`
+/// where there is none.
+fn resolve_video_path(
+    project: &Project,
+    dir: &Path,
+    field: &str,
+    named: &str,
+) -> Result<PathBuf, McpError> {
+    let path = if let Some(media) = project.media(named) {
         resolve_project_source_path(dir, &media.path)
     } else {
-        resolve_project_source_path(dir, matte)
+        resolve_project_source_path(dir, named)
     };
     if !path.is_file() {
         return Err(McpError::new(
             McpCode::InvalidArguments,
-            format!("matte `{matte}` was not found at `{}`", path.display()),
+            format!("{field} `{named}` was not found at `{}`", path.display()),
         ));
     }
     Ok(path)
+}
+
+/// The sequence times to compare at: each of `at`, or `frames` (default 6) evenly spaced from
+/// its first frame to its last.
+fn sample_times(
+    project: &Project,
+    seq: &Sequence,
+    at: &[String],
+    frames: Option<usize>,
+) -> Result<Vec<Time>, McpError> {
+    if !at.is_empty() {
+        return at
+            .iter()
+            .map(|text| program_position(project, seq, text))
+            .collect();
+    }
+    let count = frames.unwrap_or(6).clamp(1, 24);
+    let last = (seq.duration().seconds() * seq.rate.fps()).round().max(1.0) as i64 - 1;
+    Ok((0..count)
+        .map(|i| {
+            let frame = if count == 1 {
+                0
+            } else {
+                (i as f64 * last as f64 / (count - 1) as f64).round() as i64
+            };
+            seq.rate.time_of(frame)
+        })
+        .collect())
+}
+
+/// A match as `look` says it.
+fn scene_match_json(m: &SceneMatch) -> Value {
+    json!({
+        "bitsPerPx": round4(m.bits_per_px),
+        "edgePx": m.edge_px.map(round4),
+        "worstFrame": m.worst_frame,
+        "frames": m.frames.iter().map(|f| json!({
+            "at": round4(f.at.seconds()),
+            "bitsPerPx": round4(f.bits_per_px),
+            "edgePx": f.edge_px.map(round4),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn round4(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0
 }
 
 fn horizon_json(h: &HorizonEstimate) -> Value {
@@ -82,6 +143,8 @@ impl KerfMcpRouter {
         req: &ProxyInput,
     ) -> Result<Value, McpError> {
         if req.matte.is_none()
+            && req.compare.is_none()
+            && req.fit_scene.is_none()
             && !req.coverage
             && !req.horizon
             && req.fit.is_none()
@@ -93,7 +156,7 @@ impl KerfMcpRouter {
         {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "`proxy` needs at least one of `autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`, `fitTrack`, `refs`, or `trustOut`",
+                "`proxy` needs at least one of `compare`, `fitScene`, `autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`, `fitTrack`, `refs`, or `trustOut`",
             ));
         }
 
@@ -409,7 +472,135 @@ impl KerfMcpRouter {
             });
         }
 
+        if let Some(compare) = &req.compare {
+            out["compare"] = self.compare_scene(project, &resolved, seq, compare)?;
+        }
+        if let Some(fit) = &req.fit_scene {
+            out["fitScene"] = self.fit_scene(project, &resolved, seq, fit)?;
+        }
+
         Ok(out)
+    }
+
+    /// `proxy.compare`: the scene of `seq` against its reference, with no matte.
+    fn compare_scene(
+        &self,
+        project: &Project,
+        resolved: &Project,
+        seq: &Sequence,
+        req: &CompareInput,
+    ) -> Result<Value, McpError> {
+        let catalog = self.catalog();
+        let video = resolve_video_path(project, &self.dir, "compare.reference", &req.reference)?;
+        let times = sample_times(project, seq, &req.at, req.frames)?;
+        let seq_id = Some(seq.id.as_str());
+        let (w, h) = match_size(resolved, &catalog, seq_id).map_err(engine_error)?;
+        let reference = Reference::read(&video, &times, w, h).map_err(engine_error)?;
+        let matched =
+            compare_scene(resolved, &catalog, seq_id, &reference).map_err(engine_error)?;
+        let mut said = scene_match_json(&matched);
+        if !req.weigh.is_empty() {
+            let numbers: Vec<ClipNumber> = req
+                .weigh
+                .iter()
+                .flat_map(|clip| {
+                    FITTABLE.iter().map(move |param| ClipNumber {
+                        clip: clip.clone(),
+                        param: (*param).to_owned(),
+                    })
+                })
+                .collect();
+            let (sensitivity, flat) =
+                unconstrained(resolved, &catalog, seq_id, &numbers, &times)
+                    .map_err(|error| McpError::new(McpCode::InvalidArguments, error.to_string()))?;
+            said["sensitivity"] = json!(sensitivity
+                .iter()
+                .map(|s| json!({
+                    "clip": s.number.clip,
+                    "param": s.number.param,
+                    "step": s.step,
+                    "pxPerStep": round4(s.px_per_step),
+                }))
+                .collect::<Vec<_>>());
+            said["unconstrained"] = json!(flat
+                .iter()
+                .map(|d| json!({
+                    "pxPerStep": round4(d.px_per_step),
+                    "parts": d.parts.iter().map(|(n, w)| json!({
+                        "clip": n.clip, "param": n.param, "weight": round4(*w),
+                    })).collect::<Vec<_>>(),
+                }))
+                .collect::<Vec<_>>());
+        }
+        if let Some(rel) = &req.overlay {
+            let path = safe_project_output(&self.dir, "compare.overlay", rel)?;
+            let worst = matched.frames[matched.worst_frame].at;
+            let frame = overlay(resolved, &catalog, seq_id, &video, worst).map_err(engine_error)?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    McpError::new(
+                        McpCode::HandlerFailed,
+                        format!("cannot write `{rel}`: {error}"),
+                    )
+                })?;
+            }
+            kerf_engine::render::still::write_png(&frame, &path).map_err(engine_error)?;
+            said["overlay"] = json!(rel);
+        }
+        Ok(said)
+    }
+
+    /// `proxy.fitScene`: the named numbers of the scene of `seq` fitted to its reference.
+    fn fit_scene(
+        &self,
+        project: &Project,
+        resolved: &Project,
+        seq: &Sequence,
+        req: &FitSceneInput,
+    ) -> Result<Value, McpError> {
+        let catalog = self.catalog();
+        let video = resolve_video_path(project, &self.dir, "fitScene.reference", &req.reference)?;
+        let times = sample_times(project, seq, &req.at, req.frames)?;
+        let numbers: Vec<ClipNumber> = req
+            .numbers
+            .iter()
+            .flat_map(|n| {
+                n.params.iter().map(move |param| ClipNumber {
+                    clip: n.clip.clone(),
+                    param: param.clone(),
+                })
+            })
+            .collect();
+        let prior = req.prior.unwrap_or(1e-4);
+        if !prior.is_finite() || prior < 0.0 {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`fitScene.prior` is a number of 0 or more",
+            ));
+        }
+        let seq_id = Some(seq.id.as_str());
+        let (w, h) = match_size(resolved, &catalog, seq_id).map_err(engine_error)?;
+        let reference = Reference::read(&video, &times, w, h).map_err(engine_error)?;
+        let fit = fit_scene(
+            resolved,
+            &catalog,
+            seq_id,
+            &numbers,
+            &reference,
+            prior,
+            req.evals.unwrap_or(300).clamp(10, 2000),
+        )
+        .map_err(|error| McpError::new(McpCode::InvalidArguments, error.to_string()))?;
+        Ok(json!({
+            "before": scene_match_json(&fit.before),
+            "after": scene_match_json(&fit.after),
+            "moves": fit.moves.iter().map(|(n, by)| json!({
+                "clip": n.clip, "param": n.param, "by": round4(*by),
+            })).collect::<Vec<_>>(),
+            "script": fit.script,
+            "evaluations": fit.evaluations,
+            "elapsedMs": fit.elapsed_ms,
+        }))
     }
 
     /// Handle `look(fit=...)`: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit.

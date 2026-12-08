@@ -13,6 +13,7 @@ pub mod loudness;
 pub mod placed;
 pub mod proxy;
 pub mod qc;
+pub mod scene_match;
 pub mod sensor;
 pub mod shows;
 pub mod stands;

@@ -28,9 +28,10 @@ One loop: measure the reference, author a 3D scene, render its passes, compare t
 Accept each layer before the next (whole-frame overlap hides local errors); refine and compare again until it holds:
 
 - **L0/L1 Camera & grounding**: check the camera solve and horizon, then run `look` with `stands` and apply its grounding `script` before refining pose.
+- **No matte**: `look` `proxy: {"compare": {"reference": "<video>", "weigh": ["<clip>"], "overlay": "cmp.png"}}`: `bitsPerPx` loss, `edgePx`, `unconstrained` (pin: floor contact, known size). `fitScene` (`reference`, `numbers: [{"clip", "params": ["x","z"]}]`) sets them; apply its `script`.
 - **L2 Silhouette**: `look` `proxy: {"matte": "<matte>"}` scores IoU/Chamfer; refit with `proxy.fit`/`fitTrack` + `matte`, or `look` `fit: {"clip": "<id>", "box": [x0,y0,x1,y1], "from": "0f", "to": "24f", "keyframes": 5}` (7-DoF). A camera clip at rest (`z=0`) sees from world `z=-1.3737` (`RESTING_FOV=40°`) looking `+Z`; `z=0` is the frame plane.
 - **Toric framing**: `gen=camera@1` supports `look_at=<clip> framing=ecu|closeup|mcu|medium|full|wide headroom=... frame_x=... avoid=bottom|<clip_id> geodesic=true`.
-- Inspect G-buffer passes: `look` (`pass: "clay"|"depth"|"relative"|"normals"|"motion"|"ids"`) and `shows` at start/mid/end frames (check frame margins and occlusions). Before orbit/crane, check `look` (`proxy: {"coverage": true, "focusDepth": <z>}`); if `minCovered < 0.75`, add back/side geometry so novel views never expose empty backs.
+- Inspect G-buffer passes: `look` (`pass: "clay"|"depth"|"relative"|"normals"|"motion"|"ids"`) and `shows` at start/mid/end frames (margins, occlusions). Before orbit/crane, check `look` (`proxy: {"coverage": true, "focusDepth": <z>}`); if `minCovered < 0.75`, add back/side geometry so novel views never expose empty backs.
 
 ## 4. Edit cleanly in 4D
 
@@ -42,7 +43,7 @@ Accept each layer before the next (whole-frame overlap hides local errors); refi
 ## 5. Generate the pixels and pass L5 stability QC
 
 - Complementary appearance frames: `look` (`proxy: {"refs": 4, "media": "<src>"}`) returns Frame-0-anchored `recipeArgs`.
-- Multi-pass conditioning: use `guide_trust=guides/trust.mp4` with `trust_mode="spectral_rms"` or a lossless `.kpb` bundle (`render` `bundle: {"out": "assets/passes.kpb", "includeBg": true, "cleanPlate": true}` — 16-bit depth + `"bg"` + clean-plate `"mask"` when `frames >= 3`). `wan-vace` accepts `guide=assets/passes.kpb` with `bg_preserve`, `auto_lighting`, `window_frames`, `color_lock`, DriveBlox `memory_bank`/`memory_strength`, and 4D λ-control (`edit_lambda`, `region_lambdas="#rrggbb=0.8"`, `checkpoint_steps="8,16"`, `fork_branch`, `reentry_step`, `code_only`).
+- Multi-pass conditioning: use `guide_trust=guides/trust.mp4` with `trust_mode="spectral_rms"` or a lossless `.kpb` bundle (`render` `bundle: {"out": "assets/passes.kpb", "includeBg": true, "cleanPlate": true}` — 16-bit depth + `"bg"` + clean-plate `"mask"` when `frames >= 3`). What else a model takes is its `more` (`look()` `models`).
 - Fast lookdev preview (`auto`): `make` `preview: {"prompt": "...", "still": true, "at": "0f", "bgPreserve": true}` (a short clip with `"still": false`; more flags in `help: "steps"`) runs `POST /v1/preview` inline before full `make`.
 - Wire steps:
   1. `step <shot> add render <proxy-seq> {clay.mp4} size=<W>x<H> rate=<R> pass=clay`, or with `{passes.kpb}` and no `pass=` to draw the lossless bundle in the making. A step is `render`, `generate`, or `join`: the `render` tool's `bundle` is a tool argument, not a step.
