@@ -8731,12 +8731,16 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
                                 "name": "wan-vace",
                                 "reads": [
                                     "guide", "guide_bundle", "guide_depth",
-                                    "guide_normals", "guide_ids", "guide_motion",
-                                    "guide_bg", "first", "ref"
+                                    "guide_relative", "guide_normals", "guide_ids",
+                                    "guide_motion", "guide_bg", "first", "ref"
                                 ],
                                 "size": [320, 192],
                                 "rate": 16,
-                                "seconds": 5.0
+                                "seconds": 5.0,
+                                "more": {
+                                    "warm_start": true, "decode": "vae",
+                                    "bg_preserve": "auto", "session": ""
+                                }
                             }]
                         })
                         .to_string();
@@ -8889,6 +8893,16 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     let req0 = seen_requests.lock().unwrap()[0].clone();
     assert_eq!(req0["more"]["preview"], "true");
     assert_eq!(req0["more"]["bg_preserve"], "true");
+    // What a preview asks for speed goes only to a model that says it takes it, and the
+    // session it is kept warm by names no folder of this computer.
+    for unsaid in ["steps", "warm_steps"] {
+        assert!(req0["more"].get(unsaid).is_none(), "{unsaid}: {req0}");
+    }
+    let session = req0["more"]["session"].as_str().expect("a session");
+    assert!(
+        session.len() == 16 && session.chars().all(|c| c.is_ascii_hexdigit()),
+        "{session}"
+    );
     let kpb_sha = req0["guide"].as_str().unwrap();
     assert_eq!(req0["guides"]["bundle"].as_str(), Some(kpb_sha));
     let kpb_bytes = uploaded.lock().unwrap().get(kpb_sha).unwrap().clone();
@@ -8897,7 +8911,7 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
     std::fs::write(&kpb_tmp, &kpb_bytes).unwrap();
     let decoded = kerf_engine::render::still::read_multipass_bundle(&kpb_tmp).unwrap();
     let pass_names: Vec<&str> = decoded.passes.iter().map(|p| p.name.as_str()).collect();
-    for expected in ["clay", "depth", "normals", "ids", "bg"] {
+    for expected in ["clay", "depth", "relative", "normals", "ids", "bg"] {
         assert!(
             pass_names.contains(&expected),
             "still preview KPB1 missing `{expected}`: {pass_names:?}"
@@ -8985,6 +8999,55 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
 
     stop.store(true, Ordering::Relaxed);
     let _ = server_thread.join();
+}
+
+/// A preview through a program set up on this computer is handed the request's file, as a
+/// take's `generate` step is: a program that reads what it is asked from `{request}` makes it.
+#[test]
+fn a_preview_through_a_program_on_this_computer_reads_its_request() {
+    if !crate::alone("harness::a_preview_through_a_program_on_this_computer_reads_its_request") {
+        return;
+    }
+    use kerf_mcp::permissions::{Mode, Permissions};
+
+    let dir = TempDir::new().unwrap();
+    // It copies the guide the request names to where the request says its file goes.
+    let run = r#"["sh", "-c", "cp \"$(sed -n 's/.*\"guide\": \"\\(.*\\)\".*/\\1/p' \"$1\")\" \"$(sed -n 's/.*\"out\": \"\\(.*\\)\".*/\\1/p' \"$1\")\"", "model", "{request}"]"#;
+    let gen_file = dir.path().join("generation.json");
+    std::fs::write(
+        &gen_file,
+        format!(
+            r#"{{"providers": {{"shot": {{"run": {run}, "takes": {{"about": "a shot that follows its guide", "reads": ["guide"]}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    kerf_generate::Generator::use_file(&gen_file);
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\nproject name=\"LocalPreview\"\nsequence s1 rate=16 size=160x96\n  track V1 video\n    clip cube gen=mesh@1 at=0f dur=10f\n      set kind=box width=0.4 height=0.4 length=0.4 x=0 y=0 z=2.4 color=#cc5544\n",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = KerfMcpRouter::new(dir.path(), Some(&kerfd)).unwrap();
+    router.set_permissions(Some(Permissions {
+        mode: Mode::Auto,
+        previews: 1,
+        ..Permissions::default()
+    }));
+
+    let made = ok(
+        &router,
+        "make",
+        json!({"preview": {"model": "shot", "prompt": "a cube", "still": true, "at": "0f", "out": "assets/local.png"}}),
+    );
+    assert_eq!(made["preview"]["model"], "shot", "{made}");
+    assert_eq!(made["preview"]["savedTo"], "assets/local.png", "{made}");
+    let saved = std::fs::read(dir.path().join("assets/local.png")).unwrap();
+    assert_eq!(
+        &saved[1..4],
+        b"PNG",
+        "the program made the guide it was asked for"
+    );
 }
 
 #[test]

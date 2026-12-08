@@ -460,6 +460,7 @@ fn run_once(
     }
 
     let model_reads = generator.model_reads(&model);
+    let model_more = generator.model_more(&model);
     let catalog = shared.catalog();
     let prepared = kerf_tools::neural_preview::prepare_preview_request(
         kerf_tools::neural_preview::PreviewPrepareArgs {
@@ -470,6 +471,7 @@ fn run_once(
             spec: &spec,
             model: &model,
             model_reads: &model_reads,
+            model_more: &model_more,
             still: cfg.still,
             still_at,
             seconds,
@@ -489,10 +491,9 @@ fn run_once(
     )
     .map_err(|e| e.to_string())?;
 
-    let request_file = work_dir.join("request.json");
     let generation = Generation {
         request: &prepared.request,
-        file: &request_file,
+        file: &prepared.request_file,
         directory: &shared.directory,
         cancellation: token,
     };
@@ -661,7 +662,8 @@ mod tests {
                                         "reads": reads_owned,
                                         "size": [832, 480],
                                         "rate": 16,
-                                        "seconds": 5.0
+                                        "seconds": 5.0,
+                                        "more": {"warm_start": true, "decode": "vae"}
                                     }]
                                 })
                                 .to_string();
@@ -898,6 +900,8 @@ mod tests {
         assert_eq!(req_val["more"]["preview"], "true");
         assert_eq!(req_val["more"]["warm_start"], "true");
         assert_eq!(req_val["more"]["decode"], "surrogate");
+        // Asked for speed only in what the model says it takes.
+        assert!(req_val["more"].get("steps").is_none(), "{req_val}");
 
         assert!(matches!(
             *shared.viewer.project.lock().unwrap(),

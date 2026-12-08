@@ -3940,6 +3940,7 @@ dependencies = [
 name = "kerf-generate-api"
 version = "0.1.8"
 dependencies = [
+ "kerf-model",
  "kerf-protocol",
  "kerf-sidecar",
  "proptest",

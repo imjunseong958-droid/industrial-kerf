@@ -35,6 +35,20 @@
       "warm_started": true
     }
   },
+  "reads": {
+    "files": [
+      "guide",
+      "first",
+      "last",
+      "ref"
+    ],
+    "guide": "^guide_[a-z0-9]+$",
+    "others": [
+      "signal",
+      "moves",
+      "regions"
+    ]
+  },
   "request": {
     "first": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
     "from": 4.0,

@@ -11,9 +11,10 @@ use kerf_engine::render::still::{
     write_png, KpbReport, MultipassBundleSpec,
 };
 use kerf_engine::CancellationToken;
-use kerf_generate::api::{GenerateRequest, REQUEST_VERSION};
+use kerf_generate::api::{GenerateRequest, REQUEST_FILE, REQUEST_VERSION};
 use kerf_model::making::{Source, Step};
 use kerf_model::{Catalog, Content, Media, Project, Sequence, Time, TrackKind};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -164,8 +165,46 @@ pub fn resolve_step_source(dir: &Path, src: &Source, work_dir: &Path, tag: &str)
     }
 }
 
+/// Every pass Kerf draws, in the order a preview hands those a model reads beside its guide
+/// (`guide_<pass>`, as [`kerf_generate::api::reads`] names them), each with whether a still
+/// has it: motion is between frames, so a still has none.
+const SIDE_PASSES: [(Pass, bool); 7] = [
+    (Pass::Depth, true),
+    (Pass::Relative, true),
+    (Pass::Normals, true),
+    (Pass::Ids, true),
+    (Pass::Motion, false),
+    (Pass::Clay, true),
+    (Pass::Picture, true),
+];
+
+/// The passes a model that reads `model_reads` is handed beside a guide of `primary`: each it
+/// reads as `guide_<pass>`, which is not the guide itself, not given already by the step
+/// (`existing_guides`, by name), and drawn at all for a `still`.
+fn side_passes<'a>(
+    primary: Pass,
+    model_reads: &'a [String],
+    existing_guides: &'a [(String, String)],
+    still: bool,
+) -> impl Iterator<Item = Pass> + 'a {
+    SIDE_PASSES
+        .into_iter()
+        .filter(move |&(pass, in_a_still)| {
+            pass != primary
+                && (!still || in_a_still)
+                && model_reads
+                    .iter()
+                    .any(|read| read.strip_prefix("guide_") == Some(pass.name()))
+                && !existing_guides
+                    .iter()
+                    .any(|(existing, _)| existing == pass.name())
+        })
+        .map(|(pass, _)| pass)
+}
+
 /// Build the `.kpb` bundle pass list respecting `primary` (`spec.pass`), the model's advertised
-/// `model_reads`, already-supplied `existing_guides`, and `still` mode.
+/// `model_reads`, already-supplied `existing_guides`, and `still` mode. The guide is the
+/// bundle's `clay`, whichever pass it draws, so a clay pass beside it has no name of its own.
 pub fn bundle_pass_list(
     primary: Pass,
     model_reads: &[String],
@@ -173,23 +212,11 @@ pub fn bundle_pass_list(
     still: bool,
 ) -> Vec<(&'static str, Pass)> {
     let mut pass_list: Vec<(&'static str, Pass)> = vec![("clay", primary)];
-    const AUX_CANDIDATES: [(&str, &str, Pass, bool); 4] = [
-        ("guide_depth", "depth", Pass::Depth, true),
-        ("guide_normals", "normals", Pass::Normals, true),
-        ("guide_ids", "ids", Pass::Ids, true),
-        ("guide_motion", "motion", Pass::Motion, false),
-    ];
-    for (read_key, guide_name, aux_pass, allow_still) in AUX_CANDIDATES {
-        if model_reads.iter().any(|r| r == read_key)
-            && !existing_guides
-                .iter()
-                .any(|(existing, _)| existing == guide_name)
-            && aux_pass != primary
-            && (!still || allow_still)
-        {
-            pass_list.push((guide_name, aux_pass));
-        }
-    }
+    pass_list.extend(
+        side_passes(primary, model_reads, existing_guides, still)
+            .filter(|&pass| pass != Pass::Clay)
+            .map(|pass| (pass.name(), pass)),
+    );
     pass_list
 }
 
@@ -202,6 +229,8 @@ pub struct PreviewPrepareArgs<'a> {
     pub spec: &'a PreviewShotSpec,
     pub model: &'a str,
     pub model_reads: &'a [String],
+    /// The names the model says a line can set for it (`takes.more`).
+    pub model_more: &'a [String],
     pub still: bool,
     pub still_at: Option<Time>,
     pub seconds: f64,
@@ -222,6 +251,8 @@ pub struct PreviewPrepareArgs<'a> {
 /// Ready-to-submit `GenerateRequest` plus bundle metadata.
 pub struct PreparedPreview {
     pub request: GenerateRequest,
+    /// Where the request's file is, written.
+    pub request_file: PathBuf,
     pub bundle_report: Option<KpbReport>,
     pub clean_plate_active: bool,
 }
@@ -377,25 +408,15 @@ pub fn prepare_preview_request(
     }
 
     if !use_bundle {
-        const AUX_PASSES: [(&str, &str, Pass, bool); 4] = [
-            ("guide_depth", "depth", Pass::Depth, true),
-            ("guide_normals", "normals", Pass::Normals, true),
-            ("guide_ids", "ids", Pass::Ids, true),
-            ("guide_motion", "motion", Pass::Motion, false),
-        ];
-        for (read_key, guide_name, aux_pass, allow_still) in AUX_PASSES {
+        let side: Vec<Pass> =
+            side_passes(args.spec.pass, args.model_reads, &guides, args.still).collect();
+        for aux_pass in side {
+            let guide_name = aux_pass.name();
             if args
                 .cancellation
                 .is_some_and(CancellationToken::is_cancelled)
             {
                 return Err(kerf_engine::EngineError::Cancelled);
-            }
-            if !args.model_reads.iter().any(|r| r == read_key)
-                || guides.iter().any(|(existing, _)| existing == guide_name)
-                || aux_pass == args.spec.pass
-                || (args.still && !allow_still)
-            {
-                continue;
             }
             if args.still {
                 let aux_png = args.work_dir.join(format!("guide_{guide_name}.png"));
@@ -444,15 +465,25 @@ pub fn prepare_preview_request(
         }
     }
 
-    let session_tag = format!("{}:{seq_id}", args.dir.display());
-    let mut more = BTreeMap::new();
-    more.insert("preview".to_owned(), "true".to_owned());
-    more.insert("warm_start".to_owned(), "true".to_owned());
-    more.insert("steps".to_owned(), "4".to_owned());
-    more.insert("warm_steps".to_owned(), "2".to_owned());
-    more.insert("decode".to_owned(), args.decode.to_owned());
-    more.insert("bg_preserve".to_owned(), args.bg_preserve.to_string());
-    more.insert("session".to_owned(), session_tag);
+    // What a model is asked for speed, each only of one that says it takes it (`takes.more`):
+    // a model that names none is asked for a preview alone, as its own defaults make it. The
+    // session a server keeps warm between previews is the project's and sequence's, said as a
+    // digest so no path of this computer leaves it and a server can name a branch by it.
+    let session = hex::encode(Sha256::digest(format!("{}:{seq_id}", args.dir.display())));
+    let speed = [
+        ("warm_start", "true".to_owned()),
+        ("steps", "4".to_owned()),
+        ("warm_steps", "2".to_owned()),
+        ("decode", args.decode.to_owned()),
+        ("bg_preserve", args.bg_preserve.to_string()),
+        ("session", session[..16].to_owned()),
+    ];
+    let mut more = BTreeMap::from([("preview".to_owned(), "true".to_owned())]);
+    for (name, value) in speed {
+        if args.model_more.iter().any(|said| said == name) {
+            more.insert(name.to_owned(), value);
+        }
+    }
     if let Some(ref tm) = args.spec.trust_mode {
         more.insert("trust_mode".to_owned(), tm.clone());
     }
@@ -485,8 +516,19 @@ pub fn prepare_preview_request(
         from: None,
     };
 
+    // The request's file, written before the model is asked, as a take's is: a program set up
+    // for the model is handed it (`{request}`).
+    let request_file = args.work_dir.join(REQUEST_FILE);
+    let written = request
+        .file()
+        .map_err(|error| kerf_engine::EngineError::msg(error.to_string()))?;
+    std::fs::write(&request_file, written).map_err(|error| {
+        kerf_engine::EngineError::msg(format!("cannot write {}: {error}", request_file.display()))
+    })?;
+
     Ok(PreparedPreview {
         request,
+        request_file,
         bundle_report,
         clean_plate_active,
     })

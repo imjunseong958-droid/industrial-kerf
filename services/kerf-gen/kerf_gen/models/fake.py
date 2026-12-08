@@ -48,7 +48,10 @@ def generate(request, out, report, stopped):
     guide = request.get("guide")
     still = os.path.splitext(out)[1].lower() in STILLS
     report(0.5, "answering with its guide" if guide else "drawing a test picture")
-    picture = f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT},fps={RATE}"
+    picture = f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=increase,crop={WIDTH}:{HEIGHT}"
+    if not still:
+        # A rate on a picture alone draws no frame at all, and FFmpeg says nothing of it.
+        picture += f",fps={RATE}"
     command = [ffmpeg(), "-hide_banner", "-loglevel", "error", "-y"]
     if guide:
         command += ["-i", guide]

@@ -7,6 +7,8 @@ publish.workspace = true
 description = "The Kerf generation API, version 1: what a model is asked and what it takes, the one place both Kerf and a generation server read it from"
 
 [dependencies]
+# The names a `generate` line hands a model by are read with the line, in kerf-model.
+kerf-model = { path = "../kerf-model" }
 kerf-protocol = { path = "../kerf-protocol" }
 kerf-sidecar = { path = "../kerf-sidecar" }
 serde = { workspace = true, features = ["derive"] }

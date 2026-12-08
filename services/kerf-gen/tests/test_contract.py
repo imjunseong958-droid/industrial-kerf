@@ -3,6 +3,7 @@
 reads it. A change to either side alone fails one test or the other."""
 import json
 import os
+import re
 import tempfile
 import unittest
 
@@ -54,7 +55,9 @@ class ContractTest(unittest.TestCase):
 
     def test_each_model_says_what_it_takes_in_the_words_kerf_reads(self):
         said = CONTRACT["models"]["models"][0]
-        reads = {"guide", "first", "last", "ref", "signal", "moves", "regions"}
+        vocabulary = CONTRACT["reads"]
+        reads = set(vocabulary["files"]) | set(vocabulary["others"])
+        guide = re.compile(vocabulary["guide"])
         for name in models.KNOWN:
             listed = server.listing({name: models.load(name)})["models"][0]
             self.assertLessEqual(set(listed), set(said), name)
@@ -62,7 +65,7 @@ class ContractTest(unittest.TestCase):
                 kind = (int, float) if isinstance(said[key], (int, float)) else type(said[key])
                 self.assertIsInstance(value, kind, f"{name}: {key}")
             for read in listed["reads"]:
-                self.assertTrue(read in reads or read.startswith("guide_"), f"{name}: {read}")
+                self.assertTrue(read in reads or guide.match(read), f"{name}: {read}")
 
 if __name__ == "__main__":
     unittest.main()

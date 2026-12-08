@@ -1,7 +1,8 @@
 //! What Kerf writes of the API reads back as what it wrote.
 
 use kerf_generate_api::{
-    GenerateRequest, GenerationState, ModelSpec, Moves, NamedModel, Region, Sha256, Signal,
+    GenerateRequest, GenerationState, ModelList, ModelSpec, Moves, NamedModel, Region, Sha256,
+    Signal,
 };
 use proptest::prelude::*;
 use serde_json::{Map, Value};
@@ -90,18 +91,22 @@ fn spec() -> impl Strategy<Value = ModelSpec> {
         proptest::option::of((1u32..4000, 1u32..4000)),
         proptest::option::of(number().prop_filter("above 0", |n| *n > 0.0)),
         proptest::option::of(number().prop_filter("above 0", |n| *n > 0.0)),
-        proptest::option::of(proptest::sample::subsequence(
-            vec![
-                "guide",
-                "first",
-                "last",
-                "ref",
-                "signal",
-                "moves",
-                "regions",
-                "guide_depth",
-            ],
-            0..4,
+        proptest::option::of((
+            proptest::sample::subsequence(
+                vec![
+                    "guide",
+                    "first",
+                    "last",
+                    "ref",
+                    "signal",
+                    "moves",
+                    "regions",
+                    "guide_depth",
+                ],
+                0..4,
+            ),
+            // What a later Kerf may hand a model, which this one keeps as said.
+            proptest::collection::vec(name(), 0..2),
         )),
         proptest::collection::btree_map(name(), number(), 0..3),
         proptest::collection::btree_map("x_[a-z]{1,6}", ".{0,6}", 0..2),
@@ -112,7 +117,9 @@ fn spec() -> impl Strategy<Value = ModelSpec> {
                 size,
                 rate,
                 seconds,
-                reads: reads.map(|reads| reads.into_iter().map(str::to_owned).collect()),
+                reads: reads.map(|(known, later)| {
+                    known.into_iter().map(str::to_owned).chain(later).collect()
+                }),
                 more: more
                     .into_iter()
                     .map(|(k, v)| (k, Value::from(v)))
@@ -173,5 +180,36 @@ proptest! {
     fn a_state_reads_back_as_it_was_said(state in state()) {
         let read: GenerationState = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
         prop_assert_eq!(read, state);
+    }
+}
+
+/// A server that lists a model reading something this Kerf never hands it, as a later Kerf's
+/// server may, still has every model it lists read, and the name kept as it said it; a name
+/// that cannot be a read at all is still refused.
+#[test]
+fn a_model_that_reads_what_this_kerf_does_not_hand_is_still_listed() {
+    let listed: ModelList = serde_json::from_value(serde_json::json!({
+        "models": [
+            {"name": "later", "reads": ["guide", "guide_depth", "audio_bed"]},
+            {"name": "shot", "reads": ["guide"]}
+        ]
+    }))
+    .expect("every model is listed");
+    let names: Vec<&str> = listed
+        .models
+        .iter()
+        .map(|model| model.name.as_str())
+        .collect();
+    assert_eq!(names, ["later", "shot"]);
+    assert_eq!(listed.models[0].spec.unknown_reads(), ["audio_bed"]);
+    assert!(listed.models[1].spec.unknown_reads().is_empty());
+
+    for wrong in [
+        serde_json::json!(["Guide Depth"]),
+        serde_json::json!(["guide", 3]),
+        serde_json::json!("guide"),
+    ] {
+        let said = ModelSpec::parse(&serde_json::json!({ "reads": wrong }));
+        assert!(said.is_err(), "{wrong} read as {said:?}");
     }
 }

@@ -453,7 +453,18 @@ no key. A program is one model by its provider's name, handed the request's
 file (`{request}`) or its parts (`{out}`, `{prompt}`, `{guide}`, …). A model
 is named by its name alone, or as `<provider>/<model>` where two providers
 reach one by the same name. Settings → Generation's Check Connection asks a
-server for its models. An older Kerf's `~/.kerf/models.json` is read no more:
+server for its models.
+
+A model says what it reads (`takes.reads`, or each model a server lists):
+`guide`, `first`, `last`, `ref`, `signal`, `moves`, `regions`, and
+`guide_<name>` for a guide beside the first. A pass Kerf draws goes under its
+own name (`guide_depth`, `guide_relative`, `guide_normals`, `guide_motion`,
+`guide_ids`, `guide_clay`, `guide_picture`), as its `pass=` draws it, and a
+preview draws each pass its model reads. A server's model that names something
+this Kerf never hands is still listed, so a newer server works with an older
+Kerf; a program's `takes` that does is refused as a slip. A preview sets what
+it asks for speed (`steps`, `warm_start`, `decode`, `session`, …) only where
+the model's `more` names it. An older Kerf's `~/.kerf/models.json` is read no more:
 its entries go under `providers`.
 
 `services/kerf-gen` is Kerf's own server: the standard library's HTTP server,

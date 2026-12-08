@@ -345,6 +345,7 @@ impl KerfMcpRouter {
         }
 
         let model_reads = generator.model_reads(&model);
+        let model_more = generator.model_more(&model);
         let catalog = self.catalog();
         let prompt_override = pv
             .prompt
@@ -360,6 +361,7 @@ impl KerfMcpRouter {
             spec: &spec,
             model: &model,
             model_reads: &model_reads,
+            model_more: &model_more,
             still,
             still_at,
             seconds,
@@ -381,10 +383,9 @@ impl KerfMcpRouter {
         // Reserve one preview slot right before invoking the external/local preview model.
         self.authorize_preview(true)?;
 
-        let request_file = work_dir.join("request.json");
         let generation = Generation {
             request: &prepared.request,
-            file: &request_file,
+            file: &prepared.request_file,
             directory: &self.dir,
             cancellation: &self.cancel,
         };

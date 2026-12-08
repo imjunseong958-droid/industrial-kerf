@@ -67,6 +67,12 @@ fn a_provider_that_is_neither_a_server_nor_a_program_is_refused_by_its_name() {
             r#"{"providers": {"cli": {"run": ["a", "{out}"], "takes": {"rate": 0}}}}"#,
             "`rate` in `takes`",
         ),
+        // A program set up by hand that says it reads what no line hands a model is a slip
+        // said now, where a server's model saying so is one a later Kerf hands.
+        (
+            r#"{"providers": {"cli": {"run": ["a", "{out}"], "takes": {"reads": ["guide", "gude_depth"]}}}}"#,
+            "names `gude_depth`",
+        ),
         (r#"{"providers": ["pod"]}"#, "`providers` is not an object"),
     ] {
         let refused = Settings::parse(written).unwrap_err();

@@ -76,33 +76,36 @@ pub mod path {
 }
 
 /// What a `generate` line hands a model, by the name the line hands it by: the files, and what a
-/// model reads beside them. A guide beside the first is `guide_<what it is of>`, as `guide_depth`.
+/// model reads beside them. A guide beside the first is `guide_<what it is of>`, as `guide_depth`;
+/// a pass Kerf draws ([`Pass`](kerf_model::making::Pass)) is handed under its own name, so
+/// `guide_depth` holds what the depth pass says each pixel is. The names are the ones a
+/// `generate` line is read with ([`kerf_model::making`]), so the two cannot drift apart.
 pub mod reads {
-    pub const GUIDE: &str = "guide";
-    pub const FIRST: &str = "first";
-    pub const LAST: &str = "last";
-    pub const REF: &str = "ref";
-    pub const SIGNAL: &str = "signal";
-    pub const MOVES: &str = "moves";
-    pub const REGIONS: &str = "regions";
+    pub use kerf_model::making::{names_a_guide, FILES, MOVES, REGIONS, SIGNAL};
 
-    /// The files a line hands a model.
-    pub const FILES: [&str; 4] = [GUIDE, FIRST, LAST, REF];
+    pub const GUIDE: &str = FILES[0];
+    pub const FIRST: &str = FILES[1];
+    pub const LAST: &str = FILES[2];
+    pub const REF: &str = FILES[3];
 
-    /// Whether a model can say it reads `name`: one of the above, or a guide by what it is of.
+    /// What a line hands a model beside its files.
+    pub const OTHERS: [&str; 3] = [SIGNAL, MOVES, REGIONS];
+
+    /// Whether this Kerf hands a model `name`: one of the above, or a guide by what it is of.
     pub fn known(name: &str) -> bool {
         FILES.contains(&name)
-            || [SIGNAL, MOVES, REGIONS].contains(&name)
+            || OTHERS.contains(&name)
             || name.strip_prefix("guide_").is_some_and(names_a_guide)
     }
 
-    /// Whether `name` is what a guide beside the first is named by, after `guide_`: lowercase
-    /// letters and digits.
-    pub fn names_a_guide(name: &str) -> bool {
+    /// Whether `name` can be something a model reads at all: lowercase letters, digits and
+    /// `_`. One that is and is not [`known`] is something a later Kerf may hand, which this one
+    /// never does.
+    pub fn well_formed(name: &str) -> bool {
         !name.is_empty()
-            && name
-                .chars()
-                .all(|letter| letter.is_ascii_lowercase() || letter.is_ascii_digit())
+            && name.chars().all(|letter| {
+                letter.is_ascii_lowercase() || letter.is_ascii_digit() || letter == '_'
+            })
     }
 }
 
@@ -374,7 +377,8 @@ pub struct ModelSpec {
     /// The longest shot it makes at once, in seconds.
     pub seconds: Option<f64>,
     /// What it has a use for of what a line hands it ([`reads`]): none is a model that takes
-    /// a prompt alone.
+    /// a prompt alone. A name this Kerf does not hand ([`ModelSpec::unknown_reads`]) is kept
+    /// as said and never handed, so a model a later server adds is still listed.
     pub reads: Option<Vec<String>>,
     /// The other names a `generate` line can set for it, each with the value it has when the
     /// line does not.
@@ -422,14 +426,12 @@ impl ModelSpec {
                 "reads" => {
                     let said: Vec<String> = serde_json::from_value(value.clone())
                         .ok()
-                        .filter(|said: &Vec<String>| said.iter().all(|read| reads::known(read)))
+                        .filter(|said: &Vec<String>| said.iter().all(|read| reads::well_formed(read)))
                         .ok_or_else(|| {
                             format!(
-                                "`reads` in `takes` is not a list of what a `generate` line hands a model: {}, {}, {}, {}, and a guide by what it is of, as `guide_depth`",
+                                "`reads` in `takes` is not a list of what a `generate` line hands a model: {}, {}, and a guide by what it is of, as `guide_depth`",
                                 reads::FILES.join(", "),
-                                reads::SIGNAL,
-                                reads::MOVES,
-                                reads::REGIONS
+                                reads::OTHERS.join(", "),
                             )
                         })?;
                     spec.reads = Some(said);
@@ -473,6 +475,17 @@ impl ModelSpec {
             map.entry(name.clone()).or_insert_with(|| value.clone());
         }
         map
+    }
+
+    /// What it says it reads that this Kerf never hands a model ([`reads::known`]): said by a
+    /// later Kerf's model, or misspelled.
+    pub fn unknown_reads(&self) -> Vec<&str> {
+        self.reads
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|read| !reads::known(read))
+            .collect()
     }
 
     /// Whether it follows a guide, where it says what it reads.

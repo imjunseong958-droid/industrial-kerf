@@ -87,6 +87,12 @@ fn samples() -> Value {
         "states": states,
         "models": ModelList { models: vec![NamedModel { name: "fake".into(), spec }] },
         "error": ApiError { error: "no such request".into() },
+        // What a model can say it reads, in the words a `generate` line hands it by.
+        "reads": {
+            "files": kerf_generate_api::reads::FILES,
+            "others": kerf_generate_api::reads::OTHERS,
+            "guide": "^guide_[a-z0-9]+$",
+        },
     })
 }
 

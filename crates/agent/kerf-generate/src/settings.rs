@@ -12,7 +12,7 @@
 //! provider's name ([`crate::command`]). No key is kept here: a server's key is in the system's
 //! keychain, as `generation/<provider>`.
 
-use kerf_generate_api::ModelSpec;
+use kerf_generate_api::{reads, ModelSpec};
 use serde_json::{Map, Value};
 use std::path::Path;
 
@@ -187,7 +187,19 @@ fn provider(name: &str, said: &Value) -> Result<ProviderSettings, String> {
             }
             let takes = match fields.get("takes") {
                 None | Some(Value::Null) => None,
-                Some(takes) => Some(Box::new(ModelSpec::parse(takes).map_err(wrong)?)),
+                Some(takes) => {
+                    let takes = ModelSpec::parse(takes).map_err(wrong)?;
+                    // A person writes what their own program reads, so a name no line hands
+                    // a model is a slip to say now, not one a later Kerf hands.
+                    if let Some(unknown) = takes.unknown_reads().first() {
+                        return Err(wrong(format!(
+                            "`reads` in `takes` names `{unknown}`, which a `generate` line never hands a model: it hands {}, {}, and a guide by what it is of, as `guide_depth`",
+                            reads::FILES.join(", "),
+                            reads::OTHERS.join(", "),
+                        )));
+                    }
+                    Some(Box::new(takes))
+                }
             };
             Ok(ProviderSettings::Command { run, takes })
         }
