@@ -13,6 +13,11 @@ use kerf_model::{Mask, Rate, Time};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// How long a scrub's rough picture may decode on from the keyframe toward the frame asked
+/// for: under a display frame or two, so the picture keeps up with the pointer.
+const ROUGH_DECODE: Duration = Duration::from_millis(25);
 
 /// A clip's masks, run on each picture before it is letterboxed into the frame:
 /// the masks cut it as the compositor cuts a layer over black.
@@ -178,9 +183,14 @@ impl VideoDecoder {
             )
         };
         let decoder = ffmpeg::codec::context::Context::from_parameters(parameters)
-            .map_err(libav::map_error)?
-            .decoder()
-            .video()
+            .and_then(|mut context| {
+                // Decode on every core, as FFmpeg's command line does: on one, footage
+                // larger than HD decodes slower than it plays.
+                context.set_threading(ffmpeg::codec::threading::Config::kind(
+                    ffmpeg::codec::threading::Type::Frame,
+                ));
+                context.decoder().video()
+            })
             .map_err(libav::map_error)?;
 
         let mut decoder = Self {
@@ -340,10 +350,23 @@ impl VideoDecoder {
         if self.release_early {
             // The first picture after the seek, usually the keyframe before the frame asked
             // for, is shown as it is, where the clip plays it.
-            let Some((pts, mut frame)) = self.read()? else {
+            let Some((mut pts, mut frame)) = self.read()? else {
                 return Ok(None);
             };
             self.release_early = false;
+            // Then as near the frame asked for as a moment's decoding comes, so a pointer
+            // moving inside one group of pictures still moves the picture.
+            let target = self.pts_of(self.wanted(0));
+            let started = Instant::now();
+            while pts < target && started.elapsed() < ROUGH_DECODE {
+                match self.read()? {
+                    Some((next, later)) if next <= target => (pts, frame) = (next, later),
+                    _ => break,
+                }
+            }
+            if self.cancelled {
+                return Ok(None);
+            }
             let picture = self.filter_frame(&mut frame)?;
             let source_time = libav::seconds(pts, self.time_base);
             let at = self.clip.clip_time_of_source(source_time);

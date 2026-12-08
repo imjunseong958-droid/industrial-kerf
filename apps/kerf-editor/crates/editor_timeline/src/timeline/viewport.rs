@@ -149,6 +149,18 @@ pub fn page_left(
 /// pans the viewport (positive pans later, negative earlier): 0 inside the
 /// middle, ramping smoothly as the pointer enters or leaves either edge and
 /// capped so dragging far past the edge stays steady.
+/// Where the wheel, turned `points` along the lanes (later when positive), sends a playhead
+/// at `position` seconds: as far along a sequence of `end` seconds drawn at `pps` points a
+/// second, and no farther than its ends. None while the lanes are `zoomed` in: the wheel pans
+/// them then, and at the fit, where there is nothing to pan, it moves the playhead instead.
+pub fn wheel_seek(zoomed: bool, position: f64, points: f32, pps: f32, end: f64) -> Option<f64> {
+    if zoomed {
+        return None;
+    }
+    let time = position + f64::from(points / pps.max(f32::EPSILON));
+    Some(time.clamp(0.0, end.max(0.0)))
+}
+
 pub fn edge_pan_velocity(x: f32, width: f32) -> f32 {
     if width <= 0.0 {
         return 0.0;
@@ -245,14 +257,35 @@ impl TimelineView {
             let (x, _) = self.local(event.position);
             self.zoom_by((dy * 0.01).exp(), Some(x));
         } else if event.modifiers.shift || dx.abs() > dy.abs() {
-            self.pan(-if dx.abs() > dy.abs() { dx } else { dy });
+            self.pan_or_scrub(-if dx.abs() > dy.abs() { dx } else { dy }, cx);
         } else if overflow > 0.0 {
             self.scroll_y = (self.scroll_y - dy).clamp(0.0, overflow);
         } else {
-            self.pan(-dy);
+            self.pan_or_scrub(-dy, cx);
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// The wheel turned along the lanes by `points`, later when positive:
+    /// zoomed in, the lanes pan; at the fit, where all of the sequence
+    /// shows and nothing can pan, the playhead moves as far instead, the
+    /// picture following it as it does a drag on the ruler.
+    fn pan_or_scrub(&mut self, points: f32, cx: &mut Context<Self>) {
+        let position = self.session.read(cx).state.position;
+        let Some(time) = wheel_seek(
+            self.zoom.is_some(),
+            position,
+            points,
+            self.view.pps,
+            self.lanes.end,
+        ) else {
+            self.pan(points);
+            return;
+        };
+        if self.view.width > 0.0 && self.gesture.is_none() && time != position {
+            self.seek(time, true, cx);
+        }
     }
 
     /// Pans by `points`, later when positive.

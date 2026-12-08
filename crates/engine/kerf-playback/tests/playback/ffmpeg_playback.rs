@@ -939,3 +939,97 @@ fn a_gap_shows_the_empty_canvas() {
         assert!(played.contains(&frame), "{frame} was not shown: {played:?}");
     }
 }
+
+/// The pointer skimming without rest, each position asked for before the picture of the
+/// last could be decoded: pictures still come while it moves, and follow it.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
+)]
+fn a_skim_that_never_rests_still_shows_pictures_along_the_way() {
+    let binary = ffmpeg_binary();
+    if !ffmpeg_available(&binary) {
+        eprintln!("skipping playback integration test: ffmpeg is unavailable");
+        return;
+    }
+    let directory = tempdir().expect("temporary directory");
+    let source = directory.path().join("source.mp4");
+    // Full HD with a keyframe a second: a picture takes longer to decode than the pointer
+    // takes to move on.
+    let status = Command::new(&binary)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1920x1080:rate=10",
+            "-t",
+            "30",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "10",
+            "-pix_fmt",
+            "yuv420p",
+            source.to_str().expect("utf8 source path"),
+        ])
+        .status()
+        .expect("run ffmpeg fixture");
+    assert!(status.success(), "fixture ffmpeg process failed");
+    let text = format!(
+        "kerf 1\nproject name=\"Skim on\"\n\
+         media source-a path=\"{}\" rate=10 dur=300f video=1920x1080\n\
+         sequence s1 rate=10 size=1920x1080 audio=48000\n\
+         \x20 track video-1 video\n\
+         \x20   clip clip-a media=source-a src=0f at=0f dur=300f\n",
+        source.display()
+    );
+    let project = kerf_lang::parse_document(&text, kerf_model::Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project;
+    let session = PlaybackSession::open(
+        project,
+        PlaybackConfig::default()
+            .with_audio_enabled(false)
+            .with_frame_size(1920, 1080),
+    )
+    .expect("open playback session");
+    session.seek(1.0).expect("seek to the playhead");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !matches!(
+        session.next_event_timeout(Duration::from_millis(100)),
+        Some(PlaybackEvent::Frame(_))
+    ) {
+        assert!(Instant::now() < deadline, "no frame after the first seek");
+    }
+
+    // Two seconds across the program, a position every other millisecond.
+    let mut shown = Vec::new();
+    for step in 0..1000 {
+        session.scrub(1.0 + f64::from(step) * 0.025).expect("skim");
+        std::thread::sleep(Duration::from_millis(2));
+        while let Some(event) = session.try_next_event() {
+            if let PlaybackEvent::Frame(frame) = event {
+                shown.push(frame.timeline_time);
+            }
+        }
+    }
+    shown.dedup();
+    assert!(
+        shown.len() >= 5,
+        "the picture stood still under a moving pointer: {shown:?}"
+    );
+    assert!(
+        shown.windows(2).all(|pair| pair[0] < pair[1]),
+        "the pictures did not follow the pointer: {shown:?}"
+    );
+    assert!(
+        shown.iter().all(|time| (1.0..=26.0).contains(time)),
+        "a picture from where the pointer never was: {shown:?}"
+    );
+}

@@ -80,7 +80,7 @@ use editor_ui::ui;
 use flights::{flown, Flight, PendingClip};
 use gpui::{
     div, prelude::*, px, AnyElement, AnyView, App, Context, Entity, FocusHandle, Focusable, Pixels,
-    Subscription, Window,
+    StyleRefinement, Subscription, Window,
 };
 use panel::StageSlot;
 use std::cell::Cell;
@@ -269,6 +269,14 @@ impl Workspace {
         subscriptions.push(Self::escape_first(window, cx));
         subscriptions
             .push(cx.observe_global::<editor_session::session::UpdateGlobal>(|_, cx| cx.notify()));
+        // The conversation, the sidebar and the inspector keep what they drew until they
+        // say they changed (`still`): the window saying it changed says so for them too,
+        // as what they draw of it (an update ready, a pane opened) they do not follow.
+        subscriptions.push(cx.observe_self(|this, cx| {
+            this.chat.update(cx, |_, cx| cx.notify());
+            this.sidebar.update(cx, |_, cx| cx.notify());
+            this.inspector.update(cx, |_, cx| cx.notify());
+        }));
         let focus_handle = cx.focus_handle();
         // A press on what takes no keys (the conversation's empty room, a
         // chip, a label) gives them to the window's own box: they settle
@@ -471,7 +479,7 @@ impl Workspace {
             // no Tab stops.
             .when(regions.sidebar <= 0.0, |away| away.invisible())
             // Its edge (drag, press, double-click) is the sidebar's own.
-            .child(self.sidebar.clone())
+            .child(still(&self.sidebar))
     }
 
     /// The main column, right of the sidebar: the toolbar, the bars under
@@ -508,7 +516,7 @@ impl Workspace {
                             .bottom_0()
                             .left_0()
                             .w(px(regions.conversation_width))
-                            .child(self.chat.clone()),
+                            .child(still(&self.chat)),
                     )
                     .when(regions.panel > 0.001, |content| {
                         content.child(
@@ -644,3 +652,11 @@ pub fn points(value: Pixels) -> f32 {
 /// How far the stage grows over the conversation while changes are
 /// watched.
 use editor_ui::theme::motion::REEL_REACH;
+
+/// `view` filling its place, drawn again only when it says it changed (or its place does):
+/// what it laid out and painted last is used again meanwhile. Playback and a drag on the
+/// timeline draw the window many times a second, and the conversation, the sidebar and the
+/// inspector, which lay out all they hold, change in few of them.
+fn still<V: Render>(view: &Entity<V>) -> AnyView {
+    AnyView::from(view.clone()).cached(StyleRefinement::default().size_full())
+}

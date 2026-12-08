@@ -250,7 +250,13 @@ impl TimelineView {
         self.last_position = time;
         self.session.update(cx, |session, cx| {
             session.seek(time, scrub);
-            cx.notify();
+            if scrub {
+                // Each move of the pointer: only what draws the playhead
+                // draws again, not all that follows the session.
+                session.playhead.update(cx, |_, cx| cx.notify());
+            } else {
+                cx.notify();
+            }
         });
     }
 

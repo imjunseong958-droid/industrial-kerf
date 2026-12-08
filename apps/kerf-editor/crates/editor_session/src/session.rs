@@ -142,6 +142,15 @@ pub struct Session {
     /// uploading to GPUI's atlas.
     picture_target: Cell<Option<(u32, u32)>>,
     picture_id: u64,
+    /// A frame is being scaled to the picture's size, off the window's
+    /// thread ([`Session::scale_frame`]).
+    scaling: bool,
+    /// The newest frame come while another was being scaled: scaled next,
+    /// those between it and that one never shown.
+    frame_waiting: Option<kerf_bridge::Frame>,
+    /// Counts the playbacks whose frames were let go of (`forget_frames`):
+    /// a frame still being scaled from one before is not shown.
+    frames_from: u64,
     /// Notified when the playhead, the picture or the caption change ([`Playhead`]).
     pub playhead: Entity<Playhead>,
     /// The playhead was moved here (a seek) rather than by a clock: the
@@ -521,6 +530,9 @@ impl Session {
                 muted: false,
                 picture_target: Cell::new(None),
                 picture_id: 0,
+                scaling: false,
+                frame_waiting: None,
+                frames_from: 0,
                 playhead: cx.new(|_| Playhead),
                 moved: false,
                 conversation: None,
@@ -753,6 +765,7 @@ impl Session {
                             PreviewStatus::Required | PreviewStatus::Unavailable
                         )
                     {
+                        self.forget_frames();
                         self.drop_picture(window, cx);
                     }
                     self.cut_rendered();
@@ -826,11 +839,8 @@ impl Session {
         if self.artwork.take_changed() {
             changed = true;
         }
-        if let Some(frame) = frame
-            && self.show_frame(frame, window, cx)
-        {
-            cx.emit(Change::Clock);
-            ticked = true;
+        if let Some(frame) = frame {
+            self.take_frame(frame, window, cx);
         }
         if let Some(sig) = scope_signal {
             self.signal = Some(sig);
@@ -883,13 +893,73 @@ impl Session {
         }
     }
 
-    /// Shows `frame` as the picture; whether it did.
-    fn show_frame(
+    /// A frame come from playback: scaled to the picture's size and then
+    /// shown, unless the pointer would not have it. One is scaled at a
+    /// time; of those that come meanwhile only the newest is kept.
+    fn take_frame(
         &mut self,
         frame: kerf_bridge::Frame,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
+        if !self.wants_frame(frame.time) {
+            return;
+        }
+        if self.scaling {
+            self.frame_waiting = Some(frame);
+        } else {
+            self.scale_frame(frame, window, cx);
+        }
+    }
+
+    /// Scales `frame` to the size the stage draws it at on a worker, not
+    /// the window's thread (a full HD frame takes most of a display frame's
+    /// time to scale), and shows it when done.
+    fn scale_frame(
+        &mut self,
+        frame: kerf_bridge::Frame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.scaling = true;
+        let target = self.picture_target.get();
+        let from = self.frames_from;
+        let (pixels, width, height) = (frame.pixels.clone(), frame.width, frame.height);
+        let scaled = cx
+            .background_executor()
+            .spawn(async move { render_image_scaled(&pixels, width, height, target) });
+        cx.spawn_in(window, async move |this, cx| {
+            let scaled = scaled.await;
+            let _ = this.update_in(cx, |session, window, cx| {
+                session.scaling = false;
+                if from == session.frames_from
+                    && let Some(scaled) = scaled
+                    && session.show_frame(frame, scaled, window, cx)
+                {
+                    cx.emit(Change::Clock);
+                    session.playhead.update(cx, |_, cx| cx.notify());
+                }
+                if let Some(next) = session.frame_waiting.take() {
+                    session.take_frame(next, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The frames of the playback until now are let go of: one waiting, or
+    /// still being scaled, is not shown.
+    fn forget_frames(&mut self) {
+        self.frames_from = self.frames_from.wrapping_add(1);
+        self.frame_waiting = None;
+    }
+
+    /// Whether a frame at `time` would be shown now: not with kerfd gone;
+    /// while the pointer has sent the picture somewhere, only one no
+    /// farther from there than the one shown ([`nearer_frame`]), and while
+    /// it still moves not the frame already shown again (each rough seek
+    /// inside one group of pictures gives the same keyframe).
+    fn wants_frame(&self, time: f64) -> bool {
         // kerfd gone: what is left of its playback is not shown.
         if matches!(
             self.state.connection,
@@ -897,12 +967,42 @@ impl Session {
         ) {
             return false;
         }
+        let Some(pointer) = self.pointer else {
+            return true;
+        };
+        let fps = self.timeline().rate();
+        let shown = self
+            .picture
+            .as_ref()
+            .filter(|picture| !picture.standing_in)
+            .map(|picture| picture.time);
+        if pointer.settle.is_some()
+            && shown.is_some_and(|shown| (shown - time).abs() < 0.5 / fps.max(1.0))
+        {
+            return false;
+        }
+        nearer_frame(
+            self.picture.as_ref().map(|picture| picture.time),
+            time,
+            pointer.target,
+            fps,
+        )
+    }
+
+    /// Shows `frame`, scaled to `image`, as the picture; whether it did.
+    fn show_frame(
+        &mut self,
+        frame: kerf_bridge::Frame,
+        (image, shown_size): (Arc<RenderImage>, (u32, u32)),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // The pointer may have moved on while the frame was scaled.
+        if !self.wants_frame(frame.time) {
+            return false;
+        }
         if let Some(pointer) = self.pointer {
             let fps = self.timeline().rate();
-            let shown = self.picture.as_ref().map(|picture| picture.time);
-            if !nearer_frame(shown, frame.time, pointer.target, fps) {
-                return false;
-            }
             // The frame the pointer let go on (or rested on) has come: what
             // comes after shows as it comes.
             if pointer.settle.is_none() && (frame.time - pointer.target).abs() <= 1.0 / fps.max(1.0)
@@ -910,12 +1010,6 @@ impl Session {
                 self.pointer = None;
             }
         }
-        let target = self.picture_target.get();
-        let Some((image, shown_size)) =
-            render_image_scaled(&frame.pixels, frame.width, frame.height, target)
-        else {
-            return false;
-        };
         let pixels = frame.pixels;
         self.picture_id = self.picture_id.wrapping_add(1);
         self.drop_picture(window, cx);
@@ -951,6 +1045,7 @@ impl Session {
             .picture
             .as_ref()
             .is_some_and(|picture| stands_in((picture.width, picture.height), canvas, duration));
+        self.forget_frames();
         if stands {
             if let Some(picture) = self.picture.as_mut() {
                 picture.standing_in = true;
@@ -969,6 +1064,7 @@ impl Session {
         self.state.playing = false;
         self.pointer = None;
         self.wrapped = false;
+        self.forget_frames();
         self.drop_picture(window, cx);
         self.state.caption.clear();
     }

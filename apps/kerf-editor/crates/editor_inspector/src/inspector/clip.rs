@@ -127,11 +127,7 @@ impl Inspected {
         };
         let start = clip.timeline_start;
         let duration = clip.duration.max(0.0);
-        let fps = if timeline.fps.is_finite() && timeline.fps > 0.0 {
-            timeline.fps
-        } else {
-            30.0
-        };
+        let fps = rate_of(timeline);
         let kind = match clip.kind.as_str() {
             "generator" => humanize(clip.fx.as_deref().unwrap_or("generator")),
             "sequence" => "Nested sequence".to_owned(),
@@ -234,6 +230,29 @@ impl Inspected {
 
 /// The playhead's whole frame, as the picture shows it, in seconds from the
 /// clip's first frame (`start_frame`), within the clip.
+fn rate_of(timeline: &Timeline) -> f64 {
+    if timeline.fps.is_finite() && timeline.fps > 0.0 {
+        timeline.fps
+    } else {
+        30.0
+    }
+}
+
+/// Where the playhead at `position` is on clip `id` of `timeline`, as [`Inspected::at`] says
+/// it; None without the clip.
+pub(super) fn time_on(timeline: &Timeline, id: &str, position: f64) -> Option<f64> {
+    let clip = timeline
+        .tracks
+        .iter()
+        .find_map(|track| track.clips.iter().find(|clip| clip.id == id))?;
+    Some(clip_time(
+        position,
+        rate_of(timeline),
+        clip.start_frame,
+        clip.duration.max(0.0),
+    ))
+}
+
 fn clip_time(position: f64, fps: f64, start_frame: i64, duration: f64) -> f64 {
     (((position * fps).round() - start_frame as f64) / fps).clamp(0.0, duration)
 }

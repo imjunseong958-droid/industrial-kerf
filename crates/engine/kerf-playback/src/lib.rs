@@ -195,6 +195,11 @@ enum WorkerCommand {
 struct SeekRequest {
     position: f64,
     request_id: u64,
+    /// The decode epoch the seek is served under: its own request, or for a
+    /// scrub that follows a scrub, the one the run of scrubs began under, so
+    /// the picture being decoded for the pointer's last position is finished
+    /// and shown, not cancelled by the next position.
+    serve_epoch: u64,
     /// False while the pointer is still moving. The worker then shows the
     /// nearest picture it can decode immediately and leaves the exact frame
     /// for the seek that follows once the pointer settles.
@@ -206,9 +211,13 @@ struct ControlState {
     next_request_id: u64,
     visible_epoch: u64,
     latest_seek: Option<SeekRequest>,
-    /// Bumped on every open and seek so an in-flight GOP decode can stop
-    /// before the next pointer position arrives.
+    /// Bumped on every open and exact seek, and on the first scrub of a run,
+    /// so an in-flight GOP decode can stop. The scrubs that follow in a run
+    /// leave it be: each rough picture takes longer to decode than the
+    /// pointer takes to move, and cancelling it for the next would show none.
     epoch: Arc<AtomicU64>,
+    /// The last seek asked for was a scrub.
+    scrubbing: bool,
     /// Set once the session is closed. The worker stops on it even when
     /// its command queue was too full to take the Shutdown.
     shutdown: bool,
@@ -223,6 +232,7 @@ impl ControlState {
             visible_epoch: 0,
             latest_seek: None,
             epoch: Arc::new(AtomicU64::new(0)),
+            scrubbing: false,
             shutdown: false,
         }
     }
@@ -264,6 +274,7 @@ impl PlaybackHandle {
     ) -> Result<(), PlaybackError> {
         let mut control = self.lock_control();
         let request_id = control.allocate_request_id();
+        control.scrubbing = false;
         let result = self.send(WorkerCommand::Open {
             project: Box::new(project),
             catalog,
@@ -278,10 +289,12 @@ impl PlaybackHandle {
     }
 
     pub fn play(&self) -> Result<(), PlaybackError> {
+        self.lock_control().scrubbing = false;
         self.send(WorkerCommand::Play)
     }
 
     pub fn pause(&self) -> Result<(), PlaybackError> {
+        self.lock_control().scrubbing = false;
         self.send(WorkerCommand::Pause)
     }
 
@@ -302,16 +315,30 @@ impl PlaybackHandle {
             ));
         }
         let mut control = self.lock_control();
-        let request_id = control.allocate_request_id();
+        // A scrub after a scrub joins the run: the rough picture in flight
+        // is finished and stays visible, and this position is served next.
+        let joins = !exact && control.scrubbing;
+        let (request_id, serve_epoch) = if joins {
+            let request_id = control.next_request_id;
+            control.next_request_id = request_id.wrapping_add(1);
+            (request_id, control.epoch.load(Ordering::Acquire))
+        } else {
+            let request_id = control.allocate_request_id();
+            (request_id, request_id)
+        };
         let result = self.commands.try_send(WorkerCommand::SeekWake);
         match result {
             Ok(()) | Err(TrySendError::Full(_)) => {
+                control.scrubbing = !exact;
                 control.latest_seek = Some(SeekRequest {
                     position,
                     request_id,
+                    serve_epoch,
                     exact,
                 });
-                control.visible_epoch = request_id;
+                if !joins {
+                    control.visible_epoch = request_id;
+                }
                 Ok(())
             }
             Err(TrySendError::Disconnected(_)) => Err(PlaybackError::WorkerUnavailable),
@@ -877,12 +904,10 @@ impl Worker {
             WorkerCommand::Pause => self.pause_playing(),
             WorkerCommand::SeekWake => {
                 if let Some(request) = self.take_seek_request() {
-                    self.seek_to(request.position, request.request_id, request.exact);
+                    self.seek_to(request);
                 }
             }
-            WorkerCommand::Seek(request) => {
-                self.seek_to(request.position, request.request_id, request.exact)
-            }
+            WorkerCommand::Seek(request) => self.seek_to(request),
             WorkerCommand::SetVolume(volume) => {
                 self.volume = volume;
                 self.audio.set_volume(volume);
@@ -924,13 +949,19 @@ impl Worker {
         }
     }
 
-    fn seek_to(&mut self, position: f64, request_id: u64, exact: bool) {
+    fn seek_to(&mut self, request: SeekRequest) {
+        let SeekRequest {
+            position,
+            request_id,
+            serve_epoch,
+            exact,
+        } = request;
         // A newer pointer position already replaced this one.
         if self.seek_waiting() {
             return;
         }
         self.event_epoch = request_id;
-        self.serve_epoch = request_id;
+        self.serve_epoch = serve_epoch;
         self.pending_events.clear();
         let next = position.min(self.timeline.duration.max(0.0));
         let was_playing = self.state == PlaybackState::Playing;
@@ -1093,7 +1124,14 @@ impl Worker {
             return;
         }
 
+        // What is decoded and due shows before more is decoded, so a slow decode delays the
+        // frames after it, not the one whose time has come.
+        self.present(position);
         self.fill_decode_queue();
+        self.present(position);
+    }
+
+    fn present(&mut self, position: f64) {
         if self.timeline.video_at_ref(position).is_some() {
             self.present_due(position);
         } else {
@@ -1167,7 +1205,9 @@ impl Worker {
     }
 
     fn tick_preview(&mut self) {
-        if self.seek_waiting() {
+        // A rough picture is drawn through even with the pointer's next
+        // position waiting: dropped for it, a moving pointer would show none.
+        if !self.preview_rough && self.seek_waiting() {
             self.preview_requested = false;
             return;
         }
@@ -1438,12 +1478,25 @@ impl Worker {
         };
         if let Some((frame, scale)) = self.drawn_ready.remove(&index) {
             self.drawn_shown = Some(index);
+            self.drawn_ready.clear();
             self.emit(PlaybackEvent::Frame(frame));
             if scale >= wanted {
                 self.preview_requested = false;
                 self.preview_rough = false;
                 return;
             }
+        } else if self.preview_rough
+            && let Some(near) = self
+                .drawn_ready
+                .keys()
+                .copied()
+                .min_by_key(|ready| (ready - index).abs())
+            && let Some((frame, _)) = self.drawn_ready.remove(&near)
+        {
+            // Drawn for where the pointer was a moment ago in this run of
+            // scrubs: shown meanwhile, so the picture follows the pointer.
+            self.drawn_ready.clear();
+            self.emit(PlaybackEvent::Frame(frame));
         }
         let Some(drawn) = self.drawn.as_mut() else {
             return;

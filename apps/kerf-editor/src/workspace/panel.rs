@@ -290,7 +290,7 @@ impl Workspace {
                                 .h_full()
                                 .border_l_1()
                                 .border_color(theme::line())
-                                .child(self.inspector.clone()),
+                                .child(super::still(&self.inspector)),
                         )
                     }),
             )
