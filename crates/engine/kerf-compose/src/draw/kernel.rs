@@ -1642,3 +1642,107 @@ pub fn validate_kernels(project: &kerf_model::Project) -> Vec<KernelCompileError
     }
     errors
 }
+
+/// The 3D scene passes a kernel program reads, by the names its DSL gives them.
+fn scene_passes_read(inputs: InputMask) -> Vec<&'static str> {
+    [
+        (InputMask::DEPTH, "depth"),
+        (InputMask::NORMAL, "normal"),
+        (InputMask::VELOCITY, "velocity"),
+        (InputMask::IDS, "ids"),
+    ]
+    .into_iter()
+    .filter(|(flag, _)| inputs.contains(*flag))
+    .map(|(_, name)| name)
+    .collect()
+}
+
+fn passes_said(passes: &[&str]) -> String {
+    passes
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Every `kernel.fx` (`op=map`) on a clip that is not a `gen=camera` clip, and every
+/// `kernel.transition`, whose program reads a 3D scene pass (`depth`, `normal`, `velocity`,
+/// `ids`), inline or through its `stdlib` kernel.
+///
+/// Only a camera's effects are given those passes: anywhere else the program reads an empty
+/// scene on every pixel (depth 0, that is as far as can be; a normal facing the camera; no
+/// motion; no ids), so it applies uniformly as if the whole frame were background, without a
+/// word: a depth fog washes the whole clip over, a depth multiply turns it black. Footage carries
+/// no depth of its own, so an effect that means to read it is told so here. Programs that do not
+/// compile are [`validate_kernels`]'s to say.
+pub fn kernel_scene_warnings(project: &kerf_model::Project) -> Vec<KernelCompileError> {
+    let reads = |source: (String, Option<&'static StdlibKernel>)| {
+        compile_cached(&[source.0])
+            .map(|program| scene_passes_read(program.inputs()))
+            .unwrap_or_default()
+    };
+    let mut warnings = Vec::new();
+    for sequence in &project.sequences {
+        for track in &sequence.tracks {
+            if !track.enabled {
+                continue;
+            }
+            for clip in &track.clips {
+                let is_camera = matches!(
+                    &clip.content,
+                    kerf_model::Content::Generator { fx, .. } if fx == "camera"
+                );
+                if !clip.enabled || is_camera {
+                    continue;
+                }
+                for (index, effect) in clip.effects.iter().enumerate() {
+                    if !effect.enabled
+                        || effect.fx.as_str() != KERNEL_FX
+                        || kernel_op(&effect.params) != KernelOp::Map
+                    {
+                        continue;
+                    }
+                    let Ok(source) = resolve_fx_source(&effect.params) else {
+                        continue;
+                    };
+                    let passes = reads(source);
+                    if passes.is_empty() {
+                        continue;
+                    }
+                    warnings.push(KernelCompileError {
+                        sequence: sequence.id.to_string(),
+                        entity: clip.id.to_string(),
+                        message: format!(
+                            "clip `{}` effect #{} (`kernel.fx`) reads {}, which only a `gen=camera@1` clip's effects are given; on this clip it reads an empty scene everywhere (depth 0 = as far as can be, a normal facing the camera, no motion, no ids), so the effect applies uniformly as if the whole frame were background. Footage has no depth of its own: put the effect on a camera over a 3D scene",
+                            clip.id,
+                            index + 1,
+                            passes_said(&passes)
+                        ),
+                    });
+                }
+            }
+            for transition in &track.transitions {
+                if transition.fx.as_str() != KERNEL_TRANSITION {
+                    continue;
+                }
+                let Ok(source) = resolve_transition_source(&transition.params) else {
+                    continue;
+                };
+                let passes = reads(source);
+                if passes.is_empty() {
+                    continue;
+                }
+                warnings.push(KernelCompileError {
+                    sequence: sequence.id.to_string(),
+                    entity: transition.id.to_string(),
+                    message: format!(
+                        "transition `{}` (`kernel.transition`) reads {}, which a transition is never given (its only images are `a` and `b`); it reads an empty scene everywhere (depth 0 = as far as can be, a normal facing the camera, no motion, no ids)",
+                        transition.id,
+                        passes_said(&passes)
+                    ),
+                });
+            }
+        }
+    }
+    warnings
+}

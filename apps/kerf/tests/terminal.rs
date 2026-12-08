@@ -1047,6 +1047,23 @@ fn direct_check_and_catalog_work_without_kerfd() {
     assert_eq!(report["ok"], true);
     assert_eq!(report["sequences"][0]["clips"], 1);
 
+    // A clip's kernel that reads depth gets none: the check says so rather than nothing.
+    let depthless = dir.path().join("depthless.kerf");
+    std::fs::write(
+        &depthless,
+        "kerf 1\nproject name=\"d\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip c1 gen=solid@1 at=0f dur=24f\n      fx kernel.fx@1 code=\"vec4(color.rgb * depth(uv), color.a)\"\n",
+    )
+    .unwrap();
+    let (stdout, stderr, ok) = kerf_direct(&["check", depthless.to_str().unwrap()]);
+    assert!(ok, "a warning must not fail kerf check: {stderr} {stdout}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert!(
+        report["warnings"].as_array().unwrap().iter().any(
+            |w| w.as_str().unwrap().contains("`c1`") && w.as_str().unwrap().contains("`depth`")
+        ),
+        "expected a depth warning: {report}"
+    );
+
     // Invalid document: structured JSON error report and non-zero exit.
     let invalid = dir.path().join("broken.kerf");
     std::fs::write(

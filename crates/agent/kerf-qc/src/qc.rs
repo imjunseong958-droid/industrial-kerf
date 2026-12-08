@@ -480,6 +480,17 @@ pub fn check_with_catalog(project: &Project, catalog: &Catalog, dir: &Path) -> C
         finding.sequence = Some(err.sequence);
         findings.push(finding);
     }
+    // A kernel that reads a scene pass where none is given renders, but as if it read nothing.
+    for warning in kerf_compose::kernel_scene_warnings(project) {
+        let mut finding = Finding::new(
+            Severity::Warning,
+            "kernel.no_scene",
+            Some(warning.entity.as_str()),
+            warning.message,
+        );
+        finding.sequence = Some(warning.sequence);
+        findings.push(finding);
+    }
     // Propagate kernel compile failures across nested sequence clips so an outer sequence
     // embedding a broken inner sequence does not emit a duplicate generic `unrenderable` row.
     if !kernel_error_sequences.is_empty() {
