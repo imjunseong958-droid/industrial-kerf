@@ -905,11 +905,7 @@ fn numbers_of(pose: RigidPose7, handles: &[HandleDelta]) -> Vec<f64> {
 /// gradient or a step is kept off them, measured by how much of the surface each handle
 /// moves (`W`: a handle's share of the surface, times the squared length a unit of each of
 /// its numbers moves that share by).
-struct Gauge {
-    /// The directions, made orthonormal under `W`.
-    basis: Vec<Vec<f64>>,
-    weight: Vec<f64>,
-}
+struct Gauge(kerf_geom::gauge::GaugeConnection);
 
 impl Gauge {
     /// The directions at `handles`.
@@ -966,64 +962,19 @@ impl Gauge {
             }
             columns.push(column);
         }
-        // Gram-Schmidt under W, twice over.
-        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(columns.len());
-        for mut column in columns {
-            let length_sq =
-                |v: &[f64]| -> f64 { v.iter().zip(&weight).map(|(x, w)| x * x * w).sum() };
-            let whole = length_sq(&column);
-            if whole <= 1e-300 {
-                continue;
-            }
-            for _ in 0..2 {
-                for held in &basis {
-                    let along: f64 = held
-                        .iter()
-                        .zip(&column)
-                        .zip(&weight)
-                        .map(|((b, c), w)| b * c * w)
-                        .sum();
-                    for (value, b) in column.iter_mut().zip(held) {
-                        *value -= along * b;
-                    }
-                }
-            }
-            let left = length_sq(&column);
-            if left <= 1e-12 * whole {
-                continue;
-            }
-            let scale = 1.0 / left.sqrt();
-            for value in &mut column {
-                *value *= scale;
-            }
-            basis.push(column);
-        }
-        Self { basis, weight }
+        Self(kerf_geom::gauge::GaugeConnection::from_weighted(
+            weight, columns,
+        ))
     }
 
     /// A gradient with what it has along the directions taken off: `g − W G (Gᵀ g)`.
     fn off_gradient(&self, grad: &mut [f64]) {
-        for held in &self.basis {
-            let along: f64 = held.iter().zip(grad.iter()).map(|(b, g)| b * g).sum();
-            for ((g, b), w) in grad.iter_mut().zip(held).zip(&self.weight) {
-                *g -= along * w * b;
-            }
-        }
+        self.0.project_gradient(grad);
     }
 
     /// A step with what it has along the directions taken off: `Δ − G (Gᵀ W Δ)`.
     fn off_step(&self, step: &mut [f64]) {
-        for held in &self.basis {
-            let along: f64 = held
-                .iter()
-                .zip(step.iter())
-                .zip(&self.weight)
-                .map(|((b, s), w)| b * s * w)
-                .sum();
-            for (s, b) in step.iter_mut().zip(held) {
-                *s -= along * b;
-            }
-        }
+        self.0.project_step(step);
     }
 }
 
@@ -1269,7 +1220,7 @@ impl Stage<'_> {
                 }
             }
             self.cam
-                .project_gauge_orthogonal(cur[0], cur[1], cur[2], cur[3], &mut step[..7]);
+                .project_gauge_step_orthogonal(cur[0], cur[1], cur[2], cur[3], &mut step[..7]);
             gauge.off_step(&mut step[7..]);
 
             let mut cand = cur.clone();

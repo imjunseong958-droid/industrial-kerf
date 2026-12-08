@@ -47,33 +47,73 @@ impl PullbackMetric {
     pub fn from_jacobian(j: [[f32; 2]; 2]) -> Self {
         let [ux, uy] = j[0];
         let [vx, vy] = j[1];
-        let a = ux * ux + vx * vx;
-        let b = ux * uy + vx * vy;
-        let c = uy * uy + vy * vy;
-        let half_tr = 0.5 * (a + c);
-        let diff = 0.5 * (a - c);
-        let disc = (diff * diff + b * b).sqrt();
-        let lambda_max = (half_tr + disc).max(0.0);
-        let lambda_min = (half_tr - disc).max(0.0);
-        let mip_level = 0.5 * lambda_min.max(1.0).log2();
-        let anisotropy = if lambda_max <= 1e-12 {
-            1.0
-        } else if lambda_min <= 1e-8 * lambda_max {
+        if !(ux.is_finite() && uy.is_finite() && vx.is_finite() && vy.is_finite()) {
+            return Self {
+                a: 1.0,
+                b: 0.0,
+                c: 1.0,
+                lambda_max: 1.0,
+                lambda_min: 1.0,
+                mip_level: 0.0,
+                anisotropy: 1.0,
+                v_max: [1.0, 0.0],
+                major_uv: [1.0, 0.0],
+                minor_uv: [0.0, 1.0],
+            };
+        }
+        let scale = ux.abs().max(uy.abs()).max(vx.abs()).max(vy.abs());
+        if scale == 0.0 {
+            return Self {
+                a: 0.0,
+                b: 0.0,
+                c: 0.0,
+                lambda_max: 0.0,
+                lambda_min: 0.0,
+                mip_level: 0.0,
+                anisotropy: 1.0,
+                v_max: [1.0, 0.0],
+                major_uv: [0.0, 0.0],
+                minor_uv: [0.0, 0.0],
+            };
+        }
+        // Prescale to unit peak magnitude so `a, b, c` lie in `[-2, 2]` and `diff^2 + b^2` /
+        // eigenvector norms never overflow or lose scale invariance across the full `f32` range.
+        let inv_s = 1.0 / scale;
+        let (sux, suy, svx, svy) = (ux * inv_s, uy * inv_s, vx * inv_s, vy * inv_s);
+        let sa = sux * sux + svx * svx;
+        let sb = sux * suy + svx * svy;
+        let sc = suy * suy + svy * svy;
+        let half_tr = 0.5 * (sa + sc);
+        let diff = 0.5 * (sa - sc);
+        let disc = (diff * diff + sb * sb).sqrt();
+        let sl_max = (half_tr + disc).max(0.0);
+        let sl_min = (half_tr - disc).max(0.0);
+        let sigma_max = scale * sl_max.sqrt();
+        let sigma_min = scale * sl_min.sqrt();
+        let s2 = scale * scale;
+        let a = sa * s2;
+        let b = sb * s2;
+        let c = sc * s2;
+        let lambda_max = sigma_max * sigma_max;
+        let lambda_min = sigma_min * sigma_min;
+        let mip_level = sigma_min.max(1.0).log2();
+        let anisotropy = if sl_min <= 1e-8 * sl_max {
             EWA_MAX_ANISOTROPY
         } else {
-            (lambda_max / lambda_min)
-                .sqrt()
-                .clamp(1.0, EWA_MAX_ANISOTROPY)
+            (sl_max / sl_min).sqrt().clamp(1.0, EWA_MAX_ANISOTROPY)
         };
-        let v_max = if b.abs() > 1e-10 * (a + c).max(1.0) {
-            let e1 = [lambda_max - c, b];
-            let e2 = [b, lambda_max - a];
+        let v_max = if sb.abs() > 1e-10 * (sa + sc) {
+            let e1 = [sl_max - sc, sb];
+            let e2 = [sb, sl_max - sa];
             let n1 = e1[0] * e1[0] + e1[1] * e1[1];
             let n2 = e2[0] * e2[0] + e2[1] * e2[1];
             let chosen = if n1 >= n2 { e1 } else { e2 };
-            let inv = 1.0 / (chosen[0] * chosen[0] + chosen[1] * chosen[1]).sqrt();
+            let inv = 1.0
+                / (chosen[0] * chosen[0] + chosen[1] * chosen[1])
+                    .max(1e-20)
+                    .sqrt();
             [chosen[0] * inv, chosen[1] * inv]
-        } else if a >= c {
+        } else if sa >= sc {
             [1.0, 0.0]
         } else {
             [0.0, 1.0]
@@ -357,33 +397,42 @@ fn sample_bilinear(x: f32, y: f32, s: vec2<i32>) -> vec4<f32> {
 // (`lambda_max <= 1 + 1e-4`), and otherwise evaluates energy-normalized Gaussian taps along
 // the principal pushforward ellipse axes `(major_uv, minor_uv)` with anisotropy clamped to 8.
 fn sample_ewa(uu: f32, vv: f32, ux: f32, uy: f32, vx: f32, vy: f32, s: vec2<i32>) -> vec4<f32> {
-    let a = ux * ux + vx * vx;
-    let b = ux * uy + vx * vy;
-    let c = uy * uy + vy * vy;
-    let half_tr = 0.5 * (a + c);
-    let diff = 0.5 * (a - c);
-    let disc = sqrt(diff * diff + b * b);
-    let lambda_max = max(half_tr + disc, 0.0);
-    let lambda_min = max(half_tr - disc, 0.0);
-    if lambda_max <= 1.0001 {
+    let scale = max(max(abs(ux), abs(uy)), max(abs(vx), abs(vy)));
+    if !(scale > 0.0) || scale > 3.4e38 {
+        return sample_bilinear(uu, vv, s);
+    }
+    let inv_s = 1.0 / scale;
+    let sux = ux * inv_s;
+    let suy = uy * inv_s;
+    let svx = vx * inv_s;
+    let svy = vy * inv_s;
+    let sa = sux * sux + svx * svx;
+    let sb = sux * suy + svx * svy;
+    let sc = suy * suy + svy * svy;
+    let half_tr = 0.5 * (sa + sc);
+    let diff = 0.5 * (sa - sc);
+    let disc = sqrt(diff * diff + sb * sb);
+    let sl_max = max(half_tr + disc, 0.0);
+    let sl_min = max(half_tr - disc, 0.0);
+    let sigma_maj = scale * sqrt(sl_max);
+    let sigma_min = scale * sqrt(sl_min);
+    if sigma_maj <= 1.00005 {
         return sample_bilinear(uu, vv, s);
     }
     var vmax = vec2<f32>(1.0, 0.0);
-    if abs(b) > 1e-10 * max(a + c, 1.0) {
-        let e1 = vec2<f32>(lambda_max - c, b);
-        let e2 = vec2<f32>(b, lambda_max - a);
+    if abs(sb) > 1e-10 * (sa + sc) {
+        let e1 = vec2<f32>(sl_max - sc, sb);
+        let e2 = vec2<f32>(sb, sl_max - sa);
         let n1 = dot(e1, e1);
         let n2 = dot(e2, e2);
         let chosen = select(e2, e1, n1 >= n2);
         vmax = chosen * (1.0 / sqrt(max(dot(chosen, chosen), 1e-20)));
-    } else if c > a {
+    } else if sc > sa {
         vmax = vec2<f32>(0.0, 1.0);
     }
     let vmin = vec2<f32>(-vmax.y, vmax.x);
     let major_uv = vec2<f32>(ux * vmax.x + uy * vmax.y, vx * vmax.x + vy * vmax.y);
     let minor_uv = vec2<f32>(ux * vmin.x + uy * vmin.y, vx * vmin.x + vy * vmin.y);
-    let sigma_maj = sqrt(lambda_max);
-    let sigma_min = sqrt(lambda_min);
     let n_maj = i32(clamp(ceil(sigma_maj), 1.0, 8.0));
     let n_min = i32(clamp(ceil(sigma_min), 1.0, 4.0));
     var acc = vec4<f32>(0.0);
@@ -399,6 +448,9 @@ fn sample_ewa(uu: f32, vv: f32, ux: f32, uy: f32, vx: f32, vy: f32, s: vec2<i32>
                 ti = (f32(i) + 0.5) / f32(n_maj) - 0.5;
             }
             let r2 = ti * ti + tj * tj;
+            if r2 > 0.25 {
+                continue;
+            }
             let w = exp(-2.0 * r2);
             let pos = vec2<f32>(uu, vv) + major_uv * ti + minor_uv * tj;
             acc += sample_bilinear(pos.x, pos.y, s) * w;
@@ -613,8 +665,14 @@ fn load_or_clear(src: &[[f32; 4]], w: usize, h: usize, x: i32, y: i32) -> [f32; 
 }
 
 fn sample_bilinear_cpu(src: &[[f32; 4]], w: usize, h: usize, x: f32, y: f32) -> [f32; 4] {
+    if w == 0 || h == 0 || !x.is_finite() || !y.is_finite() {
+        return [0.0; 4];
+    }
     let fx = x - 0.5;
     let fy = y - 0.5;
+    if fx < -1.0 || fy < -1.0 || fx >= w as f32 || fy >= h as f32 {
+        return [0.0; 4];
+    }
     let x0 = fx.floor();
     let y0 = fy.floor();
     let tx = fx - x0;
@@ -632,6 +690,93 @@ fn sample_bilinear_cpu(src: &[[f32; 4]], w: usize, h: usize, x: f32, y: f32) -> 
     })
 }
 
+/// Evaluate Heckbert Elliptical Weighted Average (EWA) around source pixel coordinate `(uu, vv)`
+/// (where pixel `(0, 0)` center is `(0.5, 0.5)`) using the Riemannian pullback metric `G = J^T J`,
+/// passing each tap's source pixel `(px, py)` and normalized principal-axis coordinates `(ti, tj)`
+/// (`ti^2 + tj^2 <= 0.25`) so callers can evaluate exact tangent-plane quantities such as
+/// predicted depth `z_pred`.
+///
+/// - Reduces **identically** to `tap(uu, vv, 0.0, 0.0)` when `metric.is_unit_or_magnifying()`.
+/// - Returning `None` from `tap` cleanly omits masked or depth-occluded samples without bleeding
+///   across silhouette edges; if every off-center elliptical tap is rejected, falls back to
+///   `tap(uu, vv, 0.0, 0.0)`.
+pub fn sample_ewa_taps<const N: usize>(
+    uu: f32,
+    vv: f32,
+    metric: &PullbackMetric,
+    mut tap: impl FnMut(f32, f32, f32, f32) -> Option<[f64; N]>,
+) -> Option<[f64; N]> {
+    if !(uu.is_finite() && vv.is_finite()) {
+        return None;
+    }
+    if !(metric.major_uv[0].is_finite()
+        && metric.major_uv[1].is_finite()
+        && metric.minor_uv[0].is_finite()
+        && metric.minor_uv[1].is_finite())
+        || metric.lambda_max.is_nan()
+        || metric.lambda_min.is_nan()
+        || metric.is_unit_or_magnifying()
+    {
+        return tap(uu, vv, 0.0, 0.0);
+    }
+    let sigma_maj = metric.major_uv[0].hypot(metric.major_uv[1]);
+    let sigma_min = metric.minor_uv[0].hypot(metric.minor_uv[1]);
+    if !(sigma_maj.is_finite() && sigma_min.is_finite()) {
+        return tap(uu, vv, 0.0, 0.0);
+    }
+    let n_maj = sigma_maj.max(0.0).ceil().clamp(1.0, 8.0) as i32;
+    let n_min = sigma_min.max(0.0).ceil().clamp(1.0, 4.0) as i32;
+    let mut acc = [0.0f64; N];
+    let mut wsum = 0.0f64;
+    for j in 0..n_min {
+        let tj = if n_min > 1 {
+            (j as f32 + 0.5) / n_min as f32 - 0.5
+        } else {
+            0.0
+        };
+        for i in 0..n_maj {
+            let ti = if n_maj > 1 {
+                (i as f32 + 0.5) / n_maj as f32 - 0.5
+            } else {
+                0.0
+            };
+            let r2 = ti * ti + tj * tj;
+            if r2 > 0.25 {
+                continue;
+            }
+            let px = uu + metric.major_uv[0] * ti + metric.minor_uv[0] * tj;
+            let py = vv + metric.major_uv[1] * ti + metric.minor_uv[1] * tj;
+            if !(px.is_finite() && py.is_finite()) {
+                continue;
+            }
+            if let Some(sample) = tap(px, py, ti, tj) {
+                let wt = f64::from((-2.0 * r2).exp());
+                for k in 0..N {
+                    acc[k] += sample[k] * wt;
+                }
+                wsum += wt;
+            }
+        }
+    }
+    if wsum > 1e-12 {
+        let inv = 1.0 / wsum;
+        Some(acc.map(|v| v * inv))
+    } else {
+        tap(uu, vv, 0.0, 0.0)
+    }
+}
+
+/// Evaluate Heckbert Elliptical Weighted Average (EWA) around `(uu, vv)` using `metric`.
+/// Wrapper around [`sample_ewa_taps`] for callers that do not need `(ti, tj)`.
+pub fn sample_ewa_with<const N: usize>(
+    uu: f32,
+    vv: f32,
+    metric: &PullbackMetric,
+    mut tap: impl FnMut(f32, f32) -> Option<[f64; N]>,
+) -> Option<[f64; N]> {
+    sample_ewa_taps(uu, vv, metric, |px, py, _, _| tap(px, py))
+}
+
 fn sample_ewa_cpu(
     src: &[[f32; 4]],
     w: usize,
@@ -640,11 +785,26 @@ fn sample_ewa_cpu(
     vv: f32,
     metric: &PullbackMetric,
 ) -> [f32; 4] {
-    if metric.is_unit_or_magnifying() {
+    if !(uu.is_finite() && vv.is_finite()) {
+        return [0.0; 4];
+    }
+    if !(metric.major_uv[0].is_finite()
+        && metric.major_uv[1].is_finite()
+        && metric.minor_uv[0].is_finite()
+        && metric.minor_uv[1].is_finite())
+        || metric.lambda_max.is_nan()
+        || metric.lambda_min.is_nan()
+        || metric.is_unit_or_magnifying()
+    {
         return sample_bilinear_cpu(src, w, h, uu, vv);
     }
-    let n_maj = metric.lambda_max.sqrt().ceil().clamp(1.0, 8.0) as i32;
-    let n_min = metric.lambda_min.sqrt().ceil().clamp(1.0, 4.0) as i32;
+    let sigma_maj = metric.major_uv[0].hypot(metric.major_uv[1]);
+    let sigma_min = metric.minor_uv[0].hypot(metric.minor_uv[1]);
+    if !(sigma_maj.is_finite() && sigma_min.is_finite()) {
+        return sample_bilinear_cpu(src, w, h, uu, vv);
+    }
+    let n_maj = sigma_maj.max(0.0).ceil().clamp(1.0, 8.0) as i32;
+    let n_min = sigma_min.max(0.0).ceil().clamp(1.0, 4.0) as i32;
     let mut acc = [0.0f32; 4];
     let mut wsum = 0.0f32;
     for j in 0..n_min {
@@ -659,9 +819,16 @@ fn sample_ewa_cpu(
             } else {
                 0.0
             };
-            let wt = (-2.0 * (ti * ti + tj * tj)).exp();
+            let r2 = ti * ti + tj * tj;
+            if r2 > 0.25 {
+                continue;
+            }
             let px = uu + metric.major_uv[0] * ti + metric.minor_uv[0] * tj;
             let py = vv + metric.major_uv[1] * ti + metric.minor_uv[1] * tj;
+            if !(px.is_finite() && py.is_finite()) {
+                continue;
+            }
+            let wt = (-2.0 * r2).exp();
             let s = sample_bilinear_cpu(src, w, h, px, py);
             for k in 0..4 {
                 acc[k] += s[k] * wt;
@@ -669,8 +836,12 @@ fn sample_ewa_cpu(
             wsum += wt;
         }
     }
-    let inv = 1.0 / wsum.max(1e-8);
-    acc.map(|v| v * inv)
+    if wsum > 1e-8 {
+        let inv = 1.0 / wsum;
+        acc.map(|v| v * inv)
+    } else {
+        sample_bilinear_cpu(src, w, h, uu, vv)
+    }
 }
 
 /// Evaluate a [`SpatialOp`] fused with a trailing slice of pointwise [`PixelOp`]s on CPU over a

@@ -64,6 +64,14 @@ impl InDepth {
         self.surface.first(from, way, reach)
     }
 
+    /// Its triangles as index triples into [`Self::corners`]. Back-face triangles on
+    /// [`Form::Solid`] are not guaranteed to be outward-wound; callers needing orientation should
+    /// compare facing signs or flip normals toward the ray.
+    #[inline]
+    pub fn triangles(&self) -> &[[u32; 3]] {
+        &self.triangles
+    }
+
     /// Its edges, each by its two ends: where it goes through another clip, one of these
     /// goes through that clip's surface.
     pub fn edges(&self) -> Vec<[[f64; 3]; 2]> {

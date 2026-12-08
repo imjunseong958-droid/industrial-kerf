@@ -255,14 +255,11 @@ pub(crate) fn triangle_uv_tangents(
     }
 }
 
-/// Exact analytical 2×2 pullback metric tensor $G = J^\top J = [g_{uu}, g_{uv}, g_{vv}]$ for the
-/// Jacobian $J = \partial(px_{\mathrm{obs}}, py_{\mathrm{obs}}) / \partial(tx_{\mathrm{atlas}}, ty_{\mathrm{atlas}})$
-/// measured in `(source pixels / atlas texel)^2`.
-///
-/// The eigenvalues $(\lambda_{\max}, \lambda_{\min})$ of $G$ equal the squared directional sampling
-/// density along the best- and worst-sampled tangent directions on the surface chart.
+/// Exact analytical 2×2 Jacobian
+/// `J = ∂(px_obs, py_obs) / ∂(tx_atlas, ty_atlas) = [[j00, j01], [j10, j11]]`
+/// measured in `source pixels / atlas texel`.
 #[inline]
-pub(crate) fn camera_pullback_metric(
+pub(crate) fn camera_pullback_jacobian(
     cam: &Camera,
     p_w: [f64; 3],
     dp_du: [f64; 3],
@@ -270,11 +267,11 @@ pub(crate) fn camera_pullback_metric(
     obs_size: (usize, usize),
     atlas_size: (usize, usize),
     aspect: f64,
-) -> [f64; 3] {
+) -> Option<[[f64; 2]; 2]> {
     let d = sub3(p_w, cam.eye);
     let z = dot3(d, cam.forward);
     if !(z > 1e-9 && z.is_finite()) {
-        return [0.0; 3];
+        return None;
     }
     let inv_z = 1.0 / z;
     let xz = dot3(d, cam.right) * inv_z;
@@ -298,6 +295,18 @@ pub(crate) fn camera_pullback_metric(
     let j01 = sx_scale * (dx_dv - xz * dz_dv) * inv_ah;
     let j11 = sy_scale * (dy_dv - yz * dz_dv) * inv_ah;
 
+    if j00.is_finite() && j01.is_finite() && j10.is_finite() && j11.is_finite() {
+        Some([[j00, j01], [j10, j11]])
+    } else {
+        None
+    }
+}
+
+/// Symmetric positive semi-definite 2×2 pullback metric `G = J^T J = [g_uu, g_uv, g_vv]` from
+/// Jacobian `j = [[j00, j01], [j10, j11]]`.
+#[inline]
+pub(crate) fn metric_from_jacobian(j: [[f64; 2]; 2]) -> [f64; 3] {
+    let [[j00, j01], [j10, j11]] = j;
     let guu = j00 * j00 + j10 * j10;
     let guv = j00 * j01 + j10 * j11;
     let gvv = j01 * j01 + j11 * j11;

@@ -402,7 +402,9 @@ impl KerfMcpRouter {
             let (revision, project) = self.project_at(input.proposal.as_deref())?;
             let mut out = self.look_proxy(&project, input.sequence.as_deref(), revision, proxy)?;
             if proxy.stage {
-                let scripts: Vec<String> = ["autoBlock", "lift", "fitTrack", "fit"]
+                const SCRIPT_KEYS: [&str; 5] = ["autoBlock", "lift", "fitTrack", "fit", "fitScene"];
+                let has_script_op = SCRIPT_KEYS.iter().any(|k| out.get(*k).is_some());
+                let scripts: Vec<String> = SCRIPT_KEYS
                     .iter()
                     .filter_map(|k| out.get(*k)?.get("script")?.as_str())
                     .map(str::trim)
@@ -418,6 +420,8 @@ impl KerfMcpRouter {
                         input.sequence.as_deref(),
                         input.proposal.as_deref(),
                     )?;
+                } else if has_script_op {
+                    out["staged"] = json!({ "status": "unchanged" });
                 }
             }
             return Ok(Some(out));

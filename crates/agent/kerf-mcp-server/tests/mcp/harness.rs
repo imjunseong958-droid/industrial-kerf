@@ -10055,16 +10055,20 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
     std::fs::copy(dir.path().join("ref.mp4"), narrow.path().join("ref.mp4")).unwrap();
     std::fs::write(narrow.path().join("project.kerf"), scene(0.2, 0.3)).unwrap();
     let router = router_on(narrow.path(), Some(&kerfd));
-    let widened = ok(
+    let widened_resp = ok(
         &router,
         "look",
-        json!({"proxy": {"fitScene": {"reference": "ref.mp4", "at": at, "numbers": [{"clip": "crate", "params": ["width"]}], "overlay": "fit.png"}}}),
-    )["fitScene"]
-        .clone();
+        json!({"proxy": {"stage": true, "fitScene": {"reference": "ref.mp4", "at": at, "numbers": [{"clip": "crate", "params": ["width"]}], "overlay": "fit.png"}}}),
+    );
+    let widened = widened_resp["fitScene"].clone();
     let by = widened["moves"][0]["by"].as_f64().expect("a move");
     assert!(
         (by - 0.1).abs() < 0.08,
         "the crate goes back to width 0.4: {widened}"
     );
     assert!(narrow.path().join("fit.png").is_file(), "{widened}");
+    assert!(
+        widened_resp["staged"]["proposal"].is_string(),
+        "expected `proxy.stage: true` to stage `fitScene` proposal: {widened_resp}"
+    );
 }
