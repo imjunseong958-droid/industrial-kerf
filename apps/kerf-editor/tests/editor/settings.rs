@@ -269,3 +269,105 @@ fn a_model_is_said_in_a_line() {
     };
     assert_eq!(model_summary(&bare), "says nothing of what it takes");
 }
+
+#[test]
+fn update_banner_stays_quiet_during_background_prefetch_and_surfaces_when_ready() {
+    use kerf_bridge::{DownloadedUpdate, InstallKind, UpdateCheck, UpdateRelease};
+    use kerf_editor::session::{update_banner, UpdateStatus};
+
+    let release = UpdateRelease {
+        check: UpdateCheck {
+            current: "0.1.7".into(),
+            latest: Some("0.1.8".into()),
+            newer: true,
+            url: Some("https://example.com/v0.1.8".into()),
+        },
+        assets: Vec::new(),
+    };
+    let downloaded = DownloadedUpdate {
+        version: "0.1.8".into(),
+        install: InstallKind::LinuxPortable {
+            dir: PathBuf::from("/tmp/kerf"),
+        },
+        archive_path: PathBuf::from("/tmp/cache/Industrial-Kerf-0.1.8-linux-x64.tar.xz"),
+        asset_name: "Industrial-Kerf-0.1.8-linux-x64.tar.xz".into(),
+        sha256: "a".repeat(64),
+    };
+
+    // Idle / checking / up to date / silent background prefetch / dev build stay hidden.
+    assert!(update_banner(&UpdateStatus::Idle).is_none());
+    assert!(update_banner(&UpdateStatus::Checking).is_none());
+    assert!(update_banner(&UpdateStatus::UpToDate {
+        current: "0.1.7".into(),
+    })
+    .is_none());
+    assert!(update_banner(&UpdateStatus::Downloading {
+        release: release.clone(),
+        version: "0.1.8".into(),
+        downloaded: 50,
+        total: Some(100),
+        user_initiated: false,
+    })
+    .is_none());
+    assert!(update_banner(&UpdateStatus::Available {
+        release: release.clone(),
+        version: "0.1.8".into(),
+        can_self_update: false,
+        dismissed: false,
+    })
+    .is_none());
+
+    // Once verified on disk, the bottom UI shows a single Restart to update button.
+    let ready = update_banner(&UpdateStatus::Ready {
+        downloaded: downloaded.clone(),
+        release: release.clone(),
+        version: "0.1.8".into(),
+        dismissed: false,
+    })
+    .expect("ready update surfaces banner");
+    assert_eq!(ready.label, "Restart to update 0.1.8");
+    assert!(ready.ready);
+    assert!(!ready.busy);
+    assert!(ready.can_dismiss);
+
+    // Dismissing hides the bottom button for that version.
+    assert!(update_banner(&UpdateStatus::Ready {
+        downloaded: downloaded.clone(),
+        release: release.clone(),
+        version: "0.1.8".into(),
+        dismissed: true,
+    })
+    .is_none());
+
+    // Installing shows non-dismissible busy progress.
+    let installing = update_banner(&UpdateStatus::Installing {
+        downloaded,
+        release,
+        version: "0.1.8".into(),
+    })
+    .expect("installing surfaces banner");
+    assert!(installing.busy);
+    assert!(!installing.can_dismiss);
+
+    // Background check errors stay quiet; user-triggered install errors offer retry.
+    assert!(update_banner(&UpdateStatus::Failed {
+        version: None,
+        message: "offline".into(),
+        release: None,
+        downloaded: None,
+        can_self_update: false,
+        from_install: false,
+    })
+    .is_none());
+    let failed = update_banner(&UpdateStatus::Failed {
+        version: Some("0.1.8".into()),
+        message: "disk full".into(),
+        release: None,
+        downloaded: None,
+        can_self_update: true,
+        from_install: true,
+    })
+    .expect("install failure surfaces retry banner");
+    assert!(failed.error);
+    assert!(failed.tooltip.contains("disk full"));
+}

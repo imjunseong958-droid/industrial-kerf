@@ -6,8 +6,14 @@
 //! there is no bridge.
 
 mod scale;
+mod updates;
 
 pub use scale::{fitted_size, resample_bgra};
+pub use updates::{
+    check_updates_now, dismiss_update, download_progress_label, set_update_notices_enabled,
+    start_update, start_update_watcher, update_banner, update_status, UpdateBanner, UpdateGlobal,
+    UpdateStatus,
+};
 
 use editor_state::model::{ClipShow, SourceShow, Timeline, TimelineShow};
 use editor_state::prefs::{Prefs, Provider};

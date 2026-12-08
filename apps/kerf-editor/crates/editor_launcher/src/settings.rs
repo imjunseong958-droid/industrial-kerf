@@ -12,7 +12,10 @@
 
 use crate::launcher::{ago, app_icon, field, home_relative};
 use editor_session::commands::{self, RunCommand};
-use editor_session::session::{BridgeEvent, Session};
+use editor_session::session::{
+    check_updates_now, dismiss_update, download_progress_label, set_update_notices_enabled,
+    start_update, update_banner, update_status, BridgeEvent, Session, UpdateGlobal, UpdateStatus,
+};
 use editor_state::prefs::{ApiMode, Keymap, Permissions, Provider, CLAUDE_CODE_MODELS};
 use editor_ui::icons::Icon;
 use editor_ui::input::{InputEvent, TextInput};
@@ -20,12 +23,13 @@ use editor_ui::motion;
 use editor_ui::theme::{self, height, radius, text, Face, ReadingFace};
 use editor_ui::ui::{self, icon_button};
 use gpui::{
-    actions, div, img, prelude::*, px, Action, AnimationExt, AnyElement, App, ClipboardItem,
-    Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding,
-    Keystroke, MouseButton, ScrollHandle, SharedString, Subscription, Task, Window,
+    actions, div, img, prelude::*, px, relative, Action, AnimationExt, AnyElement, App,
+    ClipboardItem, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    KeyBinding, Keystroke, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Subscription,
+    Task, Window,
 };
 use kerf_bridge::event::{CloudAccess, CloudStatus, ListedModel};
-use kerf_bridge::{About, Command, CrashReports, Event, UpdateCheck};
+use kerf_bridge::{About, Command, CrashReports, Event};
 use kerf_generate::settings::{ProviderSettings, Settings as Generation};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -144,16 +148,6 @@ impl McpClient {
     }
 }
 
-/// Where asking GitHub for a newer Kerf has got to.
-enum Update {
-    Idle,
-    /// The question under way, dropped (and so let go) with the answer.
-    Checking {
-        _asking: Task<()>,
-    },
-    Answered(Result<UpdateCheck, String>),
-}
-
 pub struct SettingsView {
     session: Entity<Session>,
     focus_handle: FocusHandle,
@@ -197,7 +191,6 @@ pub struct SettingsView {
     copied: Option<Task<()>>,
     /// The registry's commands in the keymap chosen.
     catalog: (Keymap, Vec<commands::Command>),
-    update: Update,
     crashes: CrashReports,
     about: About,
     _subscriptions: Vec<Subscription>,
@@ -282,6 +275,7 @@ impl SettingsView {
             cx.subscribe(&session, |this, _, event: &BridgeEvent, cx| {
                 this.bridge_event(&event.0, cx)
             }),
+            cx.observe_global::<UpdateGlobal>(|_, cx| cx.notify()),
         ];
         // A field shows its ring while it is typed in, and what was typed is
         // kept when it is left.
@@ -324,7 +318,6 @@ impl SettingsView {
             client: McpClient::Cursor,
             copied: None,
             catalog: (keymap, commands::catalog(keymap.wire())),
-            update: Update::Idle,
             crashes: kerf_bridge::crash_reports(),
             about: kerf_bridge::about(),
             _subscriptions: subscriptions,
@@ -1761,31 +1754,20 @@ impl SettingsView {
             session.prefs.check_updates = on;
             session.save_prefs();
         });
+        set_update_notices_enabled(on, cx);
         cx.notify();
     }
 
-    /// Asks GitHub for a newer Kerf, off the window's thread: it may take
-    /// up to ten seconds.
+    /// Asks GitHub for a newer Kerf now, off the window's thread.
     fn check_for_updates(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.update, Update::Checking { .. }) {
-            return;
-        }
-        let asked = cx
-            .background_executor()
-            .spawn(async { kerf_bridge::update_check() });
-        let task = cx.spawn(async move |this, cx| {
-            let answer = asked.await;
-            let _ = this.update(cx, |this, cx| {
-                this.update = Update::Answered(answer);
-                cx.notify();
-            });
-        });
-        self.update = Update::Checking { _asking: task };
+        check_updates_now(cx);
         cx.notify();
     }
 
     fn about_page(&self, cx: &Context<Self>) -> Vec<AnyElement> {
-        let prefs = &self.session.read(cx).prefs;
+        let session = self.session.read(cx);
+        let prefs = &session.prefs;
+        let project = session.project.clone();
         let About {
             name,
             version,
@@ -1849,14 +1831,15 @@ impl SettingsView {
                     )),
             );
 
-        let checking = matches!(self.update, Update::Checking { .. });
-        let answer: Option<AnyElement> = match &self.update {
-            Update::Idle => None,
-            Update::Checking { .. } => {
-                Some(ui::label("Asking GitHub…", text::CONTROL, theme::ink3()).into_any_element())
-            }
-            Update::Answered(answer) => Some(update_answer(answer)),
-        };
+        let status = update_status(cx);
+        let checking = matches!(status, UpdateStatus::Checking);
+        let update_busy = matches!(
+            status,
+            UpdateStatus::Checking
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Installing { .. }
+        );
+        let answer: Option<AnyElement> = update_answer(&status, project);
         let reports = &self.crashes.reports;
         let folder = self.crashes.folder.clone();
         let crash_hint: SharedString = match (reports.len(), &folder) {
@@ -1892,8 +1875,8 @@ impl SettingsView {
             head.into_any_element(),
             group(vec![
                 row(
-                    "Update notices",
-                    Some("At launch, at most once a day, asks GitHub for a newer Kerf. Never downloads or installs".into()),
+                    "Automatic updates",
+                    Some("Checks GitHub for newer releases and downloads verified updates in the background".into()),
                     Some(
                         ui::switch(
                             "settings-updates",
@@ -1906,13 +1889,13 @@ impl SettingsView {
                 ),
                 row(
                     "Check for updates",
-                    Some("Asks GitHub for the newest release now".into()),
+                    Some("Checks GitHub for a newer release now".into()),
                     Some(
                         ui::button(
                             "settings-check-now",
                             if checking { "Checking…" } else { "Check Now" },
                         )
-                        .disabled(checking)
+                        .disabled(update_busy)
                         .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(cx)))
                         .into_any_element(),
                     ),
@@ -2278,50 +2261,269 @@ fn prose_step_label(step: i32) -> String {
     }
 }
 
-/// What GitHub said of the newest release.
-fn update_answer(answer: &Result<UpdateCheck, String>) -> AnyElement {
-    let answer = match answer {
-        Ok(answer) => answer,
-        Err(error) => {
-            return ui::label(
-                format!("Could not check: {error}"),
-                text::CONTROL,
-                theme::neg(),
-            )
-            .into_any_element()
-        }
+/// Height of the compact bottom-edge update strip when the sidebar is away.
+pub const UPDATE_STRIP_HEIGHT: f32 = 40.0;
+
+/// The shared bottom-UI update button ("Restart to update <version>" once
+/// downloaded and verified in the background). Returns `None` when nothing
+/// needs the person's attention.
+pub fn update_button(id: &'static str, project: Option<PathBuf>, cx: &App) -> Option<AnyElement> {
+    let banner = update_banner(&update_status(cx))?;
+    let version_key = banner.version.clone().unwrap_or_default();
+    let icon = if banner.ready {
+        Icon::Loop
+    } else {
+        Icon::Import
     };
-    let current = &answer.current;
-    match (
-        answer.newer,
-        answer.latest.as_deref(),
-        answer.url.as_deref(),
-    ) {
-        (true, Some(latest), Some(url)) => {
-            let url = url.to_owned();
+    let (tint, border, fg, icon_color) = if banner.error {
+        (theme::raised(), theme::neg(), theme::neg(), theme::neg())
+    } else if banner.busy {
+        (
+            theme::raised(),
+            theme::line2(),
+            theme::ink2(),
+            theme::accent_ink(),
+        )
+    } else {
+        (
+            theme::accent_wash(),
+            theme::accent(),
+            theme::ink(),
+            theme::accent_ink(),
+        )
+    };
+    let clickable = !banner.busy;
+    let tip = ui::Tip::new(banner.tooltip);
+    let dismiss_tip = if banner.error {
+        "Dismiss".to_owned()
+    } else {
+        banner
+            .version
+            .as_deref()
+            .map(|ver| format!("Skip {ver}"))
+            .unwrap_or_else(|| "Dismiss".to_owned())
+    };
+
+    // Action region and dismiss control are siblings inside an opaque card
+    // container so hovering × never triggers the action's hover fill or
+    // overwrites ×'s tooltip, and underlying content never bleeds through.
+    let action_id: SharedString = format!("{id}-action").into();
+    let action = div()
+        .id(action_id)
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .pl(px(theme::space::S8))
+        .pr(px(if banner.can_dismiss {
+            theme::space::S4
+        } else {
+            theme::space::S8
+        }))
+        .flex()
+        .items_center()
+        .gap(px(theme::space::S6))
+        .when(clickable, |action| {
+            let project = project.clone();
+            action
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::on()))
+                .on_click(move |_, _, cx| start_update(project.clone(), cx))
+        })
+        .child(icon.view(13.0, icon_color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(ui::line(banner.label, text::CONTROL_STRONG, fg)),
+        );
+
+    let pill = div()
+        .id(id)
+        .relative()
+        .overflow_hidden()
+        .h(px(32.0))
+        .rounded(px(radius::CARD))
+        // Opaque surface under the wash so floating pills never bleed text.
+        .bg(theme::card())
+        .border_1()
+        .border_color(border)
+        .child(
+            div()
+                .size_full()
+                .bg(tint)
+                .flex()
+                .items_center()
+                .child(ui::tip_on(action, Some(tip)))
+                .when(banner.can_dismiss, |row| {
+                    let dismiss_id: SharedString = format!("{id}-dismiss").into();
+                    let dismiss = div()
+                        .id(dismiss_id)
+                        .flex_none()
+                        .size(px(20.0))
+                        .mr(px(theme::space::S6))
+                        .rounded(px(radius::CONTROL))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::hover2()))
+                        .on_mouse_down(MouseButton::Left, |_: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, _, cx| {
+                            cx.stop_propagation();
+                            dismiss_update(cx);
+                        })
+                        .child(Icon::Close.view(11.0, theme::ink2()));
+                    row.child(ui::tip_on(dismiss, Some(ui::Tip::new(dismiss_tip))))
+                }),
+        )
+        .when_some(banner.progress, |pill, frac| {
+            pill.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .h(px(2.0))
+                    .w(relative(frac.clamp(0.0, 1.0)))
+                    .bg(theme::accent()),
+            )
+        });
+
+    let anim_id: SharedString = format!("{id}-appear-{version_key}").into();
+    Some(
+        div()
+            .w_full()
+            .child(pill)
+            .with_animation(
+                anim_id,
+                motion::animation(theme::motion::APPEAR),
+                |el, t| el.opacity(t),
+            )
+            .into_any_element(),
+    )
+}
+
+/// What the in-app updater says in Settings ▸ About.
+fn update_answer(status: &UpdateStatus, project: Option<PathBuf>) -> Option<AnyElement> {
+    match status {
+        UpdateStatus::Idle => None,
+        UpdateStatus::Checking => {
+            Some(ui::label("Checking GitHub…", text::CONTROL, theme::ink3()).into_any_element())
+        }
+        UpdateStatus::UpToDate { current } => Some(
+            ui::label(
+                format!("This is the newest Kerf ({current})"),
+                text::CONTROL,
+                theme::pos(),
+            )
+            .into_any_element(),
+        ),
+        UpdateStatus::Downloading {
+            version,
+            downloaded,
+            total,
+            ..
+        } => {
+            let (label, _) = download_progress_label(version, *downloaded, *total);
+            Some(ui::label(label, text::CONTROL, theme::accent_ink()).into_any_element())
+        }
+        UpdateStatus::Ready { version, .. } => Some(
             div()
                 .flex()
                 .items_center()
                 .gap(px(theme::space::S12))
                 .child(ui::label(
-                    format!("Industrial Kerf {latest} is out; this is {current}"),
+                    format!("Industrial Kerf {version} is downloaded and ready"),
+                    text::CONTROL,
+                    theme::pos(),
+                ))
+                .child(
+                    ui::button("settings-restart-update", "Restart to Update")
+                        .small()
+                        .primary()
+                        .on_click(move |_, _, cx| start_update(project.clone(), cx)),
+                )
+                .into_any_element(),
+        ),
+        UpdateStatus::Installing { version, .. } => Some(
+            ui::label(
+                format!("Installing Industrial Kerf {version} and restarting…"),
+                text::CONTROL,
+                theme::accent_ink(),
+            )
+            .into_any_element(),
+        ),
+        UpdateStatus::Available {
+            version,
+            can_self_update: true,
+            ..
+        } => Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(theme::space::S12))
+                .child(ui::label(
+                    format!("Industrial Kerf {version} is out"),
                     text::CONTROL,
                     theme::warn(),
                 ))
                 .child(
-                    ui::button("settings-download", "Download")
+                    ui::button("settings-install-update", "Update Now")
                         .small()
                         .primary()
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                        .on_click(move |_, _, cx| start_update(project.clone(), cx)),
                 )
-                .into_any_element()
+                .into_any_element(),
+        ),
+        UpdateStatus::Available {
+            version,
+            can_self_update: false,
+            ..
+        } => Some(
+            ui::label(
+                format!(
+                    "Industrial Kerf {version} is out (in-app updates apply to packaged installs)"
+                ),
+                text::CONTROL,
+                theme::ink2(),
+            )
+            .into_any_element(),
+        ),
+        UpdateStatus::Failed {
+            message,
+            downloaded,
+            release,
+            can_self_update,
+            from_install,
+            ..
+        } => {
+            let can_retry = downloaded.is_some() || (release.is_some() && *can_self_update);
+            let prefix = if *from_install {
+                "Update failed"
+            } else {
+                "Update check failed"
+            };
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme::space::S12))
+                    .child(div().flex_1().min_w_0().child(ui::label(
+                        format!("{prefix}: {message}"),
+                        text::CONTROL,
+                        theme::neg(),
+                    )))
+                    .when(can_retry, |row| {
+                        row.child(
+                            ui::button("settings-retry-update", "Retry")
+                                .small()
+                                .on_click(move |_, _, cx| start_update(project.clone(), cx)),
+                        )
+                    })
+                    .into_any_element(),
+            )
         }
-        _ => ui::label(
-            format!("This is the newest Kerf ({current})"),
-            text::CONTROL,
-            theme::pos(),
-        )
-        .into_any_element(),
     }
 }
 

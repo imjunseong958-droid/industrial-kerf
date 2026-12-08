@@ -267,6 +267,8 @@ impl Workspace {
         ));
         subscriptions.extend(Self::follow_window(&title_focus, window, cx));
         subscriptions.push(Self::escape_first(window, cx));
+        subscriptions
+            .push(cx.observe_global::<editor_session::session::UpdateGlobal>(|_, cx| cx.notify()));
         let focus_handle = cx.focus_handle();
         // A press on what takes no keys (the conversation's empty room, a
         // chip, a label) gives them to the window's own box: they settle
@@ -397,7 +399,7 @@ impl Workspace {
 
     /// Where the window's regions are this frame, with `bars` bars under
     /// the toolbar: each where its tween has got to.
-    fn regions(&self, bars: usize, window: &Window, cx: &App) -> Regions {
+    fn regions(&self, bars: usize, foot_update: bool, window: &Window, cx: &App) -> Regions {
         let session = self.session.read(cx);
         let viewport = window.viewport_size();
         let (window_width, window_height) = (f32::from(viewport.width), f32::from(viewport.height));
@@ -411,8 +413,14 @@ impl Workspace {
         let panel = self.panel_shown.sample(window);
         let main_left = sidebar_width * sidebar;
         let main_width = (window_width - main_left).max(0.0);
+        let leading = sidebar < 0.02;
         let bars_height = BAR * bars as f32;
-        let content_height = (window_height - layout::TOOLBAR - bars_height).max(0.0);
+        let update_foot = if sidebar <= 0.0 && foot_update {
+            editor_launcher::settings::UPDATE_STRIP_HEIGHT
+        } else {
+            0.0
+        };
+        let content_height = (window_height - layout::TOOLBAR - bars_height - update_foot).max(0.0);
         // The conversation keeps a rail beside an open panel.
         let rail = layout::RAIL
             .min((main_width * 0.45).max(layout::RAIL_LEAST))
@@ -421,7 +429,6 @@ impl Workspace {
         let conversation_width = main_width - panel_width * panel;
         // How far the stage reaches over the conversation while changes are watched.
         let reach = REEL_REACH.min(conversation_width) * reach * panel;
-        let leading = sidebar < 0.02;
         // The chosen clip's inspector stands beside the picture when there is
         // room, taking its side of the picture's row (`panel_layout`).
         let inspecting = !session.selection.is_empty() && panel_width > layout::INSPECTOR * 2.2;
@@ -474,6 +481,7 @@ impl Workspace {
         &self,
         regions: &Regions,
         bars: Vec<AnyElement>,
+        update_foot: Option<AnyElement>,
         shows: (f32, f32),
         window: &Window,
         cx: &mut Context<Self>,
@@ -521,6 +529,20 @@ impl Workspace {
                         )
                     }),
             )
+            .when_some(update_foot, |column, button| {
+                column.child(
+                    div()
+                        .h(px(editor_launcher::settings::UPDATE_STRIP_HEIGHT))
+                        .flex_none()
+                        .w_full()
+                        .px(px(theme::space::S8))
+                        .border_t_1()
+                        .border_color(theme::line())
+                        .flex()
+                        .items_center()
+                        .child(div().w(px(248.0)).max_w_full().child(button)),
+                )
+            })
     }
 }
 
@@ -548,7 +570,16 @@ impl Render for Workspace {
             editor_session::commands::set_menu_states(states, project.as_deref(), cx);
         }
         let bars = self.bars(cx);
-        let regions = self.regions(bars.len(), window, cx);
+        let has_update =
+            editor_session::session::update_banner(&editor_session::session::update_status(cx))
+                .is_some();
+        let regions = self.regions(bars.len(), has_update, window, cx);
+        let update_foot = (regions.sidebar <= 0.0 && has_update)
+            .then(|| {
+                let project_path = self.session.read(cx).project.clone();
+                editor_launcher::settings::update_button("workspace-update", project_path, cx)
+            })
+            .flatten();
         // Where the picture will be once the panel has come to rest, for
         // what grows into it.
         let picture_home = self.picture_home(stage_drawn, &regions, cx);
@@ -574,7 +605,7 @@ impl Render for Workspace {
         .font(theme::ui_font(gpui::FontWeight::NORMAL))
         .text_color(theme::ink())
         .child(self.sidebar_slot(&regions))
-        .child(self.main_column(&regions, bars, shows, window, cx))
+        .child(self.main_column(&regions, bars, update_foot, shows, window, cx))
         .when_some(
             self.export.as_ref().map(|(export, _)| export.clone()),
             |root, export| root.child(export_popover(export)),

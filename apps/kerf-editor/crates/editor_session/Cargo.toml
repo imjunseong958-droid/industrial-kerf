@@ -13,6 +13,7 @@ path = "src/editor_session.rs"
 test = false
 
 [dependencies]
+async-channel.workspace = true
 editor_state = { path = "../editor_state" }
 editor_ui = { path = "../editor_ui" }
 kerf-bridge = { path = "../../../../crates/agent/kerf-bridge" }
