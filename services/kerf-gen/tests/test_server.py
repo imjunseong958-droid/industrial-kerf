@@ -77,11 +77,11 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(status, 404)
         no_such_path = said["error"]
         for asked in CONTRACT["paths"]:
-            status, said = self.ask(asked["method"], asked["path"], body={})
+            status, said = self.ask(asked["method"], asked["path"], body={} if asked["method"] == "POST" else None)
             self.assertNotEqual(status, 404, asked)
         # One that names what is not here may answer 404, of that and not of the path.
         for asked in CONTRACT["paths_named"]:
-            status, said = self.ask(asked["method"], asked["path"], body={})
+            status, said = self.ask(asked["method"], asked["path"], body={} if asked["method"] == "POST" else None)
             self.assertNotEqual((said or {}).get("error"), no_such_path, asked)
 
     def test_a_file_is_kept_only_as_the_sha256_it_was_sent_to(self):

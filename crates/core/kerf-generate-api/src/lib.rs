@@ -99,26 +99,25 @@ pub mod reads {
     /// What the name of a guide beside the first starts with, before what it is of.
     pub const GUIDE_PREFIX: &str = "guide_";
 
-    /// A guide that is no pass: every pass of a preview in one `.kpb` file, the guide among
-    /// them, which a model that reads it is handed in place of a file for each.
+    /// A guide that is no pass: one `.kpb` file of passes, the guide (as its `clay`) and each
+    /// pass beside it that the model reads, which a model that reads it is handed in place of
+    /// a file for each.
     pub const BUNDLE: &str = "bundle";
-    /// A guide that is no pass: the picture behind what is in depth, with that taken out of
-    /// it, which a model keeps where nothing is drawn over it.
+    /// A guide that is no pass: the picture without its meshes, a plate a model keeps where
+    /// nothing is drawn over it.
     pub const BG: &str = "bg";
-    /// A guide that is no pass: a matte, white where what it is of is in the picture.
+    /// A guide that is no pass: a matte. In a bundle Kerf writes, it is white where what was
+    /// there was taken out of the plate ([`BG`]).
     pub const MASK: &str = "mask";
-    /// A guide that is no pass: how far the guide is to be believed at each pixel, white fully
-    /// and black not at all.
+    /// A guide that is no pass: how far the guide is to be believed at each pixel, the whiter
+    /// the more.
     pub const TRUST: &str = "trust";
 
     /// The guides a model can read that are no pass Kerf draws, by what each is of. A model
-    /// reads one as `guide_<it>` and is handed it under the name alone, as a pass is.
+    /// reads one as `guide_<it>`, and a line that hands it one hands it under the name alone,
+    /// as it does a pass. Of its own Kerf makes the bundle, and the plate and its matte only
+    /// as passes inside one, under these names.
     pub const GUIDES: [&str; 4] = [BUNDLE, BG, MASK, TRUST];
-
-    /// The name a model says it reads the guide of `of` by: `guide_<of>`.
-    pub fn guide(of: &str) -> String {
-        format!("{GUIDE_PREFIX}{of}")
-    }
 
     /// Whether a model that reads `reads` reads the guide of `of`.
     pub fn has_guide<S: AsRef<str>>(reads: &[S], of: &str) -> bool {

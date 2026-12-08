@@ -467,12 +467,13 @@ class Scene3D:
         `extras`. The same bytes embed once, and textures are numbered in the order they are
         first added.
 
-        Kerf draws one such image itself, a baked specular picture, on a material that also has
-        a `texture`: `Material(texture=..., extras={"specularImage": {"index": i, "gain": 1.0,
+        Kerf draws one such image itself, a baked specular picture, on a mesh with `uvs` whose
+        material also has a `texture`: `Material(texture=..., extras={"specularImage": {"index": i, "gain": 1.0,
         "exponent": 60.0, "direction_world": [x, y, z]}})` adds `gain * S * max(n.h, 0)^exponent`
         to what is drawn, `S` the picture and `h` halfway between the way to the eye and
         `direction_world`, the way to the light in the world's axes (x right, y down, z away).
-        All four are needed: a record missing one draws nothing more and fails nothing.
+        All four are needed, `gain` and `exponent` above 0 and the direction with a length: a
+        record without them draws nothing more and fails nothing.
         """
         if not isinstance(png_bytes, (bytes, bytearray)):
             raise TypeError("add_texture expects encoded PNG bytes")
