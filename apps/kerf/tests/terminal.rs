@@ -1017,10 +1017,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "scene-png",
             "view-lines",
             "view-pose-keys",
-            "look"
+            "look",
+            "scene-project"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"picture\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\", \"look\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"picture\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\", \"look\", \"scene-project\")".to_owned());
 }
 
 #[test]
@@ -4091,4 +4092,74 @@ fn kerf_look_exposes_rust_solvers_and_analyzers_as_json() {
     let last_line = unreach_err.lines().last().unwrap_or("");
     let parsed: serde_json::Value = serde_json::from_str(last_line).expect(last_line);
     assert_eq!(parsed["error"]["unreachable"], true, "{parsed}");
+}
+
+#[test]
+fn direct_scene_project_writes_atlas_and_rejects_bad_indices() {
+    let dir = tempfile::tempdir().unwrap();
+    let obs_path = dir.path().join("obs.rgb");
+    let (ow, oh) = (48u32, 32u32);
+    let mut rgb = Vec::with_capacity((ow * oh * 3) as usize);
+    for _ in 0..(ow * oh) {
+        rgb.extend_from_slice(&[180, 120, 90]);
+    }
+    std::fs::write(&obs_path, &rgb).unwrap();
+
+    let spec_path = dir.path().join("project_spec.json");
+    let spec = serde_json::json!({
+        "op": "project",
+        "width": 32,
+        "height": 32,
+        "positions": [
+            [-0.4, -0.35, 0.0],
+            [0.4, -0.35, 0.0],
+            [0.4, 0.35, 0.0],
+            [-0.4, 0.35, 0.0]
+        ],
+        "uvs": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        "triangles": [[0, 1, 2], [0, 2, 3]],
+        "observations": [{
+            "rgb_path": "obs.rgb",
+            "width": ow,
+            "height": oh,
+            "camera": {}
+        }],
+        "out": "albedo.png",
+        "trust_out": "trust.png",
+        "residual_out": "residual.png",
+        "config": { "fit_specular": false }
+    });
+    std::fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+
+    let (stdout, stderr, ok) = kerf_direct(&["scene", spec_path.to_str().unwrap()]);
+    assert!(
+        ok,
+        "kerf scene project failed: stderr={stderr} stdout={stdout}"
+    );
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).expect(&stdout);
+    assert!(
+        report["observed_ratio"].as_f64().unwrap() > 0.95,
+        "{report}"
+    );
+    assert!(report["mean_precision"].as_f64().unwrap() > 0.1, "{report}");
+    assert!(report["sheaf"]["gains"].is_array(), "{report}");
+    for name in ["albedo.png", "trust.png", "residual.png"] {
+        let bytes = std::fs::read(dir.path().join(name)).unwrap();
+        assert!(
+            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "{name} is not a PNG"
+        );
+    }
+
+    // Out-of-range triangle index must fail cleanly with a non-zero exit code.
+    let bad_spec_path = dir.path().join("bad_project_spec.json");
+    let mut bad_spec = spec;
+    bad_spec["triangles"] = serde_json::json!([[0, 1, 99]]);
+    std::fs::write(&bad_spec_path, serde_json::to_vec(&bad_spec).unwrap()).unwrap();
+    let (_, bad_err, bad_ok) = kerf_direct(&["scene", bad_spec_path.to_str().unwrap()]);
+    assert!(!bad_ok, "expected failure on out-of-range triangle index");
+    assert!(
+        bad_err.contains("out of bounds"),
+        "expected out of bounds error, got: {bad_err}"
+    );
 }

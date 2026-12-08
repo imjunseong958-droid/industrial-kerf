@@ -16,7 +16,7 @@ import tempfile
 import urllib.error
 import urllib.request
 
-from . import BG, BUNDLE, MASK, TRUST, Stopped
+from . import BG, BUNDLE, MASK, PROJECTED, TRUST, Stopped
 
 NAME = "solar-renderer"
 WIDTH, HEIGHT = 1344, 768
@@ -24,7 +24,7 @@ RATE = 24
 SECONDS = 5.0
 
 SPEC = {
-    "about": "SolarRenderer-compatible multi-pass proxy-to-video renderer: clay + depth + normals + motion + ids + Frame-0 anchor + multi-view refs",
+    "about": "SolarRenderer-compatible multi-pass proxy-to-video renderer: clay + depth + normals + motion + ids + optional projected appearance + Frame-0 anchor + multi-view refs",
     "size": [WIDTH, HEIGHT],
     "rate": RATE,
     "seconds": SECONDS,
@@ -38,6 +38,7 @@ SPEC = {
         "guide_motion",
         "guide_ids",
         f"guide_{TRUST}",
+        f"guide_{PROJECTED}",
         "first",
         "ref",
     ],
@@ -89,6 +90,7 @@ def build_payload(request, out):
         "guide_motion": guides.get("motion"),
         "guide_ids": guides.get("ids"),
         "guide_trust": guides.get(TRUST),
+        "guide_projected": guides.get(PROJECTED),
         "guides": guides,
         "first_frame": request.get("first"),
         "reference_frames": list(request.get("references") or []),

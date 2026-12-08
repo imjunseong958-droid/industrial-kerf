@@ -111,7 +111,8 @@
       "bundle",
       "bg",
       "mask",
-      "trust"
+      "trust",
+      "projected"
     ],
     "others": [
       "signal",

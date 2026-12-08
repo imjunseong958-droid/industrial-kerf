@@ -8,13 +8,15 @@ import importlib
 # The guides a request can hand a model that are no pass Kerf draws, by the name each is under
 # in `guides` (a model reads one as `guide_<name>`), as the Kerf generation API names them
 # (`kerf_generate_api::reads`): passes in one `.kpb` file, the picture without its
-# meshes, a matte, and how far the guide is to be believed. Kerf writes the picture and the matte
-# as passes inside the bundle, under the same names.
+# meshes, a matte, how far the guide is to be believed, and camera-projected reference pixels
+# on the authored 3D scene. Kerf writes the picture and the matte as passes inside the bundle,
+# under the same names.
 BUNDLE = "bundle"
 BG = "bg"
 MASK = "mask"
 TRUST = "trust"
-GUIDES = [BUNDLE, BG, MASK, TRUST]
+PROJECTED = "projected"
+GUIDES = [BUNDLE, BG, MASK, TRUST, PROJECTED]
 
 
 class Stopped(Exception):

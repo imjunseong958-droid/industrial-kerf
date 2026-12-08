@@ -748,7 +748,8 @@ pub(crate) fn run_picture(spec: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `kerf scene <spec>`: a 3D scene's `.glb`, or a texture for one, as the spec's `op` asks.
+/// `kerf scene <spec>`: a 3D scene's `.glb`, a procedural texture, a PNG, or a multi-frame
+/// camera projection onto an authored mesh, as the spec's `op` asks.
 pub(crate) fn run_scene(spec: &Path) -> Result<()> {
     let raw =
         std::fs::read_to_string(spec).map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;

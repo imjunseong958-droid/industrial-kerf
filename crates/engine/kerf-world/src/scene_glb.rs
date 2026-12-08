@@ -185,14 +185,15 @@ pub struct SceneSpec {
     pub out: PathBuf,
 }
 
-/// What `kerf scene` reads: a scene to build, a texture to make, or a picture to write as
-/// a PNG.
+/// What `kerf scene` reads: a scene to build, a texture to make, a picture to write as a PNG,
+/// or reference frames to project onto an authored mesh's UV atlas.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SceneRequest {
     Build(SceneSpec),
     Texture(textures::TextureSpec),
     Png(textures::PngSpec),
+    Project(Box<crate::projection::ProjectSpec>),
 }
 
 /// Run a [`SceneRequest`] whose paths are from `base_dir`; the answer as one line of JSON.
@@ -203,6 +204,9 @@ pub fn run_scene_request(request: &SceneRequest, base_dir: &Path) -> Result<Stri
             serde_json::to_string(&textures::run_texture_spec(spec, base_dir)?)
         }
         SceneRequest::Png(spec) => serde_json::to_string(&textures::run_png_spec(spec, base_dir)?),
+        SceneRequest::Project(spec) => {
+            serde_json::to_string(&crate::projection::run_project_spec(spec, base_dir)?)
+        }
     };
     said.map_err(|e| EngineError::msg(format!("writing the answer: {e}")))
 }
