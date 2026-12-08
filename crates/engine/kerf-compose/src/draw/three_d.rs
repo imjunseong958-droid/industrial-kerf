@@ -128,7 +128,7 @@ fn is_generator(clip: &Clip, id: &str) -> bool {
     matches!(&clip.content, Content::Generator { fx, .. } if fx == id)
 }
 
-/// Evaluate a `gen=camera@1` clip along shortest $SE(3)$ geodesics (or a $C^2$ cumulative cubic
+/// Evaluate a `gen=camera@1` clip along shortest $SE(3)$ geodesics (or a $C^1$ cumulative cubic
 /// Hermite spline when `cubic=true` and `key_times.len() >= 3`) between keyframe timestamps when
 /// `geodesic=true` is enabled.
 fn geodesic_camera(
@@ -265,7 +265,7 @@ fn geodesic_camera(
     Some(cam)
 }
 
-/// Evaluate a `gen=mesh@1` clip's rigid 6-DOF pose along shortest $SE(3)$ geodesics (or a $C^2$
+/// Evaluate a `gen=mesh@1` clip's rigid 6-DOF pose along shortest $SE(3)$ geodesics (or a $C^1$
 /// cumulative cubic Hermite spline when `cubic=true` and `key_times.len() >= 3`) when
 /// `geodesic=true` is enabled.
 fn geodesic_mesh_plane(
@@ -640,6 +640,7 @@ pub(super) struct PartMaterial {
     pub(super) clip_emissive: f32,
     pub(super) cel_bands: f32,
     pub(super) emissive_rgb: [f32; 3],
+    pub(super) occlusion: f32,
     pub(super) explicit_pbr: bool,
     pub(super) single_sided: bool,
 }
@@ -653,6 +654,7 @@ impl PartMaterial {
             clip_emissive: mat.emissive,
             cel_bands: mat.cel_bands,
             emissive_rgb: [0.0; 3],
+            occlusion: 1.0,
             explicit_pbr: false,
             single_sided: false,
         }
@@ -665,6 +667,7 @@ impl PartMaterial {
             && self.metallic <= 0.0001
             && self.clip_emissive <= 0.0001
             && self.cel_bands < 1.5
+            && self.occlusion >= 0.9999
             && self.emissive_rgb[0] <= 0.0001
             && self.emissive_rgb[1] <= 0.0001
             && self.emissive_rgb[2] <= 0.0001
@@ -1540,6 +1543,11 @@ impl Scene {
             refl_dir[2] + (n[2] - refl_dir[2]) * f64::from(alpha),
         ]);
 
+        let occ = if mat.occlusion.is_finite() {
+            mat.occlusion.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let mut sum = [0.0f32; 3];
         for light in &self.lights {
             match light {
@@ -1547,7 +1555,7 @@ impl Scene {
                     // Isotropic white-furnace uniform dome: `L_env(omega) = color` everywhere so
                     // conductors (`metallic=1, albedo=1`) conserve unit energy across all roughness.
                     for c in 0..3 {
-                        sum[c] += (k_d_ibl[c] + r_spec_ibl[c]) * color[c];
+                        sum[c] += (k_d_ibl[c] + r_spec_ibl[c]) * color[c] * occ;
                     }
                 }
                 Light::Environment(color, _, table) => {
@@ -1559,14 +1567,16 @@ impl Scene {
                     let spec_diff = table.toward(refl);
                     for c in 0..3 {
                         let spec_env = spec_sharp[c] + (spec_diff[c] - spec_sharp[c]) * alpha;
-                        sum[c] += (k_d_ibl[c] * diff_env[c] + r_spec_ibl[c] * spec_env) * color[c];
+                        sum[c] +=
+                            (k_d_ibl[c] * diff_env[c] + r_spec_ibl[c] * spec_env) * color[c] * occ;
                     }
                 }
                 Light::Sh { tint, coeffs } => {
                     let diff_sh = eval_sh_order2(coeffs, n);
                     let spec_sh = eval_sh_order2(coeffs, refl);
                     for c in 0..3 {
-                        sum[c] += (k_d_ibl[c] * diff_sh[c] + r_spec_ibl[c] * spec_sh[c]) * tint[c];
+                        sum[c] +=
+                            (k_d_ibl[c] * diff_sh[c] + r_spec_ibl[c] * spec_sh[c]) * tint[c] * occ;
                     }
                 }
                 Light::Point(place, color, shadow, radius) => {

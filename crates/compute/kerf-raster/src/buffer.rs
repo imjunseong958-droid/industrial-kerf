@@ -3,7 +3,8 @@
 //!
 //! Pixels are stored tightly packed in row-major premultiplied RGBA `f32` (`w * h * 4` floats,
 //! 16 bytes/pixel, identical to `wgpu::TextureFormat::Rgba32Float`), tagged with their transfer
-//! gauge ([`ColorEncoding::Linear`] or [`ColorEncoding::SrgbEncoded`]).
+//! gauge ([`ColorEncoding::Linear`], [`ColorEncoding::SrgbEncoded`], or
+//! [`ColorEncoding::RawData`]).
 
 use crate::{transfer, Px};
 use kerf_geom::{Affine, Rect};
@@ -17,6 +18,9 @@ pub enum ColorEncoding {
     Linear,
     /// Premultiplied sRGB-encoded RGBA `f32` (EffectCraft raster effects & patch fill).
     SrgbEncoded,
+    /// Non-color numeric data (normals, depth, UV, metallic/roughness, occlusion, precision,
+    /// residual): bypasses sRGB transfer encoding/decoding on conversion and export.
+    RawData,
 }
 
 /// Borrowed planes of a 10- or 12-bit little-endian planar Y'CbCr frame.
@@ -179,10 +183,12 @@ impl FrameBuffer {
     // ------------------------------------------------------------------ gauge transitions
 
     /// Convert premultiplied linear-light pixels to premultiplied sRGB-encoded pixels in place
-    /// (zero allocation). No-op when already [`ColorEncoding::SrgbEncoded`].
+    /// (zero allocation). No-op when already [`ColorEncoding::SrgbEncoded`] or
+    /// [`ColorEncoding::RawData`].
     pub fn encode_srgb_in_place(&mut self) {
-        if self.encoding == ColorEncoding::SrgbEncoded {
-            return;
+        match self.encoding {
+            ColorEncoding::SrgbEncoded | ColorEncoding::RawData => return,
+            ColorEncoding::Linear => {}
         }
         self.pixels_mut().par_iter_mut().for_each(|pixel| {
             let a = pixel[3];
@@ -197,10 +203,12 @@ impl FrameBuffer {
     }
 
     /// Convert premultiplied sRGB-encoded pixels to premultiplied linear-light pixels in place
-    /// (zero allocation). No-op when already [`ColorEncoding::Linear`].
+    /// (zero allocation). No-op when already [`ColorEncoding::Linear`] or
+    /// [`ColorEncoding::RawData`].
     pub fn decode_linear_in_place(&mut self) {
-        if self.encoding == ColorEncoding::Linear {
-            return;
+        match self.encoding {
+            ColorEncoding::Linear | ColorEncoding::RawData => return,
+            ColorEncoding::SrgbEncoded => {}
         }
         self.pixels_mut().par_iter_mut().for_each(|pixel| {
             let a = pixel[3];
@@ -214,16 +222,19 @@ impl FrameBuffer {
         self.encoding = ColorEncoding::Linear;
     }
 
-    /// Owned zero-allocation conversion to [`ColorEncoding::SrgbEncoded`].
+    /// Owned zero-allocation conversion to [`ColorEncoding::SrgbEncoded`] (passthrough for
+    /// [`ColorEncoding::RawData`]).
     pub fn into_srgb_encoded(mut self) -> Self {
         self.encode_srgb_in_place();
         self
     }
 
-    /// Borrowed conversion to [`ColorEncoding::SrgbEncoded`] (clones if already sRGB-encoded).
+    /// Borrowed conversion to [`ColorEncoding::SrgbEncoded`] (clones if already sRGB-encoded or
+    /// [`ColorEncoding::RawData`]).
     pub fn to_srgb_encoded(&self) -> Self {
-        if self.encoding == ColorEncoding::SrgbEncoded {
-            return self.clone();
+        match self.encoding {
+            ColorEncoding::SrgbEncoded | ColorEncoding::RawData => return self.clone(),
+            ColorEncoding::Linear => {}
         }
         let mut out = Self::with_encoding(self.w, self.h, ColorEncoding::SrgbEncoded);
         out.pixels_mut()
@@ -246,16 +257,19 @@ impl FrameBuffer {
         out
     }
 
-    /// Owned zero-allocation conversion to [`ColorEncoding::Linear`].
+    /// Owned zero-allocation conversion to [`ColorEncoding::Linear`] (passthrough for
+    /// [`ColorEncoding::RawData`]).
     pub fn into_linear(mut self) -> Self {
         self.decode_linear_in_place();
         self
     }
 
-    /// Borrowed conversion to [`ColorEncoding::Linear`] (clones if already linear).
+    /// Borrowed conversion to [`ColorEncoding::Linear`] (clones if already linear or
+    /// [`ColorEncoding::RawData`]).
     pub fn to_linear(&self) -> Self {
-        if self.encoding == ColorEncoding::Linear {
-            return self.clone();
+        match self.encoding {
+            ColorEncoding::Linear | ColorEncoding::RawData => return self.clone(),
+            ColorEncoding::SrgbEncoded => {}
         }
         let mut out = Self::with_encoding(self.w, self.h, ColorEncoding::Linear);
         out.pixels_mut()
@@ -281,8 +295,12 @@ impl FrameBuffer {
     /// Owned zero-allocation conversion to [`ColorEncoding::Linear`] clamping alpha to `[0, 1]`.
     /// When decoding from [`ColorEncoding::SrgbEncoded`], RGB is zeroed for `alpha <= 1e-6`
     /// (matching [`Self::decode_srgb_into_linear`] on an identity offset/scale rectangle).
+    /// [`ColorEncoding::RawData`] clamps alpha without applying any transfer curve.
     pub fn into_linear_clamped(mut self) -> Self {
-        let decode = self.encoding == ColorEncoding::SrgbEncoded;
+        let decode = match self.encoding {
+            ColorEncoding::SrgbEncoded => true,
+            ColorEncoding::Linear | ColorEncoding::RawData => false,
+        };
         self.pixels_mut().par_iter_mut().for_each(|pixel| {
             let alpha = pixel[3].clamp(0.0, 1.0);
             if decode {
@@ -303,7 +321,9 @@ impl FrameBuffer {
                 pixel[3] = alpha;
             }
         });
-        self.encoding = ColorEncoding::Linear;
+        if self.encoding != ColorEncoding::RawData {
+            self.encoding = ColorEncoding::Linear;
+        }
         self
     }
 
@@ -311,11 +331,18 @@ impl FrameBuffer {
     /// lookup at `(x * ratio + offset[0], y * ratio + offset[1])`, decoding from
     /// [`ColorEncoding::SrgbEncoded`] when needed.
     pub fn decode_srgb_into_linear(&self, dst: &mut Self, offset: [f64; 2], ratio: f64) {
+        let out_enc = match self.encoding {
+            ColorEncoding::RawData => ColorEncoding::RawData,
+            ColorEncoding::Linear | ColorEncoding::SrgbEncoded => ColorEncoding::Linear,
+        };
         if dst.w == 0 || dst.h == 0 {
-            dst.encoding = ColorEncoding::Linear;
+            dst.encoding = out_enc;
             return;
         }
-        let decode = self.encoding == ColorEncoding::SrgbEncoded;
+        let decode = match self.encoding {
+            ColorEncoding::SrgbEncoded => true,
+            ColorEncoding::Linear | ColorEncoding::RawData => false,
+        };
         let (bw, bh) = (self.w as i64, self.h as i64);
         let src_pixels = self.pixels();
         let width = dst.w;
@@ -353,12 +380,15 @@ impl FrameBuffer {
                     *out = [pixel[0], pixel[1], pixel[2], alpha];
                 }
             });
-        dst.encoding = ColorEncoding::Linear;
+        dst.encoding = out_enc;
     }
 
     /// Extract the pixels where `mask[i]` is true in linear light, preserving index order.
     pub fn linear_pixels_in_mask(&self, mask: &[bool]) -> Vec<Px> {
-        let decode = self.encoding == ColorEncoding::SrgbEncoded;
+        let decode = match self.encoding {
+            ColorEncoding::SrgbEncoded => true,
+            ColorEncoding::Linear | ColorEncoding::RawData => false,
+        };
         self.pixels()
             .iter()
             .zip(mask)
@@ -527,9 +557,11 @@ impl FrameBuffer {
         if self.w == 0 || self.h == 0 {
             return Vec::new();
         }
-        if self.encoding == ColorEncoding::SrgbEncoded {
-            return self.to_linear().to_rgba8_over_black();
-        }
+        let raw = match self.encoding {
+            ColorEncoding::SrgbEncoded => return self.to_linear().to_rgba8_over_black(),
+            ColorEncoding::Linear => false,
+            ColorEncoding::RawData => true,
+        };
         let mut out = vec![0u8; self.w * self.h * 4];
         out.par_chunks_mut(self.w * 4)
             .zip(self.px.par_chunks(self.w * 4))
@@ -540,9 +572,22 @@ impl FrameBuffer {
                     .iter_mut()
                     .zip(row.as_chunks::<4>().0.iter())
                 {
-                    bytes[0] = transfer::encode(pixel[0]);
-                    bytes[1] = transfer::encode(pixel[1]);
-                    bytes[2] = transfer::encode(pixel[2]);
+                    if raw {
+                        let q = |v: f32| {
+                            if v.is_nan() {
+                                0
+                            } else {
+                                (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                            }
+                        };
+                        bytes[0] = q(pixel[0]);
+                        bytes[1] = q(pixel[1]);
+                        bytes[2] = q(pixel[2]);
+                    } else {
+                        bytes[0] = transfer::encode(pixel[0]);
+                        bytes[1] = transfer::encode(pixel[1]);
+                        bytes[2] = transfer::encode(pixel[2]);
+                    }
                     bytes[3] = 255;
                 }
             });
@@ -679,13 +724,16 @@ impl FrameBuffer {
 
     /// This picture over black as 16-bit little-endian RGBA with `signal` making each pixel's code
     /// values, 0 to 1, for an HDR master.
-    /// Converts from [`ColorEncoding::SrgbEncoded`] to linear light first if needed.
+    /// Converts from [`ColorEncoding::SrgbEncoded`] to linear light first if needed; non-color
+    /// [`ColorEncoding::RawData`] buffers bypass `signal` and quantize straight linearly.
     pub fn to_signal16_over_black(&self, signal: impl Fn([f32; 3]) -> [f32; 3] + Sync) -> Vec<u8> {
         if self.w == 0 || self.h == 0 {
             return Vec::new();
         }
-        if self.encoding == ColorEncoding::SrgbEncoded {
-            return self.to_linear().to_signal16_over_black(signal);
+        match self.encoding {
+            ColorEncoding::SrgbEncoded => return self.to_linear().to_signal16_over_black(signal),
+            ColorEncoding::RawData => return self.to_rgba16_over_black(),
+            ColorEncoding::Linear => {}
         }
         let mut out = vec![0u8; self.w * self.h * 8];
         out.par_chunks_mut(self.w * 8)
@@ -709,16 +757,18 @@ impl FrameBuffer {
         out
     }
 
-    /// This picture over black as 16-bit little-endian sRGB-encoded RGBA, for a master that keeps
-    /// more than 8 bits.
+    /// This picture over black as 16-bit little-endian sRGB-encoded RGBA (or straight linear 16-bit
+    /// for [`ColorEncoding::RawData`]), for a master that keeps more than 8 bits.
     /// Converts from [`ColorEncoding::SrgbEncoded`] to linear light first if needed.
     pub fn to_rgba16_over_black(&self) -> Vec<u8> {
         if self.w == 0 || self.h == 0 {
             return Vec::new();
         }
-        if self.encoding == ColorEncoding::SrgbEncoded {
-            return self.to_linear().to_rgba16_over_black();
-        }
+        let raw = match self.encoding {
+            ColorEncoding::SrgbEncoded => return self.to_linear().to_rgba16_over_black(),
+            ColorEncoding::Linear => false,
+            ColorEncoding::RawData => true,
+        };
         let mut out = vec![0u8; self.w * self.h * 8];
         out.par_chunks_mut(self.w * 8)
             .zip(self.px.par_chunks(self.w * 4))
@@ -735,7 +785,12 @@ impl FrameBuffer {
                         } else {
                             pixel[channel].clamp(0.0, 1.0)
                         };
-                        let code = (transfer::linear_to_srgb(value) * 65535.0 + 0.5) as u16;
+                        let encoded = if raw {
+                            value
+                        } else {
+                            transfer::linear_to_srgb(value)
+                        };
+                        let code = (encoded * 65535.0 + 0.5) as u16;
                         bytes[channel * 2..channel * 2 + 2].copy_from_slice(&code.to_le_bytes());
                     }
                     bytes[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
@@ -1202,7 +1257,7 @@ impl FrameBuffer {
             ColorEncoding::Linear => {
                 self.map_rgb(|rgb, _, _| f(rgb.map(transfer::to_encoded)).map(transfer::to_linear));
             }
-            ColorEncoding::SrgbEncoded => {
+            ColorEncoding::SrgbEncoded | ColorEncoding::RawData => {
                 self.map_rgb(|rgb, _, _| f(rgb));
             }
         }
@@ -1591,5 +1646,63 @@ mod tests {
         assert_eq!(img.sample_bilinear_f64(1.5, 1.5), [0.5, 0.25, 0.125, 1.0]);
         let half = img.sample_bilinear_f64(2.0, 1.5);
         assert!((half[3] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn raw_data_encoding_skips_srgb_transfer_everywhere() {
+        let mut raw = FrameBuffer::with_encoding(2, 1, ColorEncoding::RawData);
+        let p0 = [0.5, 0.25, 1.0, 1.0];
+        let p1 = [0.0, 0.5, 0.75, 0.5];
+        raw.set(0, 0, p0);
+        raw.set(1, 0, p1);
+
+        let before = raw.px.clone();
+        assert_eq!(raw.to_linear().encoding, ColorEncoding::RawData);
+        assert_eq!(raw.to_linear().px, before);
+        assert_eq!(raw.to_srgb_encoded().encoding, ColorEncoding::RawData);
+        assert_eq!(raw.to_srgb_encoded().px, before);
+        assert_eq!(raw.clone().into_linear_clamped().px, before);
+
+        let mut in_place = raw.clone();
+        in_place.encode_srgb_in_place();
+        assert_eq!(in_place.encoding, ColorEncoding::RawData);
+        assert_eq!(in_place.px, before);
+        in_place.decode_linear_in_place();
+        assert_eq!(in_place.encoding, ColorEncoding::RawData);
+        assert_eq!(in_place.px, before);
+
+        // Linear 8-bit and 16-bit quantization (no sRGB gamma boost on 0.5 -> ~128, not 188).
+        let b8 = raw.to_rgba8_over_black();
+        assert!(
+            b8[0].abs_diff(128) <= 1,
+            "expected linear ~128, got {}",
+            b8[0]
+        );
+        assert!(
+            b8[1].abs_diff(64) <= 1,
+            "expected linear ~64, got {}",
+            b8[1]
+        );
+        assert_eq!(b8[2], 255);
+        let b16 = raw.to_rgba16_over_black();
+        let r16 = u16::from_le_bytes([b16[0], b16[1]]);
+        let g16 = u16::from_le_bytes([b16[2], b16[3]]);
+        assert!(
+            r16.abs_diff(32768) <= 1,
+            "expected linear ~32768, got {r16}"
+        );
+        assert!(
+            g16.abs_diff(16384) <= 1,
+            "expected linear ~16384, got {g16}"
+        );
+        // `to_signal16_over_black` must also bypass any HDR OETF closure on RawData.
+        assert_eq!(raw.to_signal16_over_black(|_| [1.0, 1.0, 1.0]), b16);
+
+        // `map_encoded` preserves RawData and operates straight without gamma decode/encode.
+        let mut mapped = raw.clone();
+        mapped.map_encoded(|[r, g, b]| [r * 0.5, g * 0.5, b * 0.5]);
+        assert_eq!(mapped.encoding, ColorEncoding::RawData);
+        assert!((mapped.px[0] - 0.25).abs() < 1e-6);
+        assert!((mapped.px[1] - 0.125).abs() < 1e-6);
     }
 }

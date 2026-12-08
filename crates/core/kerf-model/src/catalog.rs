@@ -1348,7 +1348,7 @@ fn builtin_catalog() -> Catalog {
             ),
         )
         .param(
-            P::toggle("cubic", false).doc("With `geodesic=true`, use a C² cubic spline on SE(3)."),
+            P::toggle("cubic", false).doc("With `geodesic=true`, use a C¹ cubic spline on SE(3)."),
         )
         .param(
             P::text("look_at", "").doc(
@@ -1454,7 +1454,7 @@ fn builtin_catalog() -> Catalog {
             ),
         )
         .param(P::toggle("geodesic", false).doc("SE(3) geodesic pose interpolation."))
-        .param(P::toggle("cubic", false).doc("With `geodesic=true`, C² cubic SE(3) spline.")),
+        .param(P::toggle("cubic", false).doc("With `geodesic=true`, C¹ cubic SE(3) spline.")),
         FxDef::new(
             "null",
             FxKind::Generator,

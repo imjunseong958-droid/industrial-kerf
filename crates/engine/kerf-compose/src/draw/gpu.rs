@@ -2278,10 +2278,12 @@ impl Drawing {
             .then(|| three_d::mesh::clip_ink(plan, time, f64::from(size.1)))
             .flatten();
         let max_storage = frame.gpu().max_storage_buffer_binding_size();
+        let is_picture = self.current_pass() == Pass::Picture;
         let use_gpu_raster = three_d::mesh::can_gpu_raster(
             plan,
             time,
-            self.current_pass() == Pass::Picture,
+            is_picture,
+            is_picture && ink_opt.is_none(),
             max_storage,
         );
         let drawn = if use_gpu_raster {
@@ -2300,9 +2302,7 @@ impl Drawing {
             };
             Some(drawn)
         } else {
-            if self.current_pass() == Pass::Picture
-                && !three_d::mesh::can_gpu_gbuffer(&depth.scene, plan, time)
-            {
+            if !is_picture || !three_d::mesh::can_gpu_gbuffer(&depth.scene, plan, time) {
                 return None;
             }
             let Some(cropped) = three_d::mesh::draw_gbuffer(
@@ -2444,11 +2444,12 @@ impl Drawing {
                         &shown.plan,
                         placement.time(),
                         require_fit,
+                        require_fit,
                         max_storage,
                     ) {
                         gpu_raster_specs.push((&shown.plan, placement, clip_id));
-                    } else if self.current_pass() != Pass::Picture
-                        || three_d::mesh::can_gpu_gbuffer(
+                    } else if require_fit
+                        && three_d::mesh::can_gpu_gbuffer(
                             &depth.scene,
                             &shown.plan,
                             placement.time(),

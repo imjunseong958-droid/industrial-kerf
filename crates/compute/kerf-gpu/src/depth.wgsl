@@ -73,6 +73,9 @@ const FAR: f32 = 1e30;
 // depth.rs): reading a second picture in the kernel makes every lit pixel of every mesh slower
 // on the MI250, whether or not its part has one (a 1280x720 PBR frame 21 ms to 31 ms).
 const BAKED_SPECULAR: bool = false;
+// Whether `raster_lit` reads extended glTF 2.0 PBR maps (`normal`, `metallicRoughness`,
+// `emissive`, `occlusion`) or runs `alphaMode=MASK` discard (`extended_depth_source` in depth.rs).
+const EXTENDED_MAT: bool = false;
 const NO_DEPTH: f32 = 1e30;
 const TAU: f32 = 6.283185307179586;
 const PI: f32 = 3.141592653589793;
@@ -871,7 +874,7 @@ fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
 // with ONE `gets_through` / `gets_through_across` call site to minimize shader compilation time
 // and register pressure across Vulkan, Metal, DX12, and software lavapipe/OpenCL drivers.
 fn shade(albedo: vec3<f32>, at: vec3<f32>, normal: vec3<f32>, outside: bool, clip_id: u32) -> vec3<f32> {
-    return shade_with(albedo, at, normal, outside, clip_id, clip_material(clip_id), vec3<f32>(0.0), false);
+    return shade_with(albedo, at, normal, outside, clip_id, clip_material(clip_id), vec3<f32>(0.0), false, 1.0);
 }
 
 fn shade_with(
@@ -883,10 +886,12 @@ fn shade_with(
     mat: vec4<f32>,
     emissive_in: vec3<f32>,
     explicit_pbr: bool,
+    occ_in: f32,
 ) -> vec3<f32> {
+    let occ = select(1.0, clamp(occ_in, 0.0, 1.0), occ_in >= 0.0 || occ_in < 0.0);
     let emissive_rgb = max(emissive_in, vec3<f32>(0.0));
     let has_emissive_rgb = emissive_rgb.x > 0.0001 || emissive_rgb.y > 0.0001 || emissive_rgb.z > 0.0001;
-    let legacy = !explicit_pbr && is_legacy_material(mat) && !has_emissive_rgb;
+    let legacy = !explicit_pbr && is_legacy_material(mat) && !has_emissive_rgb && occ >= 0.9999;
     let emissive = select(max(mat.z, 0.0), 0.0, legacy);
     if scene.counts.x == 0u {
         return albedo * (1.0 + emissive) + emissive_rgb;
@@ -926,7 +931,7 @@ fn shade_with(
         let kind = scene.lights[index].what.x;
         let color = scene.lights[index].color.xyz;
         if kind == AMBIENT {
-            sum += select(k_d_ibl + r_spec_ibl, albedo, legacy) * color;
+            sum += select(k_d_ibl + r_spec_ibl, albedo, legacy) * color * occ;
         } else if kind == POINT || kind == DIRECTIONAL {
             let is_point = kind == POINT;
             let place = scene.lights[index].place.xyz;
@@ -988,23 +993,23 @@ fn shade_with(
                 let sh_off = scene.lights[index].what.y;
                 let diff_sh = sh_eval(sh_off, n) * color;
                 if legacy {
-                    sum += albedo * diff_sh;
+                    sum += albedo * diff_sh * occ;
                 } else {
                     let spec_sh = sh_eval(sh_off, refl) * color;
-                    sum += k_d_ibl * diff_sh + r_spec_ibl * spec_sh;
+                    sum += (k_d_ibl * diff_sh + r_spec_ibl * spec_sh) * occ;
                 }
             }
         } else if scene.lights[index].what.z != 0u {
             let table_idx = scene.lights[index].what.y;
             let diff_env = table_toward(table_idx, n) * color;
             if legacy {
-                sum += albedo * diff_env;
+                sum += albedo * diff_env * occ;
             } else {
                 let rad_idx = scene.lights[index].what.w;
                 let spec_sharp = table_toward(rad_idx, refl);
                 let spec_diff = table_toward(table_idx, refl);
                 let spec_env = mix(spec_sharp, spec_diff, alpha) * color;
-                sum += k_d_ibl * diff_env + r_spec_ibl * spec_env;
+                sum += (k_d_ibl * diff_env + r_spec_ibl * spec_env) * occ;
             }
         }
     }
@@ -1365,13 +1370,13 @@ fn raster_sample_level(entry: u32, u_coord: f32, v_coord: f32, wrap_u: u32, wrap
 
 fn raster_sample_tex(first_level: u32, uv: vec2<f32>, lod_in: f32, wrap_bits: u32) -> vec3<f32> {
     let max_lvl = raster_tex[first_level * 4u + 3u];
-    let lod = clamp(lod_in, 0.0, f32(max_lvl));
-    let finer = u32(floor(lod));
+    let lod = select(0.0, clamp(lod_in, 0.0, f32(max_lvl)), lod_in >= 0.0);
+    let finer = min(u32(floor(lod)), max_lvl);
     let share = lod - f32(finer);
     let wrap_u = wrap_bits & 3u;
     let wrap_v = (wrap_bits >> 2u) & 3u;
     let fine = raster_sample_level(first_level + finer, uv.x, uv.y, wrap_u, wrap_v);
-    if share <= 0.0 || finer >= max_lvl {
+    if !(share > 0.0) || finer >= max_lvl {
         return fine;
     }
     let coarse = raster_sample_level(first_level + finer + 1u, uv.x, uv.y, wrap_u, wrap_v);
@@ -1388,6 +1393,153 @@ fn raster_lod(first_level: u32, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> f32 {
     );
     let rho = max(length(duv_dx * tex_size), length(duv_dy * tex_size));
     return log2(max(rho, 1.0));
+}
+
+fn raster_decode_texel_linear(packed: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(packed & 255u),
+        f32((packed >> 8u) & 255u),
+        f32((packed >> 16u) & 255u),
+        f32((packed >> 24u) & 255u),
+    ) * (1.0 / 255.0);
+}
+
+fn raster_sample_level_linear(entry: u32, u_coord: f32, v_coord: f32, wrap_u: u32, wrap_v: u32) -> vec4<f32> {
+    let off = raster_tex[entry * 4u];
+    let w = i32(raster_tex[entry * 4u + 1u]);
+    let h = i32(raster_tex[entry * 4u + 2u]);
+    let x = u_coord * f32(w) - 0.5;
+    let y = v_coord * f32(h) - 0.5;
+    let fl_x = floor(x);
+    let fl_y = floor(y);
+    let rs = x - fl_x;
+    let bs = y - fl_y;
+    let left = i32(fl_x);
+    let top = i32(fl_y);
+    let c0 = raster_wrap(left, w, wrap_u);
+    let c1 = raster_wrap(left + 1, w, wrap_u);
+    let r0 = raster_wrap(top, h, wrap_v);
+    let r1 = raster_wrap(top + 1, h, wrap_v);
+    let a = raster_decode_texel_linear(raster_tex[off + u32(r0 * w + c0)]);
+    let b = raster_decode_texel_linear(raster_tex[off + u32(r0 * w + c1)]);
+    let c = raster_decode_texel_linear(raster_tex[off + u32(r1 * w + c0)]);
+    let d = raster_decode_texel_linear(raster_tex[off + u32(r1 * w + c1)]);
+    let upper = a + (b - a) * rs;
+    let lower = c + (d - c) * rs;
+    return upper + (lower - upper) * bs;
+}
+
+fn raster_sample_tex_linear(first_level: u32, uv: vec2<f32>, lod_in: f32, wrap_bits: u32) -> vec4<f32> {
+    let max_lvl = raster_tex[first_level * 4u + 3u];
+    let lod = select(0.0, clamp(lod_in, 0.0, f32(max_lvl)), lod_in >= 0.0);
+    let finer = min(u32(floor(lod)), max_lvl);
+    let share = lod - f32(finer);
+    let wrap_u = wrap_bits & 3u;
+    let wrap_v = (wrap_bits >> 2u) & 3u;
+    let fine = raster_sample_level_linear(first_level + finer, uv.x, uv.y, wrap_u, wrap_v);
+    if !(share > 0.0) || finer >= max_lvl {
+        return fine;
+    }
+    let coarse = raster_sample_level_linear(first_level + finer + 1u, uv.x, uv.y, wrap_u, wrap_v);
+    return fine + (coarse - fine) * share;
+}
+
+fn raster_sample_level_alpha(entry: u32, u_coord: f32, v_coord: f32, wrap_u: u32, wrap_v: u32) -> f32 {
+    let off = raster_tex[entry * 4u];
+    let w = i32(raster_tex[entry * 4u + 1u]);
+    let h = i32(raster_tex[entry * 4u + 2u]);
+    let x = u_coord * f32(w) - 0.5;
+    let y = v_coord * f32(h) - 0.5;
+    let fl_x = floor(x);
+    let fl_y = floor(y);
+    let rs = x - fl_x;
+    let bs = y - fl_y;
+    let left = i32(fl_x);
+    let top = i32(fl_y);
+    let c0 = raster_wrap(left, w, wrap_u);
+    let c1 = raster_wrap(left + 1, w, wrap_u);
+    let r0 = raster_wrap(top, h, wrap_v);
+    let r1 = raster_wrap(top + 1, h, wrap_v);
+    let inv = 1.0 / 255.0;
+    let a = f32((raster_tex[off + u32(r0 * w + c0)] >> 24u) & 255u) * inv;
+    let b = f32((raster_tex[off + u32(r0 * w + c1)] >> 24u) & 255u) * inv;
+    let c = f32((raster_tex[off + u32(r1 * w + c0)] >> 24u) & 255u) * inv;
+    let d = f32((raster_tex[off + u32(r1 * w + c1)] >> 24u) & 255u) * inv;
+    let upper = a + (b - a) * rs;
+    let lower = c + (d - c) * rs;
+    return upper + (lower - upper) * bs;
+}
+
+fn raster_sample_tex_alpha(first_level: u32, uv: vec2<f32>, lod_in: f32, wrap_bits: u32) -> f32 {
+    let max_lvl = raster_tex[first_level * 4u + 3u];
+    let lod = select(0.0, clamp(lod_in, 0.0, f32(max_lvl)), lod_in >= 0.0);
+    let finer = min(u32(floor(lod)), max_lvl);
+    let share = lod - f32(finer);
+    let wrap_u = wrap_bits & 3u;
+    let wrap_v = (wrap_bits >> 2u) & 3u;
+    let fine = raster_sample_level_alpha(first_level + finer, uv.x, uv.y, wrap_u, wrap_v);
+    if !(share > 0.0) || finer >= max_lvl {
+        return fine;
+    }
+    let coarse = raster_sample_level_alpha(first_level + finer + 1u, uv.x, uv.y, wrap_u, wrap_v);
+    return fine + (coarse - fine) * share;
+}
+
+fn unproject_subpx(sx: f32, sy: f32, iz: f32, inv_focal: f32) -> vec3<f32> {
+    let ray = scene.right.xyz * (sx * 0.5 - scene.down.w)
+        + scene.down.xyz * (sy * 0.5 - scene.forward.w)
+        + scene.forward.xyz * scene.right.w;
+    return ray * (inv_focal / max(iz, 1e-12));
+}
+
+// Perturb unit world shading normal `n` using a glTF 2.0 §3.9.3 tangent-space normal map
+// (OpenGL convention: +X = +dp/du, +Y = -dp/dv since image v grows downward). Matches CPU
+// `perturb_normal` in `mesh.rs` including mirrored UVs and flipped double-sided backfaces.
+fn apply_normal_map(
+    n: vec3<f32>,
+    p0: vec3<f32>,
+    p1: vec3<f32>,
+    p2: vec3<f32>,
+    uv0: vec2<f32>,
+    uv1: vec2<f32>,
+    uv2: vec2<f32>,
+    map_rgb: vec3<f32>,
+    scale: f32,
+) -> vec3<f32> {
+    let e1 = p1 - p0;
+    let e2 = p2 - p0;
+    let du1 = uv1.x - uv0.x;
+    let dv1 = uv1.y - uv0.y;
+    let du2 = uv2.x - uv0.x;
+    let dv2 = uv2.y - uv0.y;
+    let det = du1 * dv2 - du2 * dv1;
+    if !(abs(det) > 1e-12) {
+        return n;
+    }
+    let det_sign = select(-1.0, 1.0, det > 0.0);
+    let dp_du = (e1 * dv2 - e2 * dv1) * det_sign;
+    let dp_dv = (e2 * du1 - e1 * du2) * det_sign;
+    let t_raw = dp_du - n * dot(n, dp_du);
+    let t_len = sqrt(dot(t_raw, t_raw));
+    if !(t_len > 1e-8) {
+        return n;
+    }
+    let t = t_raw / t_len;
+    let b_ref = cross(n, t);
+    let b_sign = select(1.0, -1.0, dot(b_ref, -dp_dv) < 0.0);
+    let b = b_ref * b_sign;
+    let m = map_rgb * 2.0 - vec3<f32>(1.0);
+    let mx = m.x * scale;
+    let my = m.y * scale;
+    let mz = m.z;
+    let peak = max(abs(mx), max(abs(my), abs(mz)));
+    if !(peak > 1e-8) {
+        return n;
+    }
+    let inv_peak = 1.0 / peak;
+    let perturbed = t * (mx * inv_peak) + b * (my * inv_peak) + n * (mz * inv_peak);
+    let p_len = sqrt(dot(perturbed, perturbed));
+    return select(n, perturbed / p_len, p_len > 1e-8);
 }
 
 // Unified GPU compute 2x2 MSAA 3D mesh rasterizer + direct lighting, hard/soft BVH shadows,
@@ -1408,6 +1560,8 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let stride = u.size.w;
+    let has_albedo = stride == 40u || stride == 52u;
+    let albedo_off = select(24u, 36u, stride == 52u);
     let max_steps = u.what.w;
     let sx_base = f32(id.x * 2u) + 0.5;
     let sy_base = f32(id.y * 2u) + 0.5;
@@ -1474,10 +1628,59 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
             let ahead = area / s_sum;
             let cur_z = best_z[s];
             if ahead < cur_z || (ahead == cur_z && ti < best_tri[s]) {
+                let b0_s = s0 / s_sum;
+                let b1_s = s1 / s_sum;
+                if EXTENDED_MAT {
+                    let m_slot = owns >> 4u;
+                    if m_slot > 0u && m_slot <= u.depth_at.z {
+                        let m_off = u.depth_at.y + (m_slot - 1u) * 28u;
+                        let m_flags = u32(raster_tris[m_off + 7u] + 0.5);
+                        if (m_flags & 4u) != 0u {
+                            var alpha_m = raster_tris[m_off + 15u];
+                            let tri_alb_s = (u32(raster_tris[base + 21u] + 0.5) & 1u) != 0u;
+                            if has_albedo && tri_alb_s {
+                                let tp1 = u32(raster_tris[base + 18u] + 0.5);
+                                if tp1 > 0u {
+                                    let tf = tp1 - 1u;
+                                    let ab_m = base + albedo_off;
+                                    let uv0_m = vec2(raster_tris[ab_m + 9u], raster_tris[ab_m + 10u]);
+                                    let uv1_m = vec2(raster_tris[ab_m + 11u], raster_tris[ab_m + 12u]);
+                                    let uv2_m = vec2(raster_tris[ab_m + 13u], raster_tris[ab_m + 14u]);
+                                    let b2_s = 1.0 - b0_s - b1_s;
+                                    let uv_m = uv0_m * b0_s + uv1_m * b1_s + uv2_m * b2_s;
+                                    var lod_m = raster_tris[ab_m + 15u];
+                                    if area > 1e-12 && ahead > 0.0 {
+                                        let inv_s_m = (2.0 * ahead) / area;
+                                        let du0_m = uv0_m - uv_m;
+                                        let du1_m = uv1_m - uv_m;
+                                        let du2_m = uv2_m - uv_m;
+                                        let dx_m = (
+                                            du0_m * ((by - cy) * iz0)
+                                            + du1_m * ((cy - ay) * iz1)
+                                            + du2_m * ((ay - by) * iz2)
+                                        ) * inv_s_m;
+                                        let dy_m = (
+                                            du0_m * ((cx - bx) * iz0)
+                                            + du1_m * ((ax - cx) * iz1)
+                                            + du2_m * ((bx - ax) * iz2)
+                                        ) * inv_s_m;
+                                        lod_m = raster_lod(tf, dx_m, dy_m);
+                                    }
+                                    let wb_m = u32(raster_tris[base + 19u] + 0.5);
+                                    alpha_m *= raster_sample_tex_alpha(tf, uv_m, lod_m, wb_m);
+                                }
+                            }
+                            let alpha_c = select(-1.0, clamp(alpha_m, 0.0, 1.0), alpha_m >= 0.0 || alpha_m < 0.0);
+                            if !(alpha_c >= raster_tris[m_off + 16u]) {
+                                continue;
+                            }
+                        }
+                    }
+                }
                 best_z[s] = ahead;
                 best_tri[s] = ti;
-                best_b0[s] = s0 / s_sum;
-                best_b1[s] = s1 / s_sum;
+                best_b0[s] = b0_s;
+                best_b1[s] = b1_s;
             }
         }
     }
@@ -1506,16 +1709,14 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let inv_focal = 1.0 / max(scene.right.w, 1e-12);
-    let has_albedo = stride == 40u || stride == 52u;
-    let albedo_off = select(24u, 36u, stride == 52u);
     let first_has_albedo = (u32(raster_tris[first_tri * stride + 21u] + 0.5) & 1u) != 0u;
     let shade_once = same_tri && !(first_has_albedo && has_albedo);
 
     // Unified shading loop with ONE single `shade_with()` call site and dynamic iteration bound
     // (`1` when all hit subsamples share one flat-albedo triangle — >95% of lit pixels — and `4`
     // for triangle creases, multi-mesh silhouettes, and textured/vertex-colored glTF surfaces
-    // whose albedo varies across subsamples). Supports both unlit glTF surfaces (`is_unlit`) and
-    // full per-part Cook-Torrance PBR textured/metallic/emissive glTF parts.
+    // whose albedo or PBR maps vary across subsamples). Supports unlit glTF surfaces (`is_unlit`)
+    // and full per-part Cook-Torrance PBR textured/normal/metallicRoughness/emissive/occlusion.
     var rgb = vec3(0.0);
     var shaded = array<vec3<f32>, 4>(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
     let shade_iters = select(4u, 1u, shade_once);
@@ -1547,13 +1748,22 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
             rgb += shaded[s] * weight;
             continue;
         }
+        let has_slot = mat_slot > 0u && mat_slot <= u.depth_at.z;
+        var has_ext_maps = false;
+        if EXTENDED_MAT && has_slot {
+            let mo_pre = u.depth_at.y + (mat_slot - 1u) * 28u;
+            has_ext_maps = (u32(raster_tris[mo_pre + 7u] + 0.5) & 8u) != 0u;
+        }
         let b0 = best_b0[s];
         let b1 = best_b1[s];
         let b2 = 1.0 - b0 - b1;
         var col: vec3<f32>;
         // Where this subsample reads the part's picture and how that moves across the screen,
-        // kept past the albedo for a baked specular picture, which is read at the same place.
+        // reused across baseColor, baked specular, and extended glTF 2.0 PBR maps.
         var has_uv = false;
+        var uv0 = vec2<f32>(0.0);
+        var uv1 = vec2<f32>(0.0);
+        var uv2 = vec2<f32>(0.0);
         var uv = vec2<f32>(0.0);
         var tri_lod = 0.0;
         var has_duv = false;
@@ -1566,18 +1776,16 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
             let vc2 = vec3(raster_tris[ab + 6u], raster_tris[ab + 7u], raster_tris[ab + 8u]);
             col = vc0 * b0 + vc1 * b1 + vc2 * b2;
             let tex_plus_1 = u32(raster_tris[base + 18u] + 0.5);
-            if tex_plus_1 > 0u {
-                let tex_first = tex_plus_1 - 1u;
-                let uv0 = vec2(raster_tris[ab + 9u], raster_tris[ab + 10u]);
-                let uv1 = vec2(raster_tris[ab + 11u], raster_tris[ab + 12u]);
-                let uv2 = vec2(raster_tris[ab + 13u], raster_tris[ab + 14u]);
+            if tex_plus_1 > 0u || has_ext_maps {
+                uv0 = vec2(raster_tris[ab + 9u], raster_tris[ab + 10u]);
+                uv1 = vec2(raster_tris[ab + 11u], raster_tris[ab + 12u]);
+                uv2 = vec2(raster_tris[ab + 13u], raster_tris[ab + 14u]);
                 uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
                 has_uv = true;
                 // Per-pixel analytical perspective-correct screen-space UV Jacobian:
                 // vertex coordinates are in 2x2 MSAA subpixels (1 full output pixel = 2.0 units)
                 // and `s_sum = area / ahead`, so `duv/dpx = (2.0 * ahead / area) * sum_i (ds_i/dsx)(uv_i - uv)`.
                 tri_lod = raster_tris[ab + 15u];
-                var lod = tri_lod;
                 let area_tri = raster_tris[base + 22u];
                 if area_tri > 1e-12 && best_z[s] > 0.0 {
                     let ax_t = raster_tris[base];
@@ -1604,10 +1812,16 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
                         + du2 * ((bx_t - ax_t) * iz2_t)
                     ) * inv_s_px;
                     has_duv = true;
-                    lod = raster_lod(tex_first, duv_dx, duv_dy);
                 }
-                let wrap_bits = u32(raster_tris[base + 19u] + 0.5);
-                col = col * raster_sample_tex(tex_first, uv, lod, wrap_bits);
+                if tex_plus_1 > 0u {
+                    let tex_first = tex_plus_1 - 1u;
+                    var lod = tri_lod;
+                    if has_duv {
+                        lod = raster_lod(tex_first, duv_dx, duv_dy);
+                    }
+                    let wrap_bits = u32(raster_tris[base + 19u] + 0.5);
+                    col = col * raster_sample_tex(tex_first, uv, lod, wrap_bits);
+                }
             }
         } else {
             col = vec3(
@@ -1616,13 +1830,12 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
                 raster_tris[base + 20u],
             );
         }
-        // The part's material slot, 16 floats (`RASTER_MATERIAL_FLOATS` in depth.rs lays them
-        // out): 0..8 are what a lit part is lit with, 8..15 a baked specular picture, which an
-        // unlit part may have as well and which only a part with a picture laid over it can read.
-        let has_slot = mat_slot > 0u && mat_slot <= u.depth_at.z;
+        // The part's material slot, 28 floats (`RASTER_MATERIAL_FLOATS` in depth.rs lays them
+        // out): 0..8 base PBR + flags, 8..15 baked specular, 15..17 alpha factor/cutoff, 17..27
+        // extended glTF 2.0 PBR maps (`normal`, `metallicRoughness`, `emissive`, `occlusion`).
         var mo = 0u;
         if has_slot {
-            mo = u.depth_at.y + (mat_slot - 1u) * 16u;
+            mo = u.depth_at.y + (mat_slot - 1u) * 28u;
         }
         var spec_plus_1 = 0u;
         if BAKED_SPECULAR && has_slot && has_uv {
@@ -1668,7 +1881,59 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
                 if !single_sided && dot(-hit_s, n) < 0.0 {
                     n = -n;
                 }
-                col = shade_with(col, hit_s, n, true, clip_id, mat, emissive_rgb, explicit_pbr);
+                var occ = 1.0;
+                if has_ext_maps && has_uv {
+                    let norm_plus_1 = u32(raster_tris[mo + 17u] + 0.5);
+                    if norm_plus_1 > 0u {
+                        let nf = norm_plus_1 - 1u;
+                        var n_lod = tri_lod;
+                        if has_duv {
+                            n_lod = raster_lod(nf, duv_dx, duv_dy);
+                        }
+                        let n_wrap = u32(raster_tris[mo + 18u] + 0.5);
+                        let n_scale = raster_tris[mo + 19u];
+                        let map_rgb = raster_sample_tex_linear(nf, uv, n_lod, n_wrap).xyz;
+                        let p0 = unproject_subpx(raster_tris[base], raster_tris[base + 1u], raster_tris[base + 2u], inv_focal);
+                        let p1 = unproject_subpx(raster_tris[base + 3u], raster_tris[base + 4u], raster_tris[base + 5u], inv_focal);
+                        let p2 = unproject_subpx(raster_tris[base + 6u], raster_tris[base + 7u], raster_tris[base + 8u], inv_focal);
+                        n = apply_normal_map(n, p0, p1, p2, uv0, uv1, uv2, map_rgb, n_scale);
+                    }
+                    let mr_plus_1 = u32(raster_tris[mo + 20u] + 0.5);
+                    if mr_plus_1 > 0u {
+                        let mf = mr_plus_1 - 1u;
+                        var m_lod = tri_lod;
+                        if has_duv {
+                            m_lod = raster_lod(mf, duv_dx, duv_dy);
+                        }
+                        let m_wrap = u32(raster_tris[mo + 21u] + 0.5);
+                        let mr = raster_sample_tex_linear(mf, uv, m_lod, m_wrap);
+                        mat.x = clamp(mat.x * mr.y, 0.045, 1.0);
+                        mat.y = clamp(mat.y * mr.z, 0.0, 1.0);
+                    }
+                    let em_plus_1 = u32(raster_tris[mo + 22u] + 0.5);
+                    if em_plus_1 > 0u {
+                        let ef = em_plus_1 - 1u;
+                        var e_lod = tri_lod;
+                        if has_duv {
+                            e_lod = raster_lod(ef, duv_dx, duv_dy);
+                        }
+                        let e_wrap = u32(raster_tris[mo + 23u] + 0.5);
+                        emissive_rgb = emissive_rgb * raster_sample_tex(ef, uv, e_lod, e_wrap);
+                    }
+                    let oc_plus_1 = u32(raster_tris[mo + 24u] + 0.5);
+                    if oc_plus_1 > 0u {
+                        let of_lvl = oc_plus_1 - 1u;
+                        var o_lod = tri_lod;
+                        if has_duv {
+                            o_lod = raster_lod(of_lvl, duv_dx, duv_dy);
+                        }
+                        let o_wrap = u32(raster_tris[mo + 25u] + 0.5);
+                        let o_str = clamp(raster_tris[mo + 26u], 0.0, 1.0);
+                        let occ_r = raster_sample_tex_linear(of_lvl, uv, o_lod, o_wrap).x;
+                        occ = 1.0 + o_str * (occ_r - 1.0);
+                    }
+                }
+                col = shade_with(col, hit_s, n, true, clip_id, mat, emissive_rgb, explicit_pbr, occ);
             }
             if spec_plus_1 > 0u {
                 // The baked specular picture is light caught leaving the surface, so

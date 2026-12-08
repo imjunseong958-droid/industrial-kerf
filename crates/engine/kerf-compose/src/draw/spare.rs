@@ -44,6 +44,7 @@ fn taken(w: usize, h: usize) -> Option<Image> {
 pub(super) fn clear(w: usize, h: usize) -> Image {
     match taken(w, h) {
         Some(mut picture) => {
+            picture.encoding = kerf_draw::ColorEncoding::Linear;
             picture.fill([0.0; 4]);
             picture
         }
@@ -55,6 +56,7 @@ pub(super) fn clear(w: usize, h: usize) -> Image {
 pub(super) fn filled(w: usize, h: usize, color: [f32; 4]) -> Image {
     match taken(w, h) {
         Some(mut picture) => {
+            picture.encoding = kerf_draw::ColorEncoding::Linear;
             picture.fill(color);
             picture
         }

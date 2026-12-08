@@ -59,23 +59,26 @@ pub const RASTER_ALBEDO_STRIDE: u32 = 40;
 pub const RASTER_ALBEDO_MOTION_STRIDE: u32 = 52;
 /// Floats per part material in [`Frame::bin_meshes`], which a triangle names by the 1-based slot
 /// in the high bits of its float 23 (`mat_slot = owns >> 4`, 0 for the clip's own material and no
-/// baked specular picture). `raster_lit` reads slot `k` at `(k - 1) * 16` past the triangles:
+/// baked specular or extended PBR maps). `raster_lit` reads slot `k` at `(k - 1) * 28` past the
+/// triangles:
 ///
 /// | floats | what |
 /// |---|---|
 /// | 0..4 | roughness, metallic, the clip's emissive, cel bands: what a lit part is lit with |
-/// | 4..7 | the part's own emissive color |
-/// | 7 | bit 0: lit as PBR whatever the numbers; bit 1: single-sided |
-/// | 8 | the baked specular picture's first mip level in the texture atlas, plus 1; 0 for none |
-/// | 9 | that picture's wrap bits, as a triangle's float 19 has the albedo's |
-/// | 10, 11 | the specular lobe's gain and exponent |
-/// | 12..15 | the unit way to the light the lobe is about, in the world's axes |
-/// | 15 | unused, 0 |
-///
-/// Floats 0..8 are read only for a lit triangle, floats 8..15 for any triangle with a picture
-/// laid over it (it is read at the albedo's UVs): `C = shade(A) + gain * S * max(n.h, 0)^exponent`
-/// with `h` halfway between the way to the eye and the way to the light, `n` turned to the eye.
-pub const RASTER_MATERIAL_FLOATS: usize = 16;
+/// | 4..7 | the part's own emissive color (`emissiveFactor * emissiveStrength`) |
+/// | 7 | flags: bit 0 = explicit PBR, bit 1 = single-sided, bit 2 = `alphaMode=MASK`, bit 3 = has any extended PBR map |
+/// | 8 | baked specular picture's first mip level in the texture atlas, plus 1; 0 for none |
+/// | 9 | baked specular picture's wrap bits |
+/// | 10, 11 | baked specular lobe gain and exponent |
+/// | 12..15 | unit direction toward the baked specular light, in world axes |
+/// | 15 | linear base-color alpha factor (`baseColorFactor[3]`, default `1.0`) |
+/// | 16 | `alphaCutoff` for `alphaMode=MASK` (default `0.5`) |
+/// | 17, 18, 19 | `normalTexture` first mip level + 1 (`0` = none), wrap bits, scale |
+/// | 20, 21 | `metallicRoughnessTexture` first mip level + 1 (`0` = none), wrap bits (`G=rough, B=metal`) |
+/// | 22, 23 | `emissiveTexture` first mip level + 1 (`0` = none), wrap bits (sRGB × `emissive_rgb`) |
+/// | 24, 25, 26 | `occlusionTexture` first mip level + 1 (`0` = none), wrap bits, strength (`R=occ`, indirect only) |
+/// | 27 | unused, 0 |
+pub const RASTER_MATERIAL_FLOATS: usize = 28;
 
 const MAX_TEX_CACHE_ENTRIES: usize = 8;
 const MAX_TEX_CACHE_BYTES: u64 = 256 << 20;
@@ -133,6 +136,8 @@ pub struct Kernels {
     raster_lit_layout: wgpu::PipelineLayout,
     /// `raster_lit` with baked specular pictures read, built the first time triangles have one.
     raster_lit_baked: OnceLock<wgpu::ComputePipeline>,
+    /// `raster_lit` with extended glTF PBR maps / `alphaMode=MASK` (and baked specular), built lazily.
+    raster_lit_ext: OnceLock<wgpu::ComputePipeline>,
     raster_bin_layout: wgpu::BindGroupLayout,
     raster_clear: wgpu::ComputePipeline,
     raster_bin: wgpu::ComputePipeline,
@@ -166,14 +171,21 @@ pub struct Kernels {
     tex_cache: Mutex<RasterTexCache>,
 }
 
-/// The WGSL of the kernel that lays layers by their depth: a picture's kernels, whose blending
-/// it does, and its own on the end of them.
-/// `depth.wgsl` as `raster_lit` is built for triangles that have a baked specular picture among
-/// their materials: the same kernels with `BAKED_SPECULAR` true.
+/// `depth.wgsl` specialized with `BAKED_SPECULAR = true` (zero overhead on default `raster_lit`).
 pub(crate) fn baked_depth_source() -> String {
     include_str!("depth.wgsl").replacen(
         "const BAKED_SPECULAR: bool = false;",
         "const BAKED_SPECULAR: bool = true;",
+        1,
+    )
+}
+
+/// `depth.wgsl` specialized with `BAKED_SPECULAR = true` and `EXTENDED_MAT = true` for glTF 2.0
+/// PBR texture maps (`normal`, `metallicRoughness`, `emissive`, `occlusion`) and `alphaMode=MASK`.
+pub(crate) fn extended_depth_source() -> String {
+    baked_depth_source().replacen(
+        "const EXTENDED_MAT: bool = false;",
+        "const EXTENDED_MAT: bool = true;",
         1,
     )
 }
@@ -403,6 +415,7 @@ impl Kernels {
             raster_lit,
             raster_lit_layout,
             raster_lit_baked: OnceLock::new(),
+            raster_lit_ext: OnceLock::new(),
             project_layout,
             raster_project_layout,
             raster_read_layout,
@@ -552,6 +565,8 @@ pub struct BinnedMeshes {
     part_mat_count: u32,
     /// Whether a material among them has a baked specular picture.
     baked_specular: bool,
+    /// Whether a material among them has extended glTF 2.0 PBR maps or `alphaMode=MASK`.
+    extended_mat: bool,
 }
 
 /// Which AI-render guide pass [`Frame::raster_guide`] emits from a [`BinnedMeshes`] tile grid.
@@ -1498,6 +1513,9 @@ impl Frame<'_> {
         let stride = stride.max(RASTER_STRIDE);
         let num_tris = (tris.len() / stride as usize) as u32;
         let max_nodes = max_nodes.max(1);
+        if part_materials.len() >= (1 << 19) {
+            return None;
+        }
         let part_mat_off = tris.len() as u32;
         let part_mat_count = if tris.is_empty() {
             0
@@ -1620,6 +1638,10 @@ impl Frame<'_> {
             part_mat_off,
             part_mat_count,
             baked_specular: part_mat_count > 0 && part_materials.iter().any(|slot| slot[8] > 0.5),
+            extended_mat: part_mat_count > 0
+                && part_materials
+                    .iter()
+                    .any(|slot| (((slot[7] + 0.5) as u32) & 12) != 0),
         })
     }
 
@@ -1731,7 +1753,25 @@ impl Frame<'_> {
                 label: Some("kerf-raster-lit"),
                 timestamp_writes: None,
             });
-        pass.set_pipeline(if binned.baked_specular {
+        pass.set_pipeline(if binned.extended_mat {
+            kernels.raster_lit_ext.get_or_init(|| {
+                let module = gpu
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("kerf-depth-extended"),
+                        source: wgpu::ShaderSource::Wgsl(extended_depth_source().into()),
+                    });
+                gpu.device
+                    .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("raster_lit"),
+                        layout: Some(&kernels.raster_lit_layout),
+                        module: &module,
+                        entry_point: Some("raster_lit"),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    })
+            })
+        } else if binned.baked_specular {
             kernels.raster_lit_baked.get_or_init(|| {
                 let module = gpu
                     .device

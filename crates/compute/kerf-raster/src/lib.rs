@@ -3,7 +3,7 @@
 //!
 //! [`FrameBuffer`] (aliased as [`Image`]) stores premultiplied RGBA in `f32` tightly packed in
 //! row-major order (`w * h * 4` floats, matching `Rgba32Float`), tagged with its transfer gauge
-//! ([`ColorEncoding::Linear`] or [`ColorEncoding::SrgbEncoded`]). Every heavy operation is
+//! ([`ColorEncoding::Linear`], [`ColorEncoding::SrgbEncoded`], or [`ColorEncoding::RawData`]). Every heavy operation is
 //! row-parallel with rayon.
 
 #![deny(

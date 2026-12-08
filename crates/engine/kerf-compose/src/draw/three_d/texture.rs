@@ -77,6 +77,28 @@ impl Level {
         ]
     }
 
+    fn linear_rgba(&self, x: usize, y: usize) -> [f32; 4] {
+        let table = kerf_draw::color::decode_table();
+        let p = self.px[y * self.width + x];
+        [
+            table[p[0] as usize],
+            table[p[1] as usize],
+            table[p[2] as usize],
+            f32::from(p[3]) * (1.0 / 255.0),
+        ]
+    }
+
+    fn raw_rgba(&self, x: usize, y: usize) -> [f32; 4] {
+        let p = self.px[y * self.width + x];
+        const INV: f32 = 1.0 / 255.0;
+        [
+            f32::from(p[0]) * INV,
+            f32::from(p[1]) * INV,
+            f32::from(p[2]) * INV,
+            f32::from(p[3]) * INV,
+        ]
+    }
+
     /// Half the size, each texel the mean of the four it covers, in linear light.
     ///
     /// Fully opaque 2×2 quads (`a == 255`) execute exact unweighted linear RGB averaging (bit-
@@ -130,21 +152,102 @@ impl Level {
         Self { width, height, px }
     }
 
-    /// The color at `u` and `v`, shares of the picture from its top left, between the four
-    /// texels nearest.
-    fn at(&self, u: f64, v: f64, wrap: [Wrap; 2]) -> [f32; 3] {
+    /// Half the size for linear non-color data maps (normals, metallicRoughness, occlusion):
+    /// exact unweighted integer 2×2 averaging with no sRGB transfer curve and no alpha premul.
+    fn halved_linear(&self) -> Self {
+        let (width, height) = ((self.width / 2).max(1), (self.height / 2).max(1));
+        let mut px = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let coords = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| {
+                    (
+                        (x * 2 + dx).min(self.width - 1),
+                        (y * 2 + dy).min(self.height - 1),
+                    )
+                });
+                let mut sum = [0u16; 4];
+                for (cx, cy) in coords {
+                    let t = self.px[cy * self.width + cx];
+                    for c in 0..4 {
+                        sum[c] += u16::from(t[c]);
+                    }
+                }
+                px.push(sum.map(|s| ((s + 2) / 4) as u8));
+            }
+        }
+        Self { width, height, px }
+    }
+
+    fn uv_taps(&self, u: f64, v: f64, wrap: [Wrap; 2]) -> ([usize; 2], [usize; 2], f32, f32) {
+        let norm = |coord: f64, mode: Wrap| -> f64 {
+            if !coord.is_finite() {
+                return 0.0;
+            }
+            match mode {
+                Wrap::Clamp => coord.clamp(0.0, 1.0),
+                Wrap::Repeat => coord.rem_euclid(1.0),
+                Wrap::Mirror => coord.rem_euclid(2.0),
+            }
+        };
+        let u = norm(u, wrap[0]);
+        let v = norm(v, wrap[1]);
         let (x, y) = (u * self.width as f64 - 0.5, v * self.height as f64 - 0.5);
         let (left, top) = (x.floor(), y.floor());
         let (right_share, bottom_share) = ((x - left) as f32, (y - top) as f32);
-        let column = |by: i64| wrap[0].within(left as i64 + by, self.width);
-        let row = |by: i64| wrap[1].within(top as i64 + by, self.height);
+        let left_i = left as i64;
+        let top_i = top as i64;
+        let cols = [
+            wrap[0].within(left_i, self.width),
+            wrap[0].within(left_i.saturating_add(1), self.width),
+        ];
+        let rows = [
+            wrap[1].within(top_i, self.height),
+            wrap[1].within(top_i.saturating_add(1), self.height),
+        ];
+        (cols, rows, right_share, bottom_share)
+    }
+
+    /// The color at `u` and `v`, shares of the picture from its top left, between the four
+    /// texels nearest.
+    fn at(&self, u: f64, v: f64, wrap: [Wrap; 2]) -> [f32; 3] {
+        let ([c0, c1], [r0, r1], right_share, bottom_share) = self.uv_taps(u, v, wrap);
         let (a, b, c, d) = (
-            self.linear(column(0), row(0)),
-            self.linear(column(1), row(0)),
-            self.linear(column(0), row(1)),
-            self.linear(column(1), row(1)),
+            self.linear(c0, r0),
+            self.linear(c1, r0),
+            self.linear(c0, r1),
+            self.linear(c1, r1),
         );
         [0, 1, 2].map(|channel| {
+            let upper = a[channel] + (b[channel] - a[channel]) * right_share;
+            let lower = c[channel] + (d[channel] - c[channel]) * right_share;
+            upper + (lower - upper) * bottom_share
+        })
+    }
+
+    fn at_rgba(&self, u: f64, v: f64, wrap: [Wrap; 2]) -> [f32; 4] {
+        let ([c0, c1], [r0, r1], right_share, bottom_share) = self.uv_taps(u, v, wrap);
+        let (a, b, c, d) = (
+            self.linear_rgba(c0, r0),
+            self.linear_rgba(c1, r0),
+            self.linear_rgba(c0, r1),
+            self.linear_rgba(c1, r1),
+        );
+        [0, 1, 2, 3].map(|channel| {
+            let upper = a[channel] + (b[channel] - a[channel]) * right_share;
+            let lower = c[channel] + (d[channel] - c[channel]) * right_share;
+            upper + (lower - upper) * bottom_share
+        })
+    }
+
+    fn at_raw_rgba(&self, u: f64, v: f64, wrap: [Wrap; 2]) -> [f32; 4] {
+        let ([c0, c1], [r0, r1], right_share, bottom_share) = self.uv_taps(u, v, wrap);
+        let (a, b, c, d) = (
+            self.raw_rgba(c0, r0),
+            self.raw_rgba(c1, r0),
+            self.raw_rgba(c0, r1),
+            self.raw_rgba(c1, r1),
+        );
+        [0, 1, 2, 3].map(|channel| {
             let upper = a[channel] + (b[channel] - a[channel]) * right_share;
             let lower = c[channel] + (d[channel] - c[channel]) * right_share;
             upper + (lower - upper) * bottom_share
@@ -158,28 +261,61 @@ pub(super) struct Texture {
 }
 
 impl Texture {
-    /// The picture in `bytes`: a PNG, a JPEG, or a WebP file's.
+    /// The picture in `bytes`: a PNG, a JPEG, or a WebP file's (sRGB color mipmaps).
     pub(super) fn read(bytes: &[u8]) -> Result<Self, String> {
         let (width, height, rgba) = decoded(bytes)?;
         Ok(Self::of(width, height, &rgba))
     }
 
-    /// The picture `rgba`, four bytes a texel from the top left.
+    /// A non-color linear data texture (`normalTexture`, `metallicRoughnessTexture`,
+    /// `occlusionTexture`): unweighted linear-`u8` mipmaps without sRGB decode/encode.
+    pub(super) fn read_linear(bytes: &[u8]) -> Result<Self, String> {
+        let (width, height, rgba) = decoded(bytes)?;
+        Ok(Self::of_linear(width, height, &rgba))
+    }
+
+    /// The picture `rgba`, four bytes a texel from the top left (sRGB RGB + linear alpha).
     pub(super) fn of(width: usize, height: usize, rgba: &[u8]) -> Self {
+        Self::build(width, height, rgba, true)
+    }
+
+    /// The linear data picture `rgba`, four linear `u8` channels per texel.
+    pub(super) fn of_linear(width: usize, height: usize, rgba: &[u8]) -> Self {
+        Self::build(width, height, rgba, false)
+    }
+
+    fn build(width: usize, height: usize, rgba: &[u8], is_srgb: bool) -> Self {
+        if width == 0 || height == 0 || rgba.len() < width.saturating_mul(height).saturating_mul(4)
+        {
+            return Self {
+                levels: vec![Level {
+                    width: 1,
+                    height: 1,
+                    px: vec![[0, 0, 0, 0]],
+                }],
+            };
+        }
+        let step = |lvl: &Level| {
+            if is_srgb {
+                lvl.halved()
+            } else {
+                lvl.halved_linear()
+            }
+        };
         let mut level = Level {
             width,
             height,
-            px: rgba.as_chunks::<4>().0.to_vec(),
+            px: rgba[..width * height * 4].as_chunks::<4>().0.to_vec(),
         };
         while level.width > WIDEST || level.height > WIDEST {
-            level = level.halved();
+            level = step(&level);
         }
         let mut levels = vec![level];
         while levels
             .last()
             .is_some_and(|last| last.width > 1 || last.height > 1)
         {
-            let next = levels[levels.len() - 1].halved();
+            let next = step(&levels[levels.len() - 1]);
             levels.push(next);
         }
         Self { levels }
@@ -212,18 +348,50 @@ impl Texture {
         first_level
     }
 
+    #[inline]
+    fn mip_pair(&self, level: f32) -> (usize, f32) {
+        let max = (self.levels.len() - 1) as f32;
+        let clamped = if level.is_finite() {
+            level.clamp(0.0, max)
+        } else {
+            0.0
+        };
+        let finer = (clamped.floor() as usize).min(self.levels.len() - 1);
+        (finer, clamped - finer as f32)
+    }
+
     /// Its color in linear light at `u` and `v`, read from the sizes either side of `level`:
     /// 0 is the picture as it is, and each one more is half the size.
     pub(super) fn at(&self, [u, v]: [f64; 2], level: f32, wrap: [Wrap; 2]) -> [f32; 3] {
-        let level = level.clamp(0.0, (self.levels.len() - 1) as f32);
-        let finer = level.floor() as usize;
-        let share = level - finer as f32;
+        let (finer, share) = self.mip_pair(level);
         let fine = self.levels[finer].at(u, v, wrap);
-        if share <= 0.0 || finer + 1 >= self.levels.len() {
+        if !share.is_finite() || share <= 0.0 || finer + 1 >= self.levels.len() {
             return fine;
         }
         let coarse = self.levels[finer + 1].at(u, v, wrap);
         [0, 1, 2].map(|channel| fine[channel] + (coarse[channel] - fine[channel]) * share)
+    }
+
+    /// Its color in linear light plus linear alpha `[r, g, b, a]` via trilinear sampling.
+    pub(super) fn at_rgba(&self, [u, v]: [f64; 2], level: f32, wrap: [Wrap; 2]) -> [f32; 4] {
+        let (finer, share) = self.mip_pair(level);
+        let fine = self.levels[finer].at_rgba(u, v, wrap);
+        if !share.is_finite() || share <= 0.0 || finer + 1 >= self.levels.len() {
+            return fine;
+        }
+        let coarse = self.levels[finer + 1].at_rgba(u, v, wrap);
+        [0, 1, 2, 3].map(|channel| fine[channel] + (coarse[channel] - fine[channel]) * share)
+    }
+
+    /// Raw unweighted linear `[r, g, b, a]` in `[0, 1]` (no sRGB decode) for PBR data maps.
+    pub(super) fn at_linear(&self, [u, v]: [f64; 2], level: f32, wrap: [Wrap; 2]) -> [f32; 4] {
+        let (finer, share) = self.mip_pair(level);
+        let fine = self.levels[finer].at_raw_rgba(u, v, wrap);
+        if !share.is_finite() || share <= 0.0 || finer + 1 >= self.levels.len() {
+            return fine;
+        }
+        let coarse = self.levels[finer + 1].at_raw_rgba(u, v, wrap);
+        [0, 1, 2, 3].map(|channel| fine[channel] + (coarse[channel] - fine[channel]) * share)
     }
 }
 
@@ -289,5 +457,71 @@ mod tests {
             | (u32::from(expected_rgb[2]) << 16)
             | (255u32 << 24);
         assert_eq!(t2[4], expected_word);
+    }
+
+    #[test]
+    fn linear_data_mipmaps_preserve_flat_normals_and_unweighted_channels() {
+        // Flat tangent-space normal (128, 128, 255) paired with a=0 and a=255 must stay exact
+        // under linear mip averaging without sRGB decode/encode or alpha premultiplication.
+        let flat = vec![
+            128, 128, 255, 0, //
+            128, 128, 255, 255, //
+            128, 128, 255, 0, //
+            128, 128, 255, 255,
+        ];
+        let lin = Texture::of_linear(2, 2, &flat);
+        assert_eq!(lin.levels.len(), 2);
+        assert_eq!(lin.levels[1].px[0], [128, 128, 255, 128]);
+        let sampled = lin.at_linear([0.5, 0.5], 1.0, [Wrap::Clamp, Wrap::Clamp]);
+        assert!((sampled[0] - 128.0 / 255.0).abs() < 1e-5);
+        assert!((sampled[1] - 128.0 / 255.0).abs() < 1e-5);
+        assert!((sampled[2] - 1.0).abs() < 1e-5);
+        assert!((sampled[3] - 128.0 / 255.0).abs() < 1e-5);
+
+        // Two-value linear ramp averages unweighted to (0 + 200 + 0 + 200)/4 = 100 (whereas sRGB
+        // linear-light halving yields ~146).
+        let ramp = vec![
+            0, 0, 0, 255, //
+            200, 100, 50, 0, //
+            0, 0, 0, 255, //
+            200, 100, 50, 0,
+        ];
+        let lin_ramp = Texture::of_linear(2, 2, &ramp);
+        assert_eq!(lin_ramp.levels[1].px[0], [100, 50, 25, 128]);
+        let srgb_ramp = Texture::of(2, 2, &ramp);
+        assert_ne!(srgb_ramp.levels[1].px[0][0], 100);
+
+        // `at_rgba` interpolates linear alpha between transparent (0) and opaque (255).
+        let half_alpha = srgb_ramp.at_rgba([0.5, 0.25], 0.0, [Wrap::Clamp, Wrap::Clamp]);
+        assert!((half_alpha[3] - 0.5).abs() < 1e-5, "got {:?}", half_alpha);
+
+        // Non-finite UVs, huge finite UVs, NaN LOD, and empty buffers never panic or yield NaN.
+        for wrap in [Wrap::Repeat, Wrap::Mirror, Wrap::Clamp] {
+            for uv in [
+                [f64::NAN, 0.5],
+                [f64::INFINITY, f64::NEG_INFINITY],
+                [1e30, -1e30],
+            ] {
+                for lod in [0.0f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                    assert!(lin
+                        .at_linear(uv, lod, [wrap, wrap])
+                        .iter()
+                        .all(|v| v.is_finite()));
+                    assert!(srgb_ramp
+                        .at_rgba(uv, lod, [wrap, wrap])
+                        .iter()
+                        .all(|v| v.is_finite()));
+                    assert!(srgb_ramp
+                        .at(uv, lod, [wrap, wrap])
+                        .iter()
+                        .all(|v| v.is_finite()));
+                }
+            }
+        }
+        let empty = Texture::of_linear(0, 0, &[]);
+        assert_eq!(
+            empty.at_linear([0.5, 0.5], 0.0, [Wrap::Repeat, Wrap::Repeat]),
+            [0.0; 4]
+        );
     }
 }
