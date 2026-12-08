@@ -1641,8 +1641,7 @@ class ProxyVfxTest(unittest.TestCase):
         py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "sdk", "python"))
         if py_root not in sys.path:
             sys.path.insert(0, py_root)
-        from kerf import Material, Project, Scene3D, World, estimate_depth_proxy, extract_instance_crop, mold_frame_to_glb
-        from kerf.world import SE3, CameraKey
+        from kerf import Material, Project, Scene3D, World, extract_instance_crop
 
         # 1. project.py quotes literal parenthesized titles & generates unique IDs across sequences.
         p = Project("multi_seq_test")
@@ -1689,14 +1688,11 @@ class ProxyVfxTest(unittest.TestCase):
             _find_kerf_bin()
         except FileNotFoundError:
             self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
-        # 3. vision.py: estimate_depth_proxy separates foreground mask; extract_instance_crop upscales small crops.
+        # 3. vision.py: extract_instance_crop upscales small crops.
         rgb = np.full((64, 96, 3), (40, 80, 140), dtype=np.uint8)
         fg_m = np.zeros((64, 96), dtype=bool)
         fg_m[20:44, 36:60] = True
         rgb[fg_m] = (210, 60, 40)
-        d_proxy = estimate_depth_proxy(rgb, mask=fg_m)
-        self.assertEqual(d_proxy.shape, (64, 96))
-        self.assertGreater(float(d_proxy[fg_m].mean()), float(d_proxy[~fg_m].mean()) + 0.35)
         crop = extract_instance_crop(rgb, fg_m, size=128)
         self.assertEqual(crop.size, (128, 128))
         # Center must be red subject (upscaled, not tiny 24px surrounded by black!), border neutral non-black.
@@ -1704,27 +1700,7 @@ class ProxyVfxTest(unittest.TestCase):
         self.assertGreater(int(c_arr[64, 64, 0]), 150)
         self.assertGreater(int(c_arr[0, 0].sum()), 20)
 
-        # Masked depth_map normalization in mold_frame_to_glb ignores huge background outlier depth.
-        with tempfile.TemporaryDirectory() as tmp:
-            d_out = np.full((64, 96), 1000.0, dtype=np.float32)
-            d_out[20:44, 36:60] = np.linspace(1.0, 2.0, 24, dtype=np.float32)[None, :]
-            out_glb = os.path.join(tmp, "molded.glb")
-            mold_frame_to_glb(rgb, out_glb, mask=fg_m, depth_map=d_out, relief=0.2, grid_w=24, grid_h=16)
-            molded = proxy_vfx.read_glb_mesh(out_glb)
-            z_span = max(v[2] for v in molded.positions) - min(v[2] for v in molded.positions)
-            self.assertGreater(z_span, 0.15, f"background depth outlier crushed foreground relief: {z_span}")
-
-        # 4. world.py: disjoint 2-chart UV packing, parent-child relative transform, dry_run no disk mutation, Toric framing.
-        depth_uni = np.full((64, 96), 2.0, dtype=np.float32)
-        with tempfile.TemporaryDirectory() as tmp:
-            sheet = World.from_frames(
-                [rgb], [depth_uni], [CameraKey()], masks=[fg_m], fg_grid=(16, 12), atlas_size=(64, 64), out_dir=tmp
-            )
-            uvs_w = sheet.obj("fg_0")._mesh_uvs
-        n_half = len(uvs_w) // 2
-        self.assertLessEqual(float(uvs_w[:n_half, 0].max()), 0.49)
-        self.assertGreaterEqual(float(uvs_w[n_half:, 0].min()), 0.51)
-
+        # 4. world.py: parent-child relative transform, dry_run no disk mutation, Toric framing.
         with tempfile.TemporaryDirectory() as tmp:
             w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=tmp)
             s_box = Scene3D()

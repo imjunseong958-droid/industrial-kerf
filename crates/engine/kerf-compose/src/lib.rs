@@ -124,7 +124,7 @@ pub struct Compositor {
     drawing: draw::Drawing,
 }
 
-/// Skeletal animation health metrics for a reconstructed or rigged glTF file:
+/// Skeletal animation health metrics for a rigged glTF file:
 /// constant bone-length verification and joint acceleration smoothness.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MotionHealth {

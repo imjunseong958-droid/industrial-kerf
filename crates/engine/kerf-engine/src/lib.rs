@@ -12,9 +12,6 @@ pub use kerf_media::{error, media, process};
 pub use kerf_oracle as oracle;
 pub use kerf_recipe as recipe;
 pub use kerf_render as render;
-pub use kerf_world::oracle::{
-    default_world_registry, AnalyticalDepthOracle, AnalyticalMatteOracle,
-};
 pub mod analysis;
 
 pub use analysis::loudness::{measure_file, measure_program, Loudness};

@@ -1,9 +1,9 @@
 """`kerf.world`: a saved 4D World is `project.kerf` plus content-addressed `.glb` files.
 
-Run with `python -m unittest discover -s python/tests -t python`. Tests that build baked objects
-need NumPy, and tests that render, check or stage need the `kerf` binary (`KERF_BIN`, or the one
-the SDK finds) and for proposals `kerfd` (`KERFD_BIN`, or the one beside `kerf`); each is skipped
-with a message saying what is missing.
+Run with `python -m unittest discover -s python/tests -t python`. Tests that render, check or
+stage need the `kerf` binary (`KERF_BIN`, or the one the SDK finds) and for proposals `kerfd`
+(`KERFD_BIN`, or the one beside `kerf`), and those that read motion layers need NumPy; each is
+skipped with a message saying what is missing.
 """
 
 from __future__ import annotations
@@ -18,19 +18,17 @@ import random
 import re
 import shutil
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import warnings
-import zlib
 from pathlib import Path
 from unittest import mock
 
 import kerf
 import kerf.world as kw
-from kerf import SE3, CageHandleInfo, CameraKey, Scene3D, World, WorldCamera, WorldObject, read_glb
+from kerf import SE3, CameraKey, Scene3D, World, WorldCamera, WorldObject, read_glb
 from kerf.project import _find_kerf_bin
 
 try:
@@ -38,85 +36,53 @@ try:
 except ImportError:  # the stdlib-only interpreter
     np = None
 
-NEEDS_NUMPY = unittest.skipIf(np is None, "NumPy is not installed: a baked object's mesh arrays cannot be built")
+NEEDS_NUMPY = unittest.skipIf(np is None, "NumPy is not installed: label maps cannot be read")
 LEGACY_SUFFIXES = (".json", ".npz", ".png")
 
 
 # -- builders --------------------------------------------------------------------------------------
 
 
-def _png(seed: int, width: int = 4, height: int = 4) -> bytes:
-    """A real RGB PNG written with the standard library, different for every seed."""
-    rnd = random.Random(seed)
-    rows = b"".join(b"\x00" + bytes(rnd.randrange(256) for _ in range(width * 3)) for _ in range(height))
-
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-
-    head = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", head) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
-
-
-SPECULAR = {"specular_gain": 0.123456789012, "specular_exponent": 31.4159265, "specular_dir_world": [0.6, -0.64, 0.48]}
-
-
-def baked(
-    oid: str,
-    seed: int,
-    *,
-    kind: str = "video_layer",
-    n: int = 6,
-    handles: int = 2,
-    spec: bool = True,
-    center: tuple[float, float, float] = (0.3, -0.1, 0.2),
-    base: list | None = None,
-    skin: bool = True,
-) -> WorldObject:
-    """A baked object as `World.from_frames` leaves one: world-space mesh arrays, an atlas, an
-    optional specular image with its bake record, and a harmonic cage."""
-    rng = np.random.default_rng(seed)
-    xs, ys = np.meshgrid(np.linspace(-0.4, 0.4, n), np.linspace(-0.25, 0.25, n))
-    pos = np.stack([xs.ravel() + center[0], ys.ravel() + center[1], center[2] + 0.03 * rng.standard_normal(n * n)], axis=-1)
-    uv = np.stack([(xs.ravel() + 0.4) / 0.8, (ys.ravel() + 0.25) / 0.5], axis=-1).astype(np.float32)
-    idx = np.arange(n * n).reshape(n, n)
-    a, b, c, d = idx[:-1, :-1].ravel(), idx[:-1, 1:].ravel(), idx[1:, :-1].ravel(), idx[1:, 1:].ravel()
-    tris = np.concatenate([np.stack([a, b, c], -1), np.stack([b, d, c], -1)]).astype(np.uint32)
-    mid = tuple(float(v) for v in pos.mean(axis=0))
-    infos = []
-    for i in range(handles):
-        vi = int(rng.integers(0, n * n))
-        infos.append(CageHandleInfo(i, f"handle_{i}_x", vi, tuple(float(v) for v in pos[vi])))
-    joints = weights = None
-    if handles and skin:
-        joints = rng.integers(0, handles, (n * n, 4)).astype(np.uint16)
-        weights = rng.random((n * n, 4)).astype(np.float32)
-        weights /= weights.sum(axis=1, keepdims=True)
-    stats: dict = {"observed_ratio": 0.9, "observed_texels": 10, "filled_texels": 2}
-    if spec:
-        stats.update(SPECULAR)
-    return WorldObject(
-        id=oid,
-        kind=kind,
-        mid_world=mid,
-        tall_world=float(pos[:, 1].max() - pos[:, 1].min()),
-        bbox_min=tuple(float(v) for v in pos.min(0)),
-        bbox_max=tuple(float(v) for v in pos.max(0)),
-        handles=infos,
-        base_track=base if base is not None else [(0.0, SE3.from_translation(*mid))],
-        _mesh_positions_world=pos,
-        _mesh_uvs=uv,
-        _mesh_triangles=tris,
-        _atlas_png=_png(seed),
-        _specular_png=_png(seed + 1, 2, 2) if spec else None,
-        _cage_joints=joints,
-        _cage_weights=weights,
-        _atlas_stats=stats,
-    )
-
-
-def triangle() -> Scene3D:
+def triangle(seed: int = 0) -> Scene3D:
+    """A scene of one triangle, a different file for every seed."""
     scene = Scene3D("tri")
-    scene.mesh([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [0, 1, 2])
+    scene.mesh([(0, 0, 0), (1, 0, 0), (0, 1 + seed / 8, 0)], [0, 1, 2])
+    return scene
+
+
+# Models made by another program than the world's, in a folder of their own outside every world's.
+_ELSEWHERE = tempfile.TemporaryDirectory(prefix="kerf_world_test_models_")
+
+
+def tearDownModule() -> None:
+    _ELSEWHERE.cleanup()
+
+
+@functools.lru_cache(maxsize=None)
+def made_elsewhere(seed: int) -> Path:
+    """A `.glb` file outside the world's folder: the world copies it into its `assets` only when
+    it is saved."""
+    return triangle(100 + seed).save(Path(_ELSEWHERE.name) / f"model_{seed}.glb")
+
+
+def skinned(joints: int = 3) -> Scene3D:
+    """A strip bent by `joints` joints (`handle_0_x`, `handle_1_x`, ...), which a mesh clip's
+    `handles` move."""
+    n = 8
+    positions = [(x / (n - 1) - 0.5, y * 0.25, 0.0) for x in range(n) for y in (0, 1)]
+    indices = [i for x in range(n - 1) for i in (2 * x, 2 * x + 2, 2 * x + 1, 2 * x + 1, 2 * x + 2, 2 * x + 3)]
+    anchors = [(k / max(1, joints - 1) - 0.5, 0.125, 0.0) for k in range(joints)]
+    nearest = [min(range(joints), key=lambda k: abs(anchors[k][0] - p[0])) for p in positions]
+    scene = Scene3D("strip")
+    scene.skinned_mesh(
+        positions,
+        indices,
+        joints=[(k, 0, 0, 0) for k in nearest],
+        weights=[(1.0, 0.0, 0.0, 0.0)] * len(positions),
+        joint_anchors=anchors,
+        joint_names=[f"handle_{k}_x" for k in range(joints)],
+        mat=kerf.Material(color="#d04030"),
+    )
     return scene
 
 
@@ -129,9 +95,10 @@ def moving_base(mid: tuple[float, float, float]) -> list:
 
 
 def full_world(out_dir: str | Path) -> World:
-    """One world with everything a world can hold: a camera delta, an SH probe, lights, a baked
-    shell with an edited handle, a baked layer with a rigid edit on a moving base, a hidden
-    object, a child of a visible parent and one of a hidden parent, a 3D title and `Scene3D`s."""
+    """One world with everything a world can hold: a camera delta, lights, a skinned `Scene3D`
+    model whose clip moves its joints (`handles`), a model from a `.glb` made elsewhere with a
+    rigid edit on a moving base, a hidden object on a moving base, a child of a visible parent
+    and one of a hidden parent, and a 3D title."""
     w = World(size=(640, 360), fps=30.0, duration_s=2.0, out_dir=out_dir)
     w.camera = WorldCamera(
         [
@@ -142,20 +109,16 @@ def full_world(out_dir: str | Path) -> World:
         aspect=w.aspect,
     )
     w.camera.compose_delta(dx=0.05, orbit_yaw=6.0, dolly=0.1, fov_delta=2.0)
-    w.sh_probe = {
-        "ambient_rgb": [0.31, 0.33, 0.4],
-        "key_shine_dir": [0.3, 0.65, 0.7],
-        "key_intensity": 1.3,
-        "key_color_rgb": [1.0, 0.95, 0.9],
-    }
-    shell = w._register_obj(baked("shell", 1, kind="video_shell", n=12, handles=3, spec=False, center=(0.0, 0.0, 0.6)))
-    shell.handle(1).translate(0.02, -0.01, 0.0)
-    actor = baked("actor", 2, n=10, handles=0, spec=True)
+    stage = w.add_scene3d("stage", skinned(), pos=(0.0, 0.0, 0.6), height=0.6).set_material_mode("unlit_footage")
+    # As a document that moves its joints leaves it: `handles=` on its clip, which only a
+    # document says.
+    stage._handles = "1:0.02,-0.01,0 handle_2_x:0,0.03,0,0,0,10"
+    actor = w.add_scene3d("actor", made_elsewhere(2), pos=(0.3, -0.1, 0.2), height=0.4)
     actor.base_track = moving_base(actor.mid_world)
-    w._register_obj(actor).offset_se3(dx=0.07, dy=-0.02, ry=12.0)
-    ghost = baked("ghost", 3, handles=2, spec=False, center=(-0.5, 0.2, 0.1))
+    actor.offset_se3(dx=0.07, dy=-0.02, ry=12.0)
+    ghost = w.add_scene3d("ghost", triangle(3), pos=(-0.5, 0.2, 0.1), height=0.3)
     ghost.base_track = moving_base(ghost.mid_world)
-    w._register_obj(ghost).hide()
+    ghost.hide()
     w.add_scene3d("prop", triangle(), pos=(0.2, -0.1, -0.3), rot=(0, 30, 0), height=0.2, parent=actor)
     w.add_scene3d("lost", triangle(), pos=(-0.4, 0.1, -0.2), rot=(10, 0, 5), height=0.15, parent=ghost)
     w.add_title("ttl", "Hello", pos=(0.0, -0.3, -0.1), size=0.08, color="#ffcc00")
@@ -200,27 +163,28 @@ def random_world(seed: int, out_dir: str | Path) -> World:
     elif roll < 0.4:
         # `steps` keys spread over the duration: one more than a divisor of its frames puts each on a frame.
         w.camera.set_orbit(duration=end / fps, steps=1 + next(s for s in (4, 3, 2, 1) if end % s == 0))
-    if rnd.random() < 0.3:
-        w.sh_probe = {
-            "ambient_rgb": [rnd.random() for _ in range(3)],
-            "key_shine_dir": [0.3, 0.65, 0.7],
-            "key_intensity": rnd.uniform(0.5, 2),
-            "key_color_rgb": [1.0, 0.9, 0.8],
-        }
-        if rnd.random() < 0.5:
-            w.sh_probe["sh9_rgb"] = [[rnd.uniform(-1, 1) for _ in range(9)] for _ in range(3)]
     ids: list[str] = []
     for i in range(rnd.randint(0, 5)):
-        kind = rnd.choice(["shell", "layer", "layer", "scene", "title"])
+        kind = rnd.choice(["scene", "scene", "skinned", "elsewhere", "title"])
         oid = f"o{i}"
         c = (rnd.uniform(-0.5, 0.5), rnd.uniform(-0.3, 0.3), rnd.uniform(-0.3, 0.6))
-        if kind in ("shell", "layer"):
-            base = None
-            if kind == "layer" and rnd.random() < 0.7:
+        if kind in ("scene", "skinned", "elsewhere"):
+            model = {"scene": lambda: triangle(rnd.randrange(4)), "skinned": skinned, "elsewhere": lambda: made_elsewhere(rnd.randrange(3))}
+            o = w.add_scene3d(
+                oid,
+                model[kind](),
+                pos=c,
+                rot=(rnd.choice([0.0, 90.0, -90.0, rnd.uniform(-80, 80)]), rnd.uniform(-170, 170), rnd.uniform(-60, 60)),
+                height=rnd.uniform(0.1, 0.4),
+                roughness=rnd.choice([None, 0.3]),
+                metallic=rnd.choice([None, 0.8]),
+                emissive=rnd.choice([0.0, 0.5]),
+            )
+            if rnd.random() < 0.5:
                 key_frames = sorted(rnd.sample(range(0, end + 1), min(rnd.randint(2, 4), end + 1)))
                 # One sign per track: +90 then -90 is a half turn, which has no shortest way round.
                 gimbal = rnd.choice([90.0, -90.0])
-                base = [
+                o.base_track = [
                     (
                         f / fps,
                         SE3.from_kerf_euler_deg(
@@ -232,29 +196,12 @@ def random_world(seed: int, out_dir: str | Path) -> World:
                     )
                     for f in key_frames
                 ]
-            o = w._register_obj(
-                baked(
-                    oid,
-                    seed * 31 + i,
-                    kind="video_shell" if kind == "shell" else "video_layer",
-                    n=rnd.randint(3, 6),
-                    handles=0 if kind == "shell" else rnd.choice([0, 2, 3]),
-                    spec=rnd.random() < 0.5,
-                    center=c,
-                    base=base,
+            if kind == "skinned":
+                # Handles as a document gives a clip them, which only a document says.
+                o._handles = " ".join(
+                    f"{joint}:" + ",".join(rnd.choice(["0", "0.05", "-0.02", "1e-3"]) for _ in range(rnd.choice([3, 6])))
+                    for joint in rnd.sample(["0", "1", "2", "handle_1_x"], rnd.randint(1, 3))
                 )
-            )
-        elif kind == "scene":
-            o = w.add_scene3d(
-                oid,
-                triangle(),
-                pos=c,
-                rot=(rnd.choice([0.0, 90.0, -90.0, rnd.uniform(-80, 80)]), rnd.uniform(-170, 170), rnd.uniform(-60, 60)),
-                height=rnd.uniform(0.1, 0.4),
-                roughness=rnd.choice([None, 0.3]),
-                metallic=rnd.choice([None, 0.8]),
-                emissive=rnd.choice([0.0, 0.5]),
-            )
         else:
             o = w.add_title(
                 oid, f'T{i} "q" #x', pos=c, rot=(0, rnd.uniform(-30, 30), 0), size=rnd.uniform(0.04, 0.12), color=rnd.choice(["#ffffff", "#12ab9f"])
@@ -262,7 +209,7 @@ def random_world(seed: int, out_dir: str | Path) -> World:
         ids.append(oid)
         for _ in range(rnd.randint(0, 3)):
             op = rnd.choice(
-                ["offset", "offset_at", "set_pose", "mat", "collider", "scale", "opacity", "hide", "parent", "retime", "handle", "handle_anim", "height"]
+                ["offset", "offset_at", "set_pose", "mat", "collider", "scale", "opacity", "hide", "parent", "retime", "height"]
             )
             if op == "offset":
                 o.offset_se3(rnd.choice([0.07, rnd.uniform(-0.1, 0.1)]), rnd.uniform(-0.1, 0.1), 0.0, ry=rnd.choice([0.0, 12.0, rnd.uniform(-90, 90)]))
@@ -301,12 +248,6 @@ def random_world(seed: int, out_dir: str | Path) -> World:
                 o.parent_to(rnd.choice(ids[:-1]))
             elif op == "retime":
                 o.retime(rnd.choice([1.0, 2.0, 0.5]), rnd.choice([0.0, 2 / fps, 0.1]))
-            elif op == "handle" and o.handles:
-                o.handle(rnd.randrange(len(o.handles))).translate(rnd.uniform(-0.05, 0.05), rnd.uniform(-0.05, 0.05), 0.0)
-            elif op == "handle_anim" and o.handles and o._cage_joints is not None:
-                ref = o.handle(rnd.randrange(len(o.handles)))
-                ref.rotate_deg(rnd.uniform(-20, 20), 0, 0, at=0.0)
-                ref.translate(0.05, 0, 0, at=rnd.randint(1, max(1, end)) / fps)
             elif op == "height" and o.kind != "title_3d":
                 o.tall_world = rnd.uniform(0.2, 0.8)
     for i in range(rnd.choice([0, 0, 1, 2, 3])):
@@ -351,19 +292,15 @@ def _differ(path: str, a, b) -> None:
     raise AssertionError(f"worlds differ at {path}: {a!r} != {b!r}")
 
 
-def _moving_handle_tracks(obj: WorldObject) -> dict:
-    return {k: tr for k, tr in obj._handle_deltas.items() if any(not d.is_identity() for _, d in tr)}
-
-
 def _reset_copy(obj: WorldObject) -> WorldObject:
     """What `reset_edits()` leaves of `obj`, without touching `obj`."""
-    return dataclasses.replace(obj, delta_track=list(obj.delta_track), _handle_deltas=dict(obj._handle_deltas)).reset_edits()
+    return dataclasses.replace(obj, delta_track=list(obj.delta_track)).reset_edits()
 
 
 def assert_worlds_equal(a: World, b: World) -> None:
     """`a` and `b` are one world: what the document carries to its printed precision, what a
     `.glb` carries exactly."""
-    for name in ("size", "fps", "duration_s", "sh_probe"):
+    for name in ("size", "fps", "duration_s"):
         if getattr(a, name) != getattr(b, name):
             _differ(name, getattr(a, name), getattr(b, name))
     ca, cb = a.camera, b.camera
@@ -400,7 +337,7 @@ def assert_worlds_equal(a: World, b: World) -> None:
     grid = [i * 0.5 / a.fps for i in range(int(a.duration_s * a.fps * 2) + 3)]
     for oa, ob in zip(a.objects, b.objects):
         where = f"object {oa.id}"
-        for name in ("kind", "visible", "material_mode", "physics", "parent_id", "title_text", "title_color", "time_scale", "time_offset"):
+        for name in ("kind", "visible", "material_mode", "physics", "parent_id", "title_text", "title_color", "time_scale", "time_offset", "_handles"):
             if getattr(oa, name) != getattr(ob, name):
                 _differ(f"{where}.{name}", getattr(oa, name), getattr(ob, name))
         for name in ("tall_world", "scale", "opacity", "roughness", "metallic", "emissive", "mass", "restitution", "friction", "title_size"):
@@ -415,37 +352,10 @@ def assert_worlds_equal(a: World, b: World) -> None:
                 _differ(f"{where}.effective_pose_at({t})", oa.effective_pose_at(t), ob.effective_pose_at(t))
             if not _pose_close(ra.effective_pose_at(t), rb.effective_pose_at(t)):
                 _differ(f"{where}.reset_edits().effective_pose_at({t})", ra.effective_pose_at(t), rb.effective_pose_at(t))
-        ha = [(h.index, h.name, h.vertex_index) for h in oa.handles]
-        hb = [(h.index, h.name, h.vertex_index) for h in ob.handles]
-        anchors = zip((x for h in oa.handles for x in h.anchor_world), (y for h in ob.handles for y in h.anchor_world))
-        if ha != hb or not all(_close(x, y, 5.1e-6) for x, y in anchors):
-            _differ(f"{where}.handles", oa.handles, ob.handles)
-        ta, tb = _moving_handle_tracks(oa), _moving_handle_tracks(ob)
-        if sorted(ta) != sorted(tb):
-            _differ(f"{where} edited handles", sorted(ta), sorted(tb))
-        for k in ta:
-            if len(ta[k]) != len(tb[k]) or not all(
-                _close(t1, t2, 1e-6) and _pose_close(p1, p2, 2e-5) for (t1, p1), (t2, p2) in zip(ta[k], tb[k])
-            ):
-                _differ(f"{where} handle {k} track", ta[k], tb[k])
-        if oa._owns_mesh() != ob._owns_mesh():
-            _differ(f"{where} owns mesh", oa._owns_mesh(), ob._owns_mesh())
-        if oa._owns_mesh():
-            for label, x, y, dtype in (
-                ("positions", oa._positions_gltf(), ob._positions_gltf(), "float32"),
-                ("uvs", oa._mesh_uvs, ob._mesh_uvs, "float32"),
-                ("triangles", oa._mesh_triangles, ob._mesh_triangles, "int64"),
-                ("cage_joints", oa._cage_joints, ob._cage_joints, "int64"),
-                ("cage_weights", oa._cage_weights, ob._cage_weights, "float32"),
-            ):
-                if (x is None) != (y is None) or (
-                    x is not None and not np.array_equal(np.asarray(x, dtype=dtype), np.asarray(y, dtype=dtype))
-                ):
-                    _differ(f"{where}.{label}", "array", "array")
-        if oa._atlas_png != ob._atlas_png or oa._specular_png != ob._specular_png:
-            _differ(f"{where} images", "bytes", "bytes")
-        if oa._atlas_stats != ob._atlas_stats:
-            _differ(f"{where} atlas_stats", oa._atlas_stats, ob._atlas_stats)
+        if oa.kind != "title_3d" and not (
+            oa.glb_path.is_file() and ob.glb_path.is_file() and oa.content_hash() == ob.content_hash()
+        ):
+            _differ(f"{where} file", oa.glb_path, ob.glb_path)
 
 
 def stamp(root: str | Path, *, runtime: bool = False) -> dict[str, tuple[str, int]]:
@@ -554,7 +464,6 @@ class WorldCase(unittest.TestCase):
 
 
 class SavedForm(WorldCase):
-    @NEEDS_NUMPY
     def test_save_writes_project_kerf_and_glbs_named_by_the_sha256_of_their_bytes_and_nothing_else(self):
         w = full_world(self.tmp)
         self.assertEqual(w.save(), self.tmp / "project.kerf")
@@ -568,41 +477,42 @@ class SavedForm(WorldCase):
             self.assertEqual(named.group(2), hashlib.sha256((self.tmp / rel).read_bytes()).hexdigest()[:12], rel)
             owners.append(named.group(1))
         # One file per mesh object (the title has none) and the world anchor.
-        self.assertEqual(sorted(owners), ["actor", "ghost", "lost", "prop", "shell", "world"])
+        self.assertEqual(sorted(owners), ["actor", "ghost", "lost", "prop", "stage", "world"])
         doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
         for obj in w.objects:
             if obj.kind != "title_3d":
-                self.assertEqual(obj.glb_path.name, f"{obj.id}_{obj.content_hash(w.duration_s)}.glb")
+                self.assertEqual(obj.glb_path.name, f"{obj.id}_{obj.content_hash()}.glb")
                 self.assertIn(f'file="assets/{obj.glb_path.name}"', doc)
+        # The model made elsewhere is copied in, byte for byte.
+        self.assertEqual(w.obj("actor").glb_path.read_bytes(), made_elsewhere(2).read_bytes())
         self.assertIn("enabled=false", clip_line(doc, "ghost"))
         self.assertIn("enabled=false", clip_line(doc, "world_meta"))
         self.assertNotIn("enabled=false", clip_line(doc, "actor"))
 
-    @NEEDS_NUMPY
-    def test_what_a_clip_declares_never_writes_a_glb_and_canonical_content_gets_a_new_name(self):
-        """An object `.glb` is immutable: a clip-level edit leaves every one alone, and changed
-        canonical content is written under a new name beside the old file."""
+    def test_what_a_clip_declares_never_writes_a_glb_and_a_new_model_gets_a_new_name(self):
+        """An object `.glb` is immutable: a clip-level edit leaves every one alone, and a new
+        model for an object is written under a new name beside the old file."""
         w = full_world(self.tmp)
         w.save()
         before = {k: v for k, v in stamp(self.tmp).items() if not k.startswith("assets/world_") and k != "project.kerf"}
-        actor, shell = w.obj("actor"), w.obj("shell")
+        actor, stage = w.obj("actor"), w.obj("stage")
         actor.offset_se3(dx=0.2, ry=30.0).set_material_mode("relightable_pbr", roughness=0.3).set_scale(1.5)
         actor.set_collider("dynamic", mass=2.0)
         actor.opacity = 0.5
-        actor.parent_to("shell").hide()
-        shell.handle(1).translate(0.03, 0.0, 0.0)
+        actor.parent_to("stage").hide()
+        stage.retime(2.0, 0.1).set_material_mode("relightable_pbr")
         w.camera.compose_delta(orbit_yaw=5.0)
         w.save()
         after = {k: v for k, v in stamp(self.tmp).items() if not k.startswith("assets/world_") and k != "project.kerf"}
         self.assertEqual(after, before)
 
-        old_name = shell.glb_path.name
-        shell.handle(0).translate(0.05, 0.0, 0.0, at=0.5)  # a handle that moves over time is cage animation
+        old_name = stage.glb_path.name
+        w.add_scene3d("stage", made_elsewhere(5), pos=(0.0, 0.0, 0.6), height=0.6)
         w.save()
-        self.assertNotEqual(shell.glb_path.name, old_name)
+        self.assertNotEqual(w.obj("stage").glb_path.name, old_name)
         now = stamp(self.tmp)
         self.assertEqual(now[f"assets/{old_name}"], before[f"assets/{old_name}"])
-        self.assertIn(f"assets/{shell.glb_path.name}", now)
+        self.assertIn(f"assets/{w.obj('stage').glb_path.name}", now)
         self.assertEqual({k: v for k, v in now.items() if k in before}, before)
 
     def test_the_anchor_id_is_reserved(self):
@@ -613,49 +523,11 @@ class SavedForm(WorldCase):
             w.add_scene3d("world_meta", triangle())
         self.assertEqual(w.objects, [])
 
-    @NEEDS_NUMPY
-    def test_the_specular_record_is_exact_in_the_glb_and_agrees_with_atlas_stats(self):
-        """The specular image and its three coefficients live in the object's `.glb`, at full
-        float precision, and say what `atlas_stats` says."""
-        w = World(size=(640, 360), fps=30.0, duration_s=1.0, out_dir=self.tmp)
-        obj = w._register_obj(baked("lit", 5, spec=True))
-        w.save()
-        doc = read_glb(obj.glb_path)
-        record = doc.material_extras(0)["specularImage"]
-        self.assertEqual(
-            json.dumps(doc.material_extras(0), separators=(",", ":")),
-            '{"specularImage":{"direction_world":[0.6,-0.64,0.48],"exponent":31.4159265,"gain":0.123456789012,"index":1}}',
-        )
-        self.assertEqual(doc.texture_image_bytes(record["index"]), obj._specular_png)
-        self.assertEqual(doc.texture_image_bytes(0), obj._atlas_png)
-        stats = doc.asset_extras["kerf"]["atlas_stats"]
-        self.assertEqual(
-            (record["gain"], record["exponent"], record["direction_world"]),
-            (stats["specular_gain"], stats["specular_exponent"], stats["specular_dir_world"]),
-        )
-
-        loaded = World.load(self.tmp).obj("lit")
-        self.assertEqual(loaded._specular_png, obj._specular_png)
-        self.assertEqual(loaded._atlas_stats, obj._atlas_stats)
-        rebuilt = read_glb(loaded.rebuild_glb(self.tmp / "again.glb", 1.0))
-        self.assertEqual(
-            json.dumps(rebuilt.material_extras(0), separators=(",", ":")),
-            json.dumps(doc.material_extras(0), separators=(",", ":")),
-        )
-        self.assertEqual((self.tmp / "again.glb").read_bytes(), doc.to_glb_bytes())
-
-        for broken in ({"specular_gain": None}, {"specular_exponent": float("nan")}, {"specular_dir_world": [0.6, -0.64]}):
-            bad = baked("bad", 5, spec=True)
-            bad._atlas_stats = {k: v for k, v in {**bad._atlas_stats, **broken}.items() if v is not None}
-            with self.assertRaises(ValueError, msg=f"{broken} was written"):
-                bad.rebuild_glb(self.tmp / "bad.glb", 1.0)
-
 
 # -- the seven invariants --------------------------------------------------------------------------
 
 
 class Invariants(WorldCase):
-    @NEEDS_NUMPY
     def test_i1_save_load_save_changes_no_hash_no_name_no_byte_and_writes_nothing(self):
         """I1: save -> load -> save leaves every object's `content_hash()`, every `.glb` name and
         every `.glb` byte unchanged, and the second save writes no file."""
@@ -668,21 +540,16 @@ class Invariants(WorldCase):
                 b = World.load(root)
                 for obj in a.objects:
                     if obj.kind != "title_3d":
-                        self.assertEqual(b.obj(obj.id).content_hash(b.duration_s), obj.content_hash(a.duration_s), obj.id)
+                        self.assertEqual(b.obj(obj.id).content_hash(), obj.content_hash(), obj.id)
+                        self.assertEqual(b.obj(obj.id).glb_path, obj.glb_path, obj.id)
                 b.save()
                 self.assertEqual(stamp(root), first)
                 World.load(root).save()
                 self.assertEqual(stamp(root), first)
-                # Built again from what was loaded, an object's `.glb` is the same file.
-                for obj in World.load(root).objects:
-                    if obj._owns_mesh():
-                        saved = obj.glb_path.read_bytes()
-                        again = obj.rebuild_glb(self.tmp / f"again{case}" / f"{obj.id}.glb", b.duration_s)
-                        self.assertEqual(again.read_bytes(), saved, obj.id)
 
     def test_i2_worlds_without_any_object_glb_round_trip(self):
-        """I2: an empty world and a titles-only world, with a camera delta and an SH probe, come
-        back whole, and no object `.glb` is written for them."""
+        """I2: an empty world and a titles-only world, with a camera delta, come back whole, and
+        no object `.glb` is written for them."""
 
         def empty(root: Path) -> World:
             return World(size=(320, 180), fps=24.0, duration_s=1.5, out_dir=root)
@@ -691,7 +558,6 @@ class Invariants(WorldCase):
             w = empty(root)
             w.camera = WorldCamera([CameraKey(t=0.0, z=-2.0, pan=10.0), CameraKey(t=1.0, x=0.2, z=-1.8, fov=50.0)], aspect=w.aspect)
             w.camera.compose_delta(dx=0.1, orbit_yaw=15.0, fov_delta=-3.0)
-            w.sh_probe = {"ambient_rgb": [0.1, 0.2, 0.3], "key_intensity": 1.1, "sh9_rgb": [[0.25] * 9] * 3}
             return w
 
         def titles_only(root: Path) -> World:
@@ -719,15 +585,13 @@ class Invariants(WorldCase):
         self.assertEqual(hidden.title_text, "Hidden")
         self.assertIn("enabled=false", clip_line((self.tmp / "titles_only" / "project.kerf").read_text(), "t_hidden"))
 
-    @NEEDS_NUMPY
     def test_i2_a_hidden_object_keeps_its_clip_switched_off_and_all_of_its_content(self):
         """I2: `visible=False` is the clip's `enabled=false`: the object, its `.glb` and its edits
         are all still there, and showing it again is one clip parameter."""
         a = World(size=(640, 360), fps=30.0, duration_s=1.0, out_dir=self.tmp)
-        ghost = baked("ghost", 4, handles=3, spec=True)
+        ghost = a.add_scene3d("ghost", made_elsewhere(4), pos=(0.3, -0.1, 0.2), height=0.4)
         ghost.base_track = moving_base(ghost.mid_world)
-        a._register_obj(ghost).offset_se3(dx=0.1, ry=25.0).hide()
-        ghost.handle(2).translate(0.02, 0.01, 0.0)
+        ghost.offset_se3(dx=0.1, ry=25.0).hide()
         a.add_scene3d("prop", triangle(), pos=(0.1, 0.0, 0.2), parent=ghost).hide()
         a.save()
         doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
@@ -811,14 +675,13 @@ class Invariants(WorldCase):
                     durs = re.findall(r" dur=(\S+)", (root / "project.kerf").read_text(encoding="utf-8"))
                     self.assertEqual(durs, first_durs, f"round trip {trip}")
 
-    @NEEDS_NUMPY
     def test_i5_resets_after_a_load_restore_what_they_restored_before_the_save(self):
         """I5: on a loaded world, `reset_edits()` and `camera.reset_delta()` give the base track,
-        the base camera keys and the handle state they gave before the world was saved."""
+        the base camera keys and the clip's handles (none) they gave before the world was saved."""
 
         def edited(root: Path) -> World:
             w = full_world(root)
-            w.obj("shell").handle(0).rotate_deg(0.0, 0.0, 20.0, at=0.0).translate(0.04, 0.0, 0.0, at=1.0)
+            w.obj("stage").offset_se3(dx=0.04, rz=20.0, at=1.0)
             w.obj("actor").offset_se3(dz=0.1, rx=8.0, at=1.0)
             w.obj("ghost").retime(2.0, 0.1).set_pose(0.2, 0.1, 0.4, ry=40.0)
             w.obj("prop").set_pose(0.5, 0.2, -0.1, rx=15.0, at=0.5)
@@ -838,8 +701,7 @@ class Invariants(WorldCase):
         for obj in after.objects:
             source = untouched.obj(obj.id)
             self.assertTrue(all(d.is_identity() for _, d in obj.delta_track), obj.id)
-            self.assertEqual(obj.format_static_handles(), "", obj.id)
-            self.assertFalse(obj.has_animated_handle_edits(), obj.id)
+            self.assertIsNone(obj._handles, obj.id)
             self.assertEqual(len(obj.base_track), len(source.base_track), obj.id)
             for (t1, p1), (t2, p2) in zip(obj.base_track, source.base_track):
                 self.assertEqual(t1, t2, obj.id)
@@ -850,26 +712,20 @@ class Invariants(WorldCase):
             self.assertEqual(got.t, base.t)
             for name in ("x", "y", "z", "pan", "tilt", "roll", "fov"):
                 self.assertAlmostEqual(getattr(got, name), getattr(base, name), places=5, msg=name)
-        # With its cage animation gone, the shell is the file it was before that edit.
-        after.save(self.tmp / "reset")
-        untouched.obj("shell").reset_edits()
-        self.assertEqual(after.obj("shell").content_hash(after.duration_s), untouched.obj("shell").content_hash(untouched.duration_s))
 
-    @NEEDS_NUMPY
     def test_i6_a_dry_run_writes_no_file(self):
         """I6: `stage_proposal(dry_run=True)` writes nothing anywhere under the world directory,
         whether or not the world was saved before, and names the files a real run would write."""
         self.need_kerf()
         fresh = full_world(self.tmp / "fresh")
-        # `add_scene3d` has put its two `.glb`s there already; nothing else is, and nothing else comes.
+        # `add_scene3d` has put the `.glb`s of its `Scene3D`s there already; nothing else is, and
+        # nothing else comes.
         before = stamp(self.tmp / "fresh", runtime=True)
-        self.assertEqual(sorted(n.split("_")[0] for n in before), ["assets/lost", "assets/prop"])
+        self.assertEqual(sorted(n.split("_")[0] for n in before), ["assets/ghost", "assets/lost", "assets/prop", "assets/stage"])
         out = fresh.stage_proposal(dry_run=True)
         self.assertEqual(stamp(self.tmp / "fresh", runtime=True), before)
         self.assertEqual((out["ok"], out["mode"], out["dry_run"]), (True, "proposal_dry_run", True))
-        self.assertEqual(
-            sorted(n.split("_")[0] for n in out["new_assets"]), ["assets/actor", "assets/ghost", "assets/shell", "assets/world"]
-        )
+        self.assertEqual(sorted(n.split("_")[0] for n in out["new_assets"]), ["assets/actor", "assets/world"])
         self.assertIn("clip actor", out["diff"])
         empty = World(out_dir=self.tmp / "empty")
         empty.add_title("t", "T")
@@ -879,18 +735,17 @@ class Invariants(WorldCase):
         saved = full_world(self.tmp / "saved")
         saved.save()
         before = stamp(self.tmp / "saved", runtime=True)
-        saved.obj("shell").handle(0).translate(0.05, 0.0, 0.0, at=0.5)  # new canonical content: a new `.glb`
+        saved.add_scene3d("stage", made_elsewhere(4), pos=(0.0, 0.0, 0.6), height=0.6)  # a new model: a new `.glb`
         saved.obj("ttl").offset_se3(dx=0.1)  # an edit to an object without a `.glb`: a new anchor
         out = saved.stage_proposal(dry_run=True)
         self.assertEqual(stamp(self.tmp / "saved", runtime=True), before)
-        self.assertEqual(sorted(n.split("_")[0] for n in out["new_assets"]), ["assets/shell", "assets/world"])
+        self.assertEqual(sorted(n.split("_")[0] for n in out["new_assets"]), ["assets/stage", "assets/world"])
         self.assertFalse([n for n in out["new_assets"] if (self.tmp / "saved" / n).exists()])
-        self.assertIn("shell", out["diff"])
+        self.assertIn("stage", out["diff"])
         # The dry run did not settle anything in the world either: a real save still writes them.
         saved.save()
         self.assertTrue(all((self.tmp / "saved" / n).is_file() for n in out["new_assets"]))
 
-    @NEEDS_NUMPY
     def test_i6_stage_then_reject_leaves_the_directory_as_it_was(self):
         """I6: after `stage_proposal` -> `discard_proposal`, the directory holds exactly the
         files it held before, `project.kerf` byte for byte, and loads as the pre-proposal world."""
@@ -903,13 +758,13 @@ class Invariants(WorldCase):
         before = stamp(self.tmp)
 
         edited = World.load(self.tmp)
-        edited.obj("shell").handle(0).translate(0.05, 0.0, 0.0, at=0.5)  # a new object `.glb`
+        edited.add_scene3d("stage", made_elsewhere(4), pos=(0.0, 0.0, 0.6), height=0.6)  # a new object `.glb`
         edited.obj("ttl").offset_se3(dx=0.1)  # a new anchor
         edited.obj("actor").offset_se3(dx=0.2)
         edited.camera.compose_delta(orbit_yaw=4.0)
         staged = edited.stage_proposal(kerfd=kerfd_bin)
         self.assertEqual((staged["ok"], staged["mode"], staged["status"]), (True, "proposal", "awaiting_review"))
-        self.assertEqual(sorted(n.split("_")[0] for n in staged["new_assets"]), ["assets/shell", "assets/world"])
+        self.assertEqual(sorted(n.split("_")[0] for n in staged["new_assets"]), ["assets/stage", "assets/world"])
         during = stamp(self.tmp)
         self.assertEqual(during["project.kerf"], before["project.kerf"])
         self.assertEqual(sorted(set(during) - set(before)), sorted(staged["new_assets"]))
@@ -921,7 +776,6 @@ class Invariants(WorldCase):
         assert_worlds_equal(before_world, World.load(self.tmp))
         self.assertNotIn("proposal-", self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "proposals"))
 
-    @NEEDS_NUMPY
     def test_i6_a_file_another_waiting_proposal_names_is_never_removed(self):
         """I6: rejecting a proposal removes only files nothing else names: one that a proposal
         still waiting also names stays."""
@@ -929,13 +783,13 @@ class Invariants(WorldCase):
         w = full_world(self.tmp)
         w.save()
         first = World.load(self.tmp)
-        first.obj("shell").handle(0).translate(0.05, 0.0, 0.0, at=0.5)
+        first.add_scene3d("stage", made_elsewhere(4), pos=(0.0, 0.0, 0.6), height=0.6)
         one = first.stage_proposal(kerfd=kerfd_bin, author="one")
         second = World.load(self.tmp)
-        second.obj("shell").handle(0).translate(0.05, 0.0, 0.0, at=0.5)
+        second.add_scene3d("stage", made_elsewhere(4), pos=(0.0, 0.0, 0.6), height=0.6)
         second.obj("actor").offset_se3(dx=0.1)
         two = second.stage_proposal(kerfd=kerfd_bin, author="two")
-        shared = [n for n in one["new_assets"] if n.startswith("assets/shell_")]
+        shared = [n for n in one["new_assets"] if n.startswith("assets/stage_")]
         self.assertEqual(len(shared), 1)
         self.assertEqual(two["new_assets"], [])  # the first proposal already wrote the file both name
 
@@ -945,10 +799,10 @@ class Invariants(WorldCase):
         self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "accept", two["proposalId"], "--yes")
         assert_worlds_equal(second, World.load(self.tmp))
 
-    @NEEDS_NUMPY
     def test_i6_accept_then_undo_and_redo_find_every_glb_they_need(self):
         """I6: an accepted proposal's files are never removed, so after an undo the world loads
-        as the pre-proposal world from the old `.glb`s, and after a redo as the edited one."""
+        as the pre-proposal world from the old `.glb`s, and after a redo as the edited one. The
+        engine takes each document, and draws the edit only while it is accepted."""
         kerf_bin, kerfd_bin = self.need_kerfd()
         ask = functools.partial(self.ask_kerfd, kerfd_bin)
 
@@ -957,12 +811,23 @@ class Invariants(WorldCase):
         self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "proposals")
         before_world = World.load(self.tmp)
         before = stamp(self.tmp)
+
+        def drawn(name: str) -> bytes:
+            self.assertTrue(json.loads(self.kerf("check", str(self.tmp)))["ok"])
+            picture = self.tmp.with_name(f"{self.tmp.name}_{name}.png")
+            self.addCleanup(picture.unlink, missing_ok=True)
+            self.kerf("frame", str(self.tmp / "project.kerf"), "--at", "15f", "--out", str(picture))
+            return picture.read_bytes()
+
+        as_it_was = drawn("before")
         edited = World.load(self.tmp)
-        edited.obj("shell").handle(0).translate(0.05, 0.0, 0.0, at=0.5)
+        edited.add_scene3d("stage", made_elsewhere(4), pos=(0.0, 0.0, 0.6), height=0.6)
         edited.obj("actor").offset_se3(dx=0.2)
         staged = edited.stage_proposal(kerfd=kerfd_bin)
         self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "accept", staged["proposalId"], "--yes")
         assert_worlds_equal(edited, World.load(self.tmp))
+        as_edited = drawn("accepted")
+        self.assertNotEqual(as_edited, as_it_was, "the accepted edit does not show in the frame")
 
         with self.assertRaises(RuntimeError):
             edited.discard_proposal(staged["proposalId"], kerfd=kerfd_bin)
@@ -971,14 +836,15 @@ class Invariants(WorldCase):
         revision = ask("get_state")["state"]["revision"]
         undone = ask("undo", actor="ui", idempotencyKey="undo-1", baseRevision=revision)
         assert_worlds_equal(before_world, World.load(self.tmp))
+        self.assertEqual(drawn("undone"), as_it_was)
         now = stamp(self.tmp)
         self.assertEqual({k: v for k, v in now.items() if k in before and k != "project.kerf"}, {k: v for k, v in before.items() if k != "project.kerf"})
         self.assertTrue(all(n in now for n in staged["new_assets"]))
 
         ask("redo", actor="ui", idempotencyKey="redo-1", baseRevision=undone["state"]["revision"])
         assert_worlds_equal(edited, World.load(self.tmp))
+        self.assertEqual(drawn("redone"), as_edited)
 
-    @NEEDS_NUMPY
     def test_a_world_built_again_writes_the_lights_it_brings_over_the_ones_it_brought(self):
         """A script that builds its world afresh on every run and saves it into a document that
         holds more than the world: the lights the SDK brings for a relightable object are the
@@ -987,7 +853,7 @@ class Invariants(WorldCase):
 
         def build() -> World:
             w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
-            w._register_obj(baked("m", 9, handles=0, spec=False)).set_material_mode("relightable_pbr", roughness=0.4)
+            w.add_scene3d("m", triangle(), pos=(0.3, -0.1, 0.2)).set_material_mode("relightable_pbr", roughness=0.4)
             return w
 
         doc_path = build().save()
@@ -1001,7 +867,6 @@ class Invariants(WorldCase):
         self.assertEqual(doc.count("gen=light"), first.count("gen=light"))
         self.assertEqual(World.load(self.tmp).lights, [])
 
-    @NEEDS_NUMPY
     def test_an_edit_that_brings_its_own_light_stages_again_after_it_was_undone(self):
         """Making an object relightable in a world with no light has the SDK write a light under
         an id of its choosing. Undoing the accepted proposal deletes that clip, and a document
@@ -1012,7 +877,7 @@ class Invariants(WorldCase):
         ask = functools.partial(self.ask_kerfd, kerfd_bin)
 
         w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
-        w._register_obj(baked("m", 9, handles=0, spec=False))
+        w.add_scene3d("m", triangle(), pos=(0.3, -0.1, 0.2)).set_material_mode("unlit_footage")
         w.save()
         self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "proposals")
         unlit = World.load(self.tmp)
@@ -1102,12 +967,28 @@ class WorldJsonOfBefore(WorldCase):
             World.from_project(self.tmp, world_dir=manifest)
         self.assertEqual(World.from_project(self.tmp, world_dir=self.tmp / "new").out_dir, self.tmp / "new")
 
+    def test_an_object_an_earlier_kerf_made_from_footage_is_refused_not_read_as_authored(self):
+        """A world an earlier Kerf saved with an object made from footage (its `.glb` names
+        itself `kerf.world.object.v1`) is refused with what to do, not loaded as if it were
+        authored, which would quietly drop the track it was solved on."""
+        self.need_kerf()
+        world = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        world.add_scene3d("layer", triangle(), pos=(0.0, 0.0, 1.0), height=0.3)
+        world.save()
+        World.load(self.tmp)
+        # The same file as an earlier Kerf wrote an object it made from footage.
+        (glb,) = [p for p in (self.tmp / "assets").glob("layer_*.glb")]
+        made = Scene3D("layer", asset_extras={"kerf": {"schema": "kerf.world.object.v1", "kind": "video_layer"}})
+        made.box(size=(0.3, 0.3, 0.3))
+        made.save(glb)
+        with self.assertRaisesRegex(ValueError, r"`layer` is an object an earlier Kerf made from footage"):
+            World.load(self.tmp)
+
 
 # -- round trips -----------------------------------------------------------------------------------
 
 
 class RoundTrips(WorldCase):
-    @NEEDS_NUMPY
     def test_random_worlds_come_back_equal_and_saving_them_again_changes_nothing(self):
         """For any world, `load(save(w))` equals `w`, and saving the loaded world changes no file."""
         for seed in range(150):
@@ -1127,7 +1008,6 @@ class RoundTrips(WorldCase):
                 self.assertEqual(stamp(root), first)
                 assert_worlds_equal(a, World.load(root))
 
-    @NEEDS_NUMPY
     def test_a_tilt_of_plus_or_minus_90_degrees_round_trips(self):
         """At a tilt of +-90 degrees pan and roll turn about one axis, so many Euler triples say
         one pose: the pose that comes back is the same one, for the camera and for an object,
@@ -1144,13 +1024,13 @@ class RoundTrips(WorldCase):
                 )
                 if camera_edit:
                     a.camera.compose_delta(dx=0.05)
-                straight = baked("straight", 1, handles=0, spec=False)
+                straight = a.add_scene3d("straight", triangle(), pos=(0.3, -0.1, 0.2))
                 straight.base_track = [
                     (0.0, SE3.from_kerf_euler_deg(sign, 30.0, 45.0, straight.mid_world)),
                     (0.5, SE3.from_kerf_euler_deg(sign, 70.0, 10.0, straight.mid_world)),
                     (1.0, SE3.from_kerf_euler_deg(sign, -40.0, -80.0, straight.mid_world)),
                 ]
-                a._register_obj(straight).offset_se3(dx=0.1, rz=15.0)
+                straight.offset_se3(dx=0.1, rz=15.0)
                 a.add_scene3d("posed", triangle(), pos=(0.1, 0.2, 0.3), rot=(sign, 60.0, -30.0)).set_pose(0.0, 0.1, 0.4, rx=sign, ry=-120.0, rz=75.0, at=1.0)
                 a.add_title("ttl", "Up", rot=(sign, 10.0, 20.0))
                 a.save()
@@ -1161,21 +1041,23 @@ class RoundTrips(WorldCase):
                 self.assertEqual(stamp(root), first)
                 self.assertAlmostEqual(abs(b.camera.keys[0].tilt), 90.0, places=4)
 
-    @NEEDS_NUMPY
     def test_edits_made_in_the_document_are_what_loads(self):
         """The document is the truth: what an editor changes in `project.kerf` is what loads. For
-        an object whose base its `.glb` holds, the change is an edit `reset_edits()` takes off."""
+        an object whose placement the anchor holds, the change is an edit `reset_edits()` takes
+        off."""
         a = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
-        a._register_obj(baked("b", 9, handles=0, spec=False, center=(0.16, 0.0, 0.5)))
+        a.add_scene3d("b", triangle(), pos=(0.16, 0.0, 0.5)).offset_se3(dx=0.02)
         a.add_scene3d("q", triangle(), pos=(-0.16, 0.1, 0.5), height=0.3)
         a.add_light("key", kind="point", pos=(0.0, -0.5, -0.5), intensity=1.0)
         doc_path = a.save()
         doc = doc_path.read_text(encoding="utf-8")
+        placed = a.obj("b").base_track[0][1]
         base_z = a.obj("b").effective_pose_at(0.0).t[2]
         edited = doc.replace(clip_line(doc, "q"), clip_line(doc, "q") + " enabled=false")
         edited, moved_count = re.subn(r"(clip b [^\n]*\n\s*set [^\n]*? )z=\S+ ", r"\1z=0.75 ", edited)
         edited = edited.replace("intensity=1", "intensity=2.5")
-        self.assertEqual((moved_count, edited.count("enabled=false"), edited.count("intensity=2.5")), (1, 1, 1))
+        self.assertEqual((moved_count, edited.count("intensity=2.5")), (1, 1))
+        self.assertIn("enabled=false", clip_line(edited, "q"))
         doc_path.write_text(edited, encoding="utf-8")
 
         b = World.load(self.tmp)
@@ -1185,14 +1067,13 @@ class RoundTrips(WorldCase):
         # To the five decimals the document prints.
         self.assertAlmostEqual(moved.effective_pose_at(0.0).t[2], 0.75, delta=5e-6)
         self.assertAlmostEqual(moved.delta_track[0][1].t[2], 0.75 - base_z, delta=1e-5)
-        self.assertEqual(moved.content_hash(1.0), a.obj("b").content_hash(1.0))
+        self.assertEqual(moved.content_hash(), a.obj("b").content_hash())
         moved.reset_edits()
-        self.assertTrue(_pose_close(moved.effective_pose_at(0.0), a.obj("b").effective_pose_at(0.0), 1e-6))
+        self.assertTrue(_pose_close(moved.effective_pose_at(0.0), placed, 1e-6))
         first = stamp(self.tmp)
         World.load(self.tmp).save()
         self.assertEqual(stamp(self.tmp), first)
 
-    @NEEDS_NUMPY
     def test_what_the_anchor_keeps_for_a_clip_yields_to_an_edit_of_that_clip(self):
         """A clip drawn unlit, or with no collider, does not say its PBR or physics numbers: the
         anchor keeps them. Once the document says them, the document is what loads, and a save
@@ -1203,7 +1084,7 @@ class RoundTrips(WorldCase):
             with self.subTest(case=case):
                 root = self.tmp / f"e{case}"
                 a = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
-                obj = a._register_obj(baked("m", 9, handles=0, spec=False))
+                obj = a.add_scene3d("m", triangle(), pos=(0.3, -0.1, 0.2))
                 kept = [round(rnd.uniform(0.3, 0.9), 5) for _ in range(6)]
                 obj.set_material_mode("unlit_footage", roughness=kept[0], metallic=kept[1], emissive=kept[2])
                 kept[3] = round(kept[3] + 1.0, 5)
@@ -1236,30 +1117,33 @@ class RoundTrips(WorldCase):
                 if material and physics:
                     self.assertEqual(set_line(doc_path.read_text(encoding="utf-8"), "m"), edited)
 
-    @NEEDS_NUMPY
-    def test_keyed_handles_made_in_the_document_are_written_back_as_they_are(self):
-        """A mesh clip's keyed `handles={...}` holds handles text at each key, which the SDK does
-        not read into handle edits of its own. It loads in place of the static handles the clip
-        held, and a save writes it back character for character: no file is written while
-        nothing else changed, and a document written anew holds it as it was. Handles an edit
-        script keys are kept the same way. A handle edit made here afterwards says the handles
-        anew, and `reset_edits()` takes them off."""
+    def test_handles_made_in_the_document_are_written_back_as_they_are(self):
+        """A mesh clip's `handles`, plain or keyed (`{...}`, handles text at each key), move the
+        joints of a skinned model, and the SDK does not read inside them. They load as the
+        document holds them, and a save writes them back character for character: no file is
+        written while nothing else changed, and a document written anew holds them as they
+        were. Handles an edit script sets are kept the same way, and `reset_edits()` takes them
+        off."""
         static = 'handles="1:0.02,-0.01,0,0,0,0"'
         for seed in range(25):
             with self.subTest(seed=seed):
                 root = self.tmp / f"k{seed}"
                 keyed = "handles=" + keyed_handles(seed)
                 a = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
-                a._register_obj(baked("b", 9, handles=3, spec=False)).handle(1).translate(0.02, -0.01, 0.0)
-                a._register_obj(baked("other", 10, handles=2, spec=False, center=(-0.3, 0.1, 0.4)))
+                a.add_scene3d("b", skinned(), pos=(0.3, -0.1, 0.2))
+                a.add_scene3d("other", skinned(2), pos=(-0.3, 0.1, 0.4))
                 doc_path = a.save()
+                doc = doc_path.read_text(encoding="utf-8")
+                doc_path.write_text(doc.replace(set_line(doc, "b"), f"{set_line(doc, 'b')} {static}"), encoding="utf-8")
+                first = stamp(root)
+                World.load(root).save()
+                self.assertEqual(stamp(root), first)
                 doc = doc_path.read_text(encoding="utf-8")
                 self.assertEqual(doc.count(static), 1)
                 doc_path.write_text(doc.replace(static, keyed), encoding="utf-8")
                 posed = set_line(doc_path.read_text(encoding="utf-8"), "b")
 
                 b = World.load(root)
-                self.assertEqual(b.obj("b").format_static_handles(), "")
                 first = stamp(root)
                 b.save()
                 self.assertEqual(stamp(root), first)
@@ -1281,12 +1165,11 @@ class RoundTrips(WorldCase):
                 World.load(root).save()
                 self.assertEqual(stamp(root), first)
 
-                b.obj("b").handle(0).translate(0.0, 0.03, 0.0)
                 b.obj("other").reset_edits()
                 b.save()
                 written = doc_path.read_text(encoding="utf-8")
-                self.assertIn('handles="0:0,0.03,0,0,0,0"', set_line(written, "b"))
                 self.assertNotIn("handles=", set_line(written, "other"))
+                self.assertEqual(set_line(written, "b"), posed)
 
     def test_a_title_keeps_every_character_of_its_text(self):
         """A title's text loads as it was said, whatever characters it holds: those a document
@@ -1307,124 +1190,6 @@ def world_of_titles(out_dir: Path, *, carriage_return: bool) -> tuple[World, dic
     for name, text in said.items():
         w.add_title(name, text)
     return w, said
-
-
-# -- filling depth behind what was cut out ---------------------------------------------------------
-
-
-def _view(height: int, width: int):
-    """Each pixel's ray across and down at depth one, for a lens of focal length 1.2."""
-    ys, xs = np.mgrid[0:height, 0:width]
-    return ((xs + 0.5) / width - 0.5) * (width / height) / 1.2, ((ys + 0.5) / height - 0.5) / 1.2, xs, ys
-
-
-def _holes(xs, ys) -> dict:
-    """Holes in a 192 by 108 picture: one inside it, one over its left edge, one in a corner."""
-    return {
-        "inside": ((xs - 100) / 22.0) ** 2 + ((ys - 50) / 16.0) ** 2 <= 1.0,
-        "edge": (xs / 26.0) ** 2 + ((ys - 60) / 20.0) ** 2 <= 1.0,
-        "corner": (xs >= 192 - 34) & (ys >= 108 - 25),
-    }
-
-
-def _rmse(filled, truth, hole) -> float:
-    return float(np.sqrt(np.mean((filled.astype(np.float64)[hole] - truth[hole]) ** 2)))
-
-
-@NEEDS_NUMPY
-class DepthFill(WorldCase):
-    def fill(self, depth, valid, iters: int = 40):
-        """`depth` with what `valid` leaves out filled, by `kerf world fill-depth`."""
-        (self.tmp / "depth.f32").write_bytes(np.ascontiguousarray(depth, dtype="<f4").tobytes())
-        (self.tmp / "valid.u8").write_bytes(np.ascontiguousarray(valid, dtype=np.uint8).tobytes())
-        height, width = depth.shape
-        subprocess.run(
-            [
-                self.need_kerf(), "world", "fill-depth", "--depth", str(self.tmp / "depth.f32"),
-                "--valid", str(self.tmp / "valid.u8"), "--size", f"{width}x{height}",
-                "--sweeps", str(iters), "--out", str(self.tmp / "filled.f32"),
-            ],
-            check=True,
-        )
-        return np.frombuffer((self.tmp / "filled.f32").read_bytes(), dtype="<f4").reshape(depth.shape)
-
-    def test_a_tilted_plane_is_carried_across_a_hole_wherever_the_hole_lies(self):
-        """Inverse depth is affine on a plane, and the fill gives the plane back to the last digits
-        of a float32, also where the hole runs off the picture. A fill that repeats the edge pixel
-        there is out by 7e-3 over the edge and 3e-3 in the corner."""
-        x, y, xs, ys = _view(108, 192)
-        plane = 1.0 / (0.62 + 0.21 * x - 0.13 * y)
-        for name, hole in _holes(xs, ys).items():
-            filled = self.fill(plane.astype(np.float32), ~hole)
-            self.assertLess(float(np.abs(filled[hole] - plane[hole]).max()), 1e-6, name)
-
-    def test_a_curved_wall_is_carried_on_curved(self):
-        """A sphere that fills the picture, 0.60 to 0.66 deep. Carrying a plane into the hole is
-        out by 6e-4 over the edge and 2.4e-3 in the corner, and the fill this replaced by 1.2e-3
-        and 1.3e-3."""
-        x, y, xs, ys = _view(108, 192)
-        q = 1.0 + x * x + y * y
-        sphere = (3.2 - np.sqrt(3.2 * 3.2 - q * (3.2 * 3.2 - 2.6 * 2.6))) / q
-        holes = _holes(xs, ys)
-        for name, most in (("inside", 5e-5), ("edge", 1e-4), ("corner", 4e-4)):
-            filled = self.fill(sphere.astype(np.float32), ~holes[name])
-            self.assertLess(_rmse(filled, sphere, holes[name]), most, name)
-
-    def test_a_noisy_flat_wall_is_not_bent(self):
-        """A plane under 2% noise, known only in an oval at the middle and filled outwards to the
-        picture's edge. A curved fit follows the noise's curvature out there and is out by 5e-2."""
-        x, y, xs, ys = _view(108, 192)
-        plane = 1.0 / (0.62 + 0.21 * x - 0.13 * y)
-        noisy = plane * (1.0 + 0.02 * np.random.default_rng(11).standard_normal(plane.shape))
-        hole = ~(((xs - 96) / 48.0) ** 2 + ((ys - 54) / 36.0) ** 2 < 1.0)
-        filled = self.fill(noisy.astype(np.float32), ~hole)
-        self.assertLess(_rmse(filled, plane, hole), 8e-3)
-
-    def test_valid_pixels_come_back_as_they_went_in_and_the_fill_stays_in_range(self):
-        """Over random pictures and masks: every valid pixel is returned as it was, and every
-        filled one is a finite depth within four times the valid range either way."""
-        rng = np.random.default_rng(1505)
-        for case in range(60):
-            height, width = int(rng.integers(1, 70)), int(rng.integers(1, 70))
-            depth = (0.5 + 3.0 * rng.random((height, width))).astype(np.float32)
-            kind = case % 4
-            if kind == 0:
-                valid = rng.random((height, width)) < rng.choice([0.02, 0.3, 0.7, 0.98])
-            elif kind == 1:  # a box of hole
-                valid = np.ones((height, width), dtype=bool)
-                top, left = int(rng.integers(0, height)), int(rng.integers(0, width))
-                valid[top : top + int(rng.integers(1, 40)), left : left + int(rng.integers(1, 40))] = False
-            elif kind == 2:  # one row or one column known
-                valid = np.zeros((height, width), dtype=bool)
-                if rng.random() < 0.5:
-                    valid[int(rng.integers(0, height))] = True
-                else:
-                    valid[:, int(rng.integers(0, width))] = True
-            else:  # a few pixels known
-                valid = np.zeros((height, width), dtype=bool)
-                for _ in range(int(rng.integers(1, 4))):
-                    valid[int(rng.integers(0, height)), int(rng.integers(0, width))] = True
-            filled = self.fill(depth, valid, iters=int(rng.choice([0, 12, 40])))
-            said = f"case {case}: {height}x{width}, {int(valid.sum())} valid"
-            self.assertEqual(filled.shape, depth.shape, said)
-            self.assertTrue(np.array_equal(filled[valid], depth[valid]), said)
-            if valid.any() and not valid.all():
-                nearest, farthest = float(depth[valid].min()), float(depth[valid].max())
-                self.assertTrue(np.all(np.isfinite(filled)), said)
-                self.assertGreaterEqual(float(filled[~valid].min()), nearest / 4.0 * (1.0 - 1e-5), said)
-                self.assertLessEqual(float(filled[~valid].max()), farthest * 4.0 * (1.0 + 1e-5), said)
-
-    def test_masks_with_nothing_to_fill_or_nothing_to_fill_from(self):
-        """All valid or none valid, the depth comes back as it is; from a single valid pixel the
-        whole picture takes its depth."""
-        depth = np.linspace(1.0, 2.0, 35, dtype=np.float32).reshape(5, 7)
-        for valid in (np.ones((5, 7), dtype=bool), np.zeros((5, 7), dtype=bool)):
-            filled = self.fill(depth, valid)
-            self.assertTrue(np.array_equal(filled, depth))
-        one = np.zeros((5, 7), dtype=bool)
-        one[3, 2] = True
-        filled = self.fill(depth, one)
-        self.assertTrue(np.allclose(filled, depth[3, 2], rtol=1e-6, atol=0.0))
 
 
 # -- what moves in a video -------------------------------------------------------------------------
@@ -1467,12 +1232,6 @@ def _crossing_video(folder: Path, pan: float) -> tuple[Path, list]:
     return video, boxes
 
 
-def _red(frame):
-    """The pixels of a frame read back from `_crossing_video` that are the box's."""
-    r, g, b = (frame[..., c].astype(np.int32) for c in range(3))
-    return (r > 200) & (g < 80) & (b < 80)
-
-
 def _overlap(a, b) -> float:
     return float((a & b).sum()) / max(float((a | b).sum()), 1.0)
 
@@ -1482,16 +1241,6 @@ class MotionLayers(WorldCase):
     def need_ffmpeg(self) -> None:
         if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
             self.skipTest("no `ffmpeg` and `ffprobe` on the path: a video can be neither written nor read")
-
-    def masks_from_video(self, video: Path, **options) -> tuple[list, list | None]:
-        """The frames `World.from_video` reads and the masks it finds for them, as it hands them
-        to `World.from_frames`."""
-        if kw.Image is None:
-            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
-        with mock.patch.object(World, "from_frames", return_value=None) as built:
-            World.from_video(video, **options)
-        (frames,), given = built.call_args
-        return frames, given["masks"]
 
     def test_segment_video_finds_a_box_that_crosses_a_wall_the_camera_pans_over(self):
         """The label maps `kerf world segment` writes come back as one array, a frame each, with
@@ -1534,161 +1283,6 @@ class MotionLayers(WorldCase):
             kw.segment_video(self.tmp / "none.mp4")
         with self.assertRaisesRegex(RuntimeError, "3 frames or more"):
             kw.segment_video(video, start_s=0.9, end_s=0.95)
-
-    def test_from_video_cuts_out_what_the_motion_layers_say_moves(self):
-        """Under a camera that pans, every pixel is far from the median of the frames; the motion
-        layers still tell the box from the wall, on the very frames `ffmpeg` sampled."""
-        self.need_ffmpeg()
-        self.need_kerf()
-        video, _ = _crossing_video(self.tmp, pan=3.0)
-        with mock.patch.object(kw, "segment_video", wraps=kw.segment_video) as asked:
-            frames, masks = self.masks_from_video(video, max_frames=6)
-        asked.assert_called_once()
-        self.assertEqual((len(frames), len(masks)), (6, 6))
-        overlaps = [_overlap(mask, _red(frame)) for frame, mask in zip(frames, masks)]
-        self.assertGreater(min(overlaps), 0.8, overlaps)
-
-    def test_a_camera_the_tracker_cannot_give_is_said_and_the_world_has_none(self):
-        """Asked to track a camera the engine's tracker fails on, `from_video` warns of it and
-        hands on no camera: the world is built as from one that stands still."""
-        self.need_ffmpeg()
-        self.need_kerf()
-        if kw.Image is None:
-            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
-        video, _ = _crossing_video(self.tmp, pan=0.0)
-        ran = kw._kerf_ran
-
-        def no_tracker(kerf_bin, args, *more, **named):
-            if list(args[:2]) == ["world", "track"]:
-                raise kerf.KerfError("kerf: the tracker is out", message="the tracker is out")
-            return ran(kerf_bin, args, *more, **named)
-
-        with mock.patch.object(kw, "_kerf_ran", side_effect=no_tracker), mock.patch.object(
-            World, "from_frames", return_value=None
-        ) as built, self.assertWarnsRegex(UserWarning, "gave no camera.*tracker is out.*stands still"):
-            World.from_video(video, max_frames=6, track_camera=True)
-        self.assertIsNone(built.call_args.kwargs["camera_keys"])
-        self.assertEqual(len(built.call_args.kwargs["masks"]), 6)
-
-    def test_from_video_falls_back_on_the_median_of_the_frames(self):
-        """Where the engine gives no motion layers, what moves is what is far from the median of
-        the frames, which under a camera that stands still is the box."""
-        self.need_ffmpeg()
-        self.need_kerf()
-        video, _ = _crossing_video(self.tmp, pan=0.0)
-        with mock.patch.object(kw, "segment_video", side_effect=RuntimeError("no layers")) as asked:
-            frames, masks = self.masks_from_video(video, max_frames=6)
-        asked.assert_called_once()
-        self.assertEqual((len(frames), len(masks)), (6, 6))
-        overlaps = [_overlap(mask, _red(frame)) for frame, mask in zip(frames, masks)]
-        self.assertGreater(min(overlaps), 0.95, overlaps)
-
-    def test_the_frames_read_are_the_videos_own_at_the_times_it_shows_them(self):
-        """However many frames are asked for, those read are frames of the video from its first
-        to its last, each at its own time: a bar that is one pixel further right in each frame
-        is, in every frame read, where that frame's time puts it. A video whose frames are not
-        evenly timed is as long as it plays, not as its frame count would have it."""
-        self.need_ffmpeg()
-        if kw.Image is None:
-            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
-        frames = np.zeros((130, 90, 160, 3), dtype=np.uint8)
-        for n in range(130):
-            frames[n, :, 10 + n : 14 + n] = 255
-        video = self.tmp / "bar.mp4"
-        subprocess.run(
-            ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "160x90", "-framerate", "10"]
-            + ["-i", "-", "-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p", str(video)],
-            input=frames.tobytes(),
-            check=True,
-        )
-
-        def read(path: Path, asked: int) -> tuple[list[int], float]:
-            with mock.patch.object(World, "from_frames", return_value=None) as built:
-                World.from_video(path, max_frames=asked, auto_segment_motion=False)
-            (got,), given = built.call_args
-            bars = [int(np.argmax(frame[45, :, 0].astype(int) > 128)) - 10 for frame in got]
-            return bars, given["duration_s"]
-
-        for asked in (1, 2, 8, 120, 500):
-            bars, lasts = read(video, asked)
-            self.assertEqual(len(bars), min(asked, 130))
-            self.assertEqual(bars, sorted(set(bars)))
-            self.assertEqual((bars[0], bars[-1]), (0, 129) if asked > 1 else (0, 0))
-            self.assertAlmostEqual(lasts, 12.9, places=6)
-
-        # Only every third frame kept after the first twenty: 56 frames, the last at 12.7 s.
-        uneven = self.tmp / "uneven.mp4"
-        subprocess.run(
-            ["ffmpeg", "-v", "error", "-y", "-i", str(video), "-vf", "select='lt(n,20)+not(mod(n-1,3))'"]
-            + ["-fps_mode", "vfr", "-c:v", "mpeg4", "-q:v", "2", str(uneven)],
-            check=True,
-        )
-        bars, lasts = read(uneven, 8)
-        self.assertEqual(bars, sorted(set(bars)))
-        self.assertEqual((len(bars), bars[0], bars[-1]), (8, 0, 127))
-        self.assertAlmostEqual(lasts, 12.7, places=2)
-
-    def test_a_world_from_a_video_plays_it_back_frame_for_frame(self):
-        """A world made from a video and changed in nothing shows what the video shows: it has
-        the video's frames and no more, and the box that crosses the wall is in each where the
-        video has it, whole and in front of the wall it covers."""
-        self.need_ffmpeg()
-        self.need_kerf()
-        if kw.Image is None:
-            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
-        video, boxes = _crossing_video(self.tmp, pan=0.0)
-        world = World.from_video(video, max_frames=6, out_dir=self.tmp / "world")
-        document = world.save()
-        self.assertEqual(world.matrix_sheet()["duration_s"], round(11 / 12.0, 3))
-        self.assertEqual(json.loads(self.kerf("check", str(document)))["sequences"][0]["duration_s"], 1.0)
-        overlaps = []
-        for n in range(12):
-            drawn = self.tmp / f"drawn_{n}.png"
-            self.kerf("frame", str(document), "--at", f"{n}f", "--out", str(drawn))
-            overlaps.append(_overlap(_red(np.asarray(kw.Image.open(drawn).convert("RGB"))), boxes[n]))
-        self.assertGreater(min(overlaps), 0.7, overlaps)
-
-    def test_a_still_set_the_camera_travels_past_is_not_cut_into_movers(self):
-        """A box and a ball standing on a floor slide across the picture at their own speeds when
-        the camera travels past them, and move in nothing: the world has no layer for them. Asked
-        for depth, it measures it from the frames, and drawn again unchanged is nearer the video
-        than the flat world is."""
-        self.need_ffmpeg()
-        self.need_kerf()
-        if kw.Image is None:
-            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
-        shot = self.tmp / "shot"
-        scene = Scene3D("set")
-        scene.plane(6, 6, mat=kerf.Material(color="#ffffff", texture=kerf.tex_checker()), pos=(0, -1, 0))
-        scene.box((1, 1, 1), mat=kerf.Material(color="#d04030"), pos=(-1.5, -0.5, 0))
-        scene.sphere(0.6, mat=kerf.Material(color="#3060d0"), pos=(1.5, -0.4, 0))
-        scene.save(shot / "set.glb")
-        project = kerf.Project("shot", dir=shot)
-        sequence = project.sequence("s1", rate=24, size=(320, 180))
-        sequence.mesh("set1", file="set.glb", track="V1", dur="24f", height=1.2, z=3.0)
-        sequence.light("key", x=-1.0, y=-1.5, z=1.0, intensity=1.5, dur="24f")
-        sequence.camera("cam", dur="24f", x={0: -0.4, 23: 0.4}, fov=40)
-        project.save()
-        video = self.tmp / "shot.mp4"
-        self.kerf("render", str(shot / "project.kerf"), "--out", str(video))
-
-        def frames_of(path: Path) -> list:
-            folder = Path(tempfile.mkdtemp(dir=self.tmp))
-            subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), str(folder / "%03d.png")], check=True)
-            return [np.asarray(kw.Image.open(p).convert("RGB"), dtype=np.float64) for p in sorted(folder.glob("*.png"))]
-
-        def unlike_the_video(name: str, **how) -> float:
-            world = World.from_video(video, out_dir=self.tmp / name, track_camera=True, fov=40, **how)
-            self.assertEqual([o["kind"] for o in world.matrix_sheet()["objects"]], ["video_shell"])
-            again = self.tmp / f"{name}.mp4"
-            self.kerf("render", str(world.save()), "--out", str(again))
-            ours, theirs = frames_of(again), frames_of(video)
-            self.assertEqual(len(ours), len(theirs))
-            return float(np.mean([np.mean((a - b) ** 2) for a, b in zip(ours, theirs)]))
-
-        flat = unlike_the_video("flat")
-        measured = unlike_the_video("measured", estimate_depth=True)
-        self.assertLess(measured, 0.6 * flat, (measured, flat))
 
 
 # -- with the real binaries ------------------------------------------------------------------------
@@ -1882,7 +1476,6 @@ class WithKerf(WorldCase):
         w.save(out)
         self.assertRegex((out / "project.kerf").read_text(encoding="utf-8"), r" x=\{0f:0 10f:[0-9.]+ 24f:4 47f:0\} ")
 
-    @NEEDS_NUMPY
     def test_an_edit_script_unsays_what_it_resets_and_is_run_in_the_worlds_own_sequence(self):
         """What a script puts back to unsaid (`reset=`, an empty `parent=`) is unsaid in the
         world, what it says twice is as it was last said, and a world whose document names its
@@ -1891,19 +1484,21 @@ class WithKerf(WorldCase):
         root = self.tmp / "w"
         w = full_world(root)
         w.save()
+        self.assertIn('handles="1:0.02,-0.01,0 handle_2_x:0,0.03,0,0,0,10"', set_line((root / "project.kerf").read_text(encoding="utf-8"), "stage"))
         self.assertEqual(w.obj("prop").parent_id, "actor")
-        self.assertNotEqual(w.obj("shell").format_static_handles(), "")
         script = self.tmp / "edit.kerf"
-        script.write_text('use main\nset shell reset=handles\nset prop parent=""\n', encoding="utf-8")
+        script.write_text('use main\nset stage reset=handles\nset prop parent=""\n', encoding="utf-8")
         w.sync_from_project(script)
-        self.assertEqual(w.obj("shell").format_static_handles(), "")
         self.assertIsNone(w.obj("prop").parent_id)
+        w.save()
+        self.assertNotIn("handles=", set_line((root / "project.kerf").read_text(encoding="utf-8"), "stage"))
 
         script.write_text(
-            'use main\nset shell handles={0f:0:0.1,0,0 12f:0:0.2,0,0}\nset shell handles="0:0.05,0,0"\n', encoding="utf-8"
+            'use main\nset stage handles={0f:0:0.1,0,0 12f:0:0.2,0,0}\nset stage handles="0:0.05,0,0"\n', encoding="utf-8"
         )
         w.sync_from_project(script)
-        self.assertEqual(w.obj("shell").format_static_handles(), "0:0.05,0,0,0,0,0")
+        w.save()
+        self.assertIn('handles="0:0.05,0,0"', set_line((root / "project.kerf").read_text(encoding="utf-8"), "stage"))
 
         elsewhere = self.tmp / "shot"
         shutil.copytree(root, elsewhere)
@@ -1928,7 +1523,6 @@ class WithKerf(WorldCase):
         self.assertEqual(loaded.fps, 23.98)
         self.assertEqual([round(k.t * 23.98) for k in loaded.camera.keys], [0, 4000, 4700])
 
-    @NEEDS_NUMPY
     def test_kerf_world_sheet_of_a_saved_world_is_its_matrix_sheet(self):
         """`kerf world sheet <dir>`, computed by the engine from `project.kerf` and the `.glb`
         extras, is `World.matrix_sheet()`, before the save and after a load."""
@@ -1937,7 +1531,7 @@ class WithKerf(WorldCase):
         w.save()
         rust = _normal_zeros(json.loads(self.kerf("world", "sheet", str(self.tmp))))
         self.assertEqual(rust["schema"], "kerf.world.sheet.v1")
-        self.assertEqual([o["id"] for o in rust["objects"]], ["shell", "actor", "ghost", "prop", "lost", "ttl"])
+        self.assertEqual([o["id"] for o in rust["objects"]], ["stage", "actor", "ghost", "prop", "lost", "ttl"])
         self.assertEqual(rust, _normal_zeros(w.matrix_sheet()))
         self.assertEqual(rust, _normal_zeros(World.load(self.tmp).matrix_sheet()))
 
@@ -1990,7 +1584,6 @@ class WithKerf(WorldCase):
                     self.kerf("edit", str(doc), "--script", "-", input_text=script)
                     self.assertEqual(placed(doc.read_text(encoding="utf-8")), placed(asked.to_kerf()))
 
-    @NEEDS_NUMPY
     def test_saving_into_a_document_that_holds_more_edits_it_in_place(self):
         """A `project.kerf` with other content is never rewritten whole: the world's clips are
         added or changed through `kerf edit` and everything else stays as it is."""
@@ -2032,7 +1625,6 @@ class WithKerf(WorldCase):
         assert_worlds_equal(again, World.load(self.tmp))
         self.assertTrue(json.loads(self.kerf("check", str(self.tmp)))["ok"])
 
-    @NEEDS_NUMPY
     def test_the_engine_takes_the_keyed_handles_a_save_writes_back(self):
         """Handles keyed through `kerf edit` bend the mesh from key to key, and a save keeps them:
         one that writes the document anew and one that edits it in place through `kerf edit`
@@ -2041,7 +1633,7 @@ class WithKerf(WorldCase):
         root = self.tmp / "w"
         doc_path = root / "project.kerf"
         w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=root)
-        w._register_obj(baked("b", 9, handles=3, spec=False))
+        w.add_scene3d("b", skinned(), pos=(0.0, 0.0, 0.0), height=0.5)
         w.add_title("ttl", "one").hide()
         w.save()
         keyed = "handles={0f:0:0,0,0 12f:0:0.1,0,0,0,0,10;handle_1_x:0,0.2,0:ease 24f:handle_1_x:0,0.1,0,45,0,0:0.3,0,0.7,1}"
@@ -2081,80 +1673,6 @@ class WithKerf(WorldCase):
             self.assertIn(kept, doc)
         self.assertIn(keyed, set_line(doc, "b"))
         self.assertEqual(frames(), bent)
-
-    @NEEDS_NUMPY
-    def test_end_to_end_from_frames_to_an_accepted_proposal(self):
-        """`from_frames` -> `save()` -> `kerf check` -> `kerf frame` -> `load()` -> edit ->
-        `stage_proposal`, with the real binaries and no legacy file anywhere."""
-        try:
-            from PIL import Image
-        except ImportError:
-            self.skipTest("Pillow is not installed: `World.from_frames` needs it")
-        self.need_kerf()
-        width, height = 320, 180
-        gx, gy = np.meshgrid((np.arange(width) + 0.5) / width, (np.arange(height) + 0.5) / height)
-        background = np.zeros((height, width, 3), dtype=np.uint8)
-        background[..., 0] = np.clip(50 + 140 * gx, 0, 255)
-        background[..., 1] = np.clip(60 + 130 * gy, 0, 255)
-        background[..., 2] = np.clip(120 + 80 * (1.0 - gx), 0, 255)
-        frames, depths, masks, cams = [], [], [], []
-        for i, centre in enumerate([0.35, 0.50, 0.65]):
-            mask = (np.abs((gx - centre) / 0.11) <= 1.0) & (np.abs((gy - 0.52) / 0.22) <= 1.0)
-            frames.append(np.where(mask[..., None], np.array([225, 140, 45], dtype=np.uint8), background))
-            depths.append(np.where(mask, 1.25, 1.85).astype(np.float32))
-            masks.append(mask)
-            cams.append(CameraKey(t=i * 0.5))
-        root = self.tmp / "w"
-        world = World.from_frames(
-            frames, depths=depths, camera_keys=cams, masks=masks, fps=30.0, duration_s=1.0, out_dir=root,
-            bg_grid=(24, 16), fg_grid=(18, 18), atlas_size=(256, 256), k_handles=6,
-        )
-        self.assertEqual([o.id for o in world.objects], ["bg_shell", "fg_0"])
-        self.assertEqual(world.save(), root / "project.kerf")
-        files = sorted(stamp(root))
-        self.assertEqual(len(files), 4, files)  # two objects, the anchor (SH probe), the document
-        self.assertFalse([f for f in files if f.endswith(LEGACY_SUFFIXES)], files)
-        self.assertTrue(json.loads(self.kerf("check", str(root)))["ok"])
-
-        def render(name: str, at: str = "0f") -> "np.ndarray":
-            self.kerf("frame", str(root / "project.kerf"), "--at", at, "--out", str(self.tmp / name))
-            return np.asarray(Image.open(self.tmp / name).convert("RGB")).astype(np.float64)
-
-        def psnr(a, b) -> float:
-            return 10.0 * np.log10(255.0**2 / max(1e-9, float(np.mean((a - b) ** 2))))
-
-        zero_edit = render("zero.png")
-        self.assertGreater(psnr(zero_edit, frames[0].astype(np.float64)), 36.0)  # the scene itself, not a black frame
-        self.assertGreater(psnr(render("last.png", "30f"), frames[2].astype(np.float64)), 36.0)
-
-        loaded = World.load(root)
-        assert_worlds_equal(world, loaded)
-        loaded.obj("fg_0").offset_se3(dx=0.45, ry=20.0)
-        loaded.obj("fg_0").handle(0).rotate_deg(0.0, 0.0, 25.0, at=0.0).translate(0.0, -0.1, 0.0, at=1.0)
-        before = stamp(root)
-        dry = loaded.stage_proposal(dry_run=True)
-        self.assertEqual(stamp(root), before)
-        self.assertEqual((dry["mode"], [n.split("_")[0] for n in dry["new_assets"]]), ("proposal_dry_run", ["assets/fg"]))
-
-        named = os.environ.get("KERFD_BIN")
-        beside = Path(_find_kerf_bin()).with_name("kerfd")
-        if not ((named and Path(named).is_file()) or beside.is_file()):
-            self.skipTest("no `kerfd` binary found (set KERFD_BIN): the proposal itself was not staged")
-        kerf_bin, kerfd_bin = self.need_kerfd()
-        rejected = loaded.stage_proposal(kerfd=kerfd_bin)
-        after_attach = World.load(root)
-        loaded.discard_proposal(rejected["proposalId"], kerfd=kerfd_bin)
-        self.assertEqual(sorted(stamp(root)), files)
-        assert_worlds_equal(world, after_attach)
-        staged = loaded.stage_proposal(kerfd=kerfd_bin)
-        self.kerf("--dir", str(root), "--kerfd", kerfd_bin, "accept", staged["proposalId"], "--yes")
-        assert_worlds_equal(loaded, World.load(root))
-        self.assertTrue(json.loads(self.kerf("check", str(root)))["ok"])
-        moved = render("moved.png")
-        changed = int((np.abs(moved - zero_edit).max(axis=-1) > 20).sum())
-        self.assertGreater(changed, 1500, "the accepted edit does not show in the frame")
-        vacated = (np.abs((gx - 0.35) / 0.07) <= 1.0) & (np.abs((gy - 0.52) / 0.14) <= 1.0)
-        self.assertGreater(psnr(moved[vacated], background[vacated].astype(np.float64)), 36.0)  # the clean plate behind it
 
     def test_export_bundle_respects_include_bg_false_and_float_fps(self) -> None:
         kerf_bin = self.need_kerf()
@@ -2334,12 +1852,11 @@ class SavedAsWritten(WorldCase):
 class KnownLens(WorldCase):
     def test_a_slide_past_a_wall_is_a_move_once_the_lens_is_known(self):
         """A wall sliding across the picture is a camera turning or a camera moving: with the
-        lens given, `from_video` hands it to the engine's tracker, which tells them apart."""
+        lens given (`kerf world track --fov`), the engine's tracker tells them apart, and
+        `WorldCamera.from_track_camera` takes the camera it solved."""
         self.need_kerf()
         if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
             self.skipTest("no `ffmpeg` and `ffprobe` on the path: a video can be neither written nor read")
-        if kw.Image is None:
-            self.skipTest("Pillow is not installed: the frames of a video cannot be read")
         rng = np.random.default_rng(3)
         wall = np.kron(rng.integers(0, 256, (30, 70, 3), dtype=np.uint8), np.ones((6, 6, 1), np.uint8))
         frames = [wall[:, 4 * n : 4 * n + 320] for n in range(16)]
@@ -2351,18 +1868,20 @@ class KnownLens(WorldCase):
             check=True,
         )
         ends = {}
-        for name, fov in (("known", 40.0), ("unknown", None)):
-            world = World.from_video(
-                video, max_frames=8, out_dir=self.tmp / name, track_camera=True, fov=fov, auto_segment_motion=False
+        for name, lens in (("known", ["--fov", "40"]), ("unknown", [])):
+            track = json.loads(self.kerf("world", "track", str(video), "--max-frames", "8", *lens))
+            ends[name] = WorldCamera.from_track_camera(track, aspect=320 / 180).keys[-1]
+        for no_lens in ("0", "-10", "200", "nan"):
+            refused = subprocess.run(
+                [self.need_kerf(), "world", "track", str(video), f"--fov={no_lens}"], capture_output=True, text=True
             )
-            ends[name] = world.camera.keys[-1]
-        for no_lens in (0, -10, 200, float("nan")):
-            with self.assertRaises(ValueError, msg=no_lens):
-                World.from_video(video, out_dir=self.tmp / "refused", track_camera=True, fov=no_lens)
+            self.assertNotEqual(refused.returncode, 0, no_lens)
+            self.assertIn("--fov must be between 1 and 170 degrees", refused.stderr, no_lens)
         self.assertGreater(abs(ends["known"].x), 0.05)
         self.assertLess(abs(ends["known"].pan), 0.5)
         self.assertEqual(ends["unknown"].x, 0.0)
         self.assertGreater(abs(ends["unknown"].pan), 2.0)
+
 
 class PoseNumbers(unittest.TestCase):
     """A pose's numbers are right to the last digits a float has, at every angle: the small

@@ -983,7 +983,7 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
     assert_eq!(stdout.trim().lines().count(), 1, "{stdout}");
     let said: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(said["kerf"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(said["cli"], 1);
+    assert_eq!(said["cli"], 2);
     assert_eq!(said["ipc"], 1);
     assert_eq!(said["mcp"], "2024-11-05");
     let schemas: Vec<&str> = said["schemas"]
@@ -992,14 +992,7 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
         .iter()
         .map(|schema| schema.as_str().expect("a name"))
         .collect();
-    assert_eq!(
-        schemas,
-        [
-            "kerf.world.v2",
-            "kerf.world.object.v1",
-            "kerf.world.sheet.v1"
-        ]
-    );
+    assert_eq!(schemas, ["kerf.world.v2", "kerf.world.sheet.v1"]);
 
     let package = include_str!("../../../sdk/python/kerf/contract.py");
     let says = |line: String| assert!(package.contains(&line), "contract.py lacks `{line}`");
@@ -1008,19 +1001,14 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
     for schema in schemas {
         says(format!("\"{schema}\""));
     }
-    // What the package relies on of this contract's additions, this `kerf` has.
+    // What the package relies on of this contract's features, this `kerf` has.
     assert_eq!(
         said["features"],
         serde_json::json!([
             "errors-json",
             "proposals-json",
             "index",
-            "world-build",
-            "world-observe",
             "picture",
-            "world-frames",
-            "world-build-sizes",
-            "world-cage",
             "scene",
             "worker",
             "view-written",
@@ -1031,7 +1019,7 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "look"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\", \"look\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"picture\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\", \"look\")".to_owned());
 }
 
 #[test]
@@ -1967,19 +1955,17 @@ fn agentic_dsl_inspect_framing_auto_handles_and_edit_macros() {
 }
 
 #[test]
-fn kerf_run_executes_python_sdk_pbr_scene_and_video_relief_mold() {
+fn kerf_run_executes_python_sdk_pbr_scene() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("build_scene.py");
     let out_png = dir.path().join("rendered.png");
-    let mold_glb = dir.path().join("mold.glb");
     std::fs::write(
         &script,
         r##"import json, os, sys
 import kerf
 
 out_png = sys.argv[1]
-mold_glb = sys.argv[2]
-proj_dir = sys.argv[3]
+proj_dir = sys.argv[2]
 
 try:
     import numpy as np
@@ -1999,33 +1985,19 @@ scene.sphere(radius=0.35, pos=(0.0, -0.15, 0.0), mat=chrome, name="ball")
 scene.beveled_box(size=(1.6, 0.08, 0.08), bevel=0.015, pos=(0.0, 0.55, -0.4), mat=neon, name="bar")
 glb_path = scene.save(os.path.join(proj_dir, "scene.glb"))
 
-# 2. When numpy+PIL are available, also test 1:1 textured 3D relief molding via exact EDT.
-mold_tris = 0
-if has_vision_deps:
-    h, w = 64, 64
-    frame = np.zeros((h, w, 3), dtype=np.uint8)
-    yy, xx = np.ogrid[:h, :w]
-    mask = (xx - 32) ** 2 + (yy - 32) ** 2 <= 22 ** 2
-    frame[mask] = [230, 80, 120]
-    mold_info = kerf.mold_frame_to_glb(frame, mold_glb, mask=mask, grid_w=16, grid_h=16, unlit=True)
-    mold_tris = mold_info["triangles"]
-    assert mold_tris > 20
-
-# 3. Compile canonical .kerf project (including transition & light rig), check, and render.
+# 2. Compile canonical .kerf project (including transition & light rig), check, and render.
 proj = kerf.Project("PySdkTest", dir=proj_dir, rate=24, size=(320, 180))
 seq = proj.sequence("main")
 bg1 = seq.shape("bg1", width=2.2, height=1.1, fill="#161b2a", track="V1", at="0f", dur="12f")
 bg2 = seq.shape("bg2", width=2.2, height=1.1, fill="#1e2438", track="V1", at="12f", dur="12f")
 seq.transition(bg1, bg2, fx="kernel.transition@1", dur="6f")
 hero = seq.mesh("hero", file=glb_path, height=1.2, z=1.4, track="V2", dur="24f")
-if has_vision_deps:
-    seq.mesh("mold", file=mold_glb, height=0.5, x=0.35, z=1.0, track="V3", dur="24f")
 seq.camera("cam", look_at=hero, framing="full", headroom=0.10, fov=40, dur="24f")
 seq.light_rig("studio", dur="24f")
 chk = proj.check()
 assert chk["ok"] is True, chk
 proj.frame(out_png, at="0f")
-print(json.dumps({"ok": True, "has_vision_deps": has_vision_deps, "mold_tris": mold_tris}))
+print(json.dumps({"ok": True, "has_vision_deps": has_vision_deps}))
 "##,
     )
     .unwrap();
@@ -2035,112 +2007,18 @@ print(json.dumps({"ok": True, "has_vision_deps": has_vision_deps, "mold_tris": m
         script.to_str().unwrap(),
         "--",
         out_png.to_str().unwrap(),
-        mold_glb.to_str().unwrap(),
         dir.path().to_str().unwrap(),
     ]);
     assert!(ok, "kerf run failed: stdout={stdout} stderr={stderr}");
     assert!(out_png.is_file(), "expected rendered PNG at {out_png:?}");
     let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(res["ok"], true);
-    if res["has_vision_deps"] == true {
-        assert!(mold_glb.is_file(), "expected mold GLB at {mold_glb:?}");
-    }
 }
 
+/// `kerf world sheet` reads a saved world directory and stays compact (< 4 KB).
 #[test]
-fn kerf_world_bake_and_sheet_cli_roundtrip() {
+fn kerf_world_sheet_cli_reads_a_saved_world_compactly() {
     let dir = tempfile::tempdir().unwrap();
-    let w = 24u32;
-    let h = 24u32;
-    // Build a 1x1 quad spanning the full unit frame at resting camera depth (z = 0 -> ahead = f_rest).
-    let f_rest = 0.5 / (20.0f64.to_radians()).tan();
-    let positions = vec![
-        [-0.5, -0.5, 0.0],
-        [0.5, -0.5, 0.0],
-        [-0.5, 0.5, 0.0],
-        [0.5, 0.5, 0.0],
-    ];
-    let uvs = vec![[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let triangles = vec![[0u32, 2, 3], [0, 3, 1]];
-
-    // Two observations: frame 0 masks out left half (filled with magenta), frame 1 masks out right half (cyan).
-    let mut f0 = vec![0u8; (w * h * 3) as usize];
-    let mut m0 = vec![255u8; (w * h) as usize];
-    let mut f1 = vec![0u8; (w * h * 3) as usize];
-    let mut m1 = vec![255u8; (w * h) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            let p = (y * w + x) as usize;
-            let gt = [80u8, 170u8, 220u8];
-            if x < w / 2 + 2 {
-                m0[p] = 0;
-                f0[p * 3..p * 3 + 3].copy_from_slice(&[255, 0, 255]);
-            } else {
-                f0[p * 3..p * 3 + 3].copy_from_slice(&gt);
-            }
-            if x + 2 >= w / 2 {
-                m1[p] = 0;
-                f1[p * 3..p * 3 + 3].copy_from_slice(&[0, 255, 255]);
-            } else {
-                f1[p * 3..p * 3 + 3].copy_from_slice(&gt);
-            }
-        }
-    }
-
-    let atlas_out = dir.path().join("baked.rgb");
-    let spec_path = dir.path().join("bake_spec.json");
-    let spec = serde_json::json!({
-        "positions": positions,
-        "uvs": uvs,
-        "triangles": triangles,
-        "atlas_width": w,
-        "atlas_height": h,
-        "k_handles": 4,
-        "estimate_lighting": true,
-        "observations": [
-            {
-                "width": w, "height": h,
-                "rgb_u8": f0, "valid_mask": m0,
-                "camera": { "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }
-            },
-            {
-                "width": w, "height": h,
-                "rgb_u8": f1, "valid_mask": m1,
-                "camera": { "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }
-            }
-        ]
-    });
-    std::fs::write(&spec_path, serde_json::to_string(&spec).unwrap()).unwrap();
-
-    let (stdout, stderr, ok) = kerf_direct(&[
-        "world",
-        "bake",
-        spec_path.to_str().unwrap(),
-        "--out-atlas",
-        atlas_out.to_str().unwrap(),
-    ]);
-    assert!(
-        ok,
-        "kerf world bake failed: stdout={stdout} stderr={stderr}"
-    );
-    let rep: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(rep["vertex_count"], 4);
-    assert_eq!(rep["triangle_count"], 2);
-    assert!(rep["observed_ratio"].as_f64().unwrap() > 0.75, "rep={rep}");
-    assert_eq!(rep["handles"].as_array().unwrap().len(), 4);
-    assert!(rep["light_probe"]["sample_count"].as_u64().unwrap() > 0);
-    assert!((f_rest - 1.3737387).abs() < 1e-4);
-
-    let baked = std::fs::read(&atlas_out).unwrap();
-    assert_eq!(baked.len(), (w * h * 3) as usize);
-    // Every pixel must match the clean plate `[80, 170, 220]` with zero magenta/cyan bleed!
-    for px in baked.as_chunks::<3>().0 {
-        assert!((px[0] as i32 - 80).abs() <= 4, "red bleed: {px:?}");
-        assert!((px[1] as i32 - 170).abs() <= 4, "green bleed: {px:?}");
-        assert!((px[2] as i32 - 220).abs() <= 4, "blue bleed: {px:?}");
-    }
-
-    // Verify `kerf world sheet` reads a saved world directory and stays compact (< 4 KB).
     let world_dir = dir.path().join("w_saved");
     std::fs::create_dir_all(&world_dir).unwrap();
     write_world(&world_dir);
@@ -2180,65 +2058,24 @@ fn write_glb(path: &Path, json: &serde_json::Value) {
 
 /// A saved 4D World as `World.save()` leaves one, written by hand: `project.kerf` and the
 /// `.glb` files its clips name, each fact in one place. A 16:9 world of two seconds with a
-/// camera moved off its base keys, an SH light and a point light, a baked shell with one
-/// handle moved by the clip, a baked layer moved off its track with one handle animated in its
-/// file, a hidden layer still on its track, a child in the layer's frame, a 3D title moved off
-/// the track the anchor keeps for it, a `Scene3D` cube whose file says nothing of Kerf's, and
-/// a mesh whose file is gone. Positions are what Python prints for the world x of the comment
-/// beside each (`x / aspect` to five decimals).
+/// camera moved off its base keys, an SH light and a point light, a stage, a hero moved off the
+/// track the anchor keeps for it, a hidden prop still on its track, a child in the hero's frame,
+/// a 3D title moved off its track, a `Scene3D` cube, and a mesh whose file is gone. Every model
+/// is a `Scene3D`, whose file says nothing of Kerf's. Positions are what Python prints for the
+/// world x of the comment beside each (`x / aspect` to five decimals).
 fn write_world(dir: &Path) {
     let assets = dir.join("assets");
     std::fs::create_dir_all(&assets).unwrap();
     let pose = |t: [f64; 3]| serde_json::json!({"t": t, "euler_deg": [0, 0, 0], "q": [0, 0, 0, 1]});
-    let handle = |index: u32, name: &str, at: [f64; 3]| {
-        serde_json::json!({"name": name, "extras": {"kerf": {"handle": {
-            "index": index, "name": name, "vertex_index": index * 7, "anchor_world": at,
-        }}}})
-    };
-    write_glb(
-        &assets.join("bg_shell_0123456789ab.glb"),
-        &serde_json::json!({
-            "asset": {"version": "2.0", "extras": {"kerf": {
-                "schema": "kerf.world.object.v1", "kind": "video_shell",
-                "mid_world": [0, 0, 0.5], "tall_world": 1.35,
-                "bbox_min": [-1.2, -0.675, 0.4], "bbox_max": [1.2, 0.675, 0.9],
-                "base_track": [[0.0, pose([0.0, 0.0, 0.5])]],
-                "atlas_stats": {"observed_ratio": 0.93},
-            }}},
-            "nodes": [
-                {"name": "bg_shell", "mesh": 0, "skin": 0},
-                handle(0, "handle_0_top", [0.0, -0.6, 0.5]),
-                handle(1, "handle_1_left", [-1.1, 0.0, 0.52345]),
-            ],
-        }),
-    );
-    write_glb(
-        &assets.join("hero_0123456789ab.glb"),
-        &serde_json::json!({
-            "asset": {"version": "2.0", "extras": {"kerf": {
-                "schema": "kerf.world.object.v1", "kind": "video_layer",
-                "mid_world": [0.3, -0.1, 2.2], "tall_world": 0.6543,
-                "base_track": [[0.0, pose([0.3, -0.1, 2.2])], [1.0, pose([0.4, -0.1, 2.2])]],
-                "handle_tracks": {"0": [[0.0, pose([0.0, 0.0, 0.0])], [1.0, pose([0.0, 0.02, 0.0])]]},
-            }}},
-            "nodes": [
-                {"name": "hero"},
-                handle(0, "handle_0_head", [0.3, -0.4, 2.2]),
-                handle(1, "handle_1_feet", [0.3, 0.2, 2.2]),
-            ],
-        }),
-    );
-    write_glb(
-        &assets.join("prop_0123456789ab.glb"),
-        &serde_json::json!({
-            "asset": {"version": "2.0", "extras": {"kerf": {
-                "schema": "kerf.world.object.v1", "kind": "video_layer",
-                "mid_world": [0.35, 0.1, 1.5], "tall_world": 0.3,
-                "base_track": [[0.0, pose([0.35, 0.1, 1.5])]],
-            }}},
-            "nodes": [{"name": "prop"}],
-        }),
-    );
+    for name in ["stage", "hero", "prop"] {
+        write_glb(
+            &assets.join(format!("{name}_0123456789ab.glb")),
+            &serde_json::json!({
+                "asset": {"version": "2.0", "generator": "Scene3D"},
+                "nodes": [{"name": name, "mesh": 0}],
+            }),
+        );
+    }
     // As `add_scene3d` writes a `Scene3D`: a glTF with nothing of Kerf's in its extras.
     write_glb(
         &assets.join("cube_0123456789ab.glb"),
@@ -2256,14 +2093,13 @@ fn write_world(dir: &Path) {
                     {"t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
                     {"t": 1.0, "x": 0.05, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
                 ],
-                "sh_probe": {
-                    "ambient_rgb": [0.4, 0.5, 0.6],
-                    "key_shine_dir": [0.1, 0.7, 0.7],
-                    "key_intensity": 1.3,
+                "objects": {
+                    "hero": {"base_track": [[0.0, pose([0.3, -0.1, 2.2])], [1.0, pose([0.4, -0.1, 2.2])]]},
+                    "prop": {"base_track": [[0.0, pose([0.35, 0.1, 1.5])]]},
+                    "ttl": {"base_track": [[0.0, {
+                        "t": [0.1, -0.25, 0.2], "euler_deg": [0, 15, 0], "q": [0, 0.1305262, 0, 0.9914449],
+                    }]]},
                 },
-                "objects": {"ttl": {"base_track": [[0.0, {
-                    "t": [0.1, -0.25, 0.2], "euler_deg": [0, 15, 0], "q": [0, 0.1305262, 0, 0.9914449],
-                }]]}},
             }}},
         }),
     );
@@ -2277,19 +2113,19 @@ fn write_world(dir: &Path) {
             "    clip cam gen=camera@1 at=0f dur=61f\n",
             "      set x={0s:0.05625 1s:0.1} y=0 z=0 pan={0s:3 1s:8} tilt=0 roll=0 fov=40 geodesic=true\n",
             "  track L1 video\n",
-            "    clip sh_probe gen=light@1 at=0f dur=61f\n",
+            "    clip sh_light gen=light@1 at=0f dur=61f\n",
             "      set kind=sh color=#ffffff intensity=1 sh_coeffs=\"0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8\"\n",
             "  track L2 video\n",
             // World x -0.6.
             "    clip key gen=light@1 at=0f dur=61f\n",
             "      set kind=point color=#fff6eb intensity=1.2 x=-0.3375 y=-0.5 z=-0.5 shadow=0.3\n",
             "  track V1 video\n",
-            "    clip bg_shell gen=mesh@1 at=0f dur=61f\n",
-            "      set file=\"assets/bg_shell_0123456789ab.glb\" height=1.35 x=0 y=0 z=0.5 rotate_x=0 rotate_y=0 rotation=0 three_d=true unlit=true handles=\"1:0.01,0,0,0,0,0\"\n",
+            "    clip stage gen=mesh@1 at=0f dur=61f\n",
+            "      set file=\"assets/stage_0123456789ab.glb\" height=1.35 x=0 y=0 z=0.5 rotate_x=0 rotate_y=0 rotation=0 three_d=true unlit=true\n",
             "  track V2 video\n",
             // World x 0.35 and then 0.45: its track's 0.3 and 0.4, moved 0.05 and turned 5.
             "    clip hero gen=mesh@1 at=0f dur=61f\n",
-            "      set file=\"assets/hero_0123456789ab.glb\" height=0.6543 x={0s:0.19687 1s:0.25313} y={0s:-0.1 1s:-0.1} z={0s:2.2 1s:2.2} rotate_x={0s:0 1s:0} rotate_y={0s:5 1s:5} rotation={0s:0 1s:0} three_d=true unlit=false geodesic=true animation=cage past_end=hold physics=dynamic\n",
+            "      set file=\"assets/hero_0123456789ab.glb\" height=0.6543 x={0s:0.19687 1s:0.25313} y={0s:-0.1 1s:-0.1} z={0s:2.2 1s:2.2} rotate_x={0s:0 1s:0} rotate_y={0s:5 1s:5} rotation={0s:0 1s:0} three_d=true unlit=false geodesic=true physics=dynamic\n",
             "  track V3 video\n",
             // World x 0.35, where its track has it: five decimals put it 9e-6 off, which is no edit.
             "    clip prop gen=mesh@1 at=0f dur=61f enabled=false\n",
@@ -2330,31 +2166,23 @@ fn world_sheet() -> serde_json::Value {
             "t0": {"x": 0.056, "y": 0.0, "z": 0.0, "pan": 3.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
         },
         "lights": [
-            {"id": "sh_probe", "kind": "sh", "pos": [0.0, 0.0, 0.0], "color": "#ffffff", "intensity": 1.0, "shadow": 0.0, "sh_order": 2},
+            {"id": "sh_light", "kind": "sh", "pos": [0.0, 0.0, 0.0], "color": "#ffffff", "intensity": 1.0, "shadow": 0.0, "sh_order": 2},
             {"id": "key", "kind": "point", "pos": [-0.6, -0.5, -0.5], "color": "#fff6eb", "intensity": 1.2, "shadow": 0.3},
         ],
         "objects": [
             {
-                "id": "bg_shell", "kind": "video_shell", "visible": true,
+                "id": "stage", "kind": "python_3d", "visible": true,
                 "origin": [0.0, 0.0, 0.5], "rot_deg": [0.0, 0.0, 0.0], "height": 1.35,
                 "material": "unlit_footage", "physics": "none",
-                "handles": [
-                    {"i": 0, "name": "handle_0_top", "at": [0.0, -0.6, 0.5]},
-                    {"i": 1, "name": "handle_1_left", "at": [-1.1, 0.0, 0.523], "edited": true},
-                ],
             },
             {
-                "id": "hero", "kind": "video_layer", "visible": true,
+                "id": "hero", "kind": "python_3d", "visible": true,
                 "origin": [0.35, -0.1, 2.2], "rot_deg": [0.0, 5.0, 0.0], "height": 0.654,
                 "material": "relightable_pbr", "physics": "dynamic",
                 "se3_delta": [0.05, 0.0, 0.0],
-                "handles": [
-                    {"i": 0, "name": "handle_0_head", "at": [0.3, -0.4, 2.2], "edited": true},
-                    {"i": 1, "name": "handle_1_feet", "at": [0.3, 0.2, 2.2]},
-                ],
             },
             {
-                "id": "prop", "kind": "video_layer", "visible": false,
+                "id": "prop", "kind": "python_3d", "visible": false,
                 "origin": [0.35, 0.1, 1.5], "rot_deg": [0.0, 0.0, 0.0], "height": 0.3,
                 "material": "unlit_footage", "physics": "none",
             },
@@ -2380,7 +2208,6 @@ fn world_sheet() -> serde_json::Value {
                 "material": "unlit_footage", "physics": "none",
             },
         ],
-        "sh_probe": {"ambient_rgb": [0.4, 0.5, 0.6], "key_shine_dir": [0.1, 0.7, 0.7], "key_intensity": 1.3},
     })
 }
 
@@ -2399,7 +2226,7 @@ fn kerf_world_sheet(path: &Path) -> Result<serde_json::Value, String> {
 }
 
 #[test]
-fn kerf_world_sheet_is_computed_from_project_kerf_and_glb_extras() {
+fn kerf_world_sheet_is_computed_from_project_kerf_and_its_anchor() {
     let dir = tempfile::tempdir().unwrap();
     write_world(dir.path());
     // A manifest left from before the document held the world is not read beside one that does.
@@ -2423,13 +2250,15 @@ fn kerf_world_sheet_marks_a_missing_glb_and_refuses_a_malformed_one() {
     let assets = dir.path().join("assets");
 
     // Without its anchor the world is still read, less what only the anchor says: the camera's
-    // base keys, the probe, and the track the title is held to.
+    // base keys and the tracks the hero and the title are held to.
     std::fs::remove_file(assets.join("world_0123456789ab.glb")).unwrap();
     let sheet = kerf_world_sheet(dir.path()).unwrap();
     let mut expected = world_sheet();
     expected["anchor_missing"] = serde_json::json!(true);
     expected["camera"]["delta_applied"] = serde_json::json!(false);
-    expected.as_object_mut().unwrap().remove("sh_probe");
+    let hero = expected["objects"][1].as_object_mut().unwrap();
+    assert_eq!(hero["id"], "hero");
+    hero.remove("se3_delta");
     let title = expected["objects"][4].as_object_mut().unwrap();
     assert_eq!(title["id"], "ttl");
     title.remove("se3_delta");
@@ -2447,24 +2276,42 @@ fn kerf_world_sheet_marks_a_missing_glb_and_refuses_a_malformed_one() {
         })
     );
 
+    // An object an earlier Kerf made from footage is refused, not read as if it were authored.
+    let stage = assets.join("stage_0123456789ab.glb");
+    let authored = std::fs::read(&stage).unwrap();
+    write_glb(
+        &stage,
+        &serde_json::json!({
+            "asset": {"version": "2.0", "extras": {"kerf": {
+                "schema": "kerf.world.object.v1", "kind": "video_shell",
+            }}},
+            "nodes": [{"name": "stage", "mesh": 0}],
+        }),
+    );
+    let refused = kerf_world_sheet(dir.path()).expect_err("a footage object was read");
+    assert!(
+        refused.contains("`stage` is an object an earlier Kerf made from footage"),
+        "{refused}"
+    );
+    std::fs::write(&stage, &authored).unwrap();
+
     // A file cut off in its geometry is no `.glb`: the sheet is refused, and says which file.
-    let shell = assets.join("bg_shell_0123456789ab.glb");
-    let whole = std::fs::read(&shell).unwrap();
-    std::fs::write(&shell, &whole[..whole.len() - 8]).unwrap();
+    let whole = std::fs::read(&stage).unwrap();
+    std::fs::write(&stage, &whole[..whole.len() - 8]).unwrap();
     let refused = kerf_world_sheet(dir.path()).expect_err("a cut-off .glb was read");
     assert!(
-        refused.contains("bg_shell_0123456789ab.glb") && refused.contains("cut short"),
+        refused.contains("stage_0123456789ab.glb") && refused.contains("cut short"),
         "{refused}"
     );
     // And so is one that is not a `.glb` at all.
     std::fs::write(
-        &shell,
+        &stage,
         b"<html>not found</html>, as a failed download leaves",
     )
     .unwrap();
     let refused = kerf_world_sheet(dir.path()).expect_err("a web page was read as a .glb");
     assert!(
-        refused.contains("bg_shell_0123456789ab.glb") && refused.contains("glTF"),
+        refused.contains("stage_0123456789ab.glb") && refused.contains("glTF"),
         "{refused}"
     );
 }
@@ -2543,7 +2390,7 @@ fn kerf_world_sheet_and_mcp_look_world_give_the_same_sheet() {
 }
 
 #[test]
-fn kerf_run_sovereign_4d_world_zero_edit_and_edits() {
+fn kerf_run_authored_world_poses_saves_and_reloads() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("sovereign_4d.py");
     std::fs::write(
@@ -2584,96 +2431,21 @@ try:
 except ValueError:
     pass
 
-try:
-    import numpy as np
-    from PIL import Image
-    has_np = True
-except ImportError:
-    has_np = False
+metrics = {"ok": True}
+world = kerf.World(size=(320, 180), fps=30.0, duration_s=1.0, out_dir=out_dir / "w")
 
-metrics = {"ok": True, "has_np": has_np}
-if has_np:
-    def psnr(a, b):
-        mse = float(np.mean((a.astype(np.float64) - b.astype(np.float64)) ** 2))
-        return 99.0 if mse < 1e-9 else 10.0 * math.log10((255.0 ** 2) / mse)
-
-    W, H = 320, 180
-    yy = (np.arange(H, dtype=np.float64) + 0.5) / H
-    xx = (np.arange(W, dtype=np.float64) + 0.5) / W
-    gx, gy = np.meshgrid(xx, yy)
-    bg_gt = np.zeros((H, W, 3), dtype=np.uint8)
-    bg_gt[..., 0] = np.clip(50 + 140 * gx, 0, 255).astype(np.uint8)
-    bg_gt[..., 1] = np.clip(60 + 130 * gy, 0, 255).astype(np.uint8)
-    bg_gt[..., 2] = np.clip(120 + 80 * (1.0 - gx), 0, 255).astype(np.uint8)
-
-    centers = [0.35, 0.50, 0.65]
-    frames, depths, masks, cams = [], [], [], []
-    for fi, cu in enumerate(centers):
-        cams.append(kerf.CameraKey(t=fi * 0.5))
-        m = (np.abs((gx - cu) / 0.11) <= 1.0) & (np.abs((gy - 0.52) / 0.22) <= 1.0)
-        fg = np.full((H, W, 3), [225, 140, 45], dtype=np.uint8)
-        frames.append(np.where(m[..., None], fg, bg_gt))
-        depths.append(np.where(m, 1.25, 1.85).astype(np.float32))
-        masks.append(m)
-
-    world = kerf.World.from_frames(
-        frames, depths=depths, camera_keys=cams, masks=masks,
-        fps=30.0, duration_s=1.0, out_dir=out_dir / "w",
-        bg_grid=(24, 16), fg_grid=(18, 18), atlas_size=(256, 256), k_handles=6,
-    )
-    proj0 = world.to_project("ZeroEdit")
-    assert proj0.check()["ok"] is True
-    p0_png = out_dir / "z0.png"
-    p2_png = out_dir / "z2.png"
-    proj0.frame(p0_png, at="0s")
-    proj0.frame(p2_png, at="1s")
-    r0 = np.asarray(Image.open(p0_png).convert("RGB"))
-    r2 = np.asarray(Image.open(p2_png).convert("RGB"))
-    zero_psnr_0 = psnr(r0, frames[0])
-    zero_psnr_2 = psnr(r2, frames[2])
-    assert zero_psnr_0 >= 36.0, f"Zero-Edit Frame0 PSNR too low: {zero_psnr_0:.2f}"
-    assert zero_psnr_2 >= 36.0, f"Zero-Edit Frame2 PSNR too low: {zero_psnr_2:.2f}"
-
-    # Move foreground object and verify hidden clean plate matches true background.
-    world.obj("fg_0").offset_se3(dx=0.45, ry=20.0)
-    proj_m = world.to_project("Moved")
-    assert proj_m.check()["ok"] is True
-    pm_png = out_dir / "moved.png"
-    proj_m.frame(pm_png, at="0s")
-    rm = np.asarray(Image.open(pm_png).convert("RGB"))
-    vac = (np.abs((gx - centers[0]) / 0.07) <= 1.0) & (np.abs((gy - 0.52) / 0.14) <= 1.0)
-    clean_psnr = psnr(rm[vac], bg_gt[vac])
-    assert clean_psnr >= 42.0, f"Disoccluded clean-plate PSNR too low: {clean_psnr:.2f}"
-
-    # Non-rigid Harmonic Cage Dual-Quaternion Skinning handle deformation.
-    world.obj("fg_0").reset_edits()
-    world.obj("fg_0").handle(0).rotate_deg(rz=35.0).translate(dx=-0.12, dy=-0.12)
-    proj_b = world.to_project("Bent")
-    assert proj_b.check()["ok"] is True
-    pb_png = out_dir / "bent.png"
-    proj_b.frame(pb_png, at="0s")
-    rb = np.asarray(Image.open(pb_png).convert("RGB"))
-    bend_changed = int((np.abs(rb.astype(np.int32) - r0.astype(np.int32)).max(axis=-1) > 20).sum())
-    assert bend_changed >= 150, f"Harmonic cage bend changed too few pixels: {bend_changed}"
-
-    # Unified Scene3D + Orbit + PBR Relight + Save/Load + <4KB Matrix Sheet.
-    prop = kerf.Scene3D("prop")
-    prop.box(size=(0.3, 0.6, 0.3), mat=kerf.Material(color="#dde6f2", roughness=0.3, metallic=0.5))
-    world.add_scene3d("prop_0", prop, pos=(-0.4, 0.0, 0.0), height=0.45)
-    world.camera.compose_delta(orbit_yaw=12.0, dolly=-0.1)
-    world.relight("neon", shadow=0.4)
-    world.save(out_dir / "saved")
-    sheet_bytes = len(json.dumps(world.matrix_sheet(), separators=(",", ":")).encode("utf-8"))
-    assert sheet_bytes < 4096, f"matrix_sheet too large: {sheet_bytes}"
-    reloaded = kerf.World.load(out_dir / "saved")
-    assert reloaded.to_project("Reloaded").check()["ok"] is True
-    metrics.update({
-        "zero_psnr_0": round(zero_psnr_0, 2),
-        "zero_psnr_2": round(zero_psnr_2, 2),
-        "clean_psnr": round(clean_psnr, 2),
-        "bend_changed": bend_changed,
-        "sheet_bytes": sheet_bytes,
-    })
+# Scene3D + Orbit + PBR Relight + Save/Load + <4KB Matrix Sheet.
+prop = kerf.Scene3D("prop")
+prop.box(size=(0.3, 0.6, 0.3), mat=kerf.Material(color="#dde6f2", roughness=0.3, metallic=0.5))
+world.add_scene3d("prop_0", prop, pos=(-0.4, 0.0, 0.0), height=0.45)
+world.camera.compose_delta(orbit_yaw=12.0, dolly=-0.1)
+world.relight("neon", shadow=0.4)
+world.save(out_dir / "saved")
+sheet_bytes = len(json.dumps(world.matrix_sheet(), separators=(",", ":")).encode("utf-8"))
+assert sheet_bytes < 4096, f"matrix_sheet too large: {sheet_bytes}"
+reloaded = kerf.World.load(out_dir / "saved")
+assert reloaded.to_project("Reloaded").check()["ok"] is True
+metrics.update({"sheet_bytes": sheet_bytes})
 
 print(json.dumps(metrics))
 "##,
@@ -2688,7 +2460,7 @@ print(json.dumps(metrics))
     ]);
     assert!(
         ok,
-        "kerf run sovereign_4d failed: stdout={stdout} stderr={stderr}"
+        "kerf run authored world failed: stdout={stdout} stderr={stderr}"
     );
     let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(res["ok"], true, "res={res}");
@@ -2858,103 +2630,6 @@ print(json.dumps({"ok": True, "p1": p1["proposalId"], "p2_v2": p2_v2["proposalId
     );
     let res: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     assert_eq!(res["ok"], true, "res={res}");
-}
-
-/// `kerf world cage`: a world object's vertices come out about its middle with `y` up and
-/// `z` towards the viewer, its cage's joints rest where its handles are, bound so that a
-/// vertex at rest stays where it is, and a handle moved after the start is animated from
-/// rest to there.
-#[test]
-fn kerf_world_cage_puts_an_object_and_its_handles_in_its_files_frame() {
-    let dir = tempfile::tempdir().unwrap();
-    let mid = [0.5f64, -0.25, 2.0];
-    let world = [[0.5f64, -0.25, 2.0], [1.5, 0.75, 1.0], [-0.25, 0.0, 2.5]];
-    let raw: Vec<u8> = world
-        .iter()
-        .flatten()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    std::fs::write(dir.path().join("p.f64"), raw).unwrap();
-    // A quarter turn about the axis away from the viewer, with a shift, half a second in.
-    let spec = serde_json::json!({
-        "mid_world": mid, "positions_f64_path": "p.f64",
-        "anchors_world": [[1.5, 0.75, 1.0], [0.5, -0.25, 2.0]],
-        "tracks": [{ "handle": 1, "keys": [{
-            "at": 0.5, "r": [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
-            "t": [0.1, 0.2, 0.3],
-        }]}],
-        "duration": 2.0, "out_dir": "out",
-    });
-    let spec_path = dir.path().join("cage.json");
-    std::fs::write(&spec_path, spec.to_string()).unwrap();
-    let (stdout, stderr, ok) = kerf_direct(&["world", "cage", spec_path.to_str().unwrap()]);
-    assert!(
-        ok,
-        "kerf world cage failed: stdout={stdout} stderr={stderr}"
-    );
-    let said: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-
-    let floats = |key: &str| -> Vec<f32> {
-        std::fs::read(said[key].as_str().unwrap())
-            .unwrap()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect()
-    };
-    assert_eq!(said["vertex_count"], 3);
-    assert_eq!(
-        floats("positions_path"),
-        [0.0, 0.0, 0.0, 1.0, -1.0, 1.0, -0.75, -0.25, -0.5]
-    );
-    assert_eq!(
-        said["anchors"],
-        serde_json::json!([[1.0, -1.0, 1.0], [0.0, 0.0, 0.0]])
-    );
-    // Bound to a joint and carried by it at rest, a vertex is where it was.
-    let bind = floats("inverse_bind_path");
-    assert_eq!(bind.len(), 2 * 16);
-    let vertex = [0.25f32, 0.5, -0.75];
-    for joint in 0..2 {
-        let m = &bind[joint * 16..joint * 16 + 16];
-        for row in 0..3 {
-            let bound: f32 = (0..3)
-                .map(|col| m[col * 4 + row] * vertex[col])
-                .sum::<f32>()
-                + m[12 + row];
-            let anchor = said["anchors"][joint][row].as_f64().unwrap() as f32;
-            assert_eq!(bound + anchor, vertex[row], "joint {joint} row {row}");
-        }
-    }
-    // Only the handle that moves is animated: from rest, to its key, held to the end.
-    let channels = said["channels"].as_array().unwrap();
-    assert_eq!(channels.len(), 1, "{said}");
-    let c = &channels[0];
-    assert_eq!(c["handle"], 1);
-    assert_eq!(c["times"], serde_json::json!([0.0, 0.5, 2.0]));
-    assert_eq!(c["translations"][0], serde_json::json!([0.0, 0.0, 0.0]));
-    assert_eq!(c["translations"][1], serde_json::json!([0.1, -0.2, -0.3]));
-    assert_eq!(c["translations"][2], c["translations"][1]);
-    let q = |key: usize, i: usize| c["rotations"][key][i].as_f64().unwrap();
-    assert!(
-        q(0, 3) == 1.0 && (0..3).all(|i| q(0, i) == 0.0),
-        "at rest: {c}"
-    );
-    // The world's turn about `z` is the file's turn the other way about its own `z`.
-    let half = std::f64::consts::FRAC_1_SQRT_2;
-    assert!(q(1, 0).abs() < 1e-12 && q(1, 1).abs() < 1e-12, "{c}");
-    assert!(
-        (q(1, 2) + half).abs() < 1e-12 && (q(1, 3) - half).abs() < 1e-12,
-        "{c}"
-    );
-
-    // A track of a handle there is no anchor for is refused.
-    let mut wrong = spec.clone();
-    wrong["tracks"][0]["handle"] = 2.into();
-    std::fs::write(&spec_path, wrong.to_string()).unwrap();
-    let (_, stderr, ok) = kerf_direct(&["world", "cage", spec_path.to_str().unwrap()]);
-    assert!(!ok && stderr.contains("2 anchors"), "{stderr}");
 }
 
 /// `kerf scene`, asked to build: a box in a group, a triangle given as numbers and a
@@ -3377,7 +3052,7 @@ fn kerf_worker_answers_commands_as_they_answer_by_themselves() {
 
     // A command that reads its input, or is not one of the engine's own, is left to be
     // started by itself.
-    for words in [&["check", "-"][..], &["contract"], &["world", "bake", "-"]] {
+    for words in [&["check", "-"][..], &["contract"]] {
         assert_eq!(ask(words, None), serde_json::json!({ "unsupported": true }));
     }
 
@@ -3486,197 +3161,10 @@ fn kerf_worker_handles_check_catalog_inspect_edit_and_isolates_project_fonts() {
     assert!(worker.wait().unwrap().success());
 }
 
-/// `kerf world build`: a disc that slides right over a flat background, with no depth
-/// measured, comes out as the background's shell and the disc as a body in front of it that
-/// moves right; the files it names hold the meshes it counts.
-#[test]
-fn kerf_world_build_makes_a_shell_and_a_moving_layer_in_front_of_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let (w, h) = (64usize, 48usize);
-    let mut observations = Vec::new();
-    let mut mask_paths = Vec::new();
-    for (frame, centre) in [20.0f64, 40.0].into_iter().enumerate() {
-        let mut rgb = vec![0u8; w * h * 3];
-        let mut mask = vec![0u8; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                let p = y * w + x;
-                let on = (x as f64 - centre).powi(2) + (y as f64 - 24.0).powi(2) < 64.0;
-                let colour = if on { [220, 40, 30] } else { [30, 60, 160] };
-                rgb[p * 3..p * 3 + 3].copy_from_slice(&colour);
-                mask[p] = u8::from(on) * 255;
-            }
-        }
-        std::fs::write(dir.path().join(format!("f{frame}.rgb")), rgb).unwrap();
-        std::fs::write(dir.path().join(format!("m{frame}.u8")), mask).unwrap();
-        observations.push(serde_json::json!({
-            "width": w, "height": h, "rgb_path": format!("f{frame}.rgb"),
-            "camera": {}, "at": frame as f64 * 0.5,
-        }));
-        mask_paths.push(format!("m{frame}.u8"));
-    }
-    let spec = serde_json::json!({
-        "observations": observations,
-        "layers": [
-            { "id": "disc", "mask_paths": mask_paths },
-            { "id": "never_seen", "mask_paths": ["empty.u8", "empty.u8"] },
-        ],
-        "default_depth": 1.4, "fg_relief": 0.06,
-        "bg_grid": [12, 8], "fg_grid": [8, 8], "atlas": [32, 32], "k_handles": 2,
-        "out_dir": "out",
-    });
-    std::fs::write(dir.path().join("empty.u8"), vec![0u8; w * h]).unwrap();
-    let spec_path = dir.path().join("build.json");
-    std::fs::write(&spec_path, spec.to_string()).unwrap();
-
-    let (stdout, stderr, ok) = kerf_direct(&["world", "build", spec_path.to_str().unwrap()]);
-    assert!(
-        ok,
-        "kerf world build failed: stdout={stdout} stderr={stderr}"
-    );
-    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    let objects = report["objects"].as_array().expect("objects");
-    let ids: Vec<&str> = objects
-        .iter()
-        .map(|o| o["bake"]["id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        ids,
-        ["bg_shell", "disc"],
-        "a layer no frame shows is left out"
-    );
-    for object in objects {
-        let count = |key: &str, each: u64| {
-            std::fs::metadata(object[key].as_str().unwrap())
-                .unwrap()
-                .len()
-                / each
-        };
-        let vertices = object["bake"]["vertex_count"].as_u64().unwrap();
-        assert_eq!(count("positions_f64_path", 24), vertices);
-        assert_eq!(count("uvs_f32_path", 8), vertices);
-        assert_eq!(
-            count("triangles_u32_path", 12),
-            object["bake"]["triangle_count"].as_u64().unwrap()
-        );
-    }
-    let (shell, disc) = (&objects[0], &objects[1]);
-    assert!(shell["track"].as_array().unwrap().is_empty());
-    assert_eq!(shell["bake"]["vertex_count"], 13 * 9);
-    // The disc: twenty pixels right in half a second, at the same height and depth.
-    let keys = disc["track"].as_array().unwrap();
-    assert_eq!(keys.len(), 2, "{disc}");
-    assert_eq!(keys[1]["at"], 0.5);
-    let at = |key: usize, axis: usize| keys[key]["pose"]["t"][axis].as_f64().unwrap();
-    assert!(at(1, 0) - at(0, 0) > 0.2, "it moves right: {keys:?}");
-    assert!((at(1, 1) - at(0, 1)).abs() < 1e-6 && (at(1, 2) - at(0, 2)).abs() < 1e-6);
-    // In front of the background it covers, back and all.
-    let far = |o: &serde_json::Value, bound: &str| o["bake"][bound][2].as_f64().unwrap();
-    assert!(far(disc, "bbox_max") < far(shell, "bbox_min"), "{report}");
-    assert_eq!(disc["bake"]["handles"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        std::fs::metadata(disc["cage_joints_path"].as_str().unwrap())
-            .unwrap()
-            .len(),
-        disc["bake"]["vertex_count"].as_u64().unwrap() * 8
-    );
-
-    // A frame twice the size of the first, with its mask at that size and a depth smaller
-    // than either, is read at the world's size: the world the same pictures make at one
-    // size, the disc where it was.
-    let twice = |plane: &[u8], each: usize| -> Vec<u8> {
-        let mut out = Vec::with_capacity(plane.len() * 4);
-        for y in 0..h * 2 {
-            for x in 0..w * 2 {
-                let p = ((y / 2) * w + x / 2) * each;
-                out.extend_from_slice(&plane[p..p + each]);
-            }
-        }
-        out
-    };
-    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
-    std::fs::write(dir.path().join("f1_twice.rgb"), twice(&read("f1.rgb"), 3)).unwrap();
-    std::fs::write(dir.path().join("m1_twice.u8"), twice(&read("m1.u8"), 1)).unwrap();
-    let flat =
-        |cells: usize| -> Vec<u8> { (0..cells).flat_map(|_| 1.4f32.to_le_bytes()).collect() };
-    std::fs::write(dir.path().join("flat.f32"), flat(w * h)).unwrap();
-    std::fs::write(dir.path().join("flat_small.f32"), flat(8 * 6)).unwrap();
-    let built = |spec: &serde_json::Value| -> serde_json::Value {
-        std::fs::write(&spec_path, spec.to_string()).unwrap();
-        let (stdout, stderr, ok) = kerf_direct(&["world", "build", spec_path.to_str().unwrap()]);
-        assert!(
-            ok,
-            "kerf world build failed: stdout={stdout} stderr={stderr}"
-        );
-        serde_json::from_str(stdout.trim()).unwrap()
-    };
-    let mut one_size = spec.clone();
-    one_size["layers"] = serde_json::json!([{ "id": "disc", "mask_paths": ["m0.u8", "m1.u8"] }]);
-    for frame in 0..2 {
-        one_size["observations"][frame]["depth_f32_path"] = "flat.f32".into();
-    }
-    let mut mixed = one_size.clone();
-    mixed["observations"][1]["width"] = (w * 2).into();
-    mixed["observations"][1]["height"] = (h * 2).into();
-    mixed["observations"][1]["rgb_path"] = "f1_twice.rgb".into();
-    for frame in 0..2 {
-        mixed["observations"][frame]["depth_f32_path"] = "flat_small.f32".into();
-        mixed["observations"][frame]["depth_size"] = serde_json::json!([8, 6]);
-    }
-    mixed["layers"][0]["mask_paths"][1] = "m1_twice.u8".into();
-    mixed["layers"][0]["mask_sizes"] = serde_json::json!([[w, h], [w * 2, h * 2]]);
-    let (same, resized) = (built(&one_size), built(&mixed));
-    for (a, b) in [(&same, &resized)] {
-        assert_eq!(a["objects"][1]["bake"]["id"], "disc", "{a}");
-        assert_eq!(b["objects"][1]["bake"]["id"], "disc", "{b}");
-        assert_eq!(
-            a["objects"][0]["bake"]["vertex_count"],
-            b["objects"][0]["bake"]["vertex_count"]
-        );
-        for (key, axis) in [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2)] {
-            let t = |r: &serde_json::Value| {
-                r["objects"][1]["track"][key]["pose"]["t"][axis]
-                    .as_f64()
-                    .unwrap()
-            };
-            assert!(
-                (t(a) - t(b)).abs() < 0.02,
-                "{key} {axis}: {} {}",
-                t(a),
-                t(b)
-            );
-        }
-    }
-    // Without its size said, a mask of another size is not the frame's.
-    mixed["layers"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("mask_sizes");
-    std::fs::write(&spec_path, mixed.to_string()).unwrap();
-    let (_, stderr, ok) = kerf_direct(&["world", "build", spec_path.to_str().unwrap()]);
-    assert!(!ok && stderr.contains("bytes"), "{stderr}");
-
-    // Two layers of one name, or a grid no picture has cells for, are refused and not built.
-    for (key, value) in [
-        (
-            "layers",
-            serde_json::json!([spec["layers"][0], spec["layers"][0]]),
-        ),
-        ("fg_grid", serde_json::json!([4294967296u64, 4294967296u64])),
-    ] {
-        let mut bad = spec.clone();
-        bad[key] = value;
-        std::fs::write(&spec_path, bad.to_string()).unwrap();
-        let (_, stderr, ok) = kerf_direct(&["world", "build", spec_path.to_str().unwrap()]);
-        assert!(!ok && !stderr.contains("panicked"), "{key}: {stderr}");
-    }
-}
-
 /// `kerf picture` finds what in a picture is not its border's colour, and with only the
-/// largest piece asked for leaves a speck out; guesses what the mask covers nearer than the
-/// rest; and molds it into a closed relief no wider than the mask, as high as was asked.
+/// largest piece asked for leaves a speck out; a picture file not of the size said is refused.
 #[test]
-fn kerf_picture_masks_a_disc_puts_it_in_front_and_molds_it() {
+fn kerf_picture_masks_a_disc() {
     let dir = tempfile::tempdir().unwrap();
     let (w, h) = (64usize, 48usize);
     // Off the middle, so a picture read mirrored or upside down is not the same one.
@@ -3734,89 +3222,6 @@ fn kerf_picture_masks_a_disc_puts_it_in_front_and_molds_it() {
         (5..7).all(|x| (39..41).all(|y| every[y * w + x] != 0)),
         "the speck is in the mask of every piece"
     );
-
-    asked(serde_json::json!({
-        "op": "nearness", "rgb_path": "p.rgb", "width": w, "height": h,
-        "mask": { "path": "mask.u8", "width": w, "height": h }, "out": "near.f32",
-    }));
-    let near: Vec<f32> = std::fs::read(dir.path().join("near.f32"))
-        .unwrap()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
-    assert_eq!(near.len(), w * h);
-    let nearest_behind = (0..w * h)
-        .filter(|p| largest[*p] == 0)
-        .map(|p| near[p])
-        .fold(0.0f32, f32::max);
-    let farthest_in_front = (0..w * h)
-        .filter(|p| largest[*p] != 0)
-        .map(|p| near[p])
-        .fold(1.0f32, f32::min);
-    assert!(
-        nearest_behind < farthest_in_front && near.iter().all(|v| (0.0..=1.0).contains(v)),
-        "{nearest_behind} {farthest_in_front}"
-    );
-
-    let mold = |mask: &str| {
-        asked(serde_json::json!({
-            "op": "mold", "rgb_path": "p.rgb", "width": w, "height": h,
-            "mask": { "path": mask, "width": w, "height": h },
-            "relief": 0.2, "grid": [32, 24], "solid_back": true,
-            "out_positions": "pos.f64", "out_uvs": "uv.f64", "out_indices": "tri.u32",
-        }))
-    };
-    let report = mold("mask.u8");
-    let floats = |name: &str| -> Vec<f64> {
-        std::fs::read(dir.path().join(name))
-            .unwrap()
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|b| f64::from_le_bytes(*b))
-            .collect()
-    };
-    let (positions, uvs) = (floats("pos.f64"), floats("uv.f64"));
-    let indices: Vec<u32> = std::fs::read(dir.path().join("tri.u32"))
-        .unwrap()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| u32::from_le_bytes(*b))
-        .collect();
-    let vertices = report["vertices"].as_u64().unwrap() as usize;
-    assert_eq!(report["closed"], true, "{report}");
-    assert_eq!(positions.len(), vertices * 3);
-    assert_eq!(uvs.len(), vertices * 2);
-    assert_eq!(
-        indices.len() as u64,
-        report["triangles"].as_u64().unwrap() * 3
-    );
-    assert!(!indices.is_empty() && indices.iter().all(|i| (*i as usize) < vertices));
-    // Every corner is where its place in the picture says, and none is off the disc by more
-    // than a cell of the grid, two pixels wide.
-    let mut highest = f64::MIN;
-    for (corner, uv) in positions.chunks(3).zip(uvs.chunks(2)) {
-        assert!(
-            from_disc(uv[0] * 64.0, uv[1] * 48.0) < 12.0 + 3.0,
-            "{corner:?} {uv:?}"
-        );
-        assert!((corner[0] - (uv[0] - 0.5) * 64.0 / 48.0).abs() < 1e-12);
-        assert!((corner[1] - (0.5 - uv[1])).abs() < 1e-12);
-        highest = highest.max(corner[2]);
-    }
-    assert!((highest - 0.2).abs() < 1e-6, "{highest}");
-    let lowest = positions.chunks(3).map(|c| c[2]).fold(f64::MAX, f64::min);
-    assert!(
-        lowest < -0.02 && lowest > -0.2,
-        "the back is behind the picture, and shallower than the front: {lowest}"
-    );
-
-    // A mask with nothing in it leaves no triangle.
-    std::fs::write(dir.path().join("none.u8"), vec![0u8; w * h]).unwrap();
-    assert_eq!(mold("none.u8")["triangles"], 0);
 
     // A picture file not of the size said is refused.
     std::fs::write(
@@ -3975,382 +3380,6 @@ fn kerf_picture_resizes_and_crops() {
     assert!(
         near(at(12, 16), red) && near(at(26, 16), blue),
         "the whole picture"
-    );
-}
-
-/// `kerf world observe`: under a camera that stands still, a disc that crosses a wall is what
-/// moves, in the frames that show it there; asked for depth with nothing to measure it by,
-/// it guesses one that puts the disc in front of the wall.
-#[test]
-fn kerf_world_observe_finds_what_moves_and_guesses_it_nearer() {
-    let dir = tempfile::tempdir().unwrap();
-    let (w, h) = (64usize, 48usize);
-    let on = |frame: usize, x: usize, y: usize| {
-        (x as f64 - (12.0 + 10.0 * frame as f64)).powi(2) + (y as f64 - 24.0).powi(2) < 49.0
-    };
-    let mut frames = Vec::new();
-    for frame in 0..5 {
-        let mut rgb = vec![0u8; w * h * 3];
-        for y in 0..h {
-            for x in 0..w {
-                let colour = if on(frame, x, y) {
-                    [220, 40, 30]
-                } else {
-                    [30, 60, 160]
-                };
-                rgb[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&colour);
-            }
-        }
-        std::fs::write(dir.path().join(format!("f{frame}.rgb")), rgb).unwrap();
-        frames.push(serde_json::json!({ "rgb_path": format!("f{frame}.rgb") }));
-    }
-    let spec = serde_json::json!({
-        "width": w, "height": h, "frames": frames,
-        "find_movers": true, "estimate_depth": true, "out_dir": "out",
-    });
-    let spec_path = dir.path().join("observe.json");
-    std::fs::write(&spec_path, spec.to_string()).unwrap();
-    let (stdout, stderr, ok) = kerf_direct(&["world", "observe", spec_path.to_str().unwrap()]);
-    assert!(
-        ok,
-        "kerf world observe failed: stdout={stdout} stderr={stderr}"
-    );
-    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(report["depth"], "guessed", "{report}");
-    for frame in 0..5 {
-        let mask = std::fs::read(report["mask_paths"][frame].as_str().unwrap()).unwrap();
-        let wrong = (0..w * h)
-            .filter(|p| (mask[*p] != 0) != on(frame, p % w, p / w))
-            .count();
-        assert_eq!(wrong, 0, "frame {frame}: the mask is the disc");
-        let depth: Vec<f32> = std::fs::read(report["depth_paths"][frame].as_str().unwrap())
-            .unwrap()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
-        let mean = |disc: bool| {
-            let of: Vec<f32> = (0..w * h)
-                .filter(|p| on(frame, p % w, p / w) == disc)
-                .map(|p| depth[p])
-                .collect();
-            of.iter().sum::<f32>() / of.len() as f32
-        };
-        assert!(
-            mean(true) < mean(false) - 0.5,
-            "frame {frame}: {} {}",
-            mean(true),
-            mean(false)
-        );
-    }
-
-    // Given the frames' motion layers as label maps half their size, what moves is what the
-    // labels say is not the background, each pixel reading the label at its own place.
-    let (lw, lh) = (w / 2, h / 2);
-    let label_at = |frame: usize, x: usize, y: usize| -> u8 {
-        if !on(frame, x * 2, y * 2) {
-            0
-        } else if x.is_multiple_of(2) {
-            255
-        } else {
-            1
-        }
-    };
-    let mut label_paths = Vec::new();
-    for frame in 0..5 {
-        let labels: Vec<u8> = (0..lw * lh)
-            .map(|p| label_at(frame, p % lw, p / lw))
-            .collect();
-        std::fs::write(dir.path().join(format!("labels{frame}.u8")), labels).unwrap();
-        label_paths.push(format!("labels{frame}.u8"));
-    }
-    let mut labelled = spec.clone();
-    labelled["estimate_depth"] = false.into();
-    labelled["layer_labels"] =
-        serde_json::json!({ "width": lw, "height": lh, "paths": label_paths });
-    std::fs::write(&spec_path, labelled.to_string()).unwrap();
-    let (stdout, stderr, ok) = kerf_direct(&["world", "observe", spec_path.to_str().unwrap()]);
-    assert!(
-        ok,
-        "kerf world observe failed: stdout={stdout} stderr={stderr}"
-    );
-    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    for frame in 0..5 {
-        let mask = std::fs::read(report["mask_paths"][frame].as_str().unwrap()).unwrap();
-        let wrong = (0..w * h)
-            .filter(|p| (mask[*p] != 0) != (label_at(frame, (p % w) / 2, (p / w) / 2) != 0))
-            .count();
-        assert_eq!(wrong, 0, "frame {frame}: the mask is the labels' own");
-    }
-    labelled["layer_labels"]["paths"] = serde_json::json!(["labels0.u8"]);
-    std::fs::write(&spec_path, labelled.to_string()).unwrap();
-    let (_, stderr, ok) = kerf_direct(&["world", "observe", spec_path.to_str().unwrap()]);
-    assert!(
-        !ok && stderr.contains("1 label maps for 5 frames"),
-        "{stderr}"
-    );
-
-    // Asked for nothing, it says nothing moves and gives no depth.
-    let mut idle = spec.clone();
-    idle["find_movers"] = false.into();
-    idle["estimate_depth"] = false.into();
-    std::fs::write(&spec_path, idle.to_string()).unwrap();
-    let (stdout, _, ok) = kerf_direct(&["world", "observe", spec_path.to_str().unwrap()]);
-    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert!(
-        ok && report["depth"] == "none" && report.get("mask_paths").is_none(),
-        "{report}"
-    );
-}
-
-/// `kerf world observe` under a camera that travels: a wall with detail all over, at the
-/// resting distance, slides across the picture as the camera moves sideways, and its depth
-/// is measured from the frames. With a patch that goes its own way across the wall no depth
-/// is given, and that is said. Cameras for some of the frames only are refused.
-#[test]
-fn kerf_world_observe_measures_depth_where_the_camera_travels_and_nothing_else_moves() {
-    let dir = tempfile::tempdir().unwrap();
-    let (w, h) = (96usize, 54usize);
-    // A wall of soft waves of grey, by where on the wall they are.
-    let wall = |x: i64, y: i64| -> u8 {
-        let (x, y) = (x as f64, y as f64);
-        (128.0 + 60.0 * (x * 0.35 + y * 0.21).sin() + 50.0 * (x * 0.11 - y * 0.4 + 1.0).sin()) as u8
-    };
-    let write = |mover: bool| -> serde_json::Value {
-        let mut frames = Vec::new();
-        for frame in 0..5usize {
-            // A camera `x` frame widths to the right sees a wall at the resting distance
-            // slid `x` widths to the left.
-            let slid = 2 * frame as i64;
-            let mut rgb = vec![0u8; w * h * 3];
-            for y in 0..h {
-                for x in 0..w {
-                    let patch = mover
-                        && (x as i64 - 10 - 14 * frame as i64).abs() < 8
-                        && (y as i64 - 27).abs() < 8;
-                    let colour = if patch {
-                        [230, 30, 30]
-                    } else {
-                        [wall(x as i64 + slid, y as i64); 3]
-                    };
-                    rgb[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&colour);
-                }
-            }
-            std::fs::write(dir.path().join(format!("t{frame}.rgb")), rgb).unwrap();
-            frames.push(serde_json::json!({
-                "rgb_path": format!("t{frame}.rgb"),
-                "camera": { "x": slid as f64 / w as f64 },
-            }));
-        }
-        serde_json::json!({
-            "width": w, "height": h, "frames": frames,
-            "find_movers": true, "estimate_depth": true, "out_dir": "out",
-        })
-    };
-    let spec_path = dir.path().join("observe.json");
-    let observe = |spec: &serde_json::Value| {
-        std::fs::write(&spec_path, spec.to_string()).unwrap();
-        kerf_direct(&["world", "observe", spec_path.to_str().unwrap()])
-    };
-
-    let still = write(false);
-    let (stdout, stderr, ok) = observe(&still);
-    assert!(
-        ok,
-        "kerf world observe failed: stdout={stdout} stderr={stderr}"
-    );
-    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(report["depth"], "measured", "{report}");
-    assert!(
-        report.get("mask_paths").is_none(),
-        "nothing moves: {report}"
-    );
-    let resting = 0.5 / 20f64.to_radians().tan();
-    let mut depth: Vec<f32> = std::fs::read(report["depth_paths"][2].as_str().unwrap())
-        .unwrap()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect();
-    depth.sort_by(f32::total_cmp);
-    let middle = f64::from(depth[depth.len() / 2]);
-    assert!(
-        (middle / resting - 1.0).abs() < 0.1,
-        "{middle} for a wall {resting} away"
-    );
-
-    let (stdout, stderr, ok) = observe(&write(true));
-    assert!(
-        ok,
-        "kerf world observe failed: stdout={stdout} stderr={stderr}"
-    );
-    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(report["depth"], "flat_under_motion", "{report}");
-    assert!(report.get("depth_paths").is_none(), "{report}");
-
-    let mut some = still.clone();
-    some["frames"][3].as_object_mut().unwrap().remove("camera");
-    let (_, stderr, ok) = observe(&some);
-    assert!(
-        !ok && stderr.contains("camera") && !stderr.contains("panicked"),
-        "{stderr}"
-    );
-}
-
-/// `kerf world fill-depth` given a size no map has, or files that are not of the size
-/// given, says so as a usage error and does not crash.
-#[test]
-fn kerf_world_fill_depth_refuses_a_size_its_files_are_not_of() {
-    let dir = tempfile::tempdir().unwrap();
-    let empty = dir.path().join("empty.u8");
-    std::fs::write(&empty, [0u8; 4]).unwrap();
-    // A size no map has is a usage error, not a crash.
-    let (_, stderr, ok) = kerf_direct(&[
-        "world",
-        "fill-depth",
-        "--size",
-        "4294967296x4294967296",
-        "--depth",
-        empty.to_str().unwrap(),
-        "--valid",
-        empty.to_str().unwrap(),
-        "--out",
-        dir.path().join("filled.f32").to_str().unwrap(),
-    ]);
-    assert!(
-        !ok && stderr.contains("--size") && !stderr.contains("panicked"),
-        "{stderr}"
-    );
-    let (_, stderr, ok) = kerf_direct(&[
-        "--errors",
-        "json",
-        "world",
-        "fill-depth",
-        "--size",
-        "2x2",
-        "--depth",
-        empty.to_str().unwrap(),
-        "--valid",
-        empty.to_str().unwrap(),
-        "--out",
-        dir.path().join("filled.f32").to_str().unwrap(),
-    ]);
-    assert!(
-        !ok && stderr.contains("\"USAGE\"") && stderr.contains("16"),
-        "{stderr}"
-    );
-}
-
-#[test]
-fn kerf_world_bake_batch_two_objects_shares_observations() {
-    let dir = tempfile::tempdir().unwrap();
-    let w = 24u32;
-    let h = 24u32;
-    let positions = vec![
-        [-0.5, -0.5, 0.0],
-        [0.5, -0.5, 0.0],
-        [-0.5, 0.5, 0.0],
-        [0.5, 0.5, 0.0],
-    ];
-    let uvs = vec![[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
-    let triangles = vec![[0u32, 2, 3], [0, 3, 1]];
-
-    // Shared RGB frames: left half warm orange (for obj_a), right half cool teal (for obj_b).
-    let mut rgb = vec![0u8; (w * h * 3) as usize];
-    let mut mask_a = vec![0u8; (w * h) as usize];
-    let mut mask_b = vec![0u8; (w * h) as usize];
-    for y in 0..h {
-        for x in 0..w {
-            let p = (y * w + x) as usize;
-            if x < w / 2 {
-                rgb[p * 3..p * 3 + 3].copy_from_slice(&[210, 120, 40]);
-                mask_a[p] = 255;
-            } else {
-                rgb[p * 3..p * 3 + 3].copy_from_slice(&[40, 180, 190]);
-                mask_b[p] = 255;
-            }
-        }
-    }
-
-    let atlas_a = dir.path().join("atlas_a.rgb");
-    let atlas_b = dir.path().join("atlas_b.rgb");
-    let batch_path = dir.path().join("batch_bake.json");
-    let spec = serde_json::json!({
-        "observations": [
-            {
-                "width": w,
-                "height": h,
-                "rgb_u8": rgb,
-                "camera": { "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0 }
-            }
-        ],
-        "objects": [
-            {
-                "id": "bg_shell",
-                "positions": positions,
-                "uvs": uvs,
-                "triangles": triangles,
-                "valid_masks": [mask_a],
-                "atlas_width": w,
-                "atlas_height": h,
-                "out_atlas_rgb_path": "atlas_a.rgb"
-            },
-            {
-                "id": "fg_0",
-                "positions": positions,
-                "uvs": uvs,
-                "triangles": triangles,
-                "valid_masks": [mask_b],
-                "atlas_width": w,
-                "atlas_height": h,
-                "out_atlas_rgb_path": "atlas_b.rgb"
-            }
-        ]
-    });
-    std::fs::write(&batch_path, serde_json::to_string(&spec).unwrap()).unwrap();
-
-    // Passing `--out-atlas` alongside a batch spec must be rejected rather than silently ignored.
-    let (_, err_flag, ok_flag) = kerf_direct(&[
-        "world",
-        "bake",
-        batch_path.to_str().unwrap(),
-        "--out-atlas",
-        atlas_a.to_str().unwrap(),
-    ]);
-    assert!(
-        !ok_flag && err_flag.contains("--out-atlas"),
-        "expected --out-atlas rejection on batch spec, got stderr={err_flag}"
-    );
-
-    let (stdout, stderr, ok) = kerf_direct(&["world", "bake", batch_path.to_str().unwrap()]);
-    assert!(
-        ok,
-        "batch kerf world bake failed: stdout={stdout} stderr={stderr}"
-    );
-    let rep: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    let objs = rep["objects"].as_array().expect("batch objects array");
-    assert_eq!(objs.len(), 2, "rep={rep}");
-    assert_eq!(objs[0]["id"], "bg_shell");
-    assert_eq!(objs[1]["id"], "fg_0");
-    assert!(objs[0]["observed_ratio"].as_f64().unwrap() > 0.35);
-    assert!(objs[1]["observed_ratio"].as_f64().unwrap() > 0.35);
-
-    let bytes_a = std::fs::read(&atlas_a).unwrap();
-    let bytes_b = std::fs::read(&atlas_b).unwrap();
-    assert_eq!(bytes_a.len(), (w * h * 3) as usize);
-    assert_eq!(bytes_b.len(), (w * h * 3) as usize);
-    // Inpainted single-color regions must stay distinct (orange vs teal).
-    assert!(
-        bytes_a[0] > 180 && bytes_a[2] < 70,
-        "atlas_a={:?}",
-        &bytes_a[..3]
-    );
-    assert!(
-        bytes_b[0] < 70 && bytes_b[2] > 160,
-        "atlas_b={:?}",
-        &bytes_b[..3]
     );
 }
 
@@ -4543,7 +3572,7 @@ fn kerf_world_track_help_and_smoke() {
     assert!(shots[0].get("shot_group").is_some(), "res={res}");
     assert!(shots[0].get("points_count").is_some(), "res={res}");
     assert!(res["script"].as_str().unwrap().contains("gen=camera@1"));
-    // What the Python SDK reads of a track (`World.from_video(track_camera=True)`): each
+    // What the Python SDK reads of a track (`WorldCamera.from_track_camera`): each
     // shot's span, and each key's time and camera, by these names and as numbers.
     for span in ["start_secs", "end_secs"] {
         assert!(shots[0][span].is_number(), "{span}: res={res}");
@@ -4557,70 +3586,11 @@ fn kerf_world_track_help_and_smoke() {
     }
     assert!(res.get("sampled").is_none(), "res={res}");
 
-    // The frames a world is made from, as `kerf world frames` reads them: from the video's
-    // first to its last, each a file of raw RGB, at the times the video shows them.
-    let (stdout, stderr, ok) = kerf_direct(&[
-        "--dir",
-        dir.path().to_str().unwrap(),
-        "world",
-        "frames",
-        "pan.mp4",
-        "--max-frames",
-        "5",
-        "--out-dir",
-        "read",
-    ]);
-    assert!(
-        ok,
-        "kerf world frames failed: stdout={stdout} stderr={stderr}"
-    );
-    let read: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(
-        (read["width"].as_u64(), read["height"].as_u64()),
-        (Some(240), Some(136))
-    );
-    assert_eq!(
-        (read["fps"].as_f64(), read["frames_in_video"].as_u64()),
-        (Some(24.0), Some(12))
-    );
-    let numbers: Vec<u64> = read["frame_numbers"]
-        .as_array()
-        .expect("frame numbers")
+    // The times of five of the video's frames, its first and its last among them.
+    let times: Vec<f64> = [0u32, 3, 6, 8, 11]
         .iter()
-        .map(|n| n.as_u64().unwrap())
+        .map(|n| f64::from(*n) / 24.0)
         .collect();
-    assert_eq!(
-        (numbers.len(), numbers[0], numbers[4]),
-        (5, 0, 11),
-        "{read}"
-    );
-    assert!(numbers.windows(2).all(|pair| pair[0] < pair[1]), "{read}");
-    let times: Vec<f64> = read["times_secs"]
-        .as_array()
-        .expect("times")
-        .iter()
-        .map(|t| t.as_f64().unwrap())
-        .collect();
-    for (time, number) in times.iter().zip(&numbers) {
-        assert!((time - *number as f64 / 24.0).abs() < 1e-3, "{read}");
-    }
-    assert_eq!(read["on_the_beat"], true);
-    assert!((read["duration_secs"].as_f64().unwrap() - 11.0 / 24.0).abs() < 1e-3);
-    let paths = read["frame_paths"].as_array().expect("frame paths");
-    assert_eq!(paths.len(), 5);
-    let frames: Vec<Vec<u8>> = paths
-        .iter()
-        .map(|path| std::fs::read(path.as_str().unwrap()).unwrap())
-        .collect();
-    assert!(frames.iter().all(|frame| frame.len() == 240 * 136 * 3));
-    // The camera pans: the last frame is not the first.
-    assert_ne!(frames[0], frames[4]);
-    // Every frame read is one of those the motion layers are to be found on.
-    let layers = &read["layers"];
-    let among = layers["frame_numbers"].as_array().expect("layer frames");
-    for (number, at) in numbers.iter().zip(layers["at"].as_array().expect("at")) {
-        assert_eq!(among[at.as_u64().unwrap() as usize].as_u64(), Some(*number));
-    }
 
     // Asked for the camera at the frames' times, the track says it at each: its own key at
     // a key's time, and between two keys a camera between theirs.

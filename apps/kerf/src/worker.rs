@@ -21,7 +21,6 @@ use std::sync::mpsc;
 use anyhow::Result;
 use clap::Parser;
 
-use crate::direct::WorldAction;
 use crate::{direct, error_json, requested_project, Args, Command};
 
 thread_local! {
@@ -143,11 +142,10 @@ fn answer(line: &str) -> serde_json::Value {
             Command::Scene { .. }
             | Command::Picture { .. }
             | Command::Index { .. }
+            | Command::World(_)
             | Command::Catalog(_)
             | Command::Inspect(_),
         ) => true,
-        // A world's `bake` may read its spec from the input, which here is the requests'.
-        Some(Command::World(world)) => !matches!(world.action, WorldAction::Bake { .. }),
         // Direct file-based `edit` (not `--propose` and not stdin `-`) needs neither stdin nor kerfd.
         Some(Command::Edit(edit)) => !edit.propose && edit.script.as_os_str() != "-",
         // File-based `check` (not stdin `-`) runs in-process when the project has no custom font dirs.

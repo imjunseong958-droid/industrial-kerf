@@ -38,10 +38,15 @@ output and the files it wrote. Runs in `auto` mode, otherwise saved and the user
 ## Dual-layer authoring & on-demand manuals
 - Use built-in tools for timeline editing, deterministic inspection/QC, Rust fitting/tracking, \
 G-buffer bundles, neural preview, and proposals. Author procedural 3D `.glb` assets, 4D \
-reconstructed footage worlds, and math-computed filters/transitions (`Kernel`/`Transition` + NumPy) \
+scenes, and math-computed filters/transitions (`Kernel`/`Transition` + NumPy) \
 in Python with the `kerf` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`) via \
 the `run` tool and stage non-destructively with `Project.stage_proposal()` / \
 `World.stage_proposal()` (`look(help=\"python\")`).
+- A shot that follows a reference video is one loop: measure the reference (`trackCamera`, \
+scene cuts, mattes, `proxy` `horizon`, `matchGrade`, `matchSensor`), author a 3D scene, render \
+its passes, compare them with the measurements (`proxy` `matte`/`fit`/`fitTrack`, `fit`), \
+refine, then a model makes the pixels (`make`). Measurements are targets to fit, never the \
+result (`look(skill=\"proxy-scene\")`).
 - Detailed field glossaries live on demand in `look(help=\"<topic>\")` (or `kerf://manual/<topic>`): \
 `cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, \
 `stability`, `edit`, `presets`, `steps`, `handoff`, `python`, `kernel`, `reference`.
@@ -250,7 +255,7 @@ pub(super) struct LookInput {
     pub(super) takes: Option<String>,
     /// Physics/camera/avoidance solver (`clip`+`target`+`at`, `follow`, `cameraPath`, or `separate`). See `help: "direct"`.
     pub(super) direct: Option<DirectInput>,
-    /// 4D proxy-scene tools (`autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`/`fitTrack`, `refs`, `trustOut`). See `help: "proxy"`.
+    /// Fit an authored 3D proxy to the reference and check it (`autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`/`fitTrack`, `refs`, `trustOut`). See `help: "proxy"`.
     pub(super) proxy: Option<ProxyInput>,
     /// Differentiable ASC CDL auto-grade solver (`clip`, `targetAt`/`targetMedia`) → `fx kernel.fx@1 stdlib="grade.cdl"` script.
     #[serde(rename = "matchGrade")]
@@ -394,7 +399,7 @@ pub(super) struct MeshInput {
     pub(super) camera: Option<CameraName>,
     /// External camera-path file (relative to project folder) to import onto `clip`.
     pub(super) from: Option<String>,
-    /// 0-based origin frame index of `from` matching the mesh reconstruction.
+    /// 0-based frame of `from` whose camera space the mesh file is in (default 0).
     pub(super) frame: Option<usize>,
     /// Frame rate (fps) of the external camera path `from`.
     #[schemars(extend("exclusiveMinimum" = 0))]
@@ -402,7 +407,7 @@ pub(super) struct MeshInput {
     /// Scale factor converting one unit of `from` into the mesh file's units.
     #[schemars(extend("exclusiveMinimum" = 0))]
     pub(super) scale: Option<f64>,
-    /// Another mesh clip id in the same reconstructed space to align beside.
+    /// Another mesh clip id whose file is in the same space as this one's, to place them together.
     pub(super) beside: Option<String>,
     /// Footage media id that `from` tracks, used to solve metric `scale`.
     pub(super) fits: Option<String>,
@@ -612,7 +617,7 @@ pub(crate) struct AutoBlockInput {
     #[serde(rename = "addRoom")]
     #[serde(default)]
     pub(crate) add_room: bool,
-    /// Project-relative output path for the extracted matte video.
+    /// Project-relative path to write the subject's tracked silhouette to, as a matte video.
     #[serde(rename = "matteOut")]
     pub(crate) matte_out: Option<String>,
     /// Project-relative output path for the per-pixel trust map video.
@@ -629,18 +634,18 @@ pub(crate) struct ProxyInput {
     /// Subset of 3D proxy clip ids to evaluate (default: all 3D clips).
     #[serde(default)]
     pub(crate) clips: Vec<String>,
-    /// Compute proxy-vs-matte silhouette coverage and IoU metrics.
+    /// How much of the frame the 3D set covers at `at` from orbit and crane views about `focusDepth` (`minCovered`, `worstView`).
     #[serde(default)]
     pub(crate) coverage: bool,
-    /// Estimate camera horizon pitch/roll from footage vanishing geometry.
+    /// Measure the horizon row (`v`) and camera tilt (`tiltDeg`; roll is not measured) from the vanishing lines of the program frame at `at`.
     #[serde(default)]
     pub(crate) horizon: bool,
-    /// Single sequence position to inspect or fit at.
+    /// Single sequence position for `horizon` and `coverage` (default `0f`).
     pub(crate) at: Option<String>,
-    /// Reference depth plane for single-frame projection checks.
+    /// World `z` (frame heights) of the point the `coverage` views turn about (default 2).
     #[serde(rename = "focusDepth")]
     pub(crate) focus_depth: Option<f64>,
-    /// Single proxy clip id to fit statically to `matte` at `at`.
+    /// Proxy clip id whose one pose (`x`, `y`, `z`, `scale`, `rotate_y`) is fitted to `matte` over `frames` sampled frames.
     pub(crate) fit: Option<String>,
     /// Proxy clip id to fit as a multi-knot 4D trajectory across `matte`.
     #[serde(rename = "fitTrack")]
@@ -650,16 +655,16 @@ pub(crate) struct ProxyInput {
     pub(crate) knots: Option<usize>,
     /// Lift 2D frame observations of a clip into a 3D world trajectory.
     pub(crate) lift: Option<LiftInput>,
-    /// End-to-end zero-model roto + 3D proxy blocking pipeline.
+    /// Place a built-in `kind` proxy and fit it to the reference in one call: horizon, silhouette track, ground lift, and fit, returned as a `script`.
     #[serde(rename = "autoBlock")]
     pub(crate) auto_block: Option<AutoBlockInput>,
-    /// Number of evenly spaced frames to sample (`1..=24`).
+    /// Number of evenly spaced matte frames `fit` (default 5) or `fitTrack` (default 6) samples (`1..=24`).
     #[schemars(range(min = 1, max = 24))]
     pub(crate) frames: Option<usize>,
     /// Select N diverse reference frames (`1..=16`) covering motion/viewpoints.
     #[schemars(range(min = 1, max = 16))]
     pub(crate) refs: Option<usize>,
-    /// Source media id to sample for `refs` or `horizon`.
+    /// Source media id that `refs` names in its `recipeArgs` (`first=`, `ref=`).
     pub(crate) media: Option<String>,
     /// Project-relative output path for the trust map video.
     #[serde(rename = "trustOut")]

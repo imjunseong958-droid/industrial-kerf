@@ -1,9 +1,9 @@
 """Standard Python authoring SDK for Industrial Kerf.
 
-Write normal Python (`for` loops, `numpy`, `PIL`, procedural PBR `.glb` 3D scenes,
-1:1 textured 2.5D/3D video relief molds, audio beat/cut detection, and DriveBlox
-Instance Memory) and compile deterministically to canonical `.kerf` IR rendered
-by Kerf's native `wgpu` engine.
+Write normal Python (`for` loops, `numpy`, `PIL`, procedural PBR `.glb` 3D scenes, authored
+4D worlds, camera tracks and motion layers measured from reference video, audio beat/cut
+detection, and DriveBlox Instance Memory) and compile deterministically to canonical `.kerf`
+IR rendered by Kerf's native `wgpu` engine.
 """
 
 from .glb import (
@@ -34,16 +34,12 @@ from .kernel import (
 from .project import ClipRef, DocumentError, EngineUnavailable, Project, Sequence, look, read_project
 from .vision import (
     analyze_video_beats_and_cuts,
-    estimate_depth_proxy,
     extract_foreground_mask,
     extract_instance_crop,
-    mold_frame_to_glb,
 )
 from .world import (
     SE3,
-    CageHandleInfo,
     CameraKey,
-    HandleRef,
     World,
     WorldCamera,
     WorldLight,
@@ -53,7 +49,6 @@ from .world import (
 __all__ = [
     "__version__",
     "engine_contract",
-    "CageHandleInfo",
     "CameraKey",
     "CLI_CONTRACT",
     "ClipRef",
@@ -61,7 +56,6 @@ __all__ = [
     "DocumentError",
     "EngineUnavailable",
     "GlbDocument",
-    "HandleRef",
     "KERNEL_OPS",
     "Kernel",
     "KerfError",
@@ -82,11 +76,9 @@ __all__ = [
     "WorldObject",
     "analyze_video_beats_and_cuts",
     "compile_check",
-    "estimate_depth_proxy",
     "extract_foreground_mask",
     "extract_instance_crop",
     "look",
-    "mold_frame_to_glb",
     "read_glb",
     "read_project",
     "tex_checker",

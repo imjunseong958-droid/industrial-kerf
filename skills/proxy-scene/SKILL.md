@@ -1,41 +1,49 @@
 ---
 name: proxy-scene
-description: Edit an existing video in 3D/4D by reconstructing a verified proxy scene (zero-model autoBlock), making exact camera, timing, motion, or VFX edits there, and re-rendering photorealistically.
+description: Make a shot that follows a reference video in 3D/4D by measuring the reference, authoring a proxy scene fitted to the measurements (zero-model autoBlock, fit), making exact camera, timing, motion, or VFX edits there, and having a model make the pixels.
 ---
 
-# Video editing via a verified 4D proxy scene
+# A shot that follows a reference video
 
-Use this workflow when an edit needs 3D consistency that 2D compositing or direct I2V cannot hold: novel camera moves (orbit, crane, whip), per-subject or per-limb retiming, multi-actor path edits, or 3D-interacting VFX. For color, cuts, or 2D inserts stay in normal editing or `footage-parts`; for small surface changes use direct I2V.
+Use this when a shot needs 3D consistency that 2D compositing or direct I2V cannot hold: novel camera moves (orbit, crane, whip), per-subject or per-limb retiming, multi-actor paths, or 3D-interacting VFX. Color, cuts, and 2D inserts stay in normal editing or `footage-parts`, small surface changes in direct I2V.
 
-## 1. Block a 3D proxy directly from footage (zero external ML models)
+One loop: measure the reference, author a 3D scene, render its passes, compare them with the measurements, refine, and let a model make the pixels. A measurement is a target to fit, never the result.
 
-- Inspect footage first (`look` with `media`, `sheet`, `facts`).
-- **One-shot `autoBlock`**: call `look` with `proxy: {"autoBlock": {"kind": "car"|"human"|"box"|"room", "clip": "<id>", "box": [x0,y0,x1,y1], "matteOut": "guides/matte.mp4", "trustOut": "guides/trust.mp4", "addRoom": true}}` (optional `inside`/`outside` hints). Estimates horizon, tracks silhouette, writes `matte.mp4` + `trust.mp4`, lifts 3D trajectory via Projective BA + Bilevel spline fit, and returns an edit script.
-- Solve a moving camera with `look` (`trackCamera: {}` — GRIC SO(3)/SE(3) VO emitting `gen=camera@1` keyframes; `backgroundOnly: true`, optional `excludeBox`/`fov`/`from`/`to`), estimate horizon (`look` `proxy: {"horizon": true}`), or import extrinsics (`look` `mesh: {"clip": "<set>", "from": "<cam.json>", "fits": "<media>"}`).
-- Built-in `gen=mesh@1` proxies: `kind=room`, `car`, `human` (`animation="walk"|"run"`, `parts="arms=... legs=..."`), `box`/`ball`/`cylinder`, or any `.glb`. Manual lift: `look` (`proxy: {"lift": {"clip": "<id>", "points": [...], "groundY": 0.55}}`).
-- **Procedural 3D `.glb` & 4D world reconstruction (`sdk/python/kerf`)**: author custom procedural PBR `.glb` assets (`Scene3D`, `Material`) or topology-agnostic footage-reconstructed 4D worlds with harmonic cages & SH lighting (`World.from_video` / `World.from_frames` → `kerf world build`) via the `run` tool (`run(script=...)`; `kerf run script.py` in a terminal) and stage non-destructively with `stage_proposal()` (`look(help="python")`).
+## 1. Measure the reference (zero external ML models)
 
-## 2. Verify and numerically fit before editing (layered gates)
+- Inspect it (`look` with `media`, `sheet`, `facts`); the `media` index has its scene cuts.
+- Camera: `look` `trackCamera: {}` (GRIC `gen=camera@1` keys per shot; `backgroundOnly: true`). Give `fov` when the lens is known.
+- Horizon: `look` `proxy: {"horizon": true}` (`v`, `tiltDeg`, no roll, `suggestedGroundY`) reads the program frame: measure before the scene covers the footage.
+- Subjects: a matte (white on black) from `autoBlock`'s `matteOut` or a segmentation step (`footage-parts`); motion layers from `kerf world segment` (`kerf.world.segment_video`).
 
-Accept each layer before advancing to the next (whole-frame overlap hides local errors):
+## 2. Author the scene
 
-- **L0/L1 Camera & grounding**: verify horizon/camera solve, then run `look` with `stands` and apply its grounding `script` before refining pose.
-- **L2 Silhouette & coverage**: call `look` with `fit: {"clip": "<id>", "box": [x0,y0,x1,y1], "from": "0f", "to": "24f", "keyframes": 5}` (or `"matte": "<matte>"`) for 7-DoF Euler-Lagrange trajectory fitting (`box`/`ball`/`cylinder`/`car`/`human`/`.glb`). Camera rests at `z=-1.3737` (`RESTING_FOV=40°`) looking `+Z` (`z=0` is the frame plane).
+- Built-in `gen=mesh@1` proxies (`kind=room|car|human|box|ball|cylinder`, `animation="walk"|"run"` on `human`) or any `.glb`, with `gen=camera@1` and `gen=light@1`.
+- **One-shot `autoBlock`**: `look` with `proxy: {"autoBlock": {"kind": "car"|"human"|"box"|"room", "clip": "<id>", "box": [x0,y0,x1,y1], "matteOut": "guides/matte.mp4", "trustOut": "guides/trust.mp4", "addRoom": true}}` (optional `inside`/`outside`) places that proxy and fits it to the reference: horizon, silhouette track, ground lift (Projective BA), silhouette fit (Bilevel spline), edit script.
+- By hand: `proxy: {"lift": {"clip": "<id>", "points": [...], "groundY": 0.55}}`.
+- Models of your own: `Scene3D`/`Material` via `run`, in a `World` with lights and the tracked camera (`WorldCamera.from_track_camera`), staged with `stage_proposal()` (`look(help="python")`).
+
+## 3. Render passes and compare (layered gates)
+
+Accept each layer before the next (whole-frame overlap hides local errors); refine and compare again until it holds:
+
+- **L0/L1 Camera & grounding**: check the camera solve and horizon, then run `look` with `stands` and apply its grounding `script` before refining pose.
+- **L2 Silhouette**: `look` `proxy: {"matte": "<matte>"}` scores IoU/Chamfer; refit with `proxy.fit`/`fitTrack` + `matte`, or `look` `fit: {"clip": "<id>", "box": [x0,y0,x1,y1], "from": "0f", "to": "24f", "keyframes": 5}` (7-DoF). A camera clip at rest (`z=0`) sees from world `z=-1.3737` (`RESTING_FOV=40°`) looking `+Z`; `z=0` is the frame plane.
 - **Toric framing**: `gen=camera@1` supports `look_at=<clip> framing=ecu|closeup|mcu|medium|full|wide headroom=... frame_x=... avoid=bottom|<clip_id> geodesic=true`.
 - Inspect G-buffer passes: `look` (`pass: "clay"|"depth"|"relative"|"normals"|"motion"|"ids"`) and `shows` at start/mid/end frames (check frame margins and occlusions). Before orbit/crane, check `look` (`proxy: {"coverage": true, "focusDepth": <z>}`); if `minCovered < 0.75`, add back/side geometry so novel views never expose empty backs.
 
-## 3. Edit cleanly in 4D
+## 4. Edit cleanly in 4D
 
 - **Frame-0 camera moves**: `look` (`direct: {"cameraPath": "orbit"|"crane"|"whip", "degrees": ..., "rise": ..., "focusDepth": ...}`) emits a `geodesic=true` `gen=camera@1` script locked to Frame 0.
 - **Per-subject & per-part retiming**: key `seconds={...}`, `past_end=extrapolate|loop|hold|rest`, `parts="arms=1.6 legs=0.5 turn=0"`, and `morphs`/`morph_weight`.
 - **Multi-actor avoidance**: `look` (`direct: {"separate": ["a1", "a2", ...]}`) for CBF separation with Frame 0 locked.
 - **Parametric 3D VFX**: parametrize by `START`, `DURATION`, `STRENGTH` via scene queries (verify 4 settings); camera/AOV post uses `kernel.fx@1` (`depth`/`normal`/`velocity`/`ids`) on `gen=camera@1`.
 
-## 4. Select multi-view references, render, and pass L5 stability QC
+## 5. Generate the pixels and pass L5 stability QC
 
 - Complementary appearance frames: `look` (`proxy: {"refs": 4, "media": "<src>"}`) returns Frame-0-anchored `recipeArgs`.
 - Multi-pass conditioning: use `guide_trust=guides/trust.mp4` with `trust_mode="spectral_rms"` or a lossless `.kpb` bundle (`render` `bundle: {"out": "assets/passes.kpb", "includeBg": true, "cleanPlate": true}` — 16-bit depth + `"bg"` + clean-plate `"mask"` when `frames >= 3`). `wan-vace` accepts `guide=assets/passes.kpb` with `bg_preserve`, `auto_lighting`, `window_frames`, `color_lock`, DriveBlox `memory_bank`/`memory_strength`, and 4D λ-control (`edit_lambda`, `region_lambdas="#rrggbb=0.8"`, `checkpoint_steps="8,16"`, `fork_branch`, `reentry_step`, `code_only`).
-- Fast lookdev preview (`auto`): `make` `preview: {"prompt": "...", "still": true, "at": "0f", "bgPreserve": true}` (or `"still": false, "seconds": 0.5, "cleanPlate": true, "decode": "vae"|"surrogate"` plus λ/checkpoint/memory flags) runs `POST /v1/preview` inline before full `make`.
+- Fast lookdev preview (`auto`): `make` `preview: {"prompt": "...", "still": true, "at": "0f", "bgPreserve": true}` (a short clip with `"still": false`; more flags in `help: "steps"`) runs `POST /v1/preview` inline before full `make`.
 - Wire steps:
   1. `step <shot> add render <proxy-seq> {clay.mp4} size=<W>x<H> rate=<R> pass=clay`, or with `{passes.kpb}` and no `pass=` to draw the lossless bundle in the making. A step is `render`, `generate`, or `join`: the `render` tool's `bundle` is a tool argument, not a step.
   2. `step <shot> add generate model=<renderer> prompt="<appearance + edited action>" guide={clay.mp4} first=<src>@0f ref=<src>@<f1>f ... [guide_trust=guides/trust.mp4] [bg_preserve=true] [auto_lighting=true] seconds=<S> seed=<N>` (`guide={passes.kpb}` for step 1's bundle, `guide=assets/passes.kpb` for one the `render` tool wrote).

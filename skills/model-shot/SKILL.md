@@ -35,10 +35,13 @@ description: Block a shot in Kerf and have a video model film it, from a guide s
   drawn in them, unlit without a PBR number, `cel_bands`, or `unlit=false`.
   `animation="Walk"` plays one of its animations, by name or number,
   looping; `seconds={0f:0 48f:1}` retimes it.
-- A set rebuilt from a shot is seen through the shot's camera: `look`
-  with `mesh: {"clip": "set", "camera": "shot"}` returns the lines that
-  add a camera of the file, or with `from` one a model wrote. What is
-  added stands in the set, before or behind its walls.
+- A set authored to follow a filmed shot is seen through that shot's
+  camera: `look` with `trackCamera` measures it and returns the lines that
+  key a `gen=camera@1`. A `.glb` set that holds its own camera gives it
+  with `mesh: {"clip": "set", "camera": "shot"}`, or with `from` one a
+  model wrote. What is added stands in the set, before or behind its
+  walls. The footage is a target to match, not the take: the model makes
+  the picture (`proxy-scene`).
 - In depth x runs right, y down, and z away from the viewer, in frame
   heights (x in frame widths); `depth` gives a flat clip sides. What is
   nearer is drawn over what is farther. Make a floor a large clip tipped

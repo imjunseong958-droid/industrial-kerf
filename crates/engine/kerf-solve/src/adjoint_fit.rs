@@ -687,7 +687,7 @@ impl LocalMesh {
     /// meshes (`<= max_tris`) untouched.
     ///
     /// A cage goes with it: a cluster's vertex takes the mean of its members' weights, cut to
-    /// its four largest and brought back to a sum of one, as a baked cage's weights are. The
+    /// its four largest and brought back to a sum of one, as a skin's weights are. The
     /// handles and their anchors are the file's, so a pose fitted on the LOD is a pose of the
     /// full mesh; what differs is the surface between cluster centres, where the full mesh
     /// keeps every vertex's own weights.

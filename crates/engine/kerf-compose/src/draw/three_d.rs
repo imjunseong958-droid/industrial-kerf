@@ -412,8 +412,7 @@ fn parse_sh_coeffs(text: &str) -> Option<[[f32; 9]; 3]> {
 /// `n = [nx, ny, nz]`.
 ///
 /// Uses the exact unnormalized 9-term polynomial basis matching standard Ramamoorthi–Hanrahan
-/// least-squares SH normal equations (shared identically by `kerf-gpu/src/depth.wgsl::sh_eval`,
-/// `world_atlas.rs`, and `sdk/python/kerf/world.py`):
+/// least-squares SH normal equations (shared identically by `kerf-gpu/src/depth.wgsl::sh_eval`):
 /// `B(n) = [1.0, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1.0, nx*nz, nx*nx - ny*ny]`.
 #[inline]
 fn eval_sh_order2(coeffs: &[[f32; 9]; 3], normal: Vector) -> [f32; 3] {

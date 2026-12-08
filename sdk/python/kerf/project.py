@@ -2,7 +2,7 @@
 
 Lets frontier VLMs author timelines, 3D PBR meshes, lighting rigs, cameras, transitions,
 subtitles, and DriveBlox Instance Memory registrations in 100% standard Python (`for` loops,
-functions, math, `Scene3D`, `mold_frame_to_glb`) while keeping `project.kerf` flat,
+functions, math, `Scene3D`, `World`) while keeping `project.kerf` flat,
 deterministic, SHA-256 cacheable, and Git-mergeable.
 """
 
@@ -122,7 +122,7 @@ def _fmt_scalar_kf(v: Any) -> str:
 
 
 class _KeyedText(str):
-    """A keyframe group whose keys hold text, not numbers (a mesh clip's keyed cage `handles`),
+    """A keyframe group whose keys hold text, not numbers (a mesh clip's keyed `handles`),
     as the document wrote it, braces and all. The SDK does not read inside it, and `_fmt_value`
     writes it back unchanged."""
 

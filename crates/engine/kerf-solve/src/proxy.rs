@@ -414,7 +414,7 @@ pub struct ViewCoverage {
     pub empty: f64,
 }
 
-/// Summary of how well a reconstructed 3D set covers the frame from nearby novel viewpoints.
+/// Summary of how well an authored 3D set covers the frame from nearby novel viewpoints.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CoverageReport {
     pub at_frame: i64,
@@ -2967,7 +2967,7 @@ pub fn write_grey_masks_video(masks: &[BinaryMask], fps: u32, out_path: &Path) -
     Ok(())
 }
 
-/// Parameters for one-shot zero-model video-to-3D-proxy sketching ([`auto_block_proxy`]).
+/// Parameters for one-shot zero-model fitting of an authored proxy to a reference ([`auto_block_proxy`]).
 pub struct AutoBlockSpec<'a> {
     /// Target coarse 3D proxy primitive kind (`"car"`, `"human"`, `"box"`, or `"room"`).
     pub kind: &'a str,
@@ -2994,7 +2994,7 @@ pub struct AutoBlockSpec<'a> {
     pub trust_out: Option<&'a Path>,
 }
 
-/// Result of one-shot zero-model video-to-3D-proxy sketching ([`auto_block_proxy`]).
+/// Result of one-shot zero-model fitting of an authored proxy to a reference ([`auto_block_proxy`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutoBlockReport {
     pub clip: String,
@@ -3374,7 +3374,7 @@ fn proxy_kind_defaults(kind: &str) -> (&'static str, [f64; 3], &'static str, Opt
     }
 }
 
-/// One-shot zero-model video-to-3D-proxy pipeline:
+/// One-shot zero-model pipeline fitting an authored proxy to a reference:
 /// 1. Estimates horizon & camera tilt on Frame 0 via structure-tensor $\mathbb{P}^{2*}$ duality.
 /// 2. Tracks subject silhouettes across `from..=to` via `kerf_track::follow_object` (zero ML).
 /// 3. Optionally rasterizes `matte.mp4` directly from the tracked polygons.

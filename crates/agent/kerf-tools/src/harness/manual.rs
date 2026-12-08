@@ -106,10 +106,10 @@ Five zero-model visual trackers:
         body: "\
 # `look(mesh={\"clip\": \"<id>\", ...})`
 
-Inspects a `gen=mesh@1` clip's glTF file and extracts cameras or aligns reconstructed sets:
+Inspects a `gen=mesh@1` clip's glTF file, reads the cameras it holds or a camera path file, and places meshes made in one space together:
 - Basic: returns `triangles`, `size` (at `height=1`), `animations` (`name`, `number`, `seconds`, `playing`), and `cameras` (`name`, `number`, `fov`).
 - `camera`: name or index of an embedded glTF camera → returns `gen=camera@1` `script` (onto `as` or a new camera) matching the mesh clip's placement and animation.
-- `beside`: another mesh clip in the same reconstructed space → returns `height`/`x`/`y`/`z` `script` aligning them into one set.
+- `beside`: another mesh clip whose file is in the same space → returns `height`/`x`/`y`/`z` `script` placing the two together as one set.
 - `from`: external camera path file (`extrinsics`/`intrinsics` per frame, or a single vertical FOV number) with optional `frame` (default 0), `rate`, `scale`, `lens`, `as`.
 - `fits`: footage media id for `from` → solves world `scale` (and `fit.lens` when `lens` omitted) against footage frames, reporting `error` (out of 255) and `sure` confidence ratio.",
     },
@@ -141,19 +141,19 @@ Aligns recordings of the same event by audio against the first media:
     },
     Topic {
         name: "proxy",
-        summary: "4D proxy-scene autoBlock, horizon, matte IoU/Chamfer, lift, fit/fitTrack, adjoint `fit`, refs, trustOut, and `.kpb` `bundle`.",
+        summary: "Fitting an authored 3D proxy to a reference video: autoBlock, horizon, matte IoU/Chamfer, lift, fit/fitTrack, adjoint `fit`, coverage, refs, trustOut, and `.kpb` `bundle`.",
         body: "\
 # `look(proxy={...})`, `look(fit={...})`, & `render(bundle={...})`
 
-Zero-model 4D proxy-scene verification, lifting, fitting, reference selection, and G-buffer bundling:
-- `proxy.autoBlock`: one-shot video-to-3D sketching (`kind`: `car|human|box|room`, `inside`/`outside`/`box`, `from`/`to`, `groundY`, `smooth`, `knots`, `refine`, `addRoom`, `matteOut`, `trustOut`) — estimates horizon, tracks silhouette, lifts and fits a proxy in one call.
-- `proxy.horizon: true` (optional `at`, `focusDepth`): projective horizon / ground-plane estimation.
-- `proxy.matte` (+ optional `clips`): silhouette IoU & Chamfer score against a matte video.
-- `proxy.coverage: true`: probes novel-view 3D set coverage.
+Fit an authored 3D proxy to measurements of the reference video, and check it. A measurement (horizon, matte, tracked contacts) is a target to fit, never the result: the passes of the authored scene guide a model, which makes the pixels (`make`). All zero-model:
+- `proxy.autoBlock`: places a built-in `kind` proxy and fits it to the reference in one call (`kind`: `car|human|box|room`, `inside`/`outside`/`box`, `from`/`to`, `groundY`, `smooth`, `knots`, `refine`, `addRoom`, `matteOut`, `trustOut`) — measures the horizon, tracks the subject's silhouette, lifts its ground contacts into a path, fits the proxy to the silhouette, and returns the `script`.
+- `proxy.horizon: true` (optional `at`): measures the horizon from the vanishing lines of the program frame at `at`: `v` (row, `0` top .. `1` bottom), `tiltDeg` (camera pitch; roll is not measured), `confidence`, `pairs`, and `suggestedGroundY`.
+- `proxy.matte` (+ optional `clips`): silhouette IoU & Chamfer score of the rendered proxies against a matte video (white on black).
+- `proxy.coverage: true` (optional `at`, `focusDepth`, default 2): how much of the frame the 3D set covers from orbit ±45°, orbit +90°, and crane views about `focusDepth` (`minCovered`, `worstView`); flat backdrops out of depth do not count.
 - `proxy.lift`: projects tracked 2D foot/wheel contacts `(frame, u, v, heightShare)` onto `groundY` via projective Gauss-Newton smoothing → returns 3D `set` script.
 - `proxy.fit` (static clip id) / `proxy.fitTrack` (multi-knot spline, `knots: 2..6`) + `matte`: optimizes 3D pose against a matte video.
 - `look(fit={...})`: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit (`clip`, `matte` or `box`+`inside`/`outside`, `at` or `from`/`to`/`keyframes:1..16`, `allowTiltRoll`, `iterations:5..160`, `cage:true` to fit a skinned clip's `handles` too).
-- `proxy.refs` (`1..16`, optional `media`, `clips`): submodular K-frame selection anchored at Frame 0 maximizing 3D surface coverage.
+- `proxy.refs` (`1..16`, optional `media`, `clips`): submodular K-frame selection anchored at Frame 0 maximizing 3D surface coverage; with `media`, `recipeArgs` names it (`first=`, `ref=`).
 - `proxy.trustOut` + `matte`: writes epistemic conditioning trust video (`guide_trust`).
 - `render(bundle={...})`: single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `width`, `height`, `fps`, `frames`/`at`, `includeBg`, `cleanPlate`) — zero FFmpeg, 16-bit depth.",
     },
@@ -223,7 +223,7 @@ Physics & cinematography solvers returning ready-to-run `edit` scripts:
 # Python authoring with the `kerf` SDK
 
 Use `look`, `edit`, `render`, `make` for timeline edits, deterministic inspection, Rust fitting/tracking, `.kpb` bundles, neural preview, and quick changes.
-Use the **`run` tool** with the `kerf` SDK for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, and 4D footage world reconstruction (`World`). Pass the source as `run(script=..., name=...)`: it is kept as `scripts/<name>.py` and run in the project folder (relative paths are the project's), and the result carries `stdout`/`stderr`, `exit`, and the files it `wrote`. Reuse `name` to revise a script; `run(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, the script is saved, and the user starts it themself by sending `/run scripts/<name>.py` in the chat (the editor offers it as a button, and you are then told what it did), by switching the chat to Auto, or with `kerf run scripts/<name>.py` in a terminal.
+Use the **`run` tool** with the `kerf` SDK for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, and authored 4D scenes (`World`). Pass the source as `run(script=..., name=...)`: it is kept as `scripts/<name>.py` and run in the project folder (relative paths are the project's), and the result carries `stdout`/`stderr`, `exit`, and the files it `wrote`. Reuse `name` to revise a script; `run(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, the script is saved, and the user starts it themself by sending `/run scripts/<name>.py` in the chat (the editor offers it as a button, and you are then told what it did), by switching the chat to Auto, or with `kerf run scripts/<name>.py` in a terminal.
 
 ```python
 import numpy as np
@@ -255,10 +255,10 @@ script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
 - `Project.stage_proposal()` / `World.stage_proposal()` compiles into canonical `.kerf` edit operations so untouched user tracks stay intact and the change appears as a reviewable proposal, exactly as one from `edit` does; `print()` the receipt to read it in the result.
 - Two spaces meet here. A `.glb` is glTF's: `+Y` up, `+Z` toward the viewer, any unit. The timeline is Kerf's: `+X` right, `+Y` down, `+Z` away, in frame heights. A mesh clip does not place a file's coordinates in the world: it centres the file's box and scales it to the clip's `height`, then puts that at the clip's `x`/`y`/`z`. So build a model about its own middle at any size, and place and size it with the clip.
 - The package runs the `kerf` program for what only the engine knows, and first asks it what it speaks (`kerf contract`): a `kerf` of another version of the commands is refused as `kerf.ContractMismatch`, which names both. `kerf.__version__` is the package's, and `kerf.engine_contract(path)` what a `kerf` says. A command of the engine's that fails raises `kerf.KerfError`, whose `code` says which failure it is (`RUNTIME_UNAVAILABLE`, `REVISION_CONFLICT`, ..., or `FAILED`) and whose `engine_unreachable` whether kerfd was out of reach: decide by those, not by the words.
-- `World.from_video(video, track_camera=True, fov=<degrees>)` solves the camera with the engine's tracker. Give `fov` when the lens is known: without it a camera moving past a flat scene cannot be told from one that turns, and is solved as a turn.
+- A shot that follows a reference video is authored, not taken from it. Measure the reference: `look(trackCamera={...})` for the camera (`WorldCamera.from_track_camera(report)` reads it), `kerf.world.segment_video(path)` for what moves apart from the background, `look(proxy={\"horizon\": True})`, `look(matchGrade=...)`. Build the scene from `Scene3D` models, lights and that camera (`World.add_scene3d`, `World.add_light`), render its passes, compare them with the measurements (`look(proxy={\"matte\": ...})`, `look(fit=...)`), refine, and let a model make the pixels with a `generate` step. A measurement is a target to fit, never the result.
+- Give `trackCamera` an `fov` when the lens is known: without it a camera moving past a flat scene cannot be told from one that turns, and is solved as a turn.
 - `Scene3D` makes `box`, `beveled_box`, `plane`, `quad`, `sphere`, `cylinder`, `cone`, `torus`, `lathe`, `tube`, `strut`, `truss_span`, `mesh` and `skinned_mesh`, under a `group` if wanted, most with `pos`, `rot` (degrees) and `scale` (`tube`, `strut`, `truss_span` and `skinned_mesh` are placed by their own points), and all with `mat=Material(color, roughness, metallic, emissive, texture=tex_checker()/tex_wood()/..., unlit, alpha)`; `animate_node` keys a node, and `add_texture` and `set_node_extras` carry the rest. Sizes are each maker's own first arguments (`box((w, h, d))`, `plane(width, depth)`, `sphere(radius)`): print `help(Scene3D.plane)` in a script rather than guess one. `Project.save()` warns of what the engine would refuse in the document it wrote.
 - Read before you compute: `kerf.read_project()` is the project's document as the engine reads it (sequences, tracks, clips in whole frames, parameters with keyframes), and `read_glb(path).meshes()` gives each mesh of a `.glb` as NumPy `positions` `(N, 3)` and `triangles` `(T, 3)` (with `normals`, `uvs`, `colors`). `Scene3D.mesh(positions, triangles)` takes the same arrays back, so a mesh can be read, changed with NumPy (`.copy()` an array first: what is read is a read-only view of the file) and written again.
-- A world from a video has the video's frames and, unchanged, draws the video again; check that before editing it (`kerf render` both and compare). A flat background and flat layers in front are the default. `estimate_depth=True` with `track_camera=True` measures depth from the frames when the camera travels and nothing else moves; it is a guess from single pictures otherwise, and then usually worse than flat.
 - `World.save()` writes the world into `project.kerf` (its clips and the `.glb` files they name), which `look(world=true)` reads.
 - `Project.save()` writes a standalone `project.kerf` from scratch (for batch/headless creation when no daemon is active).",
     },

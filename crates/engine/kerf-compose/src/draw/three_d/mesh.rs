@@ -86,7 +86,7 @@ struct Part {
     /// Declarative clip-level `unlit=auto|true|false` override (`Some(true)` forces 1:1 unlit
     /// footage, `Some(false)` forces Cook–Torrance PBR without rewriting the glTF).
     unlit_override: Option<bool>,
-    /// The specular picture a world bake left with it ([`Mesh::specular_at`]).
+    /// The specular picture its file carries with it ([`Mesh::specular_at`]).
     specular: Option<super::gltf::SpecularMap>,
 }
 
@@ -100,7 +100,7 @@ impl Part {
     /// - `unlit=true` always forces 1:1 unlit albedo (no lighting).
     /// - `unlit=false` always enables relightable Cook–Torrance PBR (even on `KHR_materials_unlit`).
     /// - `unlit=auto` (`None`):
-    ///   - `KHR_materials_unlit` is unlit (1:1 video relief molds / baked scans).
+    ///   - `KHR_materials_unlit` is unlit (1:1 albedo / baked scans).
     ///   - Legacy textured/vertex-colored glTFs with NO explicit PBR factors on a legacy clip remain
     ///     unlit (preserving baked scans and existing tests).
     ///   - Any glTF authoring `metallicFactor`/`roughnessFactor`/`emissiveFactor` or any clip with
@@ -733,7 +733,7 @@ impl Mesh {
     }
 }
 
-/// A mesh as one draw of it sees it, for the specular pictures a world bake left with its parts
+/// A mesh as one draw of it sees it, for the specular pictures its file carries with its parts
 /// ([`super::gltf::SpecularMap`]): its corners and the ways they face in the world, where the
 /// eye is there, and the size of its own picture each triangle reads (`sizes`, as
 /// [`Mesh::own_color`] has them).
@@ -747,8 +747,8 @@ struct BakedSpecular<'a> {
 
 impl BakedSpecular<'_> {
     /// The light the specular picture of `part` sends the eye from where its `triangle` is
-    /// `shares` of each of its corners: `gain * S(uv) * max(n.h, 0)^exponent`, as the bake that
-    /// made the picture fitted it (`evaluate_rank2_atlas` in `kerf-engine`), `h` halfway
+    /// `shares` of each of its corners: `gain * S(uv) * max(n.h, 0)^exponent`, as its file says
+    /// it, `h` halfway
     /// between the way to the eye and the lobe's way to its light, and `n` the way the place
     /// faces, turned toward the eye. None where the part has no such picture or the lobe sends
     /// nothing. It is the shot's own light: what draws the part adds it to the part's color

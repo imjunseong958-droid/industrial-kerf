@@ -1,14 +1,11 @@
 //! Pluggable neural and zero-model oracle traits for Industrial Kerf's 4D spacetime engine.
 //!
-//! Kerf's core 4D spacetime IR, projective UV atlases, BBW cages, and symplectic/XPBD physics
-//! operate strictly **zero-model by default** — deterministic, offline, and exact. Where
-//! inverse problems hit fundamental ill-posedness (monocular metric depth, open-vocabulary
-//! matting, fast equilibrium finding for stiff nonlinear potentials such as NeDO-style neural
-//! descent optimizers, generative synthesis, or future 4D spatial acoustics), external models
-//! plug in strictly through the five traits defined here:
+//! Kerf's symplectic/XPBD physics operates strictly **zero-model by default** — deterministic,
+//! offline, and exact. Where a problem asks more than that (fast equilibrium finding for stiff
+//! nonlinear potentials such as NeDO-style neural descent optimizers, generative synthesis, or
+//! future 4D spatial acoustics), external models plug in strictly through the three traits
+//! defined here:
 //!
-//! - [`DepthOracle`]: monocular / metric depth estimation with deterministic fallback.
-//! - [`MatteOracle`]: foreground segmentation / alpha matting with deterministic fallback.
 //! - [`PhysicsOptimizer`]: variational incremental-potential minimization ($\nabla E(q^*) = 0$)
 //!   with [`MonotoneGuardedOptimizer`] enforcing strict Lyapunov energy decrease ($E(q) \le E(q_0)$).
 //! - [`RenderOracle`]: generative guide/video/inpaint synthesis bridged to `kerf-generate-api`.
@@ -27,8 +24,6 @@
 )]
 
 pub mod audio;
-pub mod depth;
-pub mod matte;
 pub mod physics;
 pub mod registry;
 #[cfg(feature = "render")]
@@ -37,8 +32,6 @@ pub mod render;
 pub use audio::{
     AcousticFrame, AcousticFrameRequest, AudioOracle, SilentAudioOracle, SpatialAudioSource,
 };
-pub use depth::{DepthFrameRef, DepthMap, DepthOracle, FlatPlaneDepthOracle};
-pub use matte::{AlphaChannelMatteOracle, MatteMask, MatteOracle, MatteRequest};
 pub use physics::{
     BacktrackingGradientOptimizer, EnergyEvaluation, MonotoneGuardedOptimizer, OptimizeConfig,
     OptimizeOutcome, PhysicsOptimizer, VariationalEnergy, VariationalState,

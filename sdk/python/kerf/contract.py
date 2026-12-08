@@ -16,7 +16,7 @@ from typing import Any
 __version__ = "0.1.8"
 """This package's version: the version of the Kerf it ships in."""
 
-CLI_CONTRACT = 1
+CLI_CONTRACT = 2
 """The version of `kerf`'s commands and the JSON they print that this package reads. A `kerf`
 adds commands, flags and fields without moving it; it moves when a command or flag is renamed
 or taken away, or a field of that JSON renamed, retyped or taken away."""
@@ -24,32 +24,24 @@ or taken away, or a field of that JSON renamed, retyped or taken away."""
 WORLD_ANCHOR_SCHEMA = "kerf.world.v2"
 """What a world's anchor file names itself by, under `asset.extras.kerf.schema`."""
 
-WORLD_OBJECT_SCHEMA = "kerf.world.object.v1"
-"""What an object file of a world names itself by."""
-
 WORLD_SHEET_SCHEMA = "kerf.world.sheet.v1"
 """What a world's matrix sheet names itself by."""
 
-REQUIRES = ("errors-json", "proposals-json", "index", "world-build", "world-observe", "picture", "world-frames", "world-build-sizes", "world-cage", "scene", "worker", "view-written", "edit-view", "scene-png", "view-lines", "view-pose-keys", "look")
+REQUIRES = ("errors-json", "proposals-json", "index", "picture", "scene", "worker", "view-written", "edit-view", "scene-png", "view-lines", "view-pose-keys", "look")
 """What this package relies on that a `kerf` of this contract's version may be too early to
 have, by the names `kerf contract` lists as `features`: failures as JSON (`--errors json`),
 proposals read and answered as JSON (`--json`), a media file read by the engine
-(`kerf index`), a world's meshes and tracks made by it (`kerf world build`), what a
-video's frames show (`kerf world observe`), one picture's foreground, nearness and relief
-mesh (`kerf picture`), the frames of a video read for a world with the camera at their
-times (`kerf world frames`, `kerf world track --sample-at`), a world built from frames,
-depths and masks at their own sizes (`depth_size`, `mask_sizes`), the numbers of a world
-object's `.glb` (`kerf world cage`), a scene's `.glb` and textures (`kerf scene`),
-commands answered by one process that stays (`kerf worker`), a document's keyed
-parameters as it writes them, read even where it is refused (`kerf check --view`),
-what an edit script sets, as the engine runs it (`kerf edit --view`), a picture's
-pixels written as a PNG (`kerf scene`, op `png`), each line of a document as the
-engine's lexer takes it apart (`lines` of `kerf check --view`), a clip's pose numbers
-keyed frame by frame, on a world's own frames where it asks (`poseKeys` of the same view,
+(`kerf index`), one picture's foreground and crop (`kerf picture`), a scene's `.glb`
+and textures (`kerf scene`), commands answered by one process that stays (`kerf worker`), a
+document's keyed parameters as it writes them, read even where it is refused
+(`kerf check --view`), what an edit script sets, as the engine runs it (`kerf edit --view`),
+a picture's pixels written as a PNG (`kerf scene`, op `png`), each line of a document as the
+engine's lexer takes it apart (`lines` of `kerf check --view`), a clip's pose numbers keyed
+frame by frame, on a world's own frames where it asks (`poseKeys` of the same view,
 `--view-fps`), and direct access to built-in `look` analyzers and Rust solvers (`kerf look`)."""
 
-SCHEMAS = (WORLD_ANCHOR_SCHEMA, WORLD_OBJECT_SCHEMA, WORLD_SHEET_SCHEMA)
-"""Every schema this package writes or reads by name."""
+SCHEMAS = (WORLD_ANCHOR_SCHEMA, WORLD_SHEET_SCHEMA)
+"""Every world schema this package names, which the `kerf` it runs must read."""
 
 
 class EngineUnavailable(RuntimeError):
@@ -159,6 +151,6 @@ def check(kerf_bin: str) -> dict[str, Any]:
     missing = [name for name in SCHEMAS if not isinstance(known, list) or name not in known]
     if missing:
         raise ContractMismatch(
-            f"{theirs} does not read {', '.join(missing)}, which this SDK ({__version__}) writes."
+            f"{theirs} does not read {', '.join(missing)}, which this SDK ({__version__}) names."
         )
     return said

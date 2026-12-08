@@ -244,51 +244,6 @@ impl Mul for Mat4 {
     }
 }
 
-/// Solve a 4×4 linear system $A x = b$ via Gaussian elimination with partial pivoting.
-/// Returns `None` if singular (`|pivot| <= 1e-15`) or non-finite.
-pub fn solve_4x4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
-    for col in 0..4 {
-        let mut pivot_row = col;
-        let mut best = a[col][col].abs();
-        for (r, row) in a.iter().enumerate().skip(col + 1) {
-            let v = row[col].abs();
-            if v > best {
-                best = v;
-                pivot_row = r;
-            }
-        }
-        if !best.is_finite() || best <= 1e-15 {
-            return None;
-        }
-        if pivot_row != col {
-            a.swap(col, pivot_row);
-            b.swap(col, pivot_row);
-        }
-        let pivot = a[col][col];
-        for r in (col + 1)..4 {
-            let factor = a[r][col] / pivot;
-            a[r][col] = 0.0;
-            for c in (col + 1)..4 {
-                a[r][c] -= factor * a[col][c];
-            }
-            b[r] -= factor * b[col];
-        }
-    }
-    let mut x = [0.0; 4];
-    for r in (0..4).rev() {
-        let mut sum = b[r];
-        for c in (r + 1)..4 {
-            sum -= a[r][c] * x[c];
-        }
-        let val = sum / a[r][r];
-        if !val.is_finite() {
-            return None;
-        }
-        x[r] = val;
-    }
-    Some(x)
-}
-
 /// Invert a row-major 3×3 matrix via exact cofactors (`None` if singular or non-finite).
 pub fn invert_3x3(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
     let c00 = m[1][1] * m[2][2] - m[1][2] * m[2][1];
@@ -361,22 +316,6 @@ mod tests {
                     proptest::prop_assert!((round.0[r][c] - m1.0[r][c]).abs() < 1e-5);
                 }
             }
-        }
-    }
-
-    #[test]
-    fn solve_4x4_recovers_solution() {
-        let a = [
-            [4.0, 1.0, 0.0, 0.5],
-            [1.0, 3.0, -1.0, 0.0],
-            [0.0, -1.0, 5.0, 2.0],
-            [0.5, 0.0, 2.0, 6.0],
-        ];
-        let want = [1.5, -2.0, 0.25, 3.0];
-        let b = Mat4(a).mul_vec4(want);
-        let got = solve_4x4(a, b).expect("well-conditioned system solves");
-        for k in 0..4 {
-            assert!((got[k] - want[k]).abs() < 1e-12);
         }
     }
 }
