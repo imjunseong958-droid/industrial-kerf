@@ -21,6 +21,7 @@
 use serde::{Deserialize, Serialize};
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
+pub mod bvh;
 pub mod dual;
 pub mod gauge;
 pub mod lie;
