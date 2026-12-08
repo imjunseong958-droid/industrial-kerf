@@ -10,7 +10,8 @@ A script says what a scene holds and `kerf` makes the file (`kerf scene`):
 - Procedural PBR textures (`tex_wood`, `tex_concrete`, `tex_checker`, `tex_stripes`,
   `tex_water`, `tex_gradient`), `tex_image` for a picture of one's own, and
   `project_mesh_textures` / `ProjectedTextures` to camera-project calibrated reference frames
-  onto an authored mesh's UV atlas (`op: "project"`).
+  onto an authored mesh's UV atlas (`op: "project"`), and `render_vdtm_view` / `VdtmRender` for
+  UV-free render-time novel-view camera projection (`op: "vdtm"`).
 - glTF 2.0 `extras` on the asset, nodes and materials, plus auxiliary embedded images
   (`Scene3D.add_texture`), and `read_glb` to read all of it back.
 
@@ -24,6 +25,7 @@ without. `read_glb` and `tex_image` of a PNG need no engine.
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -1480,12 +1482,65 @@ class ProjectedTextures:
     sh_probe: dict | None = None
     precision_f32: bytes | None = None
     anisotropy_f32: bytes | None = None
+    albedo_png: bytes | None = None
+    visibility_png: bytes | None = None
+    irradiance_f32: bytes | None = None
+    shadow_albedo: dict | None = None
+    ghosting_png: bytes | None = None
+    displacement_uv_f32: bytes | None = None
+    displacement_world_f32: bytes | None = None
+    slip_f32: bytes | None = None
+    normal_offset_f32: bytes | None = None
+    condition_f32: bytes | None = None
+    displacement: dict | None = None
+
+
+@dataclass(frozen=True)
+class VdtmRender:
+    """Output of :func:`render_vdtm_view` (`kerf scene`, ``op: "vdtm"``).
+
+    UV-free render-time multi-view camera projection (Unstructured Lumigraph Rendering with
+    depth-gated Heckbert EWA pullback) directly on the authored triangle mesh.
+    """
+
+    rgb_png: bytes
+    alpha_png: bytes
+    trust_png: bytes
+    residual_png: bytes
+    width: int
+    height: int
+    mesh_pixels: int
+    observed_pixels: int
+    observed_ratio: float
+    mean_precision: float
+    mean_residual: float
+    max_residual: float
+    sheaf: dict
+    report: dict
+    depth_f32: bytes | None = None
+    precision_f32: bytes | None = None
+
+
+def _unwrap_scalar(value: object) -> object:
+    if (
+        hasattr(value, "item")
+        and callable(value.item)
+        and not isinstance(value, (int, float, bool, str, bytes))
+        and getattr(value, "ndim", 0) == 0
+    ):
+        return value.item()
+    return value
+
+
+def _strict_bool(value: object, name: str) -> bool:
+    raw = _unwrap_scalar(value)
+    if not isinstance(raw, bool):
+        raise ValueError(f"{name} must be a bool, got {type(value).__name__}")
+    return raw
 
 
 def _json_scalar(value: object, name: str) -> float:
-    raw = value
-    if hasattr(raw, "item") and callable(raw.item) and not isinstance(raw, (int, float, bool, str, bytes)):
-        raw = raw.item()
+    raw = _unwrap_scalar(value)
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"{name} must be a finite number, got {type(value).__name__}")
     try:
@@ -1498,9 +1553,7 @@ def _json_scalar(value: object, name: str) -> float:
 
 
 def _strict_int(value: object, name: str) -> int:
-    raw = value
-    if hasattr(raw, "item") and callable(raw.item) and not isinstance(raw, (int, float, bool, str, bytes)):
-        raw = raw.item()
+    raw = _unwrap_scalar(value)
     if isinstance(raw, bool) or not isinstance(raw, int):
         raise ValueError(f"{name} must be an integer, got {type(value).__name__}")
     return int(raw)
@@ -1528,9 +1581,7 @@ def _png_dimensions(raw: bytes) -> tuple[int, int] | None:
 
 
 def _mask_elem_to_u8(value: object, name: str) -> int:
-    raw = value
-    if hasattr(raw, "item") and callable(raw.item) and not isinstance(raw, (int, float, bool, str, bytes)):
-        raw = raw.item()
+    raw = _unwrap_scalar(value)
     if isinstance(raw, bool):
         return 255 if raw else 0
     if isinstance(raw, (int, float)):
@@ -1550,28 +1601,30 @@ def _coerce_raw_bytes(src: object, name: str) -> bytes:
     raise ValueError(f"{name} must be bytes, bytearray, or memoryview, got {type(src).__name__}")
 
 
-def _coerce_camera_dict(cam: object, idx: int) -> dict[str, float]:
+def _coerce_camera_dict(cam: object, idx: int, *, label: str | None = None) -> dict[str, float]:
+    prefix = label if label is not None else f"observation {idx} camera"
     fields = ("x", "y", "z", "pan", "tilt", "roll", "fov")
     if isinstance(cam, dict):
         extra = set(cam) - set(fields)
         if extra:
-            raise ValueError(f"observation {idx} camera has unexpected keys: {sorted(extra)}")
-        return {str(k): _json_scalar(v, f"observation {idx} camera.{k}") for k, v in cam.items()}
+            raise ValueError(f"{prefix} has unexpected keys: {sorted(extra, key=repr)}")
+        return {str(k): _json_scalar(v, f"{prefix}.{k}") for k, v in cam.items()}
     if all(hasattr(cam, f) for f in ("x", "y", "z", "pan", "tilt", "roll")):
-        out = {f: _json_scalar(getattr(cam, f), f"observation {idx} camera.{f}") for f in ("x", "y", "z", "pan", "tilt", "roll")}
+        out = {f: _json_scalar(getattr(cam, f), f"{prefix}.{f}") for f in ("x", "y", "z", "pan", "tilt", "roll")}
         if hasattr(cam, "fov"):
-            out["fov"] = _json_scalar(getattr(cam, "fov"), f"observation {idx} camera.fov")
+            out["fov"] = _json_scalar(getattr(cam, "fov"), f"{prefix}.fov")
         return out
-    raise ValueError(f"observation {idx} camera must be a dict or CameraKey with {fields}, got {type(cam).__name__}")
+    raise ValueError(f"{prefix} must be a dict or CameraKey with {fields}, got {type(cam).__name__}")
 
 
-def _coerce_pose_dict(pose: object, idx: int) -> dict:
+def _coerce_pose_dict(pose: object, idx: int, *, label: str | None = None) -> dict:
+    prefix = label if label is not None else f"observation {idx} object_pose"
     if isinstance(pose, dict):
         extra = set(pose) - {"r", "R", "t"}
         if extra:
-            raise ValueError(f"observation {idx} object_pose has unexpected keys: {sorted(extra)}")
+            raise ValueError(f"{prefix} has unexpected keys: {sorted(extra, key=repr)}")
         if "r" in pose and "R" in pose:
-            raise ValueError(f"observation {idx} object_pose cannot specify both 'r' and 'R'")
+            raise ValueError(f"{prefix} cannot specify both 'r' and 'R'")
         r_src = pose["r"] if "r" in pose else pose.get("R")
         t_src = pose.get("t")
     elif hasattr(pose, "R") and hasattr(pose, "t"):
@@ -1581,18 +1634,18 @@ def _coerce_pose_dict(pose: object, idx: int) -> dict:
         r_src = getattr(pose, "r")
         t_src = getattr(pose, "t")
     else:
-        raise ValueError(f"observation {idx} object_pose must be a dict or SE3, got {type(pose).__name__}")
+        raise ValueError(f"{prefix} must be a dict or SE3, got {type(pose).__name__}")
     if r_src is None or t_src is None:
-        raise ValueError(f"observation {idx} object_pose requires both 'r' (3×3) and 't' (3)")
-    r_rows_raw = _coerce_row(r_src, 3, f"observation {idx} object_pose.r")
-    r_rows = [_coerce_row(row, 3, f"observation {idx} object_pose.r[{a}]") for a, row in enumerate(r_rows_raw)]
-    t_vals = _coerce_row(t_src, 3, f"observation {idx} object_pose.t")
+        raise ValueError(f"{prefix} requires both 'r' (3×3) and 't' (3)")
+    r_rows_raw = _coerce_row(r_src, 3, f"{prefix}.r")
+    r_rows = [_coerce_row(row, 3, f"{prefix}.r[{a}]") for a, row in enumerate(r_rows_raw)]
+    t_vals = _coerce_row(t_src, 3, f"{prefix}.t")
     return {
         "r": [
-            [_json_scalar(r_rows[a][b], f"observation {idx} object_pose.r[{a}][{b}]") for b in range(3)]
+            [_json_scalar(r_rows[a][b], f"{prefix}.r[{a}][{b}]") for b in range(3)]
             for a in range(3)
         ],
-        "t": [_json_scalar(t_vals[a], f"observation {idx} object_pose.t[{a}]") for a in range(3)],
+        "t": [_json_scalar(t_vals[a], f"{prefix}.t[{a}]") for a in range(3)],
     }
 
 
@@ -1613,6 +1666,12 @@ def _write_mask_entry(
             (tmp / mname).write_bytes(raw)
             entry["mask_png_path"] = mname
         else:
+            if expected_size is not None:
+                exp_w, exp_h = expected_size
+                if len(raw) != exp_w * exp_h:
+                    raise ValueError(
+                        f"observation {idx} raw mask length {len(raw)} != expected {exp_w * exp_h} ({exp_w}×{exp_h})"
+                    )
             mname = f"mask_{idx}.bin"
             (tmp / mname).write_bytes(raw)
             entry["mask_path"] = mname
@@ -1635,6 +1694,12 @@ def _write_mask_entry(
                 im.convert("RGBA").save(tmp / mname, format="PNG")
                 entry["mask_png_path"] = mname
             return
+        if expected_size is not None:
+            exp_w, exp_h = expected_size
+            if len(raw) != exp_w * exp_h:
+                raise ValueError(
+                    f"observation {idx} raw mask length {len(raw)} != expected {exp_w * exp_h} ({exp_w}×{exp_h})"
+                )
         mname = f"mask_{idx}.bin"
         (tmp / mname).write_bytes(raw)
         entry["mask_path"] = mname
@@ -1644,8 +1709,9 @@ def _write_mask_entry(
         mask_src.convert("RGBA").save(tmp / mname, format="PNG")
         entry["mask_png_path"] = mname
         return
-    if np is not None and isinstance(mask_src, np.ndarray):
-        arr = np.asarray(mask_src)
+    xp = _np()
+    if xp is not None and isinstance(mask_src, xp.ndarray):
+        arr = xp.asarray(mask_src)
         if arr.ndim != 2:
             raise ValueError(f"observation {idx} mask array must be 2D (H, W), got shape {arr.shape}")
         if expected_size is not None:
@@ -1654,16 +1720,16 @@ def _write_mask_entry(
                 raise ValueError(
                     f"observation {idx} mask shape {arr.shape} does not match frame (H={exp_h}, W={exp_w})"
                 )
-        if arr.dtype == np.bool_:
-            u8 = np.where(arr, np.uint8(255), np.uint8(0))
-        elif arr.dtype == np.uint8:
-            u8 = np.ascontiguousarray(arr)
-        elif np.issubdtype(arr.dtype, np.number) and not np.issubdtype(arr.dtype, np.complexfloating):
-            u8 = np.where(arr > 0, np.uint8(255), np.uint8(0))
+        if arr.dtype == xp.bool_:
+            u8 = xp.where(arr, xp.uint8(255), xp.uint8(0))
+        elif arr.dtype == xp.uint8:
+            u8 = xp.ascontiguousarray(arr)
+        elif xp.issubdtype(arr.dtype, xp.number) and not xp.issubdtype(arr.dtype, xp.complexfloating):
+            u8 = xp.where(arr > 0, xp.uint8(255), xp.uint8(0))
         else:
             raise ValueError(f"observation {idx} mask array dtype {arr.dtype} must be bool or real numeric")
         mname = f"mask_{idx}.bin"
-        (tmp / mname).write_bytes(np.ascontiguousarray(u8).tobytes())
+        (tmp / mname).write_bytes(xp.ascontiguousarray(u8).tobytes())
         entry["mask_path"] = mname
         return
     if isinstance(mask_src, (list, tuple)) and mask_src and isinstance(mask_src[0], (list, tuple)):
@@ -1696,6 +1762,322 @@ def _write_mask_entry(
     raise ValueError(f"observation {idx} unsupported mask type {type(mask_src).__name__}")
 
 
+def _coerce_mesh_geometry(
+    positions: Sequence[Sequence[float]],
+    triangles: Sequence[Sequence[int]],
+    normals: Sequence[Sequence[float]] | None,
+) -> tuple[list[list[float]], list[list[int]], list[list[float]] | None]:
+    pos_list: list[list[float]] = []
+    for vi, p in enumerate(positions):
+        row = _coerce_row(p, 3, f"positions[{vi}]")
+        pos_list.append([
+            _json_scalar(row[0], f"positions[{vi}].x"),
+            _json_scalar(row[1], f"positions[{vi}].y"),
+            _json_scalar(row[2], f"positions[{vi}].z"),
+        ])
+    tri_list: list[list[int]] = []
+    for ti, t in enumerate(triangles):
+        row = _coerce_row(t, 3, f"triangles[{ti}]")
+        tri_list.append([
+            _strict_int(row[0], f"triangles[{ti}][0]"),
+            _strict_int(row[1], f"triangles[{ti}][1]"),
+            _strict_int(row[2], f"triangles[{ti}][2]"),
+        ])
+    n_verts = len(pos_list)
+    if n_verts == 0 or not tri_list:
+        raise ValueError("mesh must contain at least one vertex and one triangle")
+    for ti, (a, b, c) in enumerate(tri_list):
+        if a < 0 or b < 0 or c < 0 or a >= n_verts or b >= n_verts or c >= n_verts:
+            raise ValueError(f"triangle {ti} index ({a}, {b}, {c}) out of range 0..{n_verts}")
+
+    norm_list: list[list[float]] | None = None
+    if normals is not None:
+        norm_list = []
+        for vi, n in enumerate(normals):
+            row = _coerce_row(n, 3, f"normals[{vi}]")
+            norm_list.append([
+                _json_scalar(row[0], f"normals[{vi}].x"),
+                _json_scalar(row[1], f"normals[{vi}].y"),
+                _json_scalar(row[2], f"normals[{vi}].z"),
+            ])
+        if len(norm_list) != n_verts:
+            raise ValueError(f"normal count {len(norm_list)} does not match vertex count {n_verts}")
+    return pos_list, tri_list, norm_list
+
+
+def _serialize_observations(tmp: Path, observations: Sequence[dict], n_verts: int) -> list[dict]:
+    allowed_obs_keys = {
+        "rgb_bytes",
+        "image",
+        "width",
+        "height",
+        "camera",
+        "object_pose",
+        "deformed_positions",
+        "mask",
+    }
+    obs_specs: list[dict] = []
+    for idx, obs in enumerate(observations):
+        if not isinstance(obs, dict):
+            raise ValueError(f"observation {idx} must be a dict, got {type(obs).__name__}")
+        extra_keys = set(obs) - allowed_obs_keys
+        if extra_keys:
+            raise ValueError(f"observation {idx} has unexpected keys: {sorted(extra_keys, key=repr)}")
+        has_raw = obs.get("rgb_bytes") is not None
+        has_img = obs.get("image") is not None
+        if has_raw and has_img:
+            raise ValueError(f"observation {idx}: give either 'image' or 'rgb_bytes', not both")
+        entry: dict = {}
+        expected_size: tuple[int, int] | None = None
+        if has_raw:
+            if obs.get("width") is None or obs.get("height") is None:
+                raise ValueError(f"observation {idx} with 'rgb_bytes' requires 'width' and 'height'")
+            ow = _strict_int(obs["width"], f"observation {idx} width")
+            oh = _strict_int(obs["height"], f"observation {idx} height")
+            if ow < 1 or oh < 1:
+                raise ValueError(f"observation {idx} width/height must be positive, got {ow}×{oh}")
+            raw = _coerce_raw_bytes(obs["rgb_bytes"], f"observation {idx} rgb_bytes")
+            want_rgb = ow * oh * 3
+            if len(raw) != want_rgb:
+                raise ValueError(
+                    f"observation {idx} rgb_bytes length {len(raw)} != expected {want_rgb} ({ow}×{oh}×3)"
+                )
+            name = f"obs_{idx}.rgb"
+            (tmp / name).write_bytes(raw)
+            entry["rgb_path"] = name
+            entry["width"] = ow
+            entry["height"] = oh
+            expected_size = (ow, oh)
+        elif has_img:
+            png_bytes = tex_image(obs["image"])
+            name = f"obs_{idx}.png"
+            (tmp / name).write_bytes(png_bytes)
+            entry["png_path"] = name
+            expected_size = _png_dimensions(png_bytes)
+            if obs.get("width") is not None:
+                ow = _strict_int(obs["width"], f"observation {idx} width")
+                if ow < 1:
+                    raise ValueError(f"observation {idx} width must be positive, got {ow}")
+                entry["width"] = ow
+            if obs.get("height") is not None:
+                oh = _strict_int(obs["height"], f"observation {idx} height")
+                if oh < 1:
+                    raise ValueError(f"observation {idx} height must be positive, got {oh}")
+                entry["height"] = oh
+        else:
+            raise ValueError(f"observation {idx} requires 'image' or 'rgb_bytes'")
+
+        if obs.get("camera") is not None:
+            entry["camera"] = _coerce_camera_dict(obs["camera"], idx)
+        if obs.get("object_pose") is not None:
+            entry["object_pose"] = _coerce_pose_dict(obs["object_pose"], idx)
+        if obs.get("deformed_positions") is not None:
+            dp_list = []
+            for vi, p in enumerate(obs["deformed_positions"]):
+                row = _coerce_row(p, 3, f"observation {idx} deformed_positions[{vi}]")
+                dp_list.append([
+                    _json_scalar(row[0], f"observation {idx} deformed.x"),
+                    _json_scalar(row[1], f"observation {idx} deformed.y"),
+                    _json_scalar(row[2], f"observation {idx} deformed.z"),
+                ])
+            if len(dp_list) != n_verts:
+                raise ValueError(
+                    f"observation {idx} deformed_positions count {len(dp_list)} != vertex count {n_verts}"
+                )
+            entry["deformed_positions"] = dp_list
+        if obs.get("mask") is not None:
+            _write_mask_entry(tmp, idx, obs["mask"], entry, expected_size=expected_size)
+        obs_specs.append(entry)
+    return obs_specs
+
+
+def _run_scene_json(spec_path: Path, op_name: str) -> dict:
+    from .contract import KerfError
+
+    ran = _kerf_ran(_find_kerf_bin(), ["scene", str(spec_path)])
+    lines = [line for line in ran.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise KerfError(f"`kerf scene` returned empty output for op={op_name}")
+    try:
+        report = json.loads(lines[-1])
+    except ValueError as err:
+        raise KerfError(f"`kerf scene` returned unreadable JSON: {err}") from err
+    if not isinstance(report, dict):
+        raise KerfError(f"`kerf scene` returned non-object JSON: {type(report).__name__}")
+    return report
+
+
+def _coerce_shadow_albedo_cfg(value: dict | bool | None) -> dict | None:
+    if value is None or value is False:
+        return None
+    if value is True:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"shadow_albedo must be None, bool, or a config dict, got {type(value).__name__}")
+    allowed = {
+        "key_to_light_dir",
+        "key_rgb",
+        "ambient_rgb",
+        "light_angular_radius_deg",
+        "shadow_rays",
+        "shadow_bias",
+        "min_irradiance",
+        "albedo_clamp",
+        "refine_light_from_visibility",
+        "normalize_exposure",
+        "double_sided",
+    }
+    extra = set(value) - allowed
+    if extra:
+        raise ValueError(f"shadow_albedo has unexpected keys: {sorted(extra, key=repr)}")
+    out: dict = {}
+    if value.get("key_to_light_dir") is not None:
+        row = _coerce_row(value["key_to_light_dir"], 3, "shadow_albedo.key_to_light_dir")
+        vec = [_json_scalar(row[i], f"shadow_albedo.key_to_light_dir[{i}]") for i in range(3)]
+        if max(abs(vec[0]), abs(vec[1]), abs(vec[2])) == 0.0:
+            raise ValueError("shadow_albedo.key_to_light_dir must be nonzero")
+        out["key_to_light_dir"] = vec
+    for key in ("key_rgb", "ambient_rgb"):
+        if value.get(key) is not None:
+            row = _coerce_row(value[key], 3, f"shadow_albedo.{key}")
+            rgb = [_json_scalar(row[i], f"shadow_albedo.{key}[{i}]") for i in range(3)]
+            if any(c < 0.0 for c in rgb):
+                raise ValueError(f"shadow_albedo.{key} entries must be non-negative, got {rgb}")
+            out[key] = rgb
+    if "light_angular_radius_deg" in value:
+        ang = _json_scalar(value["light_angular_radius_deg"], "shadow_albedo.light_angular_radius_deg")
+        if not (0.0 <= ang <= 89.0):
+            raise ValueError(f"shadow_albedo.light_angular_radius_deg must be within [0, 89], got {ang}")
+        out["light_angular_radius_deg"] = ang
+    if "shadow_rays" in value:
+        rays = _strict_int(value["shadow_rays"], "shadow_albedo.shadow_rays")
+        if not (1 <= rays <= 256):
+            raise ValueError(f"shadow_albedo.shadow_rays must be within 1..=256, got {rays}")
+        out["shadow_rays"] = rays
+    if "shadow_bias" in value:
+        bias = _json_scalar(value["shadow_bias"], "shadow_albedo.shadow_bias")
+        if bias < 0.0:
+            raise ValueError(f"shadow_albedo.shadow_bias must be non-negative, got {bias}")
+        out["shadow_bias"] = bias
+    for key in ("min_irradiance", "albedo_clamp"):
+        if key in value:
+            v = _json_scalar(value[key], f"shadow_albedo.{key}")
+            if v <= 0.0:
+                raise ValueError(f"shadow_albedo.{key} must be positive, got {v}")
+            out[key] = v
+    for key in ("refine_light_from_visibility", "double_sided"):
+        if key in value:
+            out[key] = _strict_bool(value[key], f"shadow_albedo.{key}")
+    if "normalize_exposure" in value and value["normalize_exposure"] is not None:
+        out["normalize_exposure"] = _strict_bool(value["normalize_exposure"], "shadow_albedo.normalize_exposure")
+    return out
+
+
+def _coerce_displacement_cfg(value: dict | bool | None, n_obs: int) -> dict | None:
+    if value is None or value is False:
+        return None
+    if value is True:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"displacement must be None, bool, or a config dict, got {type(value).__name__}")
+    allowed = {
+        "double_sided",
+        "depth_tol_rel",
+        "depth_tol_abs",
+        "min_view_cos",
+        "regularization",
+        "normal_regularization",
+        "max_displacement_world",
+        "ghosting_threshold_world",
+        "ghosting_scale_world",
+        "exposure_mode",
+        "exposure_anchor",
+        "reference",
+        "window_radius",
+    }
+    extra = set(value) - allowed
+    if extra:
+        raise ValueError(f"displacement has unexpected keys: {sorted(extra, key=repr)}")
+    out: dict = {}
+    if "double_sided" in value:
+        out["double_sided"] = _strict_bool(value["double_sided"], "displacement.double_sided")
+    for key, lo, hi in (
+        ("depth_tol_rel", 0.0, 1.0),
+        ("depth_tol_abs", 0.0, 10.0),
+        ("min_view_cos", 0.0, 1.0),
+    ):
+        if key in value:
+            v = _json_scalar(value[key], f"displacement.{key}")
+            if not (lo <= v <= hi):
+                raise ValueError(f"displacement.{key} must be within [{lo}, {hi}], got {v}")
+            out[key] = v
+    for key in ("regularization", "normal_regularization", "max_displacement_world", "ghosting_scale_world"):
+        if key in value:
+            v = _json_scalar(value[key], f"displacement.{key}")
+            if v <= 0.0:
+                raise ValueError(f"displacement.{key} must be positive, got {v}")
+            out[key] = v
+    if "ghosting_threshold_world" in value:
+        v = _json_scalar(value["ghosting_threshold_world"], "displacement.ghosting_threshold_world")
+        if v < 0.0:
+            raise ValueError(f"displacement.ghosting_threshold_world must be non-negative, got {v}")
+        out["ghosting_threshold_world"] = v
+    if "exposure_mode" in value:
+        em = value["exposure_mode"]
+        if em not in ("off", "scalar", "per_channel"):
+            raise ValueError(
+                f"displacement.exposure_mode must be 'off', 'scalar', or 'per_channel', got {em!r}"
+            )
+        out["exposure_mode"] = em
+    if "exposure_anchor" in value:
+        ea = _strict_int(value["exposure_anchor"], "displacement.exposure_anchor")
+        if ea < 0:
+            raise ValueError(f"displacement.exposure_anchor must be non-negative, got {ea}")
+        out["exposure_anchor"] = ea
+    if "window_radius" in value:
+        wr = _strict_int(value["window_radius"], "displacement.window_radius")
+        if not (0 <= wr <= 4):
+            raise ValueError(f"displacement.window_radius must be within 0..=4, got {wr}")
+        out["window_radius"] = wr
+    if "reference" in value:
+        ref = value["reference"]
+        if ref == "consensus":
+            out["reference"] = "consensus"
+        elif isinstance(ref, dict) and set(ref) == {"anchor"}:
+            a_idx = _strict_int(ref["anchor"], "displacement.reference.anchor")
+            if a_idx < 0 or a_idx >= n_obs:
+                raise ValueError(
+                    f"displacement.reference.anchor ({a_idx}) out of bounds for {n_obs} observations"
+                )
+            out["reference"] = {"anchor": a_idx}
+        else:
+            raise ValueError(
+                f"displacement.reference must be 'consensus' or {{'anchor': int}}, got {ref!r}"
+            )
+    return out
+
+
+def _validate_common_projection_scalars(
+    depth_tol_rel: float,
+    depth_tol_abs: float,
+    min_view_cos: float,
+    sensor_sigma: float,
+) -> tuple[float, float, float, float]:
+    dtr = _json_scalar(depth_tol_rel, "depth_tol_rel")
+    if not (0.0 <= dtr <= 1.0):
+        raise ValueError(f"depth_tol_rel must be within [0, 1], got {dtr}")
+    dta = _json_scalar(depth_tol_abs, "depth_tol_abs")
+    if not (0.0 <= dta <= 10.0):
+        raise ValueError(f"depth_tol_abs must be within [0, 10], got {dta}")
+    mvc = _json_scalar(min_view_cos, "min_view_cos")
+    if not (0.0 <= mvc <= 1.0):
+        raise ValueError(f"min_view_cos must be within [0, 1], got {mvc}")
+    sig = _json_scalar(sensor_sigma, "sensor_sigma")
+    if sig < 0.0:
+        raise ValueError(f"sensor_sigma must be non-negative, got {sig}")
+    return dtr, dta, mvc, sig
+
+
 def project_mesh_textures(
     positions: Sequence[Sequence[float]],
     uvs: Sequence[Sequence[float]],
@@ -1718,6 +2100,8 @@ def project_mesh_textures(
     residual_scale: float = 0.25,
     estimate_lighting: bool = False,
     include_raw_fields: bool = False,
+    shadow_albedo: dict | bool | None = None,
+    displacement: dict | bool | None = None,
 ) -> ProjectedTextures:
     """Project calibrated reference frames onto an authored mesh's UV atlas via ``kerf scene``.
 
@@ -1729,9 +2113,11 @@ def project_mesh_textures(
     - ``object_pose`` (optional): dict ``{"r": 3×3, "t": 3}`` or ``SE3``.
     - ``mask`` (optional): PNG bytes/path, PIL Image, 2D NumPy array, 2D list, or raw ``W*H`` bytes.
     - ``deformed_positions`` (optional): per-frame ``N × 3`` canonical deformed vertex positions.
-    """
-    from .contract import KerfError
 
+    Pass ``shadow_albedo=True`` (or a ``ShadowAlbedoConfig`` dict) for 32-ray golden-angle disk
+    BVH visibility ratio-image shadow/albedo separation, and ``displacement=True`` (or a
+    ``DisplacementConfig`` dict) for tangential residual micro-displacement / ghosting diagnostics.
+    """
     w = _strict_int(width, "width")
     h = _strict_int(height, "height")
     if w < 1 or h < 1 or w > 4096 or h > 4096:
@@ -1749,17 +2135,17 @@ def project_mesh_textures(
     res_scale = _json_scalar(residual_scale, "residual_scale")
     if res_scale <= 0.0:
         raise ValueError(f"residual_scale must be positive, got {residual_scale}")
+    dtr, dta, mvc, sig = _validate_common_projection_scalars(
+        depth_tol_rel, depth_tol_abs, min_view_cos, sensor_sigma
+    )
     if not observations:
         raise ValueError("observations must contain at least one calibrated frame")
 
-    pos_list = []
-    for vi, p in enumerate(positions):
-        row = _coerce_row(p, 3, f"positions[{vi}]")
-        pos_list.append([
-            _json_scalar(row[0], f"positions[{vi}].x"),
-            _json_scalar(row[1], f"positions[{vi}].y"),
-            _json_scalar(row[2], f"positions[{vi}].z"),
-        ])
+    sa_cfg = _coerce_shadow_albedo_cfg(shadow_albedo)
+    disp_cfg = _coerce_displacement_cfg(displacement, len(observations))
+
+    pos_list, tri_list, norm_list = _coerce_mesh_geometry(positions, triangles, normals)
+    n_verts = len(pos_list)
     uv_list = []
     for vi, u in enumerate(uvs):
         row = _coerce_row(u, 2, f"uvs[{vi}]")
@@ -1767,116 +2153,12 @@ def project_mesh_textures(
             _json_scalar(row[0], f"uvs[{vi}].u"),
             _json_scalar(row[1], f"uvs[{vi}].v"),
         ])
-    tri_list = []
-    for ti, t in enumerate(triangles):
-        row = _coerce_row(t, 3, f"triangles[{ti}]")
-        tri_list.append([
-            _strict_int(row[0], f"triangles[{ti}][0]"),
-            _strict_int(row[1], f"triangles[{ti}][1]"),
-            _strict_int(row[2], f"triangles[{ti}][2]"),
-        ])
-    n_verts = len(pos_list)
-    if n_verts == 0 or not tri_list:
-        raise ValueError("mesh must contain at least one vertex and one triangle")
     if len(uv_list) != n_verts:
         raise ValueError(f"uv count {len(uv_list)} does not match vertex count {n_verts}")
-    for ti, (a, b, c) in enumerate(tri_list):
-        if a < 0 or b < 0 or c < 0 or a >= n_verts or b >= n_verts or c >= n_verts:
-            raise ValueError(f"triangle {ti} index ({a}, {b}, {c}) out of range 0..{n_verts}")
-
-    norm_list: list[list[float]] | None = None
-    if normals is not None:
-        norm_list = []
-        for vi, n in enumerate(normals):
-            row = _coerce_row(n, 3, f"normals[{vi}]")
-            norm_list.append([
-                _json_scalar(row[0], f"normals[{vi}].x"),
-                _json_scalar(row[1], f"normals[{vi}].y"),
-                _json_scalar(row[2], f"normals[{vi}].z"),
-            ])
-        if len(norm_list) != n_verts:
-            raise ValueError(f"normal count {len(norm_list)} does not match vertex count {n_verts}")
-
-    allowed_obs_keys = {
-        "rgb_bytes",
-        "image",
-        "width",
-        "height",
-        "camera",
-        "object_pose",
-        "deformed_positions",
-        "mask",
-    }
 
     with tempfile.TemporaryDirectory(prefix="kerf_proj_") as tmp_s:
         tmp = Path(tmp_s)
-        obs_specs: list[dict] = []
-        for idx, obs in enumerate(observations):
-            if not isinstance(obs, dict):
-                raise ValueError(f"observation {idx} must be a dict, got {type(obs).__name__}")
-            extra_keys = set(obs) - allowed_obs_keys
-            if extra_keys:
-                raise ValueError(f"observation {idx} has unexpected keys: {sorted(extra_keys)}")
-            has_raw = obs.get("rgb_bytes") is not None
-            has_img = obs.get("image") is not None
-            if has_raw and has_img:
-                raise ValueError(f"observation {idx}: give either 'image' or 'rgb_bytes', not both")
-            entry: dict = {}
-            expected_size: tuple[int, int] | None = None
-            if has_raw:
-                if obs.get("width") is None or obs.get("height") is None:
-                    raise ValueError(f"observation {idx} with 'rgb_bytes' requires 'width' and 'height'")
-                ow = _strict_int(obs["width"], f"observation {idx} width")
-                oh = _strict_int(obs["height"], f"observation {idx} height")
-                if ow < 1 or oh < 1:
-                    raise ValueError(f"observation {idx} width/height must be positive, got {ow}×{oh}")
-                raw = _coerce_raw_bytes(obs["rgb_bytes"], f"observation {idx} rgb_bytes")
-                name = f"obs_{idx}.rgb"
-                (tmp / name).write_bytes(raw)
-                entry["rgb_path"] = name
-                entry["width"] = ow
-                entry["height"] = oh
-                expected_size = (ow, oh)
-            elif has_img:
-                png_bytes = tex_image(obs["image"])
-                name = f"obs_{idx}.png"
-                (tmp / name).write_bytes(png_bytes)
-                entry["png_path"] = name
-                expected_size = _png_dimensions(png_bytes)
-                if obs.get("width") is not None:
-                    ow = _strict_int(obs["width"], f"observation {idx} width")
-                    if ow < 1:
-                        raise ValueError(f"observation {idx} width must be positive, got {ow}")
-                    entry["width"] = ow
-                if obs.get("height") is not None:
-                    oh = _strict_int(obs["height"], f"observation {idx} height")
-                    if oh < 1:
-                        raise ValueError(f"observation {idx} height must be positive, got {oh}")
-                    entry["height"] = oh
-            else:
-                raise ValueError(f"observation {idx} requires 'image' or 'rgb_bytes'")
-
-            if obs.get("camera") is not None:
-                entry["camera"] = _coerce_camera_dict(obs["camera"], idx)
-            if obs.get("object_pose") is not None:
-                entry["object_pose"] = _coerce_pose_dict(obs["object_pose"], idx)
-            if obs.get("deformed_positions") is not None:
-                dp_list = []
-                for vi, p in enumerate(obs["deformed_positions"]):
-                    row = _coerce_row(p, 3, f"observation {idx} deformed_positions[{vi}]")
-                    dp_list.append([
-                        _json_scalar(row[0], f"observation {idx} deformed.x"),
-                        _json_scalar(row[1], f"observation {idx} deformed.y"),
-                        _json_scalar(row[2], f"observation {idx} deformed.z"),
-                    ])
-                if len(dp_list) != n_verts:
-                    raise ValueError(
-                        f"observation {idx} deformed_positions count {len(dp_list)} != vertex count {n_verts}"
-                    )
-                entry["deformed_positions"] = dp_list
-            if obs.get("mask") is not None:
-                _write_mask_entry(tmp, idx, obs["mask"], entry, expected_size=expected_size)
-            obs_specs.append(entry)
+        obs_specs = _serialize_observations(tmp, observations, n_verts)
 
         spec: dict = {
             "op": "project",
@@ -1888,15 +2170,15 @@ def project_mesh_textures(
             "height": h,
             "config": {
                 "double_sided": bool(double_sided),
-                "depth_tol_rel": _json_scalar(depth_tol_rel, "depth_tol_rel"),
-                "depth_tol_abs": _json_scalar(depth_tol_abs, "depth_tol_abs"),
-                "min_view_cos": _json_scalar(min_view_cos, "min_view_cos"),
+                "depth_tol_rel": dtr,
+                "depth_tol_abs": dta,
+                "min_view_cos": mvc,
                 "fill_holes": fill_holes,
                 "pde_iters": pde_iters_i,
                 "fit_specular": bool(fit_specular),
                 "exposure_mode": exposure_mode,
                 "exposure_anchor": exposure_anchor_i,
-                "sensor_sigma": _json_scalar(sensor_sigma, "sensor_sigma"),
+                "sensor_sigma": sig,
             },
             "out": "albedo.png",
             "trust_out": "trust.png",
@@ -1912,54 +2194,253 @@ def project_mesh_textures(
         if include_raw_fields:
             spec["precision_out"] = "precision.f32"
             spec["anisotropy_out"] = "anisotropy.f32"
+        if sa_cfg is not None:
+            sa_entry: dict = {
+                "config": sa_cfg,
+                "albedo_out": "separated_albedo.png",
+                "visibility_out": "visibility.png",
+            }
+            if include_raw_fields:
+                sa_entry["irradiance_out"] = "irradiance.f32"
+            spec["shadow_albedo"] = sa_entry
+        if disp_cfg is not None:
+            disp_entry: dict = {
+                "config": disp_cfg,
+                "ghosting_out": "ghosting.png",
+            }
+            if include_raw_fields:
+                disp_entry["displacement_uv_out"] = "disp_uv.f32"
+                disp_entry["displacement_world_out"] = "disp_world.f32"
+                disp_entry["slip_out"] = "slip.f32"
+                disp_entry["normal_offset_out"] = "normal_offset.f32"
+                disp_entry["condition_out"] = "condition.f32"
+            spec["displacement"] = disp_entry
 
         spec_path = tmp / "project.json"
         spec_path.write_text(json.dumps(spec, allow_nan=False), encoding="utf-8")
-        ran = _kerf_ran(_find_kerf_bin(), ["scene", str(spec_path)])
-        lines = [line for line in ran.stdout.splitlines() if line.strip()]
-        if not lines:
-            raise KerfError("`kerf scene` returned empty output for op=project")
-        try:
-            report = json.loads(lines[-1])
-        except ValueError as err:
-            raise KerfError(f"`kerf scene` returned unreadable JSON: {err}") from err
-        if not isinstance(report, dict):
-            raise KerfError(f"`kerf scene` returned non-object JSON: {type(report).__name__}")
+        report = _run_scene_json(spec_path, "project")
 
-        filled_png = (tmp / "filled.png").read_bytes() if (tmp / "filled.png").is_file() else None
-        spec_png = (tmp / "specular.png").read_bytes() if (tmp / "specular.png").is_file() else None
-        prec_raw = (tmp / "precision.f32").read_bytes() if (tmp / "precision.f32").is_file() else None
-        aniso_raw = (tmp / "anisotropy.f32").read_bytes() if (tmp / "anisotropy.f32").is_file() else None
+        def _maybe(name: str) -> bytes | None:
+            p = tmp / name
+            return p.read_bytes() if p.is_file() else None
 
         # Strip ephemeral temporary-directory paths so metadata stays deterministic and safe to
         # embed straight into glTF `materials[].extras.specularImage`.
         clean_report = {
-            k: v
+            k: copy.deepcopy(v)
             for k, v in report.items()
             if k not in ("out", "filled_out", "trust_out", "residual_out", "precision_out", "anisotropy_out")
         }
         spec_meta = report.get("specular")
         clean_spec = None
         if isinstance(spec_meta, dict):
-            clean_spec = {k: v for k, v in spec_meta.items() if k != "out"}
-            clean_report["specular"] = dict(clean_spec)
+            clean_spec = {k: copy.deepcopy(v) for k, v in spec_meta.items() if k != "out"}
+            clean_report["specular"] = copy.deepcopy(clean_spec)
+        sa_meta = report.get("shadow_albedo")
+        clean_sa = None
+        if isinstance(sa_meta, dict):
+            clean_sa = {
+                k: copy.deepcopy(v)
+                for k, v in sa_meta.items()
+                if k not in ("albedo_out", "visibility_out", "irradiance_out")
+            }
+            clean_report["shadow_albedo"] = copy.deepcopy(clean_sa)
+        disp_meta = report.get("displacement")
+        clean_disp = None
+        if isinstance(disp_meta, dict):
+            clean_disp = {
+                k: copy.deepcopy(v)
+                for k, v in disp_meta.items()
+                if k
+                not in (
+                    "ghosting_out",
+                    "displacement_uv_out",
+                    "displacement_world_out",
+                    "slip_out",
+                    "normal_offset_out",
+                    "condition_out",
+                )
+            }
+            clean_report["displacement"] = copy.deepcopy(clean_disp)
 
         return ProjectedTextures(
             rgb_png=(tmp / "albedo.png").read_bytes(),
             trust_png=(tmp / "trust.png").read_bytes(),
             residual_png=(tmp / "residual.png").read_bytes(),
-            filled_png=filled_png,
-            specular_png=spec_png,
+            filled_png=_maybe("filled.png"),
+            specular_png=_maybe("specular.png"),
             specular=clean_spec,
-            sh_probe=report.get("sh_probe"),
-            precision_f32=prec_raw,
-            anisotropy_f32=aniso_raw,
+            sh_probe=copy.deepcopy(report.get("sh_probe")),
+            precision_f32=_maybe("precision.f32"),
+            anisotropy_f32=_maybe("anisotropy.f32"),
+            albedo_png=_maybe("separated_albedo.png"),
+            visibility_png=_maybe("visibility.png"),
+            irradiance_f32=_maybe("irradiance.f32"),
+            shadow_albedo=clean_sa,
+            ghosting_png=_maybe("ghosting.png"),
+            displacement_uv_f32=_maybe("disp_uv.f32"),
+            displacement_world_f32=_maybe("disp_world.f32"),
+            slip_f32=_maybe("slip.f32"),
+            normal_offset_f32=_maybe("normal_offset.f32"),
+            condition_f32=_maybe("condition.f32"),
+            displacement=clean_disp,
             width=int(report["width"]),
             height=int(report["height"]),
             observed_ratio=float(report["observed_ratio"]),
             mean_precision=float(report["mean_precision"]),
             mean_residual=float(report["mean_residual"]),
             max_residual=float(report["max_residual"]),
-            sheaf=dict(report["sheaf"]),
+            sheaf=copy.deepcopy(report["sheaf"]),
+            report=clean_report,
+        )
+
+
+def render_vdtm_view(
+    positions: Sequence[Sequence[float]],
+    triangles: Sequence[Sequence[int]],
+    observations: Sequence[dict],
+    novel_camera: object | None = None,
+    width: int = 512,
+    height: int = 512,
+    *,
+    normals: Sequence[Sequence[float]] | None = None,
+    double_sided: bool = True,
+    depth_tol_rel: float = 0.02,
+    depth_tol_abs: float = 0.006,
+    min_view_cos: float = 0.05,
+    k_nearest: int = 4,
+    angular_weight: float = 1.0,
+    resolution_weight: float = 0.35,
+    epipole_blend_eps: float = 1e-3,
+    exposure_mode: str = "off",
+    exposure_anchor: int = 0,
+    sensor_sigma: float = 0.02,
+    residual_scale: float = 0.25,
+    novel_pose: object | None = None,
+    novel_deformed_positions: Sequence[Sequence[float]] | None = None,
+    include_raw_fields: bool = False,
+) -> VdtmRender:
+    """Render a novel calibrated camera view directly from calibrated multi-frame observations
+    without UV unwrapping or baking (VDTM / Unstructured Lumigraph Rendering with EWA pullback).
+    """
+    w = _strict_int(width, "width")
+    h = _strict_int(height, "height")
+    if w < 1 or h < 1 or w > 4096 or h > 4096:
+        raise ValueError(f"render size {w}×{h} must be within 1..=4096")
+    k_i = _strict_int(k_nearest, "k_nearest")
+    if k_i < 1 or k_i > 32:
+        raise ValueError(f"k_nearest must be within 1..=32, got {k_i}")
+    if exposure_mode not in ("off", "scalar", "per_channel"):
+        raise ValueError(f"exposure_mode must be 'off', 'scalar', or 'per_channel', got {exposure_mode!r}")
+    exposure_anchor_i = _strict_int(exposure_anchor, "exposure_anchor")
+    if exposure_anchor_i < 0:
+        raise ValueError(f"exposure_anchor must be non-negative, got {exposure_anchor_i}")
+    res_scale = _json_scalar(residual_scale, "residual_scale")
+    if res_scale <= 0.0:
+        raise ValueError(f"residual_scale must be positive, got {residual_scale}")
+    dtr, dta, mvc, sig = _validate_common_projection_scalars(
+        depth_tol_rel, depth_tol_abs, min_view_cos, sensor_sigma
+    )
+    ang_w = _json_scalar(angular_weight, "angular_weight")
+    if not (0.0 <= ang_w <= 1e6):
+        raise ValueError(f"angular_weight must be within [0, 1e6], got {ang_w}")
+    res_w = _json_scalar(resolution_weight, "resolution_weight")
+    if not (0.0 <= res_w <= 1e6):
+        raise ValueError(f"resolution_weight must be within [0, 1e6], got {res_w}")
+    epi_eps = _json_scalar(epipole_blend_eps, "epipole_blend_eps")
+    if not (0.0 < epi_eps <= 1e6):
+        raise ValueError(f"epipole_blend_eps must be within (0, 1e6], got {epi_eps}")
+    if not observations:
+        raise ValueError("observations must contain at least one calibrated frame")
+    novel_cam_dict = (
+        _coerce_camera_dict(novel_camera, 0, label="novel_camera")
+        if novel_camera is not None
+        else None
+    )
+
+    pos_list, tri_list, norm_list = _coerce_mesh_geometry(positions, triangles, normals)
+    n_verts = len(pos_list)
+    cfg: dict = {
+        "double_sided": bool(double_sided),
+        "depth_tol_rel": dtr,
+        "depth_tol_abs": dta,
+        "min_view_cos": mvc,
+        "k_nearest": k_i,
+        "angular_weight": ang_w,
+        "resolution_weight": res_w,
+        "epipole_blend_eps": epi_eps,
+        "exposure_mode": exposure_mode,
+        "exposure_anchor": exposure_anchor_i,
+        "sensor_sigma": sig,
+    }
+    if novel_pose is not None:
+        cfg["novel_pose"] = _coerce_pose_dict(novel_pose, 0, label="novel_pose")
+    if novel_deformed_positions is not None:
+        dp_list = []
+        for vi, p in enumerate(novel_deformed_positions):
+            row = _coerce_row(p, 3, f"novel_deformed_positions[{vi}]")
+            dp_list.append([
+                _json_scalar(row[0], f"novel_deformed_positions[{vi}].x"),
+                _json_scalar(row[1], f"novel_deformed_positions[{vi}].y"),
+                _json_scalar(row[2], f"novel_deformed_positions[{vi}].z"),
+            ])
+        if len(dp_list) != n_verts:
+            raise ValueError(
+                f"novel_deformed_positions count {len(dp_list)} != vertex count {n_verts}"
+            )
+        cfg["novel_deformed_positions"] = dp_list
+
+    with tempfile.TemporaryDirectory(prefix="kerf_vdtm_") as tmp_s:
+        tmp = Path(tmp_s)
+        obs_specs = _serialize_observations(tmp, observations, n_verts)
+        spec: dict = {
+            "op": "vdtm",
+            "positions": pos_list,
+            "triangles": tri_list,
+            "observations": obs_specs,
+            "width": w,
+            "height": h,
+            "config": cfg,
+            "out": "render.png",
+            "alpha_out": "alpha.png",
+            "trust_out": "trust.png",
+            "residual_out": "residual.png",
+            "residual_scale": res_scale,
+        }
+        if novel_cam_dict is not None:
+            spec["novel_camera"] = novel_cam_dict
+        if norm_list is not None:
+            spec["normals"] = norm_list
+        if include_raw_fields:
+            spec["depth_out"] = "depth.f32"
+            spec["precision_out"] = "precision.f32"
+
+        spec_path = tmp / "vdtm.json"
+        spec_path.write_text(json.dumps(spec, allow_nan=False), encoding="utf-8")
+        report = _run_scene_json(spec_path, "vdtm")
+
+        clean_report = {
+            k: copy.deepcopy(v)
+            for k, v in report.items()
+            if k not in ("out", "alpha_out", "trust_out", "residual_out", "depth_out", "precision_out")
+        }
+        depth_p = tmp / "depth.f32"
+        prec_p = tmp / "precision.f32"
+        return VdtmRender(
+            rgb_png=(tmp / "render.png").read_bytes(),
+            alpha_png=(tmp / "alpha.png").read_bytes(),
+            trust_png=(tmp / "trust.png").read_bytes(),
+            residual_png=(tmp / "residual.png").read_bytes(),
+            depth_f32=depth_p.read_bytes() if depth_p.is_file() else None,
+            precision_f32=prec_p.read_bytes() if prec_p.is_file() else None,
+            width=int(report["width"]),
+            height=int(report["height"]),
+            mesh_pixels=int(report["mesh_pixels"]),
+            observed_pixels=int(report["observed_pixels"]),
+            observed_ratio=float(report["observed_ratio"]),
+            mean_precision=float(report["mean_precision"]),
+            mean_residual=float(report["mean_residual"]),
+            max_residual=float(report["max_residual"]),
+            sheaf=copy.deepcopy(report["sheaf"]),
             report=clean_report,
         )

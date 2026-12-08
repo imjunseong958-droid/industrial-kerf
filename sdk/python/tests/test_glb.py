@@ -701,6 +701,63 @@ class ProjectMeshTexturesTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fn()
 
+    def test_vdtm_and_intrinsic_projection_sdk(self):
+        from kerf import VdtmRender, project_mesh_textures, render_vdtm_view
+
+        positions = [[-0.45, -0.35, 0.25], [0.45, -0.35, 0.25], [0.45, 0.35, 0.25], [-0.45, 0.35, 0.25]]
+        normals = [[0.0, 0.0, -1.0]] * 4
+        uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        triangles = [[0, 1, 2], [0, 2, 3]]
+        frame = bytes([160, 140, 120]) * (32 * 24)
+        obs = [
+            {"rgb_bytes": frame, "width": 32, "height": 24, "camera": {"x": -0.06}},
+            {"rgb_bytes": frame, "width": 32, "height": 24, "camera": {"x": 0.06}},
+        ]
+
+        rendered = render_vdtm_view(
+            positions,
+            triangles,
+            obs,
+            novel_camera={"x": 0.0},
+            width=24,
+            height=18,
+            include_raw_fields=True,
+        )
+        self.assertIsInstance(rendered, VdtmRender)
+        self.assertGreater(rendered.mesh_pixels, 40)
+        self.assertEqual(rendered.observed_pixels, rendered.mesh_pixels)
+        self.assertTrue(rendered.rgb_png.startswith(b"\x89PNG"))
+        self.assertTrue(rendered.alpha_png.startswith(b"\x89PNG"))
+        self.assertEqual(len(rendered.depth_f32 or b""), 24 * 18 * 4)
+        self.assertNotIn("out", rendered.report)
+
+        proj = project_mesh_textures(
+            positions,
+            uvs,
+            triangles,
+            obs,
+            width=16,
+            height=16,
+            normals=normals,
+            include_raw_fields=True,
+            shadow_albedo={"key_to_light_dir": [0.0, 0.0, -1.0], "shadow_rays": 16},
+            displacement=True,
+        )
+        self.assertIsNotNone(proj.albedo_png)
+        self.assertIsNotNone(proj.visibility_png)
+        self.assertIsNotNone(proj.ghosting_png)
+        self.assertEqual(len(proj.irradiance_f32 or b""), 16 * 16 * 12)
+        self.assertEqual(len(proj.displacement_uv_f32 or b""), 16 * 16 * 8)
+        self.assertEqual(len(proj.slip_f32 or b""), 16 * 16 * 4)
+        self.assertGreater(proj.shadow_albedo["mean_visibility"], 0.99)
+        self.assertNotIn("albedo_out", proj.shadow_albedo)
+        self.assertNotIn("ghosting_out", proj.displacement)
+
+        with self.assertRaises(ValueError):
+            render_vdtm_view(positions, triangles, obs, k_nearest=0, width=8, height=8)
+        with self.assertRaises(ValueError):
+            project_mesh_textures(positions, uvs, triangles, obs, width=8, height=8, shadow_albedo="bad")
+
 
 if __name__ == "__main__":
     unittest.main()

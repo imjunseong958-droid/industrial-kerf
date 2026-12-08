@@ -1018,10 +1018,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "view-lines",
             "view-pose-keys",
             "look",
-            "scene-project"
+            "scene-project",
+            "scene-vdtm"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"picture\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\", \"look\", \"scene-project\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"picture\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\", \"look\", \"scene-project\", \"scene-vdtm\")".to_owned());
 }
 
 #[test]

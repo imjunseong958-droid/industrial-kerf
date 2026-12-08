@@ -62,7 +62,7 @@ const CLI_CONTRACT: u32 = 2;
 /// back within a contract's version. Version 2 took back what made a world out of a video
 /// (`world-build`, `world-observe`, `world-frames`, `world-build-sizes`, `world-cage`): Kerf
 /// authors its scenes and measures its references, and makes no 3D of footage.
-const FEATURES: [&str; 13] = [
+const FEATURES: [&str; 14] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
@@ -97,6 +97,9 @@ const FEATURES: [&str; 13] = [
     // UV atlas with continuous precision, residual, pullback metric, trust, sheaf exposure
     // harmonization, optional Rank-2 specular separation, and optional preview hole fill.
     "scene-project",
+    // `kerf scene` with `op: "vdtm"` (UV-free render-time multi-view camera projection) and
+    // optional `shadow_albedo` / `displacement` diagnostics on `op: "project"`.
+    "scene-vdtm",
 ];
 
 /// What `kerf contract` prints.
@@ -347,7 +350,7 @@ enum Command {
         /// The JSON spec.
         spec: PathBuf,
     },
-    /// Make what a 3D scene script asks for, as a JSON spec says by its `op`: `build` (a `.glb` of its nodes, shapes, meshes, materials, textures, skins and animations, in the order they were added), `texture` (a PNG of wood, concrete, a checkerboard, stripes, water or a gradient), `png` (a picture's raw RGB bytes as a PNG) or `project` (multi-frame camera projection onto an authored mesh's UV atlas with continuous precision, residual, pullback metric, trust and optional Rank-2 specular/hole fill). Paths are from the spec's folder. No project or daemon needed.
+    /// Make what a 3D scene script asks for, as a JSON spec says by its `op`: `build` (a `.glb` of its nodes, shapes, meshes, materials, textures, skins and animations, in the order they were added), `texture` (a PNG of wood, concrete, a checkerboard, stripes, water or a gradient), `png` (a picture's raw RGB bytes as a PNG), `project` (multi-frame camera projection onto an authored mesh's UV atlas with continuous precision, residual, pullback metric, trust and optional Rank-2 specular/hole fill, BVH shadow/albedo separation and tangential displacement diagnostics) or `vdtm` (UV-free render-time novel-view multi-view camera projection via BVH + Unstructured Lumigraph Rendering). Paths are from the spec's folder. No project or daemon needed.
     Scene {
         /// The JSON spec.
         spec: PathBuf,

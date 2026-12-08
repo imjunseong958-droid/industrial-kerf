@@ -26,11 +26,13 @@
 //! `+Z` away from the viewer).
 
 mod hole_fill;
+mod intrinsic;
 mod lighting;
 mod math;
 mod sheaf;
 mod spec;
 mod specular;
+mod vdtm;
 
 use kerf_geom::place::{Camera, Lens};
 use rayon::prelude::*;
@@ -39,13 +41,20 @@ use serde::{Deserialize, Serialize};
 use kerf_media::error::{EngineError, Result};
 
 pub use hole_fill::HoleFillMode;
+pub use intrinsic::{
+    estimate_tangential_displacement, separate_shadow_albedo, DisplacementConfig,
+    DisplacementReference, ShadowAlbedoConfig, ShadowAlbedoResult, TangentialDisplacementResult,
+};
 pub use lighting::{estimate_sh_lighting, estimate_sh_lighting_weighted, sh9_basis, ShLightProbe};
 pub use math::sym2_eigenvalues;
 pub use sheaf::{ExposureMode, SheafHarmonization};
 pub use spec::{
-    run_project_spec, ProjectObservationSpec, ProjectReport, ProjectSpec, SpecularReport,
+    run_project_spec, run_vdtm_spec, DisplacementReport, DisplacementSpec, ProjectObservationSpec,
+    ProjectReport, ProjectSpec, ShadowAlbedoReport, ShadowAlbedoSpec, SpecularReport, VdtmReport,
+    VdtmSpec,
 };
 pub use specular::evaluate_rank2_atlas;
+pub use vdtm::{render_vdtm_view, VdtmConfig, VdtmMeshRef, VdtmResult};
 
 use hole_fill::{fill_holes_anisotropic, fill_holes_isotropic};
 use kerf_kernel::spatial::{sample_ewa_taps, PullbackMetric};
@@ -322,9 +331,70 @@ impl RigidFramePose {
         ]
     }
 
+    /// Map a canonical surface normal to world space via the exact cofactor inverse-transpose
+    /// `sign(det R) * adj(R)^T * n` (reduces to `R * n` for orthogonal `SO(3)` poses and stays
+    /// exact under non-uniform scale, shear, and reflection).
     #[inline]
     pub fn transform_normal(&self, n: [f64; 3]) -> [f64; 3] {
-        unit3(self.transform_vector(n))
+        let r = self.r;
+        let scale = r.iter().flatten().fold(0.0f64, |acc, v| acc.max(v.abs()));
+        if !(scale > 0.0 && scale.is_finite()) {
+            return unit3(self.transform_vector(n));
+        }
+        let s = [
+            [r[0][0] / scale, r[0][1] / scale, r[0][2] / scale],
+            [r[1][0] / scale, r[1][1] / scale, r[1][2] / scale],
+            [r[2][0] / scale, r[2][1] / scale, r[2][2] / scale],
+        ];
+        // Cofactor matrix `C = adj(S)^T`, where `S^{-T} = C / det(S)`.
+        let c0 = cross3(s[1], s[2]);
+        let c1 = cross3(s[2], s[0]);
+        let c2 = cross3(s[0], s[1]);
+        let det = dot3(s[0], c0);
+        if det.is_finite() && det.abs() > 1e-18 {
+            let sign = if det < 0.0 { -1.0 } else { 1.0 };
+            let out = [
+                sign * (c0[0] * n[0] + c0[1] * n[1] + c0[2] * n[2]),
+                sign * (c1[0] * n[0] + c1[1] * n[1] + c1[2] * n[2]),
+                sign * (c2[0] * n[0] + c2[1] * n[1] + c2[2] * n[2]),
+            ];
+            if let Some(u) = kerf_geom::bvh::try_unit3(out) {
+                return u;
+            }
+        }
+        kerf_geom::bvh::try_unit3(self.transform_vector(n)).unwrap_or([0.0, 0.0, -1.0])
+    }
+
+    /// Map a world-space vector back into canonical object space via row-equilibrated `R^{-1} v`
+    /// (equals `R^T v` when `R` is orthogonal and remains accurate under badly scaled poses).
+    #[inline]
+    pub fn inv_transform_vector(&self, v: [f64; 3]) -> Option<[f64; 3]> {
+        let mut a = [[0.0f64; 3]; 3];
+        let mut b = [0.0f64; 3];
+        for i in 0..3 {
+            let row_max = self.r[i][0]
+                .abs()
+                .max(self.r[i][1].abs())
+                .max(self.r[i][2].abs());
+            if !(row_max > 0.0 && row_max.is_finite()) || !v[i].is_finite() {
+                return None;
+            }
+            for j in 0..3 {
+                a[i][j] = self.r[i][j] / row_max;
+            }
+            b[i] = v[i] / row_max;
+        }
+        let v_scale = b[0].abs().max(b[1].abs()).max(b[2].abs());
+        if v_scale == 0.0 {
+            return Some([0.0, 0.0, 0.0]);
+        }
+        if !v_scale.is_finite() {
+            return None;
+        }
+        let b_norm = [b[0] / v_scale, b[1] / v_scale, b[2] / v_scale];
+        let x = math::solve_linear::<3>(a, b_norm)?;
+        let out = [x[0] * v_scale, x[1] * v_scale, x[2] * v_scale];
+        out.iter().all(|c| c.is_finite()).then_some(out)
     }
 }
 
@@ -454,28 +524,32 @@ pub(crate) fn validate_config(cfg: &ProjectionConfig) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_camera(idx: usize, cam: WorldCameraKey) -> Result<()> {
+pub(crate) fn validate_camera_labeled(label: &str, cam: WorldCameraKey) -> Result<()> {
     let vals = [cam.x, cam.y, cam.z, cam.pan, cam.tilt, cam.roll, cam.fov];
     if !vals.iter().all(|v| v.is_finite()) {
         return Err(EngineError::msg(format!(
-            "observation {idx} camera contains non-finite parameters"
+            "{label} contains non-finite parameters"
         )));
     }
     if !(cam.fov > 0.0 && cam.fov < 180.0) {
         return Err(EngineError::msg(format!(
-            "observation {idx} camera fov ({}) must be within (0, 180) degrees",
+            "{label} fov ({}) must be within (0, 180) degrees",
             cam.fov
         )));
     }
     Ok(())
 }
 
-pub(crate) fn validate_pose(idx: usize, pose: RigidFramePose) -> Result<()> {
+pub(crate) fn validate_camera(idx: usize, cam: WorldCameraKey) -> Result<()> {
+    validate_camera_labeled(&format!("observation {idx} camera"), cam)
+}
+
+pub(crate) fn validate_pose_labeled(label: &str, pose: RigidFramePose) -> Result<()> {
     if !pose.t.iter().all(|v| v.is_finite())
         || !pose.r.iter().all(|row| row.iter().all(|v| v.is_finite()))
     {
         return Err(EngineError::msg(format!(
-            "observation {idx} object_pose contains non-finite entries"
+            "{label} contains non-finite entries"
         )));
     }
     let r = pose.r;
@@ -484,34 +558,35 @@ pub(crate) fn validate_pose(idx: usize, pose: RigidFramePose) -> Result<()> {
         + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
     if !(det.is_finite() && det.abs() >= 1e-6) {
         return Err(EngineError::msg(format!(
-            "observation {idx} object_pose rotation matrix is singular (det = {det})"
+            "{label} rotation matrix is singular (det = {det})"
         )));
     }
     Ok(())
 }
 
-pub(crate) fn validate_mesh(mesh: ProjectionMeshRef<'_>) -> Result<()> {
-    if mesh.positions.is_empty() || mesh.triangles.is_empty() {
+pub(crate) fn validate_pose(idx: usize, pose: RigidFramePose) -> Result<()> {
+    validate_pose_labeled(&format!("observation {idx} object_pose"), pose)
+}
+
+pub(crate) fn validate_geometry(
+    positions: &[[f64; 3]],
+    normals: Option<&[[f64; 3]]>,
+    triangles: &[[u32; 3]],
+) -> Result<()> {
+    if positions.is_empty() || triangles.is_empty() {
         return Err(EngineError::msg("mesh must contain vertices and triangles"));
     }
-    if mesh.triangles.len() >= u32::MAX as usize {
+    if triangles.len() >= u32::MAX as usize {
         return Err(EngineError::msg(
             "mesh triangle count exceeds u32::MAX sentinel capacity",
         ));
     }
-    if mesh.uvs.len() != mesh.positions.len() {
-        return Err(EngineError::msg(format!(
-            "uv count {} does not match vertex count {}",
-            mesh.uvs.len(),
-            mesh.positions.len()
-        )));
-    }
-    if let Some(n) = mesh.normals {
-        if n.len() != mesh.positions.len() {
+    if let Some(n) = normals {
+        if n.len() != positions.len() {
             return Err(EngineError::msg(format!(
                 "normal count {} does not match vertex count {}",
                 n.len(),
-                mesh.positions.len()
+                positions.len()
             )));
         }
         for (vi, nv) in n.iter().enumerate() {
@@ -522,25 +597,37 @@ pub(crate) fn validate_mesh(mesh: ProjectionMeshRef<'_>) -> Result<()> {
             }
         }
     }
-    for (vi, p) in mesh.positions.iter().enumerate() {
+    for (vi, p) in positions.iter().enumerate() {
         if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
             return Err(EngineError::msg(format!(
                 "vertex {vi} contains non-finite coordinates"
             )));
         }
     }
+    let nverts = positions.len();
+    for (ti, &[i0, i1, i2]) in triangles.iter().enumerate() {
+        if (i0 as usize) >= nverts || (i1 as usize) >= nverts || (i2 as usize) >= nverts {
+            return Err(EngineError::msg(format!(
+                "triangle {ti} index [{i0}, {i1}, {i2}] out of bounds for {nverts} vertices"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_mesh(mesh: ProjectionMeshRef<'_>) -> Result<()> {
+    validate_geometry(mesh.positions, mesh.normals, mesh.triangles)?;
+    if mesh.uvs.len() != mesh.positions.len() {
+        return Err(EngineError::msg(format!(
+            "uv count {} does not match vertex count {}",
+            mesh.uvs.len(),
+            mesh.positions.len()
+        )));
+    }
     for (vi, uv) in mesh.uvs.iter().enumerate() {
         if !(uv[0].is_finite() && uv[1].is_finite()) {
             return Err(EngineError::msg(format!(
                 "vertex UV {vi} contains non-finite coordinates"
-            )));
-        }
-    }
-    let nverts = mesh.positions.len();
-    for (ti, &[i0, i1, i2]) in mesh.triangles.iter().enumerate() {
-        if (i0 as usize) >= nverts || (i1 as usize) >= nverts || (i2 as usize) >= nverts {
-            return Err(EngineError::msg(format!(
-                "triangle {ti} index [{i0}, {i1}, {i2}] out of bounds for {nverts} vertices"
             )));
         }
     }
@@ -708,6 +795,52 @@ pub fn compute_vertex_normals(positions: &[[f64; 3]], triangles: &[[u32; 3]]) ->
         }
     }
     acc.into_iter().map(unit3).collect()
+}
+
+/// Flip per-vertex deformed geometric normals whose canonical geometric normal opposes the
+/// caller-supplied explicit canonical normal so single-sided culling and signed normal parallax
+/// stay orientation-consistent under identity or small non-rigid deformations.
+pub(crate) fn align_deformed_normals(
+    deformed: &mut [[f64; 3]],
+    geom_canon: &[[f64; 3]],
+    explicit_canon: &[[f64; 3]],
+) {
+    for ((d, gc), ec) in deformed.iter_mut().zip(geom_canon).zip(explicit_canon) {
+        if dot3(*gc, *ec) < 0.0 {
+            *d = [-d[0], -d[1], -d[2]];
+        }
+    }
+}
+
+/// Invert a well-conditioned 2×2 source-pixel Jacobian `j = d(px, py) / d(u, v)` (prescaled for
+/// overflow safety) to obtain per-source-pixel camera depth slopes `(dz/dpx, dz/dpy)`.
+#[inline]
+pub(crate) fn depth_slope_per_px(
+    j: [[f64; 2]; 2],
+    dz_u: f64,
+    dz_v: f64,
+    max_slope: f64,
+) -> Option<(f64, f64)> {
+    if !(dz_u.is_finite() && dz_v.is_finite() && max_slope.is_finite() && max_slope >= 0.0) {
+        return None;
+    }
+    let [[j00, j01], [j10, j11]] = j;
+    let sc = j00.abs().max(j01.abs()).max(j10.abs()).max(j11.abs());
+    if !(sc > 0.0 && sc.is_finite()) {
+        return None;
+    }
+    let (a, b, c, d) = (j00 / sc, j01 / sc, j10 / sc, j11 / sc);
+    let det_s = a * d - b * c;
+    if !(det_s.is_finite() && det_s.abs() > 1e-8) {
+        return None;
+    }
+    let dz_dpx = ((d * dz_u - c * dz_v) / det_s) / sc;
+    let dz_dpy = ((-b * dz_u + a * dz_v) / det_s) / sc;
+    if dz_dpx.is_finite() && dz_dpy.is_finite() && dz_dpx.hypot(dz_dpy) <= max_slope {
+        Some((dz_dpx, dz_dpy))
+    } else {
+        None
+    }
 }
 
 /// Symmetric overflow-safe linear interpolation from an inside vertex (`d_in >= 0`) to an
@@ -978,12 +1111,24 @@ pub(crate) struct TexelSample {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct BakeTolerances {
-    double_sided: bool,
-    depth_tol_rel: f64,
-    depth_tol_abs: f64,
-    min_view_cos: f64,
-    atlas_size: (usize, usize),
+pub(crate) struct BakeTolerances {
+    pub(crate) double_sided: bool,
+    pub(crate) depth_tol_rel: f64,
+    pub(crate) depth_tol_abs: f64,
+    pub(crate) min_view_cos: f64,
+    pub(crate) atlas_size: (usize, usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ObservedTap {
+    pub(crate) rgb: [f64; 3],
+    pub(crate) weight: f64,
+    pub(crate) border_w: f64,
+    pub(crate) facing: f64,
+    pub(crate) view_dir_world: [f64; 3],
+    pub(crate) normal_world: [f64; 3],
+    pub(crate) jac: Option<[[f64; 2]; 2]>,
+    pub(crate) metric: [f64; 3],
 }
 
 struct PassOut {
@@ -996,6 +1141,258 @@ struct PassOut {
     luma_spread: f64,
     refl_vec: [f64; 3],
     refl_weight: f64,
+}
+
+/// Evaluate one prepared reference observation at canonical local point `p_local`, smooth normal
+/// `n_local`, and optional local tangent derivatives `local_tangents`, performing Z-buffer
+/// occlusion rejection, 4-tap validity-mask anti-bleed, and 4-corner depth-gated Heckbert EWA
+/// integration whenever the pullback footprint minifies.
+#[inline]
+pub(crate) fn sample_prepared_observation(
+    prep: &PreparedObs<'_>,
+    p_local: [f64; 3],
+    n_local: [f64; 3],
+    local_tangents: Option<([f64; 3], [f64; 3])>,
+    tol: BakeTolerances,
+    apply_gain: bool,
+) -> Option<ObservedTap> {
+    let p_w = prep.pose.transform_point(p_local);
+    let mut n_w = prep.pose.transform_normal(n_local);
+    let (u, v, ahead) = project_with_camera(&prep.cam, p_w, prep.aspect)?;
+    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+        return None;
+    }
+    let view_dir = unit3(sub3(prep.cam.eye, p_w));
+    let raw_cos = dot3(n_w, view_dir);
+    let facing = if tol.double_sided {
+        if raw_cos < 0.0 {
+            n_w = [-n_w[0], -n_w[1], -n_w[2]];
+        }
+        raw_cos.abs()
+    } else {
+        raw_cos
+    };
+    if facing < tol.min_view_cos {
+        return None;
+    }
+
+    let ow = prep.width;
+    let oh = prep.height;
+    if ow == 0 || oh == 0 {
+        return None;
+    }
+    let uu = u * ow as f64;
+    let vv = v * oh as f64;
+    let fx = uu - 0.5;
+    let fy = vv - 0.5;
+    let ix = fx.round().clamp(0.0, (ow - 1) as f64) as usize;
+    let iy = fy.round().clamp(0.0, (oh - 1) as f64) as usize;
+
+    let z_ref = prep.zbuf[iy * ow + ix];
+    let slope_tol = tol.depth_tol_rel + 0.02 * (1.0 - facing.clamp(0.0, 1.0));
+    if z_ref.is_finite() && ahead > f64::from(z_ref) * (1.0 + slope_tol) + tol.depth_tol_abs {
+        return None;
+    }
+    let z_anchor = if z_ref.is_finite() {
+        f64::from(z_ref).min(ahead)
+    } else {
+        ahead
+    };
+    // Floor depth tolerance by a few f32 ULPs so `depth_tol_rel == 0 && depth_tol_abs == 0`
+    // does not reject on-surface EWA taps purely from f32 z-buffer quantization.
+    let depth_margin_base = (z_anchor * slope_tol + tol.depth_tol_abs)
+        .max(4.0 * f64::from(f32::EPSILON) * z_anchor.max(1.0));
+
+    let x0 = fx.floor().clamp(0.0, (ow - 1) as f64) as usize;
+    let y0 = fy.floor().clamp(0.0, (oh - 1) as f64) as usize;
+    let x1 = (x0 + 1).min(ow - 1);
+    let y1 = (y0 + 1).min(oh - 1);
+    if let Some(mask) = prep.valid_mask
+        && (mask[y0 * ow + x0] == 0
+            || mask[y0 * ow + x1] == 0
+            || mask[y1 * ow + x0] == 0
+            || mask[y1 * ow + x1] == 0)
+    {
+        return None;
+    }
+
+    let border_u = u.min(1.0 - u).clamp(0.0, 0.05) / 0.05;
+    let border_v = v.min(1.0 - v).clamp(0.0, 0.05) / 0.05;
+    let border_w = 0.25 + 0.75 * border_u.min(border_v);
+    let weight = (facing * facing * border_w) / (ahead * ahead + 0.05);
+    if !(weight > 0.0 && weight.is_finite()) {
+        return None;
+    }
+
+    let bilinear_at =
+        |sx0: usize, sy0: usize, sx1: usize, sy1: usize, wx: f64, wy: f64| -> [f64; 3] {
+            let c00 = prep.linear_rgb[sy0 * ow + sx0];
+            let c10 = prep.linear_rgb[sy0 * ow + sx1];
+            let c01 = prep.linear_rgb[sy1 * ow + sx0];
+            let c11 = prep.linear_rgb[sy1 * ow + sx1];
+            [0, 1, 2].map(|ch| {
+                let top = f64::from(c00[ch]) * (1.0 - wx) + f64::from(c10[ch]) * wx;
+                let bot = f64::from(c01[ch]) * (1.0 - wx) + f64::from(c11[ch]) * wx;
+                top * (1.0 - wy) + bot * wy
+            })
+        };
+    let wx0 = (fx - x0 as f64).clamp(0.0, 1.0);
+    let wy0 = (fy - y0 as f64).clamp(0.0, 1.0);
+
+    let (jac, dz_tx, dz_ty) = if let Some((du_l, dv_l)) = local_tangents {
+        let du_w = prep.pose.transform_vector(du_l);
+        let dv_w = prep.pose.transform_vector(dv_l);
+        let dz_u = dot3(du_w, prep.cam.forward) / (tol.atlas_size.0.max(1) as f64);
+        let dz_v = dot3(dv_w, prep.cam.forward) / (tol.atlas_size.1.max(1) as f64);
+        let j = camera_pullback_jacobian(
+            &prep.cam,
+            p_w,
+            du_w,
+            dv_w,
+            (ow, oh),
+            tol.atlas_size,
+            prep.aspect,
+        );
+        (
+            j,
+            if dz_u.is_finite() { dz_u } else { 0.0 },
+            if dz_v.is_finite() { dz_v } else { 0.0 },
+        )
+    } else {
+        (None, 0.0, 0.0)
+    };
+    let metric = jac.map_or([0.0; 3], metric_from_jacobian);
+    let px_slope = jac.and_then(|j| depth_slope_per_px(j, dz_tx, dz_ty, 0.25 * ahead.max(1.0)));
+
+    let center_rgb = |margin: f64| -> Option<[f64; 3]> {
+        if !z_ref.is_finite() {
+            return Some(bilinear_at(x0, y0, x1, y1, wx0, wy0));
+        }
+        let (dz_dx, dz_dy) = px_slope.unwrap_or((0.0, 0.0));
+        let corners = [
+            (x0, y0, (1.0 - wx0) * (1.0 - wy0)),
+            (x1, y0, wx0 * (1.0 - wy0)),
+            (x0, y1, (1.0 - wx0) * wy0),
+            (x1, y1, wx0 * wy0),
+        ];
+        let mut acc = [0.0f64; 3];
+        let mut w_sum = 0.0f64;
+        for (cx, cy, cw) in corners {
+            if cw <= 0.0 {
+                continue;
+            }
+            let zt = prep.zbuf[cy * ow + cx];
+            let z_pred = ahead + dz_dx * (cx as f64 + 0.5 - uu) + dz_dy * (cy as f64 + 0.5 - vv);
+            if zt.is_finite() && z_pred.is_finite() && (f64::from(zt) - z_pred).abs() <= margin {
+                let c = prep.linear_rgb[cy * ow + cx];
+                acc[0] += cw * f64::from(c[0]);
+                acc[1] += cw * f64::from(c[1]);
+                acc[2] += cw * f64::from(c[2]);
+                w_sum += cw;
+            }
+        }
+        if w_sum > 0.0 && w_sum.is_finite() {
+            let inv = 1.0 / w_sum;
+            Some([acc[0] * inv, acc[1] * inv, acc[2] * inv])
+        } else {
+            None
+        }
+    };
+
+    let f32_cap = f64::from(f32::MAX) * 0.5;
+    let raw_rgb = if let Some(j) = jac
+        && j[0][0].abs() < f32_cap
+        && j[0][1].abs() < f32_cap
+        && j[1][0].abs() < f32_cap
+        && j[1][1].abs() < f32_cap
+    {
+        let ewa_metric = PullbackMetric::from_jacobian([
+            [j[0][0] as f32, j[0][1] as f32],
+            [j[1][0] as f32, j[1][1] as f32],
+        ]);
+        if ewa_metric.is_unit_or_magnifying() {
+            center_rgb(depth_margin_base)?
+        } else {
+            let ow_f = ow as f64;
+            let oh_f = oh as f64;
+            let vmax = [
+                f64::from(ewa_metric.v_max[0]),
+                f64::from(ewa_metric.v_max[1]),
+            ];
+            let vmin = [-vmax[1], vmax[0]];
+            let corner_dz = 0.5 * dz_tx.hypot(dz_ty)
+                / f64::from(ewa_metric.major_uv[0].hypot(ewa_metric.major_uv[1])).max(1.0);
+            let tap_margin = depth_margin_base
+                + if corner_dz.is_finite() {
+                    corner_dz
+                } else {
+                    0.0
+                };
+            let z_ok = |cx: usize, cy: usize, z_pred: f64| -> bool {
+                let zt = prep.zbuf[cy * ow + cx];
+                zt.is_finite() && (f64::from(zt) - z_pred).abs() <= tap_margin
+            };
+            match sample_ewa_taps(uu as f32, vv as f32, &ewa_metric, |px_f, py_f, ti, tj| {
+                let px = f64::from(px_f);
+                let py = f64::from(py_f);
+                if !(px.is_finite()
+                    && py.is_finite()
+                    && px >= 0.0
+                    && py >= 0.0
+                    && px <= ow_f
+                    && py <= oh_f)
+                {
+                    return None;
+                }
+                let sfx = px - 0.5;
+                let sfy = py - 0.5;
+                let sx0 = sfx.floor().clamp(0.0, (ow - 1) as f64) as usize;
+                let sy0 = sfy.floor().clamp(0.0, (oh - 1) as f64) as usize;
+                let sx1 = (sx0 + 1).min(ow - 1);
+                let sy1 = (sy0 + 1).min(oh - 1);
+                let wx = (sfx - sx0 as f64).clamp(0.0, 1.0);
+                let wy = (sfy - sy0 as f64).clamp(0.0, 1.0);
+                if let Some(mask) = prep.valid_mask
+                    && (mask[sy0 * ow + sx0] == 0
+                        || mask[sy0 * ow + sx1] == 0
+                        || mask[sy1 * ow + sx0] == 0
+                        || mask[sy1 * ow + sx1] == 0)
+                {
+                    return None;
+                }
+                let dt_u = vmax[0] * f64::from(ti) + vmin[0] * f64::from(tj);
+                let dt_v = vmax[1] * f64::from(ti) + vmin[1] * f64::from(tj);
+                let z_pred = ahead + dz_tx * dt_u + dz_ty * dt_v;
+                if !z_pred.is_finite()
+                    || !z_ok(sx0, sy0, z_pred)
+                    || (wx > 0.0 && !z_ok(sx1, sy0, z_pred))
+                    || (wy > 0.0 && !z_ok(sx0, sy1, z_pred))
+                    || (wx > 0.0 && wy > 0.0 && !z_ok(sx1, sy1, z_pred))
+                {
+                    return None;
+                }
+                Some(bilinear_at(sx0, sy0, sx1, sy1, wx, wy))
+            }) {
+                Some(rgb) => rgb,
+                None => center_rgb(tap_margin)?,
+            }
+        }
+    } else {
+        center_rgb(depth_margin_base)?
+    };
+
+    let inv_g = if apply_gain { prep.inv_gain } else { [1.0; 3] };
+    let rgb = [0, 1, 2].map(|ch| (raw_rgb[ch] * inv_g[ch]).max(0.0));
+    Some(ObservedTap {
+        rgb,
+        weight,
+        border_w,
+        facing,
+        view_dir_world: view_dir,
+        normal_world: n_w,
+        jac,
+        metric,
+    })
 }
 
 #[expect(
@@ -1035,240 +1432,25 @@ fn sample_texel_observations(
         } else {
             (p_can, n_can, canon_tangents)
         };
-
-        let p_w = prep.pose.transform_point(p_local);
-        let mut n_w = prep.pose.transform_normal(n_local);
-        let Some((u, v, ahead)) = project_with_camera(&prep.cam, p_w, prep.aspect) else {
-            continue;
-        };
-        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-            continue;
-        }
-        let view_dir = unit3(sub3(prep.cam.eye, p_w));
-        let raw_cos = dot3(n_w, view_dir);
-        let facing = if tol.double_sided {
-            if raw_cos < 0.0 {
-                n_w = [-n_w[0], -n_w[1], -n_w[2]];
-            }
-            raw_cos.abs()
-        } else {
-            raw_cos
-        };
-        if facing < tol.min_view_cos {
-            continue;
-        }
-
-        let ow = prep.width;
-        let oh = prep.height;
-        let uu = u * ow as f64;
-        let vv = v * oh as f64;
-        let fx = uu - 0.5;
-        let fy = vv - 0.5;
-        let ix = fx.round().clamp(0.0, (ow - 1) as f64) as usize;
-        let iy = fy.round().clamp(0.0, (oh - 1) as f64) as usize;
-
-        let z_ref = prep.zbuf[iy * ow + ix];
-        let slope_tol = tol.depth_tol_rel + 0.02 * (1.0 - facing.clamp(0.0, 1.0));
-        if z_ref.is_finite() && ahead > f64::from(z_ref) * (1.0 + slope_tol) + tol.depth_tol_abs {
-            continue;
-        }
-        let z_anchor = if z_ref.is_finite() {
-            f64::from(z_ref).min(ahead)
-        } else {
-            ahead
-        };
-        // Floor depth tolerance by a few f32 ULPs so `depth_tol_rel == 0 && depth_tol_abs == 0`
-        // does not reject on-surface EWA taps purely from f32 z-buffer quantization.
-        let depth_margin_base = (z_anchor * slope_tol + tol.depth_tol_abs)
-            .max(4.0 * f64::from(f32::EPSILON) * z_anchor.max(1.0));
-
-        let x0 = fx.floor().clamp(0.0, (ow - 1) as f64) as usize;
-        let y0 = fy.floor().clamp(0.0, (oh - 1) as f64) as usize;
-        let x1 = (x0 + 1).min(ow - 1);
-        let y1 = (y0 + 1).min(oh - 1);
-        if let Some(mask) = prep.valid_mask
-            && (mask[y0 * ow + x0] == 0
-                || mask[y0 * ow + x1] == 0
-                || mask[y1 * ow + x0] == 0
-                || mask[y1 * ow + x1] == 0)
+        if let Some(tap) =
+            sample_prepared_observation(prep, p_local, n_local, local_tangents, tol, apply_gain)
         {
-            continue;
+            out.push(TexelSample {
+                frame: frame_idx,
+                rgb: tap.rgb,
+                weight: tap.weight,
+                view_dir: tap.view_dir_world,
+                normal: tap.normal_world,
+                metric: tap.metric,
+            });
         }
-
-        let border_u = u.min(1.0 - u).clamp(0.0, 0.05) / 0.05;
-        let border_v = v.min(1.0 - v).clamp(0.0, 0.05) / 0.05;
-        let border_w = 0.25 + 0.75 * border_u.min(border_v);
-        let weight = (facing * facing * border_w) / (ahead * ahead + 0.05);
-        if !(weight > 0.0 && weight.is_finite()) {
-            continue;
-        }
-
-        let bilinear_at =
-            |sx0: usize, sy0: usize, sx1: usize, sy1: usize, wx: f64, wy: f64| -> [f64; 3] {
-                let c00 = prep.linear_rgb[sy0 * ow + sx0];
-                let c10 = prep.linear_rgb[sy0 * ow + sx1];
-                let c01 = prep.linear_rgb[sy1 * ow + sx0];
-                let c11 = prep.linear_rgb[sy1 * ow + sx1];
-                [0, 1, 2].map(|ch| {
-                    let top = f64::from(c00[ch]) * (1.0 - wx) + f64::from(c10[ch]) * wx;
-                    let bot = f64::from(c01[ch]) * (1.0 - wx) + f64::from(c11[ch]) * wx;
-                    top * (1.0 - wy) + bot * wy
-                })
-            };
-        let wx0 = (fx - x0 as f64).clamp(0.0, 1.0);
-        let wy0 = (fy - y0 as f64).clamp(0.0, 1.0);
-        let center_rgb = || bilinear_at(x0, y0, x1, y1, wx0, wy0);
-
-        let (jac, dz_tx, dz_ty) = if let Some((du_l, dv_l)) = local_tangents {
-            let du_w = prep.pose.transform_vector(du_l);
-            let dv_w = prep.pose.transform_vector(dv_l);
-            let dz_u = dot3(du_w, prep.cam.forward) / (tol.atlas_size.0.max(1) as f64);
-            let dz_v = dot3(dv_w, prep.cam.forward) / (tol.atlas_size.1.max(1) as f64);
-            let j = camera_pullback_jacobian(
-                &prep.cam,
-                p_w,
-                du_w,
-                dv_w,
-                (ow, oh),
-                tol.atlas_size,
-                prep.aspect,
-            );
-            (
-                j,
-                if dz_u.is_finite() { dz_u } else { 0.0 },
-                if dz_v.is_finite() { dz_v } else { 0.0 },
-            )
-        } else {
-            (None, 0.0, 0.0)
-        };
-        let metric = jac.map_or([0.0; 3], metric_from_jacobian);
-
-        // When a reference view minifies an atlas texel (`lambda_max > 1 + 1e-4`), integrate over
-        // the exact Riemannian pullback ellipse `G = J^T J` via Heckbert EWA, gating ALL
-        // nonzero-weight bilinear corners of each tap against `valid_mask` and two-sided
-        // tangent-plane predicted depth `z_pred` so occluders and background voids never bleed.
-        // Unit/magnifying views reduce identically to the center bilinear tap.
-        let f32_cap = f64::from(f32::MAX) * 0.5;
-        let raw_rgb = if let Some(j) = jac
-            && j[0][0].abs() < f32_cap
-            && j[0][1].abs() < f32_cap
-            && j[1][0].abs() < f32_cap
-            && j[1][1].abs() < f32_cap
-        {
-            let ewa_metric = PullbackMetric::from_jacobian([
-                [j[0][0] as f32, j[0][1] as f32],
-                [j[1][0] as f32, j[1][1] as f32],
-            ]);
-            if ewa_metric.is_unit_or_magnifying() {
-                center_rgb()
-            } else {
-                let ow_f = ow as f64;
-                let oh_f = oh as f64;
-                let vmax = [
-                    f64::from(ewa_metric.v_max[0]),
-                    f64::from(ewa_metric.v_max[1]),
-                ];
-                let vmin = [-vmax[1], vmax[0]];
-                // Half-pixel tangent depth slack for bilinear corners offset up to 1 source pixel
-                // from `(px, py)` on tilted surfaces.
-                let corner_dz = 0.5 * dz_tx.hypot(dz_ty)
-                    / f64::from(ewa_metric.major_uv[0].hypot(ewa_metric.major_uv[1])).max(1.0);
-                let tap_margin = depth_margin_base
-                    + if corner_dz.is_finite() {
-                        corner_dz
-                    } else {
-                        0.0
-                    };
-                let z_ok = |cx: usize, cy: usize, z_pred: f64| -> bool {
-                    let zt = prep.zbuf[cy * ow + cx];
-                    zt.is_finite() && (f64::from(zt) - z_pred).abs() <= tap_margin
-                };
-                sample_ewa_taps(uu as f32, vv as f32, &ewa_metric, |px_f, py_f, ti, tj| {
-                    let px = f64::from(px_f);
-                    let py = f64::from(py_f);
-                    if !(px.is_finite()
-                        && py.is_finite()
-                        && px >= 0.0
-                        && py >= 0.0
-                        && px <= ow_f
-                        && py <= oh_f)
-                    {
-                        return None;
-                    }
-                    let sfx = px - 0.5;
-                    let sfy = py - 0.5;
-                    let sx0 = sfx.floor().clamp(0.0, (ow - 1) as f64) as usize;
-                    let sy0 = sfy.floor().clamp(0.0, (oh - 1) as f64) as usize;
-                    let sx1 = (sx0 + 1).min(ow - 1);
-                    let sy1 = (sy0 + 1).min(oh - 1);
-                    let wx = (sfx - sx0 as f64).clamp(0.0, 1.0);
-                    let wy = (sfy - sy0 as f64).clamp(0.0, 1.0);
-                    if let Some(mask) = prep.valid_mask
-                        && (mask[sy0 * ow + sx0] == 0
-                            || mask[sy0 * ow + sx1] == 0
-                            || mask[sy1 * ow + sx0] == 0
-                            || mask[sy1 * ow + sx1] == 0)
-                    {
-                        return None;
-                    }
-                    let dt_u = vmax[0] * f64::from(ti) + vmin[0] * f64::from(tj);
-                    let dt_v = vmax[1] * f64::from(ti) + vmin[1] * f64::from(tj);
-                    let z_pred = ahead + dz_tx * dt_u + dz_ty * dt_v;
-                    if !z_pred.is_finite()
-                        || !z_ok(sx0, sy0, z_pred)
-                        || (wx > 0.0 && !z_ok(sx1, sy0, z_pred))
-                        || (wy > 0.0 && !z_ok(sx0, sy1, z_pred))
-                        || (wx > 0.0 && wy > 0.0 && !z_ok(sx1, sy1, z_pred))
-                    {
-                        return None;
-                    }
-                    Some(bilinear_at(sx0, sy0, sx1, sy1, wx, wy))
-                })
-                .unwrap_or_else(center_rgb)
-            }
-        } else {
-            center_rgb()
-        };
-
-        let inv_g = if apply_gain { prep.inv_gain } else { [1.0; 3] };
-        let rgb = [0, 1, 2].map(|ch| (raw_rgb[ch] * inv_g[ch]).max(0.0));
-
-        out.push(TexelSample {
-            frame: frame_idx,
-            rgb,
-            weight,
-            view_dir,
-            normal: n_w,
-            metric,
-        });
     }
 }
 
-struct Rank2TexelOut {
-    base: [f32; 3],
-    spec: [f32; 3],
-    precision: f32,
-    residual: f32,
-    metric: [f32; 3],
-}
-
-/// Project calibrated reference video frames onto an authored canonical mesh's UV atlas,
-/// preserving continuous natural-parameter precision, multi-view residual, analytical 2×2
-/// pullback metric, and calibrated epistemic trust.
-pub fn project_multiframe_uv(
-    mesh: ProjectionMeshRef<'_>,
+pub(crate) fn validate_observations(
     observations: &[FrameObservation],
-    atlas_w: u32,
-    atlas_h: u32,
-    config: &ProjectionConfig,
-) -> Result<ProjectionResult> {
-    if atlas_w == 0 || atlas_h == 0 || atlas_w > MAX_ATLAS_SIDE || atlas_h > MAX_ATLAS_SIDE {
-        return Err(EngineError::msg(format!(
-            "atlas size {atlas_w}×{atlas_h} must be within 1..={MAX_ATLAS_SIDE}"
-        )));
-    }
-    validate_config(config)?;
-    validate_mesh(mesh)?;
+    n_verts: usize,
+) -> Result<()> {
     if observations.is_empty() {
         return Err(EngineError::msg(
             "at least one reference frame observation is required",
@@ -1320,11 +1502,10 @@ pub fn project_multiframe_uv(
             )));
         }
         if let Some(dp) = &obs.deformed_positions {
-            if dp.len() != mesh.positions.len() {
+            if dp.len() != n_verts {
                 return Err(EngineError::msg(format!(
-                    "observation {i} deformed vertex count {} != {}",
-                    dp.len(),
-                    mesh.positions.len()
+                    "observation {i} deformed vertex count {} != {n_verts}",
+                    dp.len()
                 )));
             }
             for (vi, p) in dp.iter().enumerate() {
@@ -1336,36 +1517,24 @@ pub fn project_multiframe_uv(
             }
         }
     }
+    Ok(())
+}
 
-    let positions = mesh.positions;
-    let uvs = mesh.uvs;
-    let triangles = mesh.triangles;
-    let owned_normals;
-    let nrms = match mesh.normals {
-        Some(n) => n,
-        None => {
-            owned_normals = compute_vertex_normals(positions, triangles);
-            &owned_normals
-        }
-    };
-
-    let canon_tangents: Vec<Option<([f64; 3], [f64; 3])>> = triangles
-        .iter()
-        .map(|&[i0, i1, i2]| {
-            let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
-            triangle_uv_tangents(
-                positions[a],
-                positions[b],
-                positions[c],
-                uvs[a],
-                uvs[b],
-                uvs[c],
-            )
-        })
-        .collect();
-
+pub(crate) fn prepare_observations<'a>(
+    positions: &[[f64; 3]],
+    explicit_normals: Option<&[[f64; 3]]>,
+    triangles: &[[u32; 3]],
+    observations: &'a [FrameObservation],
+) -> Vec<PreparedObs<'a>> {
     let lut = &*SRGB_TO_LINEAR_LUT;
-    let mut prepared: Vec<PreparedObs<'_>> = observations
+    let geom_canon = if explicit_normals.is_some()
+        && observations.iter().any(|o| o.deformed_positions.is_some())
+    {
+        Some(compute_vertex_normals(positions, triangles))
+    } else {
+        None
+    };
+    observations
         .par_iter()
         .map(|obs| {
             let w = obs.width as usize;
@@ -1382,7 +1551,11 @@ pub fn project_multiframe_uv(
                 .collect();
             let (deformed_positions, deformed_normals, zbuf_verts) =
                 if let Some(dp) = obs.deformed_positions.as_deref() {
-                    (Some(dp), Some(compute_vertex_normals(dp, triangles)), dp)
+                    let mut dn = compute_vertex_normals(dp, triangles);
+                    if let (Some(gc), Some(ec)) = (geom_canon.as_deref(), explicit_normals) {
+                        align_deformed_normals(&mut dn, gc, ec);
+                    }
+                    (Some(dp), Some(dn), dp)
                 } else {
                     (None, None, positions)
                 };
@@ -1401,22 +1574,21 @@ pub fn project_multiframe_uv(
                 zbuf,
             }
         })
-        .collect();
+        .collect()
+}
 
-    let aw = atlas_w as usize;
-    let ah = atlas_h as usize;
-    let npix = aw * ah;
-    let tol = BakeTolerances {
-        double_sided: config.double_sided,
-        depth_tol_rel: config.depth_tol_rel,
-        depth_tol_abs: config.depth_tol_abs,
-        min_view_cos: config.min_view_cos,
-        atlas_size: (aw, ah),
+pub(crate) fn rasterize_uv_owners(
+    uvs: &[[f32; 2]],
+    triangles: &[[u32; 3]],
+    aw: usize,
+    ah: usize,
+) -> (Vec<u32>, Vec<[f32; 3]>) {
+    if aw == 0 || ah == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(npix) = aw.checked_mul(ah) else {
+        return (Vec::new(), Vec::new());
     };
-    let pde_iters = config.pde_iters.min(512);
-    let sensor_sigma = config.sensor_sigma;
-
-    // Step 1: Rasterize UV triangles into texel ownership table (`tri_idx` + barycentrics).
     let mut owner_tri = vec![u32::MAX; npix];
     let mut owner_bary = vec![[0.0f32; 3]; npix];
     for (ti, &[i0, i1, i2]) in triangles.iter().enumerate() {
@@ -1467,6 +1639,80 @@ pub fn project_multiframe_uv(
             }
         }
     }
+    (owner_tri, owner_bary)
+}
+
+struct Rank2TexelOut {
+    base: [f32; 3],
+    spec: [f32; 3],
+    precision: f32,
+    residual: f32,
+    metric: [f32; 3],
+}
+
+/// Project calibrated reference video frames onto an authored canonical mesh's UV atlas,
+/// preserving continuous natural-parameter precision, multi-view residual, analytical 2×2
+/// pullback metric, and calibrated epistemic trust.
+pub fn project_multiframe_uv(
+    mesh: ProjectionMeshRef<'_>,
+    observations: &[FrameObservation],
+    atlas_w: u32,
+    atlas_h: u32,
+    config: &ProjectionConfig,
+) -> Result<ProjectionResult> {
+    if atlas_w == 0 || atlas_h == 0 || atlas_w > MAX_ATLAS_SIDE || atlas_h > MAX_ATLAS_SIDE {
+        return Err(EngineError::msg(format!(
+            "atlas size {atlas_w}×{atlas_h} must be within 1..={MAX_ATLAS_SIDE}"
+        )));
+    }
+    validate_config(config)?;
+    validate_mesh(mesh)?;
+    validate_observations(observations, mesh.positions.len())?;
+
+    let positions = mesh.positions;
+    let uvs = mesh.uvs;
+    let triangles = mesh.triangles;
+    let owned_normals;
+    let nrms = match mesh.normals {
+        Some(n) => n,
+        None => {
+            owned_normals = compute_vertex_normals(positions, triangles);
+            &owned_normals
+        }
+    };
+
+    let canon_tangents: Vec<Option<([f64; 3], [f64; 3])>> = triangles
+        .iter()
+        .map(|&[i0, i1, i2]| {
+            let (a, b, c) = (i0 as usize, i1 as usize, i2 as usize);
+            triangle_uv_tangents(
+                positions[a],
+                positions[b],
+                positions[c],
+                uvs[a],
+                uvs[b],
+                uvs[c],
+            )
+        })
+        .collect();
+
+    let mut prepared = prepare_observations(positions, mesh.normals, triangles, observations);
+
+    let aw = atlas_w as usize;
+    let ah = atlas_h as usize;
+    let npix = aw * ah;
+    let tol = BakeTolerances {
+        double_sided: config.double_sided,
+        depth_tol_rel: config.depth_tol_rel,
+        depth_tol_abs: config.depth_tol_abs,
+        min_view_cos: config.min_view_cos,
+        atlas_size: (aw, ah),
+    };
+    let pde_iters = config.pde_iters.min(512);
+    let sensor_sigma = config.sensor_sigma;
+
+    // Step 1: Rasterize UV triangles into texel ownership table (`tri_idx` + barycentrics).
+    let (owner_tri, owner_bary) = rasterize_uv_owners(uvs, triangles, aw, ah);
 
     // Step 1b: Optional cellular-sheaf exposure / chromatic-gain harmonization across overlaps.
     let sheaf = if config.exposure_mode != ExposureMode::Off && prepared.len() >= 2 {
