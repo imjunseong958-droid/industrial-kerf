@@ -9928,3 +9928,123 @@ fn wave3b_agent_4d_sovereignty_world_pick_handles_stage_and_schema_docs() {
         "{nonfatal}"
     );
 }
+
+/// `look` `proxy.compare` and `proxy.fitScene` hold an authored scene to a reference video with
+/// no matte: a fit moves a misplaced clip back to where the scene that drew the reference has
+/// it, lowering the loss, and `weigh` names a card's distance against its size, which no
+/// picture of it decides.
+#[test]
+fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg is not installed");
+        return;
+    }
+    let scene = |crate_x: f64| {
+        format!(
+            "kerf 1\nproject name=\"match\"\nsequence s1 rate=12 size=320x180\n  \
+             track V1 video\n    clip floor gen=shape@1 at=0f dur=12f\n      \
+             set width=8 height=16 fill=#4a6a3a three_d=true rotate_x=90 y=0.5 z=5\n  \
+             track V2 video\n    clip back gen=shape@1 at=0f dur=12f\n      \
+             set width=10 height=5 fill=#33557a three_d=true y=-1.5 z=9\n  \
+             track V3 video\n    clip crate gen=mesh@1 at=0f dur=12f\n      \
+             set kind=box width=0.4 height=0.4 length=0.4 color=#c84020 x={crate_x} y=0.3 z=2.5\n  \
+             track V4 video\n    clip card gen=shape@1 at=0f dur=12f\n      \
+             set width=0.8 height=0.8 fill=#e0d040 three_d=true x=-0.25 y=-0.3 z=1.5\n"
+        )
+    };
+    let dir = TempDir::new().unwrap();
+    let truth = kerf_lang::parse_document(&scene(0.2), kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    kerf_engine::render::still::write_guide_mp4(
+        &truth,
+        Some("s1"),
+        kerf_compose::Pass::Picture,
+        (320, 180),
+        12,
+        12,
+        &dir.path().join("ref.mp4"),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("project.kerf"), scene(0.0)).unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    let at = json!(["0f", "6f", "11f"]);
+
+    let compared = ok(
+        &router,
+        "look",
+        json!({"proxy": {"compare": {"reference": "ref.mp4", "at": at, "weigh": ["card"], "overlay": "overlay.png"}}}),
+    )["compare"]
+        .clone();
+    assert_eq!(
+        compared["frames"].as_array().unwrap().len(),
+        3,
+        "{compared}"
+    );
+    assert!(dir.path().join("overlay.png").is_file());
+    let unfixed = compared["unconstrained"].as_array().expect("unconstrained");
+    assert!(
+        unfixed.iter().any(|direction| {
+            let params: Vec<&str> = direction["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|part| part["param"].as_str())
+                .collect();
+            direction["clip"] == "card" && params.contains(&"z") && params.contains(&"scale")
+        }),
+        "the card's distance against its size is not fixed by the picture: {compared}"
+    );
+
+    let fit = ok(
+        &router,
+        "look",
+        json!({"proxy": {"fitScene": {"reference": "ref.mp4", "at": at, "numbers": [{"clip": "crate", "params": ["x"]}]}}}),
+    )["fitScene"]
+        .clone();
+    let moved = fit["moves"][0]["by"].as_f64().expect("a move");
+    assert!(
+        (moved - 0.2).abs() < 0.03,
+        "the crate goes back to x=0.2: {fit}"
+    );
+    assert!(
+        fit["after"]["bitsPerPx"].as_f64() < fit["before"]["bitsPerPx"].as_f64(),
+        "{fit}"
+    );
+    assert!(
+        fit["script"].as_str().unwrap().starts_with("set crate x="),
+        "{fit}"
+    );
+
+    // A crate said to stand keeps its bottom on the floor as its size moves: its `y` is said too.
+    let stood = ok(
+        &router,
+        "look",
+        json!({"proxy": {"fitScene": {"reference": "ref.mp4", "at": at, "evals": 40, "numbers": [{"clip": "crate", "params": ["scale"], "stand": true}]}}}),
+    )["fitScene"]
+        .clone();
+    let script = stood["script"].as_str().unwrap();
+    assert!(
+        script.starts_with("set crate scale=") && script.contains(" y="),
+        "{stood}"
+    );
+
+    // A reference shorter than the frames asked of it is the caller's to mend.
+    kerf_engine::render::still::write_guide_mp4(
+        &truth,
+        Some("s1"),
+        kerf_compose::Pass::Picture,
+        (320, 180),
+        12,
+        3,
+        &dir.path().join("short.mp4"),
+    )
+    .unwrap();
+    let short = error(
+        &router,
+        "look",
+        json!({"proxy": {"compare": {"reference": "short.mp4", "at": ["11f"]}}}),
+    );
+    assert_eq!(short["code"], "INVALID_ARGUMENTS", "{short}");
+}
