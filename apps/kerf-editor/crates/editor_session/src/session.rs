@@ -3478,6 +3478,12 @@ pub fn cloud(cx: &App) -> Option<&CloudStatus> {
     cx.try_global::<Cloud>().map(|cloud| &cloud.0)
 }
 
+/// Has `view` drawn again when what is known of the person's Kerf account changes, in
+/// whichever window heard it.
+pub fn follow_cloud<V: 'static>(cx: &mut Context<V>) -> gpui::Subscription {
+    cx.observe_global::<Cloud>(|_, cx| cx.notify())
+}
+
 /// Keeps what a `cloud` event said for every window.
 pub fn hear_cloud(status: &CloudStatus, cx: &mut App) {
     cx.set_global(Cloud(status.clone()));

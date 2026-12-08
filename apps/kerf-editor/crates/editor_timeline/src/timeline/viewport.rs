@@ -272,19 +272,24 @@ impl TimelineView {
     /// shows and nothing can pan, the playhead moves as far instead, the
     /// picture following it as it does a drag on the ruler.
     fn pan_or_scrub(&mut self, points: f32, cx: &mut Context<Self>) {
-        let position = self.session.read(cx).state.position;
-        let Some(time) = wheel_seek(
-            self.zoom.is_some(),
-            position,
-            points,
-            self.view.pps,
-            self.lanes.end,
-        ) else {
+        let (position, playing, length) = {
+            let state = &self.session.read(cx).state;
+            (state.position, state.playing, state.program_length())
+        };
+        // The lanes draw past the program's end (a marker, a proposal's band).
+        let end = self.lanes.end.min(length);
+        let Some(time) = wheel_seek(self.zoom.is_some(), position, points, self.view.pps, end)
+        else {
             self.pan(points);
             return;
         };
         if self.view.width > 0.0 && self.gesture.is_none() && time != position {
-            self.seek(time, true, cx);
+            // As a press on the ruler: the pointer resting on the lanes skims no more,
+            // or the stage would put the playhead back where it kept it.
+            self.end_skim(cx);
+            // Playing, it plays on from there; paused, the picture follows roughly and
+            // settles on the frame, as under a drag.
+            self.seek(time, !playing, cx);
         }
     }
 
