@@ -780,8 +780,7 @@ fn table_toward(start: u32, normal: vec3<f32>) -> vec3<f32> {
 }
 
 // Order-2 real Spherical Harmonics irradiance `E(n)` for unit world normal `normal = (x, y, z)`.
-// Exact unnormalized 9-term polynomial basis matching `three_d.rs::eval_sh_order2`,
-// `world_atlas.rs`, and `sdk/python/kerf/world.py`:
+// Exact unnormalized 9-term polynomial basis matching `three_d.rs::eval_sh_order2`:
 // `B(n) = [1.0, ny, nz, nx, nx*ny, ny*nz, 3*nz*nz - 1.0, nx*nz, nx*nx - ny*ny]`.
 fn sh_eval(off: u32, normal: vec3<f32>) -> vec3<f32> {
     let x = normal.x;
@@ -1672,7 +1671,7 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
                 col = shade_with(col, hit_s, n, true, clip_id, mat, emissive_rgb, explicit_pbr);
             }
             if spec_plus_1 > 0u {
-                // The baked specular picture is light a world bake caught leaving the surface, so
+                // The baked specular picture is light caught leaving the surface, so
                 // it is added after the lighting, neither lit again nor shadowed:
                 // `gain * S(uv) * max(n.h, 0)^exponent`, `h` halfway between the way to the eye
                 // and the world-fixed way to the light, `n` turned to the eye whichever side shows.

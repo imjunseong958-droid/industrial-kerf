@@ -1,20 +1,19 @@
-"""Sovereign 4D World Engine SDK for Industrial Kerf (Non-Gaussian Unified Matrix World).
+"""An authored 4D world: 3D models, 3D titles, lights and a camera in one Kerf world frame.
 
-Unifies footage-extracted 3D layers (static background shell + dynamic foreground objects),
-procedural Python `Scene3D` creations, lights, cameras, and 3D titles in a single metric Kerf
-world coordinate frame (`+X` right, `+Y` down, `+Z` away, units of frame height `H = 1.0`).
+Python `Scene3D` models (or `.glb` files), world-anchored titles, lights and a camera keyed
+over time share one metric frame (`+X` right, `+Y` down, `+Z` away, in frame heights), and the
+camera's projection is Kerf's own (`kerf-geom::place::Camera::of`).
 
-Core guarantees:
-1. **Zero-Edit Identity**: Unprojection and glTF centering match `kerf-geom::place::Camera::of`
-   and `kerf-compose`'s `Mesh::fitted` algebraically, so zero-edit re-renders (`unlit_footage`)
-   reproduce the original footage pixels accurately.
-2. **Sovereign Object & Internal Deformation Control**: Every object shares one uniform matrix
-   interface (`offset_se3`, `set_pose`, `handle(k).rotate_deg/translate`, `set_material_mode`,
-   `set_collider`, `parent_to`, `retime`). Extracted foreground objects carry topology-agnostic
-   harmonic $K$-handle cages compiled to standard glTF 2.0 `SKIN` and evaluated by Kerf's native
-   Dual-Quaternion Skinning (`Spin(3) ⋉ R³`).
-3. **Agent-Native `< 4 KB` Matrix Sheet**: `world.matrix_sheet()` exposes the complete spatial
-   state of cameras, lights, objects, bounding boxes, and handles in compact JSON.
+- Every object takes the same edits (`offset_se3`, `set_pose`, `set_material_mode`,
+  `set_collider`, `set_scale`, `parent_to`, `retime`, `hide`), each an edit on top of where the
+  object was placed, which `reset_edits()` takes off again.
+- A world is saved as a `project.kerf` the engine renders, beside content-addressed `.glb` files
+  (`save`, `load`, `sync_from_project`), or staged as a reviewable proposal (`stage_proposal`).
+- `world.matrix_sheet()` says the camera, lights and objects in compact JSON, as
+  `kerf world sheet` says them of a saved world.
+
+A camera solved from footage comes in with `WorldCamera.from_track_camera` (`kerf world
+track`), and a video's motion layers are measured by `segment_video` (`kerf world segment`).
 """
 
 from __future__ import annotations
@@ -27,7 +26,6 @@ import os
 import re
 import secrets
 import struct
-import subprocess
 import tempfile
 import warnings
 from dataclasses import dataclass, field, replace
@@ -75,13 +73,8 @@ try:
 except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
-try:
-    from PIL import Image
-except ImportError:  # pragma: no cover
-    Image = None  # type: ignore[assignment]
-
 from . import contract as _contract
-from .glb import GlbDocument, Material, Scene3D, _encode_png_rgb, read_glb
+from .glb import Scene3D, read_glb
 from .project import (
     Project,
     DocumentError,
@@ -95,7 +88,6 @@ from .project import (
     _read_document_lenient,
     _scan_kerf_ids,
 )
-from .vision import _load_rgb
 
 
 def _fmt_compact_float(v: float, decimals: int = 5) -> str:
@@ -180,7 +172,8 @@ def _is_anchor_id(clip_id: str) -> bool:
     document has deleted that id and so never gives it out again."""
     head, _, count = clip_id.partition(WORLD_META_ID + "_")
     return clip_id == WORLD_META_ID or (head == "" and count.isascii() and count.isdigit())
-_OBJECT_GLB_SCHEMA = _contract.WORLD_OBJECT_SCHEMA
+
+
 _WORLD_ANCHOR_SCHEMA = _contract.WORLD_ANCHOR_SCHEMA
 
 
@@ -220,8 +213,8 @@ Vec3 = tuple[float, float, float]
 
 
 def _require_numpy() -> None:
-    if np is None or Image is None:
-        raise RuntimeError("`kerf.world` requires `numpy` and `Pillow` (`PIL`)")
+    if np is None:
+        raise RuntimeError("`kerf.world.segment_video` requires `numpy`")
 
 
 # ---------------------------------------------------------------------------
@@ -422,8 +415,7 @@ class SE3:
     computing: one pose takes microseconds here, and asking `kerf` for it means starting a
     process (about 15 ms), thousands of times slower. A script composes, inverts and
     interpolates poses one at a time as it steers a world, so they are worked out where the
-    script runs. What is computed in bulk (a track sampled at many times, a cage's keys) goes
-    to the engine in one run: `kerf world track --sample-at`, `kerf world cage`.
+    script runs.
     """
 
     R: tuple[Vec3, Vec3, Vec3] = (
@@ -774,7 +766,8 @@ class CameraKey:
 
 
 class WorldCamera:
-    """Sovereign 4D camera rig supporting tracked base motion + composable SE(3)/orbit deltas."""
+    """A world's camera: keys over time (authored, or from a camera track), plus composable
+    SE(3)/orbit deltas on top of them."""
 
     def __init__(
         self,
@@ -953,115 +946,13 @@ class WorldCamera:
 
 
 # ---------------------------------------------------------------------------
-# Harmonic Handle Control & Sovereign World Objects
+# World lights and objects
 # ---------------------------------------------------------------------------
 
 
 @dataclass
-class CageHandleInfo:
-    index: int
-    name: str
-    vertex_index: int
-    anchor_world: Vec3
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> CageHandleInfo:
-        aw = d.get("anchor_world", [0.0, 0.0, 0.0])
-        return cls(
-            index=int(d["index"]),
-            name=str(d["name"]),
-            vertex_index=int(d.get("vertex_index", 0)),
-            anchor_world=(float(aw[0]), float(aw[1]), float(aw[2])),
-        )
-
-
-class HandleRef:
-    """Fluent handle controller for non-rigid Dual-Quaternion Skinning deformation of a WorldObject."""
-
-    def __init__(self, obj: WorldObject, handle_index: int) -> None:
-        self._obj = obj
-        self._index = handle_index
-
-    @property
-    def info(self) -> CageHandleInfo:
-        return self._obj.handles[self._index]
-
-    def _apply_delta(self, delta: SE3, at: float | None = None) -> HandleRef:
-        existing = self._obj._handle_deltas.get(self._index)
-        was_animated = bool(existing) and self._obj._is_handle_track_animated(existing)
-        track = self._obj._handle_deltas.setdefault(self._index, [])
-        if at is None:
-            if not track:
-                track.append((0.0, delta))
-            else:
-                self._obj._handle_deltas[self._index] = [(t, _compose_direct(delta, d)) for (t, d) in track]
-        else:
-            tf = float(at)
-            if not math.isfinite(tf) or tf < 0.0:
-                raise ValueError(f"handle keyframe time `at` must be finite and >= 0, got {at!r}")
-            for idx, (t, d) in enumerate(track):
-                if abs(t - tf) < 1e-6:
-                    track[idx] = (tf, _compose_direct(delta, d))
-                    break
-            else:
-                cur = WorldObject._eval_track(track, tf) if track else SE3.identity()
-                track.append((tf, _compose_direct(delta, cur)))
-                track.sort(key=lambda item: item[0])
-        now_animated = self._obj._is_handle_track_animated(self._obj._handle_deltas[self._index])
-        # Static single-keyframe edits at t=0 compile to declarative `handles="..."` with zero .glb rebuild.
-        if was_animated or now_animated:
-            self._obj._glb_dirty = True
-        return self
-
-    def rotate_deg(
-        self,
-        rx: float = 0.0,
-        ry: float = 0.0,
-        rz: float = 0.0,
-        *,
-        at: float | None = None,
-    ) -> HandleRef:
-        return self._apply_delta(SE3.from_kerf_euler_deg(rx, ry, rz), at=at)
-
-    def translate(
-        self,
-        dx: float = 0.0,
-        dy: float = 0.0,
-        dz: float = 0.0,
-        *,
-        at: float | None = None,
-    ) -> HandleRef:
-        return self._apply_delta(SE3.from_translation(dx, dy, dz), at=at)
-
-    def set_se3(self, se3: SE3, *, at: float | None = None) -> HandleRef:
-        existing = self._obj._handle_deltas.get(self._index)
-        was_animated = bool(existing) and self._obj._is_handle_track_animated(existing)
-        if at is None:
-            self._obj._handle_deltas[self._index] = [(0.0, se3)]
-        else:
-            tf = float(at)
-            if not math.isfinite(tf) or tf < 0.0:
-                raise ValueError(f"handle keyframe time `at` must be finite and >= 0, got {at!r}")
-            track = self._obj._handle_deltas.setdefault(self._index, [])
-            track = [(t, d) for (t, d) in track if abs(t - tf) >= 1e-6]
-            track.append((tf, se3))
-            track.sort(key=lambda item: item[0])
-            self._obj._handle_deltas[self._index] = track
-        now_animated = self._obj._is_handle_track_animated(self._obj._handle_deltas[self._index])
-        if was_animated or now_animated:
-            self._obj._glb_dirty = True
-        return self
-
-    def reset(self) -> HandleRef:
-        prev = self._obj._handle_deltas.pop(self._index, None)
-        if prev and self._obj._is_handle_track_animated(prev):
-            self._obj._glb_dirty = True
-        return self
-
-
-@dataclass
 class WorldLight:
-    """Sovereign 3D light in Kerf's unified world space."""
+    """A light in the world's frame."""
 
     id: str
     kind: str = "point"  # "point" | "directional" | "ambient" | "environment" | "sh"
@@ -1074,19 +965,22 @@ class WorldLight:
     sh_coeffs: list[float] | None = None
 
 
-
 @dataclass
 class WorldObject:
-    """Unified Sovereign 4D World entity (extracted video shell/layer, Python Scene3D, or 3D title)."""
+    """One object of a world: a `Scene3D` model or `.glb` file (`python_3d`), or a 3D title
+    (`title_3d`)."""
 
     id: str
-    kind: str  # "video_shell" | "video_layer" | "python_3d" | "title_3d"
+    kind: str  # "python_3d" | "title_3d"
     mid_world: Vec3 = (0.0, 0.0, 0.0)
     tall_world: float = 1.0
     bbox_min: Vec3 = (-0.5, -0.5, -0.5)
     bbox_max: Vec3 = (0.5, 0.5, 0.5)
     glb_path: Path | None = None
-    material_mode: str = "unlit_footage"  # "unlit_footage" | "relightable_pbr"
+    # How a mesh is drawn: "relightable_pbr" (lit by the world's lights) or "unlit_footage"
+    # (its own colors as they are, the clip's `unlit=true`). The second keeps its name because
+    # saved worlds record it and `kerf world sheet` prints it.
+    material_mode: str = "unlit_footage"
     roughness: float | None = 0.72
     metallic: float | None = 0.0
     emissive: float = 0.0
@@ -1103,35 +997,12 @@ class WorldObject:
     title_text: str | None = None
     title_color: str = "#ffffff"
     title_size: float = 0.08
-    handles: list[CageHandleInfo] = field(default_factory=list)
     base_track: list[tuple[float, SE3]] = field(default_factory=list)
     delta_track: list[tuple[float, SE3]] = field(default_factory=list)
-    _handle_deltas: dict[int, list[tuple[float, SE3]]] = field(default_factory=dict)
-    # Keyframed `handles={...}` the object's clip holds, as the document wrote it. The SDK does
-    # not read inside it: it is written back unchanged, unless a `t=0` handle edit made here says
-    # the handles anew or `reset_edits()` takes them off.
-    _keyed_handles: _KeyedText | None = field(default=None, repr=False)
-    # Canonical mesh payload of a video-extracted object: with the fields above it is what the
-    # object's content-addressed `.glb` is written from.
-    _mesh_positions_world: Any = None  # np.ndarray (N, 3) float64
-    _mesh_uvs: Any = None  # np.ndarray (N, 2) float32
-    _mesh_triangles: Any = None  # np.ndarray (T, 3) uint32
-    _atlas_png: bytes | None = None
-    _specular_png: bytes | None = None
-    _cage_joints: Any = None  # np.ndarray (N, 4) uint16
-    _cage_weights: Any = None  # np.ndarray (N, 4) float32
-    # Set this after changing one of the arrays above in place: the `.glb` is then built again.
-    _glb_dirty: bool = False
-    _atlas_stats: dict[str, Any] = field(default_factory=dict)
-    # The float32 positions the `.glb` stores (centered glTF frame), and the world array and
-    # center they were taken from. They are the canonical form: a loaded object writes these
-    # back unchanged instead of going through float64 world coordinates again.
-    _mesh_positions_gltf: Any = field(default=None, repr=False, compare=False)
-    _gltf_source: Any = field(default=None, repr=False, compare=False)
-    # Height the `.glb` records (the height at bake); `tall_world` is the height shown.
-    _glb_tall_world: float | None = field(default=None, repr=False, compare=False)
-    # `(state key, hash12, bytes or None, file or None)` of the last `.glb` built or loaded.
-    _glb_memo: Any = field(default=None, repr=False, compare=False)
+    # The `handles` its mesh clip holds (moving the joints of a skinned `.glb`), plain or keyed,
+    # as the document wrote them. The SDK does not read inside it: it is written back unchanged,
+    # unless `reset_edits()` takes it off.
+    _handles: str | None = field(default=None, repr=False)
     # How each pose number of the object's clip eases on from a frame it keys, by frame and
     # then by name, where its document says other than a straight line: written back as it
     # was read.
@@ -1210,25 +1081,6 @@ class WorldObject:
             self.delta_track.sort(key=lambda item: item[0])
         return self
 
-    def handle(self, key: int | str) -> HandleRef:
-        """Access one harmonic cage handle by index or spatial name (e.g. `'handle_0_top'` or `'top'`)."""
-        if not self.handles:
-            raise ValueError(f"object `{self.id}` has no harmonic cage handles")
-        if isinstance(key, int):
-            if 0 <= key < len(self.handles):
-                return HandleRef(self, key)
-            raise IndexError(f"handle index {key} out of range 0..{len(self.handles) - 1}")
-        needle = key.strip().lower()
-        for h in self.handles:
-            if h.name.lower() == needle:
-                return HandleRef(self, h.index)
-        for h in self.handles:
-            if needle in h.name.lower():
-                return HandleRef(self, h.index)
-        raise KeyError(
-            f"object `{self.id}` has no handle matching `{key}` (available: {[h.name for h in self.handles]})"
-        )
-
     def set_material_mode(
         self,
         mode: str,
@@ -1237,10 +1089,11 @@ class WorldObject:
         metallic: float | None = None,
         emissive: float | None = None,
     ) -> WorldObject:
-        """Switch between `'unlit_footage'` (1:1 Zero-Edit Identity) and `'relightable_pbr'`.
+        """Draw the object lit by the world's lights (`'relightable_pbr'`) or in its own colors
+        as they are (`'unlit_footage'`).
 
-        Declarative `.kerf` overrides (`unlit=true|false`, `roughness`, `metallic`, `emissive`)
-        are emitted directly in `World.to_project()`, so no `.glb` rebuild is ever required.
+        The clip says it (`unlit=true|false`, `roughness`, `metallic`, `emissive`), so switching
+        never writes a `.glb`.
         """
         if mode not in ("unlit_footage", "relightable_pbr"):
             raise ValueError(f"material_mode must be 'unlit_footage' or 'relightable_pbr', got `{mode}`")
@@ -1274,12 +1127,9 @@ class WorldObject:
         return self
 
     def retime(self, speed: float = 1.0, offset: float = 0.0) -> WorldObject:
-        was_animated = self.has_animated_handle_edits()
         self._pose_easing = {}
         self.time_scale = max(1e-4, float(speed))
         self.time_offset = float(offset)
-        if was_animated or self.has_animated_handle_edits():
-            self._glb_dirty = True
         return self
 
     def parent_to(self, parent: WorldObject | str | None) -> WorldObject:
@@ -1295,13 +1145,10 @@ class WorldObject:
         return self
 
     def reset_edits(self) -> WorldObject:
-        was_animated = self.has_animated_handle_edits()
+        """Take every edit off: the object is where it was placed, and its clip's `handles` go."""
         self._pose_easing = {}
         self.delta_track = [(0.0, SE3.identity())]
-        self._handle_deltas.clear()
-        self._keyed_handles = None
-        if was_animated:
-            self._glb_dirty = True
+        self._handles = None
         return self
 
     @staticmethod
@@ -1332,339 +1179,19 @@ class WorldObject:
             t=(base.t[0] + delta.t[0], base.t[1] + delta.t[1], base.t[2] + delta.t[2]),
         )
 
-    def _is_handle_track_animated(self, track: Sequence[tuple[float, SE3]]) -> bool:
-        """Return True iff `track` needs a glTF `"cage"` animation channel (>= 2 distinct keyframes
-        or a single non-identity keyframe at `t > 1e-6`, including after `retime()`)."""
-        if not track or not any(not d.is_identity() for _, d in track):
-            return False
-        distinct_t: list[float] = []
-        for t, _ in track:
-            tf = float(t)
-            if not any(abs(tf - prev) < 1e-6 for prev in distinct_t):
-                distinct_t.append(tf)
-                if len(distinct_t) >= 2:
-                    return True
-        t0 = distinct_t[0]
-        if t0 > 1e-6:
-            return True
-        remapped = max(0.0, (t0 - self.time_offset) / self.time_scale)
-        return remapped > 1e-6
-
-    def has_animated_handle_edits(self) -> bool:
-        return any(self._is_handle_track_animated(tr) for tr in self._handle_deltas.values())
-
-    def static_handle_edits(self) -> list[tuple[int, SE3]]:
-        """Return sorted `(handle_index, se3)` pairs for active single-keyframe `t=0` handle edits."""
-        out: list[tuple[int, SE3]] = []
-        for h_idx in sorted(self._handle_deltas):
-            track = self._handle_deltas[h_idx]
-            if not track or self._is_handle_track_animated(track):
-                continue
-            d0 = track[0][1]
-            if not d0.is_identity():
-                out.append((h_idx, d0))
-        return out
-
-    def format_static_handles(self) -> str:
-        """Format static `t=0` handle edits as `0:dx,dy,dz,rx,ry,rz ...` matching `three_d/mesh.rs::parse_handles`."""
-        tokens: list[str] = []
-        for h_idx, d0 in self.static_handle_edits():
-            rx, ry, rz = d0.to_kerf_euler_deg()
-            dx, dy, dz = d0.t
-            tokens.append(
-                f"{h_idx}:"
-                f"{_fmt_compact_float(dx)},{_fmt_compact_float(dy)},{_fmt_compact_float(dz)},"
-                f"{_fmt_compact_float(rx)},{_fmt_compact_float(ry)},{_fmt_compact_float(rz)}"
-            )
-        return " ".join(tokens)
-
-    def has_active_handle_edits(self) -> bool:
-        for track in self._handle_deltas.values():
-            for _, d in track:
-                if not d.is_identity():
-                    return True
-        return False
-
     def has_se3_edit(self) -> bool:
         return any(not d.is_identity() for _, d in self.delta_track)
 
-    # -- canonical content: the bytes of this object's `.glb` ---------------------------------
+    # -- the object's `.glb` ---------------------------------------------------------------------
 
-    def _owns_mesh(self) -> bool:
-        return self._mesh_positions_world is not None and self._mesh_triangles is not None
-
-    def _is_skinned(self) -> bool:
-        return bool(self.handles) and self._cage_joints is not None and self._cage_weights is not None
-
-    def _positions_gltf(self) -> Any:
-        """Vertex positions as the `.glb` stores them: float32 in the centered glTF frame,
-        `P_g = [x - mid_x, -(y - mid_y), -(z - mid_z)]`, worked out by the engine."""
-        return self._glb_numbers(None, {}, 0.0)["positions"]
-
-    def _glb_numbers(
-        self,
-        handles: Sequence[dict[str, Any]] | None,
-        tracks: dict[int, list[tuple[float, SE3]]],
-        duration_s: float,
-    ) -> dict[str, Any]:
-        """What the `.glb` holds in numbers, worked out by the engine (`kerf world cage`):
-        `positions` in the file's frame and, of a cage with `handles`, the joints' `anchors`,
-        their `inverse_bind` matrices and the `channels` its `tracks` animate them by.
-
-        The positions are kept for as long as the vertices and the middle they were worked
-        out from stay the same."""
-        mid = (float(self.mid_world[0]), float(self.mid_world[1]), float(self.mid_world[2]))
-        src = self._gltf_source
-        pos_g = None
-        if (
-            self._mesh_positions_gltf is not None
-            and src is not None
-            and src[0] is self._mesh_positions_world
-            and src[1] == mid
-        ):
-            pos_g = self._mesh_positions_gltf
-        world = None
-        if pos_g is None:
-            world = np.asarray(self._mesh_positions_world, dtype=np.float64)
-            if world.ndim != 2 or world.shape[1] != 3:
-                raise ValueError(f"an object's vertices are an (N, 3) array, got shape {world.shape}")
-        if pos_g is not None and handles is None:
-            return {"positions": pos_g}
-        with tempfile.TemporaryDirectory(prefix="kerf_cage_") as tmp_s:
-            tmp = Path(tmp_s)
-            spec: dict[str, Any] = {"mid_world": list(mid), "out_dir": str(tmp / "out")}
-            if world is not None:
-                (tmp / "positions.f64").write_bytes(np.ascontiguousarray(world, dtype="<f8").tobytes())
-                spec["positions_f64_path"] = str(tmp / "positions.f64")
-            if handles is not None:
-                spec["anchors_world"] = [[float(v) for v in h["anchor_world"]] for h in handles]
-                moving = [
-                    {
-                        "handle": int(h_idx),
-                        "keys": [
-                            {
-                                "at": float(ts),
-                                "r": [[float(v) for v in row] for row in d.R],
-                                "t": [float(v) for v in d.t],
-                            }
-                            for ts, d in track
-                        ],
-                    }
-                    for h_idx, track in sorted(tracks.items())
-                    if track
-                ]
-                if moving:
-                    # Only moving handles are timed.
-                    spec["tracks"] = moving
-                    spec["time_offset"] = float(self.time_offset)
-                    spec["time_scale"] = float(self.time_scale)
-                    spec["duration"] = max(0.05, float(duration_s))
-            spec_p = tmp / "cage.json"
-            spec_p.write_text(json.dumps(spec, allow_nan=False), encoding="utf-8")
-            said = json.loads(_kerf_ran(_find_kerf_bin(), ["world", "cage", str(spec_p)]).stdout)
-            if pos_g is None:
-                pos_g = np.fromfile(said["positions_path"], dtype="<f4").reshape(-1, 3)
-                pos_g.setflags(write=False)
-                self._mesh_positions_gltf = pos_g
-                self._gltf_source = (self._mesh_positions_world, mid)
-            numbers: dict[str, Any] = {"positions": pos_g}
-            if handles is not None:
-                numbers["anchors"] = [(float(a[0]), float(a[1]), float(a[2])) for a in said["anchors"]]
-                numbers["inverse_bind"] = np.fromfile(said["inverse_bind_path"], dtype="<f4").reshape(-1, 16)
-                numbers["channels"] = {int(c["handle"]): c for c in said["channels"]}
-            return numbers
-
-    def _canonical_handles(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "index": int(h.index),
-                "name": str(h.name),
-                "vertex_index": int(h.vertex_index),
-                "anchor_world": [_rz(v, 5) for v in h.anchor_world],
-            }
-            for h in self.handles
-        ]
-
-    def _canonical_handle_tracks(self) -> dict[int, list[tuple[float, SE3]]]:
-        """The animated cage handle tracks, in the rounded form the `.glb` records."""
-        if not self.handles:
-            return {}
-        out: dict[int, list[tuple[float, SE3]]] = {}
-        for h_idx in sorted(self._handle_deltas):
-            track = self._handle_deltas[h_idx]
-            if track and 0 <= int(h_idx) < len(self.handles) and self._is_handle_track_animated(track):
-                out[int(h_idx)] = [(float(t) + 0.0, _canon_pose(d)) for t, d in track]
-        return out
-
-    def _specular_record(self, texture_index: int) -> dict[str, Any]:
-        """`materials[m].extras.specularImage`: the specular texture and the three bake numbers
-        the renderer needs to show it."""
-        stats = self._atlas_stats or {}
-        gain = stats.get("specular_gain")
-        exponent = stats.get("specular_exponent")
-        direction = stats.get("specular_dir_world")
-        try:
-            gain_f = float(gain)  # type: ignore[arg-type]
-            exponent_f = float(exponent)  # type: ignore[arg-type]
-            dir_f = [float(v) for v in direction]  # type: ignore[union-attr]
-        except (TypeError, ValueError):
-            gain_f, exponent_f, dir_f = float("nan"), float("nan"), []
-        if len(dir_f) != 3 or not all(math.isfinite(v) for v in (gain_f, exponent_f, *dir_f)):
-            raise ValueError(
-                f"object `{self.id}` has a specular image but its bake record lacks a finite "
-                "`specular_gain`, `specular_exponent` or `specular_dir_world`; the image could not be rendered"
-            )
-        return {"index": int(texture_index), "gain": gain_f, "exponent": exponent_f, "direction_world": dir_f}
-
-    def _glb_state_key(self, duration_s: float) -> tuple[Any, ...]:
-        """Cheap key of everything the `.glb` bytes depend on (arrays and images by identity)."""
-        tracks = self._canonical_handle_tracks()
-        small = {
-            "id": self.id,
-            "kind": self.kind,
-            "mid": [float(v) for v in self.mid_world],
-            "tall": float(self.tall_world if self._glb_tall_world is None else self._glb_tall_world),
-            "bbox": [[float(v) for v in self.bbox_min], [float(v) for v in self.bbox_max]],
-            "base": _canon_track(self.base_track),
-            "stats": self._atlas_stats,
-            "handles": self._canonical_handles(),
-            "tracks": {str(k): _canon_track(tr) for k, tr in tracks.items()},
-            # A cage animation is laid out on the timeline, so it depends on these too.
-            "anim": [float(self.time_scale), float(self.time_offset), max(0.05, float(duration_s))] if tracks else None,
-        }
-        return (
-            json.dumps(small, sort_keys=True, default=str),
-            self._mesh_positions_world,
-            self._mesh_uvs,
-            self._mesh_triangles,
-            self._cage_joints,
-            self._cage_weights,
-            self._atlas_png,
-            self._specular_png,
-        )
-
-    @staticmethod
-    def _same_state_key(a: tuple[Any, ...], b: tuple[Any, ...]) -> bool:
-        return a[0] == b[0] and all(x is y for x, y in zip(a[1:], b[1:]))
-
-    def _build_glb_bytes(self, duration_s: float) -> bytes:
-        """This object's `.glb`: a pure function of its canonical content.
-
-        Positions are the float32 centered values, the material is fixed (the clip's `unlit`,
-        `roughness`, `metallic` and `emissive` decide the look), and `asset.extras.kerf` carries
-        the solved base trajectory and bake record. A cage becomes a glTF skin whose joint nodes
-        carry the handles, plus a `"cage"` animation for handle tracks that move over time.
-        """
-        if np is None:
-            raise RuntimeError("building a world object's .glb requires `numpy`")
-        if self._glb_tall_world is None:
-            self._glb_tall_world = float(self.tall_world)
-        mid = (float(self.mid_world[0]), float(self.mid_world[1]), float(self.mid_world[2]))
-        tris = np.ascontiguousarray(self._mesh_triangles, dtype="<u4").reshape(-1)
-        uvs = np.ascontiguousarray(self._mesh_uvs, dtype="<f4") if self._mesh_uvs is not None else None
-
-        tracks = self._canonical_handle_tracks()
-        handles = self._canonical_handles() if self._is_skinned() else None
-        numbers = self._glb_numbers(handles, tracks, duration_s)
-        pos_g = numbers["positions"]
-        kerf_extras: dict[str, Any] = {
-            "schema": _OBJECT_GLB_SCHEMA,
-            "kind": self.kind,
-            "mid_world": [mid[0], mid[1], mid[2]],
-            "tall_world": float(self._glb_tall_world),
-            "bbox_min": [float(v) for v in self.bbox_min],
-            "bbox_max": [float(v) for v in self.bbox_max],
-            "base_track": _canon_track(self.base_track),
-        }
-        if self._atlas_stats:
-            kerf_extras["atlas_stats"] = self._atlas_stats
-        if tracks:
-            kerf_extras["handle_tracks"] = {str(k): _canon_track(tr) for k, tr in tracks.items()}
-        if self.handles and not self._is_skinned():
-            # Without a cage skin there are no joint nodes to carry the handles.
-            kerf_extras["handles"] = self._canonical_handles()
-
-        scene = Scene3D(name=self.id, asset_extras={"kerf": kerf_extras})
-        mat_extras: dict[str, Any] | None = None
-        if self._atlas_png is not None:
-            scene.add_texture(self._atlas_png)  # images[0]: the atlas
-        if self._specular_png is not None:
-            mat_extras = {"specularImage": self._specular_record(scene.add_texture(self._specular_png))}
-        mat = Material(
-            color="#ffffff",
-            roughness=1.0,
-            metallic=0.0,
-            texture=self._atlas_png,
-            double_sided=True,
-            unlit=True,
-            extras=mat_extras,
-        )
-
-        if handles is None:
-            scene.mesh(pos_g, tris, uvs=uvs, mat=mat, name=self.id)
-            return scene.to_glb_bytes()
-
-        # The same rounded anchors give the extras, the joint translations and the bind matrices.
-        _mesh_node, joint_nodes = scene.skinned_mesh(
-            pos_g,
-            tris,
-            joints=np.ascontiguousarray(self._cage_joints, dtype="<u2"),
-            weights=np.ascontiguousarray(self._cage_weights, dtype="<f4"),
-            joint_anchors=numbers["anchors"],
-            inverse_bind_matrices=numbers["inverse_bind"],
-            joint_names=[h["name"] for h in handles],
-            uvs=uvs,
-            mat=mat,
-            name=self.id,
-            joint_extras=[{"kerf": {"handle": h}} for h in handles],
-        )
-
-        # `"cage"` channels only for handle tracks that move over time (two or more keys, or one
-        # key after t=0); a single key at t=0 is the clip's declarative `handles="..."`.
-        for h_idx, j_node in enumerate(joint_nodes):
-            channel = numbers["channels"].get(h_idx)
-            if channel is None:
-                continue
-            scene.animate_node(
-                j_node,
-                channel["times"],
-                translations=channel["translations"],
-                rotations_quat=channel["rotations"],
-                name="cage",
-            )
-        return scene.to_glb_bytes()
-
-    def _glb_payload(self, duration_s: float) -> tuple[Any, str, bytes | None, Path | None]:
-        """`(state key, hash12, bytes or None, file or None)` of this object's `.glb`; built only
-        when the canonical content changed since the last build or load."""
-        key = self._glb_state_key(duration_s)
-        memo = self._glb_memo
-        if (
-            memo is not None
-            and memo[0] is not None
-            and not self._glb_dirty
-            and self._same_state_key(memo[0], key)
-        ):
-            return memo
-        data = self._build_glb_bytes(duration_s)
-        memo = (self._glb_state_key(duration_s), hashlib.sha256(data).hexdigest()[:12], data, None)
-        self._glb_memo = memo
-        self._glb_dirty = False
-        return memo
-
-    def content_hash(self, duration_s: float = 0.0) -> str:
-        """First 12 hex digits of the SHA-256 of this object's `.glb` bytes: the `<hash12>` in
+    def content_hash(self) -> str:
+        """First 12 hex digits of the SHA-256 of this object's `.glb` file: the `<hash12>` in
         `assets/<id>_<hash12>.glb`.
 
-        The `.glb` holds canonical content only (geometry, UVs, atlas and specular images, cage
-        skin, handle anchors, the base trajectory, animated cage tracks). What a clip declares
-        (material mode, PBR scalars, rigid pose edits, static handle edits, visibility, opacity,
-        scale, physics, parent, and the retime of an object without cage animation) is not in it,
-        so changing those never changes the hash or writes a file. `duration_s` matters only to an
-        object with animated cage handles.
+        What a clip declares (material mode, PBR scalars, pose edits, visibility, opacity, scale,
+        physics, parent, retime) is not in the file, so changing those never changes the hash or
+        writes a file. An object with no file is named by its id, kind and placement.
         """
-        if self._owns_mesh():
-            return self._glb_payload(duration_s)[1]
         if self.glb_path is not None and self.glb_path.is_file():
             return _file_hash12(self.glb_path)
         h = hashlib.sha256()
@@ -1675,141 +1202,34 @@ class WorldObject:
         h.update(struct.pack("<4d", *self.mid_world, float(self.tall_world)))
         return h.hexdigest()[:12]
 
-    def glb_name(self, duration_s: float = 0.0) -> str:
+    def glb_name(self) -> str:
         """File name of this object's content-addressed `.glb` (`<id>_<hash12>.glb`); writes nothing."""
-        if not self._owns_mesh() and not (self.glb_path is not None and self.glb_path.is_file()):
-            raise RuntimeError(f"object `{self.id}` has neither mesh arrays nor an existing glb_path")
-        return f"{self.id}_{self.content_hash(duration_s)}.glb"
+        if self.glb_path is None or not self.glb_path.is_file():
+            raise RuntimeError(f"object `{self.id}` has no `.glb` file (glb_path: {self.glb_path})")
+        return f"{self.id}_{self.content_hash()}.glb"
 
-    def ensure_glb(self, assets_dir: Path, duration_s: float = 0.0) -> Path:
-        """Return the immutable `assets/<id>_<hash12>.glb` for this object, writing it only if
-        that file is not there yet."""
+    def ensure_glb(self, assets_dir: Path) -> Path:
+        """Return the immutable `assets/<id>_<hash12>.glb` for this object, copying its file
+        there only if that file is not there yet."""
         assets_dir = Path(assets_dir)
-        if self._owns_mesh():
-            key, h12, data, source = self._glb_payload(duration_s)
-            target = assets_dir / f"{self.id}_{h12}.glb"
-            if not target.is_file():
-                if data is None and source is not None and source.is_file():
-                    data = source.read_bytes()  # the exact file this object was loaded from
-                if data is None:
-                    data = self._build_glb_bytes(duration_s)
-                _atomic_write_bytes(target, data)
-            # Once the bytes are on disk there is no need to hold them.
-            self._glb_memo = (key, h12, None, target)
-            self.glb_path = target
-            return target
-
-        if self.glb_path is not None and self.glb_path.is_file():
-            # Named by what the file holds, never by what its name says it holds.
-            dst = assets_dir / f"{self.id}_{_file_hash12(self.glb_path)}.glb"
-            if not dst.is_file():
-                _atomic_write_bytes(dst, self.glb_path.read_bytes())
-            self.glb_path = dst
-            return dst
-
-        raise RuntimeError(f"object `{self.id}` has neither mesh arrays nor an existing glb_path")
-
-    def rebuild_glb(self, out_path: Path, duration_s: float) -> Path:
-        """Build this object's `.glb` from its canonical content and write it to `out_path`.
-
-        The bytes depend on nothing else, so building again from an object loaded from a `.glb`
-        gives that file back byte for byte.
-        """
-        if not self._owns_mesh():
-            if self.glb_path is not None and self.glb_path.is_file():
-                return self.glb_path
-            raise RuntimeError(f"object `{self.id}` has neither mesh arrays nor an existing glb_path")
-        data = self._build_glb_bytes(duration_s)
-        out_path = Path(out_path)
-        _atomic_write_bytes(out_path, data)
-        self._glb_memo = (self._glb_state_key(duration_s), hashlib.sha256(data).hexdigest()[:12], None, out_path)
-        self._glb_dirty = False
-        self.glb_path = out_path
-        return out_path
-
-
-def _object_from_glb(oid: str, doc: GlbDocument, path: Path | None) -> WorldObject | None:
-    """The world object a Kerf object `.glb` describes, or None for any other `.glb`.
-
-    Everything canonical comes from the file: the mesh arrays as stored (float32 positions kept
-    as they are), both images, the cage skin and its handles, the base trajectory, animated
-    handle tracks and the bake record. What the clip declares is applied by the caller.
-    """
-    extras = doc.asset_extras or {}
-    kerf = extras.get("kerf")
-    if not isinstance(kerf, dict) or kerf.get("schema") != _OBJECT_GLB_SCHEMA:
-        return None
-    gltf = doc.json
-    try:
-        prim = gltf["meshes"][0]["primitives"][0]
-        attrs = prim["attributes"]
-        pos_g = tris = uvs = joints = weights = None
-        if np is not None:
-            # Without `numpy` the object carries no arrays and keeps using the file as it is.
-            pos_g = doc.accessor(attrs["POSITION"])
-            tris = doc.accessor(prim["indices"]).reshape(-1, 3)
-            uvs = doc.accessor(attrs["TEXCOORD_0"]) if "TEXCOORD_0" in attrs else None
-            joints = doc.accessor(attrs["JOINTS_0"]) if "JOINTS_0" in attrs else None
-            weights = doc.accessor(attrs["WEIGHTS_0"]) if "WEIGHTS_0" in attrs else None
-        material = gltf["materials"][prim["material"]] if "material" in prim else {}
-        base_tex = (material.get("pbrMetallicRoughness") or {}).get("baseColorTexture")
-        atlas_png = doc.texture_image_bytes(base_tex["index"]) if isinstance(base_tex, dict) else None
-        spec = (material.get("extras") or {}).get("specularImage")
-        specular_png = doc.texture_image_bytes(spec["index"]) if isinstance(spec, dict) else None
-        handles: list[CageHandleInfo] = []
-        skins = gltf.get("skins") or []
-        if skins:
-            for node_idx in skins[0]["joints"]:
-                handle = ((doc.node_extras(node_idx) or {}).get("kerf") or {}).get("handle")
-                if not isinstance(handle, dict):
-                    raise ValueError(f"joint node {node_idx} carries no Kerf handle record")
-                handles.append(CageHandleInfo.from_dict(handle))
-        else:
-            handles = [CageHandleInfo.from_dict(h) for h in kerf.get("handles") or []]
-        mid = tuple(float(v) for v in kerf["mid_world"])
-        handle_deltas = {int(k): _track_from_canon(tr) for k, tr in (kerf.get("handle_tracks") or {}).items()}
-        obj = WorldObject(
-            id=oid,
-            kind=str(kerf["kind"]),
-            mid_world=mid,  # type: ignore[arg-type]
-            tall_world=float(kerf["tall_world"]),
-            bbox_min=tuple(float(v) for v in kerf["bbox_min"]),  # type: ignore[arg-type]
-            bbox_max=tuple(float(v) for v in kerf["bbox_max"]),  # type: ignore[arg-type]
-            glb_path=path,
-            handles=handles,
-            base_track=_track_from_canon(kerf.get("base_track") or []),
-            _handle_deltas=handle_deltas,
-            _mesh_uvs=uvs,
-            _mesh_triangles=tris,
-            _atlas_png=atlas_png,
-            _specular_png=specular_png,
-            _cage_joints=joints,
-            _cage_weights=weights,
-            _atlas_stats=dict(kerf.get("atlas_stats") or {}),
-        )
-    except (KeyError, IndexError, TypeError, AttributeError) as err:
-        raise ValueError(f"`{path}` is marked as a Kerf world object but is not laid out as one: {err!r}") from None
-    if pos_g is not None:
-        # World positions are derived for the API; the stored float32 values stay the canonical ones.
-        pos_w = np.array(mid, dtype=np.float64)[None, :] + pos_g.astype(np.float64) * np.array([1.0, -1.0, -1.0])
-        obj._mesh_positions_world = pos_w
-        obj._mesh_positions_gltf = pos_g
-        obj._gltf_source = (pos_w, mid)
-    obj._glb_tall_world = float(kerf["tall_world"])
-    return obj
+        if self.glb_path is None or not self.glb_path.is_file():
+            raise RuntimeError(f"object `{self.id}` has no `.glb` file (glb_path: {self.glb_path})")
+        # Named by what the file holds, never by what its name says it holds.
+        dst = assets_dir / f"{self.id}_{_file_hash12(self.glb_path)}.glb"
+        if not dst.is_file():
+            _atomic_write_bytes(dst, self.glb_path.read_bytes())
+        self.glb_path = dst
+        return dst
 
 
 # ---------------------------------------------------------------------------
-# Sovereign 4D World Container
+# The world
 # ---------------------------------------------------------------------------
 
 
 class World:
-    """Unified Non-Gaussian Sovereign 4D World scene graph.
-
-    All objects (footage-extracted static background shell, dynamic foreground objects, Python
-    `Scene3D` models, lights, cameras, 3D titles) live in ONE metric Kerf coordinate frame and
-    compile deterministically to canonical `.kerf` via `world.to_project()`.
+    """An authored world: `Scene3D` models, 3D titles, lights and a camera in one metric Kerf
+    frame, compiled deterministically to a canonical `.kerf` (`world.to_project()`, `save()`).
     """
 
     def __init__(
@@ -1836,7 +1256,6 @@ class World:
         self._object_order: list[str] = []
         self._lights: dict[str, WorldLight] = {}
         self._light_order: list[str] = []
-        self.sh_probe: dict[str, Any] | None = None
         # Clip ids this world wrote to or read from its `project.kerf`, by what they are
         # ("camera" | "light" | "object" | "meta"): what `save()` may replace or retire.
         self._owned_clips: dict[str, str] = {}
@@ -1844,8 +1263,6 @@ class World:
         self._trial_memo: tuple[Any, World] | None = None
         # Asset files each staged proposal created: what `discard_proposal()` may remove.
         self._staged_assets: dict[str, list[str]] = {}
-        # Objects a load read from a Kerf object `.glb` (their base is the file's, not the clip's).
-        self._glb_loaded: set[str] = set()
 
     @property
     def objects(self) -> list[WorldObject]:
@@ -1922,7 +1339,7 @@ class World:
         frame_x: float | None = None,
         avoid: WorldObject | str | None = None,
     ) -> World:
-        """Bind Kerf's projective Toric camera framing directly to a Sovereign 4D World object.
+        """Bind Kerf's projective Toric camera framing to a world object.
 
         `screen_x` is normalized horizontal screen position in `[0, 1]` (`0.50` = center), converted
         to Kerf's signed `frame_x = clamp(screen_x - 0.5, -0.45, 0.45)` offset. Pass `frame_x`
@@ -1946,93 +1363,29 @@ class World:
         obj: WorldObject | str,
         *,
         bank: str,
-        image: str | Path | bytes | object | None = None,
+        image: str | Path | bytes | object,
         id_rgb: tuple[int, int, int] | None = None,
         area_px: int = 0,
         kerf_gen_url: str | None = None,
         token: str | None = None,
     ) -> dict[str, Any]:
-        """Register a Sovereign 4D World object into `kerf-gen`'s DriveBlox `InstanceMemoryBank`."""
+        """Register a world object, with a picture of it (`image`), into `kerf-gen`'s DriveBlox
+        `InstanceMemoryBank`."""
         target = obj if isinstance(obj, WorldObject) else self.obj(str(obj))
-        img_payload = image if image is not None else target._atlas_png
-        if img_payload is None:
-            raise ValueError(
-                f"world object `{target.id}` has no baked atlas PNG; pass `image=` explicitly"
-            )
         return Project.register_instance(
             bank,
             target.id,
-            img_payload,
+            image,
             id_rgb=id_rgb,
             area_px=area_px,
             kerf_gen_url=kerf_gen_url,
             token=token,
         )
 
-    def apply_sh_lighting(
-        self,
-        *,
-        shadow: float = 0.35,
-        key_scale: float = 1.0,
-        ambient_scale: float = 1.0,
-        use_sh9: bool = True,
-    ) -> World:
-        """Install Kerf `light@1` lighting matching the estimated SH light probe.
-
-        When `use_sh9=True` and `self.sh_probe` includes a 3x9 Order-2 `sh9_rgb` matrix, emits a
-        single native `kind="sh"` Order-2 Spherical Harmonics light (`id="sh_probe"`). Falls back
-        to ambient + directional key lights when `sh9_rgb` is absent or `use_sh9=False`.
-        """
-        if not self.sh_probe:
-            self.add_light("sh_amb", kind="ambient", pos=(0.0, 0.0, 0.0), color="#d8e4f5", intensity=0.45)
-            self.add_light("sh_key", kind="directional", pos=(0.35, 0.65, 0.65), color="#fff6eb", intensity=1.1, shadow=shadow)
-            return self
-        if use_sh9:
-            sh9_flat = _normalize_sh_coeffs(self.sh_probe.get("sh9_rgb"))
-            if sh9_flat is not None:
-                self.add_light(
-                    "sh_probe",
-                    kind="sh",
-                    pos=(0.0, 0.0, 0.0),
-                    color="#ffffff",
-                    intensity=round(float(key_scale), 4),
-                    sh_coeffs=sh9_flat,
-                )
-                return self
-        amb = self.sh_probe.get("ambient_rgb", [0.4, 0.4, 0.4])
-        amb_max = max(float(amb[0]), float(amb[1]), float(amb[2]), 1e-4)
-        amb_hex = _linear_rgb_to_hex([c / amb_max for c in amb])
-        key_c = self.sh_probe.get("key_color_rgb", [1.0, 1.0, 1.0])
-        key_hex = _linear_rgb_to_hex(key_c)
-        shine = self.sh_probe.get("key_shine_dir", [0.3, 0.65, 0.7])
-        self.add_light(
-            "sh_ambient",
-            kind="ambient",
-            pos=(0.0, 0.0, 0.0),
-            color=amb_hex,
-            intensity=round(amb_max * ambient_scale, 4),
-        )
-        self.add_light(
-            "sh_key",
-            kind="directional",
-            pos=(float(shine[0]), float(shine[1]), float(shine[2])),
-            color=key_hex,
-            intensity=round(float(self.sh_probe.get("key_intensity", 1.0)) * key_scale, 4),
-            shadow=shadow,
-            size=4.0,
-        )
-        return self
-
-    def relight(self, preset: str = "studio", *, shadow: float = 0.45, intensity: float = 1.0, include_shells: bool = True) -> World:
-        """Switch extracted objects to `relightable_pbr` and install a dramatic/studio/neon light rig."""
-        if include_shells:
-            for obj in self.objects:
-                if obj.kind in ("video_shell", "video_layer"):
-                    obj.set_material_mode("relightable_pbr")
+    def relight(self, preset: str = "studio", *, shadow: float = 0.45, intensity: float = 1.0) -> World:
+        """Put a studio, neon, dramatic or sunset light rig in place of the world's lights."""
         self.clear_lights()
         key = preset.lower()
-        if key == "matched":
-            return self.apply_sh_lighting(shadow=shadow, key_scale=intensity, ambient_scale=intensity)
         rigs = {
             "studio": [
                 ("key", "point", (-0.75, -0.65, -0.60), "#fff6eb", 1.35, shadow, 0.14),
@@ -2056,7 +1409,7 @@ class World:
             ],
         }
         if key not in rigs:
-            raise ValueError(f"unknown relight preset `{preset}` (expected {sorted(rigs) + ['matched']})")
+            raise ValueError(f"unknown relight preset `{preset}` (expected {sorted(rigs)})")
         for suffix, lkind, pos, col, base_i, sh, sz in rigs[key]:
             self.add_light(
                 f"relight_{suffix}",
@@ -2083,7 +1436,8 @@ class World:
         physics: str = "none",
         parent: WorldObject | str | None = None,
     ) -> WorldObject:
-        """Add a procedural Python `Scene3D` (or external `.glb`) directly into the Sovereign 4D World.
+        """Add a Python `Scene3D` (written to `<out_dir>/assets` now) or a `.glb` file (copied there
+        when the world is saved) to the world, `height` frame heights tall at `pos`, turned by `rot`.
 
         Leaves `roughness=None` and `metallic=None` by default so per-part glTF PBR materials
         authored on `Scene3D` are preserved intact unless explicitly overridden.
@@ -2146,376 +1500,9 @@ class World:
         )
         return self._register_obj(obj)
 
-    @classmethod
-    def from_frames(
-        cls,
-        frames: Sequence[str | Path | Any],
-        depths: Sequence[Any] | None = None,
-        camera_keys: Sequence[CameraKey] | None = None,
-        *,
-        masks: Sequence[Sequence[Any]] | Sequence[Any] | None = None,
-        layer_ids: Sequence[str] | None = None,
-        layer_tracks: dict[str, Sequence[SE3]] | None = None,
-        fps: float = 30.0,
-        duration_s: float | None = None,
-        out_dir: str | Path | None = None,
-        bg_grid: tuple[int, int] = (48, 32),
-        fg_grid: tuple[int, int] = (32, 24),
-        atlas_size: tuple[int, int] = (512, 512),
-        k_handles: int = 6,
-        ref_frame: int = 0,
-        default_depth: float = KERF_REST_DIST,
-        fg_relief: float = 0.06,
-    ) -> World:
-        """Build a Sovereign 4D World from observed video frames, depths, cameras, and optional layer masks.
-
-        The meshes, each layer's track and the atlases are made by the engine (`kerf world
-        build`), so a `kerf` must be found: `EngineUnavailable` or `FileNotFoundError` otherwise.
-
-        Args:
-            frames: Sequence of `M` RGB frames (`(H, W, 3)` uint8, PIL Images, or paths).
-            depths: Optional sequence of `M` forward camera depth maps (`ahead > 0` in frame heights).
-                When omitted, uses a planar depth field at `default_depth`.
-            camera_keys: Optional sequence of `M` `CameraKey` poses (one per frame). Defaults to static camera.
-            masks: Optional foreground object masks:
-                - Either a single layer's masks `[mask_frame_0, ..., mask_frame_{M-1}]` (each `(H, W)` bool/u8),
-                - Or multiple layers `[[layer0_f0, ...], [layer1_f0, ...]]`.
-                Foreground footprints are excluded from the background shell's depth field (filled
-                from what is around them) and, grown by two pixels, from its multi-frame UV atlas,
-                producing a clean disoccluded background shell + independently controllable skinned
-                foreground 3D objects!
-            layer_tracks: Optional per-foreground-layer world SE(3) poses per frame `[T_0, ..., T_{M-1}]`
-                (relative to `ref_frame` or absolute center poses). When omitted, estimated automatically
-                from 3D mask centroid displacement across frames!
-            k_handles: Number of topology-agnostic harmonic cage handles attached to each foreground object.
-        """
-        _require_numpy()
-        if not frames:
-            raise ValueError("World.from_frames requires at least one frame")
-        fps = float(fps)
-        if not math.isfinite(fps) or fps <= 0.0:
-            raise ValueError(f"World.from_frames requires finite fps > 0, got {fps!r}")
-        # The world has the first frame's size. A frame, depth or mask of another size goes to
-        # the engine as it is, and is read at the world's there (`kerf world build`).
-        rgb_list = [_load_rgb(f) for f in frames]
-        h_img, w_img, _ = rgb_list[0].shape
-        m_frames = len(rgb_list)
-        for later in rgb_list[1:]:
-            if later.size == 0:
-                raise ValueError(f"a frame of shape {later.shape} has no pixels")
-        aspect = w_img / max(1, h_img)
-
-        dur = float(duration_s) if duration_s is not None else max(1.0 / fps, (m_frames - 1) / fps if m_frames > 1 else 2.0)
-
-        # Normalize camera keys (1 per frame).
-        if camera_keys is None:
-            cam_keys = [
-                CameraKey(t=(i / max(1, m_frames - 1)) * dur if m_frames > 1 else 0.0)
-                for i in range(m_frames)
-            ]
-        else:
-            cam_keys = list(camera_keys)
-            if len(cam_keys) != m_frames:
-                raise ValueError(f"camera_keys length {len(cam_keys)} != frames length {m_frames}")
-            # Ensure monotonic timestamps when caller left default t=0 on multi-frame inputs.
-            if m_frames > 1 and all(abs(k.t) < 1e-9 for k in cam_keys):
-                cam_keys = [
-                    CameraKey(
-                        t=(i / (m_frames - 1)) * dur,
-                        x=k.x, y=k.y, z=k.z, pan=k.pan, tilt=k.tilt, roll=k.roll, fov=k.fov,
-                    )
-                    for i, k in enumerate(cam_keys)
-                ]
-
-        # Normalize depth maps (forward depth `ahead > 0` in Kerf frame heights).
-        # What is not a depth in them (not finite, or not ahead) the engine makes the middle one.
-        depth_list: list[np.ndarray] | None = None
-        if depths is not None:
-            if len(depths) != m_frames:
-                raise ValueError(f"depths length {len(depths)} != frames length {m_frames}")
-            depth_list = []
-            for d in depths:
-                arr = np.asarray(d, dtype=np.float32)
-                if arr.ndim == 3:
-                    arr = arr[..., 0]
-                if arr.ndim != 2:
-                    raise ValueError(f"a depth is a 2D array, got shape {arr.shape}")
-                if arr.size == 0:
-                    raise ValueError(f"a depth of shape {arr.shape} has no pixels")
-                depth_list.append(arr)
-
-        # Normalize foreground masks into `list[list[np.ndarray]]` of shape `(n_layers, m_frames, H, W)`.
-        fg_layers: list[list[np.ndarray]] = []
-        if masks is not None:
-            if isinstance(masks, np.ndarray) and masks.ndim == 4:
-                for layer_arr in masks:
-                    if len(layer_arr) != m_frames:
-                        raise ValueError(f"mask layer length {len(layer_arr)} != frames length {m_frames}")
-                    fg_layers.append([_coerce_mask(m) for m in layer_arr])
-            elif isinstance(masks, np.ndarray) and masks.ndim == 3:
-                if len(masks) != m_frames:
-                    raise ValueError(f"masks length {len(masks)} != frames length {m_frames}")
-                fg_layers.append([_coerce_mask(m) for m in masks])
-            elif len(masks) > 0:
-                first = masks[0]
-                is_multi_layer = (
-                    isinstance(first, (list, tuple))
-                    and len(first) > 0
-                    and (
-                        isinstance(first[0], (np.ndarray, Image.Image, str, Path))
-                        or (isinstance(first[0], (list, tuple)) and len(first[0]) > 0 and isinstance(first[0][0], (list, tuple)))
-                    )
-                ) or (isinstance(first, np.ndarray) and first.ndim == 3 and first.shape[0] == m_frames and first.shape[1:] != (3, 3))
-                if is_multi_layer:
-                    for layer_m in masks:
-                        if len(layer_m) != m_frames:
-                            raise ValueError(f"mask layer length {len(layer_m)} != frames length {m_frames}")
-                        fg_layers.append([_coerce_mask(m) for m in layer_m])
-                else:
-                    if len(masks) != m_frames:
-                        raise ValueError(f"masks length {len(masks)} != frames length {m_frames}")
-                    fg_layers.append([_coerce_mask(m) for m in masks])
-
-        ref_idx = max(0, min(m_frames - 1, int(ref_frame)))
-        world = cls(
-            size=(w_img, h_img),
-            fps=fps,
-            duration_s=dur,
-            out_dir=out_dir,
-            camera=WorldCamera(cam_keys, aspect=aspect, geodesic=True),
-        )
-        assets_dir = world.out_dir / "assets"
-        assets_dir.mkdir(parents=True, exist_ok=True)
-
-        # The background's shell, each layer's body and track, and every atlas are the
-        # engine's: `kerf world build`.
-        layers: list[dict[str, Any]] = []
-        for li, layer_masks in enumerate(fg_layers):
-            lid = _validate_object_id(
-                layer_ids[li] if (layer_ids and li < len(layer_ids)) else f"fg_{li}"
-            )
-            poses = None
-            if layer_tracks and lid in layer_tracks:
-                poses = list(layer_tracks[lid])
-                if len(poses) != m_frames:
-                    raise ValueError(f"layer_tracks[{lid!r}] length {len(poses)} != {m_frames}")
-            layers.append({"id": lid, "masks": layer_masks, "poses": poses})
-        built = _build_in_engine(
-            rgb_frames=rgb_list,
-            camera_keys=cam_keys,
-            depths=depth_list,
-            layers=layers,
-            ref_frame=ref_idx,
-            default_depth=float(default_depth),
-            fg_relief=float(fg_relief),
-            bg_grid=bg_grid,
-            fg_grid=fg_grid,
-            atlas_size=atlas_size,
-            k_handles=max(0, int(k_handles)),
-        )
-
-        def _build_atlas_stats_and_spec(res: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
-            stats: dict[str, Any] = {
-                "observed_ratio": round(float(res["observed_ratio"]), 4),
-                "observed_texels": int(res["observed_texels"]),
-                "filled_texels": int(res["filled_texels"]),
-            }
-            spec_png: bytes | None = None
-            spec_gain = res.get("specular_gain")
-            if spec_gain is not None and math.isfinite(float(spec_gain)) and float(spec_gain) > 0.0:
-                # Kept at full precision: the renderer reads these three back from the `.glb`.
-                stats["specular_gain"] = float(spec_gain)
-                spec_dir = res.get("specular_dir_world")
-                if spec_dir is not None and len(spec_dir) == 3:
-                    stats["specular_dir_world"] = [float(v) for v in spec_dir]
-                spec_exp = res.get("specular_exponent")
-                if spec_exp is not None and math.isfinite(float(spec_exp)):
-                    stats["specular_exponent"] = float(spec_exp)
-                spec_rgb = res.get("specular_rgb")
-                if spec_rgb is not None:
-                    spec_png = _encode_png_rgb(spec_rgb)
-            return stats, spec_png
-
-        world.sh_probe = built[0].get("light_probe")
-        for at, made in enumerate(built):
-            stats, spec_png = _build_atlas_stats_and_spec(made)
-            layer = at > 0
-            obj = WorldObject(
-                id=str(made["id"]),
-                kind="video_layer" if layer else "video_shell",
-                mid_world=tuple(made["mid_world"]),  # type: ignore[arg-type]
-                tall_world=float(made["tall_world"]),
-                bbox_min=tuple(made["bbox_min"]),  # type: ignore[arg-type]
-                bbox_max=tuple(made["bbox_max"]),  # type: ignore[arg-type]
-                material_mode="unlit_footage",
-                handles=[CageHandleInfo.from_dict(h) for h in (made.get("handles") or [])] if layer else [],
-                base_track=made["track"] if layer else [],
-                _mesh_positions_world=made["positions_world"],
-                _mesh_uvs=made["uvs"],
-                _mesh_triangles=made["triangles"],
-                _atlas_png=_encode_png_rgb(made["atlas_rgb"]),
-                _specular_png=spec_png,
-                _cage_joints=made.get("cage_joints") if layer else None,
-                _cage_weights=made.get("cage_weights") if layer else None,
-                _atlas_stats=stats,
-            )
-            obj.ensure_glb(assets_dir, world.duration_s)
-            world._register_obj(obj)
-
-        return world
-
-    @classmethod
-    def from_video(
-        cls,
-        video_path: str | Path,
-        *,
-        max_frames: int = 8,
-        out_dir: str | Path | None = None,
-        auto_segment_motion: bool = True,
-        estimate_depth: bool = False,
-        track_camera: bool = False,
-        fov: float | None = None,
-        k_handles: int = 6,
-        atlas_size: tuple[int, int] = (512, 512),
-    ) -> World:
-        """Extract a Sovereign 4D World directly from a video file via `ffmpeg` frame sampling.
-
-        `max_frames` frames are read, from the video's first to its last, each at the time the
-        video shows it; the world has the video's frames and no more, so drawn again unchanged
-        it plays the video back.
-
-        `fov` is the lens's vertical field of view in degrees, where it is known. With it the
-        engine's tracker tells a camera that moves past a flat scene from one that only turns;
-        without it the two look alike and such a shot is solved as a turn.
-
-        When `track_camera=True`, the engine's tracker solves the camera (`kerf world track`), and
-        the frames are carried into one view before what moves is looked for, so that a camera
-        that turns does not make every pixel a mover. Where the tracker gives no camera, a
-        warning says so and the world is built as from a camera that stands still.
-        What moves and how far things are is the engine's to say (`kerf world observe`).
-        When `auto_segment_motion=True`, what moves apart from the background is found as motion
-        layers by `kerf world segment` (`segment_video`), which holds under a moving camera, and
-        where the frames number fewer than 3 or more than 24, by how far
-        each pixel is from the median of the frames. Under a camera that was solved as
-        travelling, a still thing that slides past what is behind it is no mover: only what no
-        depth accounts for is cut out. What moves along the camera's own line of travel cannot
-        be told from a still thing nearer or farther, and is left in the background.
-        When `estimate_depth=True`, the depth of each frame is measured from the others where the
-        camera was solved as travelling and nothing moves on its own (a plane sweep; it needs
-        detail to match, and the sheet it makes stretches across the edge of a near thing).
-        Where the camera travels and something does move, no depth is estimated, and a warning
-        says so. Under a camera that stays or only turns the frames hold no depth, and a guess
-        from each picture alone is used, which is not the scene's own.
-        """
-        if fov is not None:
-            fov = float(fov)
-            # What the engine's tracker takes for a lens.
-            if not (math.isfinite(fov) and 1.0 <= fov <= 170.0):
-                raise ValueError(f"`fov` is a vertical field of view from 1 to 170 degrees, not {fov}")
-        _require_numpy()
-        vp = Path(video_path).resolve()
-        if not vp.is_file():
-            raise FileNotFoundError(f"video not found: {vp}")
-        # The world is the engine's to build: with none to run, that is said before any work.
-        kerf_bin = _find_kerf_bin()
-        with tempfile.TemporaryDirectory(prefix="kerf_vid_frames_") as td:
-            tmp = Path(td)
-            # Which frames are read, when the video shows each and how long the world lasts
-            # is the engine's to say (`kerf world frames`): the frames read are frames of the
-            # video, each the world's at the very time the video shows it.
-            read = json.loads(
-                _kerf_ran(
-                    kerf_bin,
-                    ["world", "frames", str(vp), "--max-frames", str(max(1, int(max_frames))), "--out-dir", str(tmp / "frames")],
-                ).stdout
-            )
-            width, height = int(read["width"]), int(read["height"])
-            fps, dur = float(read["fps"]), float(read["duration_secs"])
-            sample_times = [float(t) for t in read["times_secs"]]
-            frame_paths = [str(path) for path in read["frame_paths"]]
-            frames = [
-                np.fromfile(path, dtype=np.uint8).reshape((height, width, 3)) for path in frame_paths
-            ]
-
-            # The camera, where it is asked for, is the engine's to solve, and to say at the
-            # times of the frames (`kerf world track --sample-at`).
-            camera_keys: list[CameraKey] | None = None
-            if track_camera and len(frames) >= 2:
-                engine_said = ""
-                # In a file: a long video's times are more than a command line holds.
-                times_p = tmp / "sample_times.txt"
-                times_p.write_text(",".join(repr(t) for t in sample_times), encoding="utf-8")
-                try:
-                    proc = _kerf_ran(
-                        kerf_bin,
-                        [
-                            "world",
-                            "track",
-                            str(vp),
-                            "--max-frames",
-                            str(max(3, min(240, len(frames)))),
-                            *(["--fov", _fmt_num(float(fov))] if fov is not None else []),
-                            f"--sample-at=@{times_p}",
-                            "--frame-size",
-                            f"{width}x{height}",
-                        ],
-                    )
-                    if proc.stdout.strip():
-                        camera_keys = [
-                            CameraKey(**{name: float(key[name]) for name in ("t", "x", "y", "z", "pan", "tilt", "roll", "fov")})
-                            for key in json.loads(proc.stdout)["sampled"]
-                        ]
-                    else:
-                        engine_said = "it printed nothing"
-                except KerfError as failed:
-                    engine_said = failed.message
-                except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.SubprocessError) as failed:
-                    engine_said = str(failed)
-                if camera_keys is not None and len(camera_keys) != len(frames):
-                    camera_keys = None
-                if camera_keys is None:
-                    # Said, not done quietly: a script should know it has no camera.
-                    warnings.warn(
-                        "the engine's camera tracker gave no camera for this video "
-                        f"({engine_said or 'its keys did not cover the sampled frames'}); the world "
-                        "is built as from a camera that stands still",
-                        stacklevel=2,
-                    )
-
-            # What moves and how far things are is the engine's to say (`kerf world observe`),
-            # from the motion layers of the frames where they can be found for them.
-            layer_labels = (
-                _layer_labels_of(vp, read.get("layers"), fps, tmp / "layers") if auto_segment_motion else None
-            )
-            masks, depths, depth_from = _observed_by_engine(
-                frame_paths,
-                (width, height),
-                camera_keys,
-                layer_labels,
-                find_movers=bool(auto_segment_motion),
-                estimate_depth=bool(estimate_depth),
-            )
-        if depth_from == "flat_under_motion":
-            warnings.warn(
-                "depth is not estimated for this video: its camera travels and something in it "
-                "moves on its own, which the frames give no depth for; the world is flat layers",
-                stacklevel=2,
-            )
-
-        return cls.from_frames(
-            frames,
-            depths=depths,
-            camera_keys=camera_keys,
-            masks=masks,
-            fps=fps,
-            duration_s=dur,
-            out_dir=out_dir,
-            k_handles=k_handles,
-            atlas_size=atlas_size,
-        )
-
     def matrix_sheet(self) -> dict[str, Any]:
-        """Return the compact `< 4 KB` Sovereign 4D World Matrix Sheet for chat agents."""
+        """The world's compact matrix sheet (`kerf.world.sheet.v1`): camera, lights and objects
+        in a few kilobytes of JSON, as `kerf world sheet` says them of the saved world."""
         cam0 = self.camera.at(0.0)
         objs_summary: list[dict[str, Any]] = []
         for o in self.objects:
@@ -2537,21 +1524,6 @@ class World:
                 entry["se3_delta"] = [round(d_rep.t[0], 3), round(d_rep.t[1], 3), round(d_rep.t[2], 3)]
             if o.parent_id:
                 entry["parent"] = o.parent_id
-            if o.handles:
-                entry["handles"] = [
-                    {
-                        "i": h.index,
-                        "name": h.name,
-                        "at": [round(v, 3) for v in h.anchor_world],
-                        **(
-                            {"edited": True}
-                            if h.index in o._handle_deltas
-                            and any(not d.is_identity() for _, d in o._handle_deltas[h.index])
-                            else {}
-                        ),
-                    }
-                    for h in o.handles
-                ]
             objs_summary.append(entry)
 
         lights_summary = [_light_on_sheet(l) for l in self.lights]
@@ -2576,12 +1548,6 @@ class World:
             "objects": objs_summary,
             "lights": lights_summary,
         }
-        if self.sh_probe:
-            sheet["sh_probe"] = {
-                "ambient_rgb": [round(float(v), 3) for v in self.sh_probe.get("ambient_rgb", [0.4, 0.4, 0.4])],
-                "key_shine_dir": [round(float(v), 3) for v in self.sh_probe.get("key_shine_dir", [0.0, 0.7, 0.7])],
-                "key_intensity": round(float(self.sh_probe.get("key_intensity", 1.0)), 3),
-            }
         return sheet
 
     # -- compiling to `.kerf` ------------------------------------------------------------------
@@ -2710,12 +1676,14 @@ class World:
         create this world's directory (a dry run leaves the disk alone)."""
         return self.out_dir if self.out_dir.is_dir() else Path(tempfile.gettempdir())
 
-    def _auto_lights(self) -> list[WorldLight]:
-        """The lights `to_project` adds on its own when a relightable object has no light at all."""
-        tmp = World(size=self.size, fps=self.fps, duration_s=self.duration_s, out_dir=self._scratch_dir())
-        tmp.sh_probe = self.sh_probe
-        tmp.apply_sh_lighting()
-        return tmp.lights
+    @staticmethod
+    def _auto_lights() -> list[WorldLight]:
+        """The lights `to_project` adds on its own when a relightable object has no light at all.
+        Their ids are the ones earlier worlds saved them under, so such a world saves as it was."""
+        return [
+            WorldLight("sh_amb", kind="ambient", pos=(0.0, 0.0, 0.0), color="#d8e4f5", intensity=0.45),
+            WorldLight("sh_key", kind="directional", pos=(0.35, 0.65, 0.65), color="#fff6eb", intensity=1.1, shadow=0.35),
+        ]
 
     def _lights_to_emit(self) -> tuple[list[WorldLight], list[str]]:
         """`(lights to write, ids of those added automatically)`."""
@@ -2846,8 +1814,8 @@ class World:
             )
         owned["cam"] = "camera"
 
-        # 2. Lights. If a visible object is `relightable_pbr` and the world has no light, matched
-        # SH probe lights are added so a relightable surface is never dark.
+        # 2. Lights. If a visible object is `relightable_pbr` and the world has no light, a key
+        # and an ambient light are added so a relightable surface is never dark.
         emit_lights, auto_ids = self._lights_to_emit()
         if auto_ids:
             # These ids are the SDK's choice, so finding one the document can take is its job
@@ -2886,8 +1854,8 @@ class World:
             seq._place(lt.id, "gen=light@1", "0f", n_frames, track_for(lt.id, f"L{idx + 1}"), props=light_props)
             owned[lt.id] = "light"
 
-        # 3. Objects (`video_shell`, `video_layer`, `python_3d`, `title_3d`). A hidden object keeps
-        # its clip, switched off with `enabled=false`.
+        # 3. Objects (`python_3d`, `title_3d`). A hidden object keeps its clip, switched off with
+        # `enabled=false`.
         cache: dict[str, list[tuple[float, SE3]]] = {}
         for idx, obj in enumerate(self.objects):
             track_name = track_for(obj.id, f"{track_prefix}{idx + 1}")
@@ -2919,10 +1887,10 @@ class World:
                     title_clip.parent_to(parent_obj.id)
                 continue
 
-            glb_name = obj.glb_name(self.duration_s)
+            glb_name = obj.glb_name()
             existed = (assets_dir / glb_name).is_file()
             if write_assets:
-                obj.ensure_glb(assets_dir, self.duration_s)
+                obj.ensure_glb(assets_dir)
             file_rel = f"assets/{glb_name}"
             if not existed:
                 new_assets.append(file_rel)
@@ -2952,14 +1920,8 @@ class World:
                     props["metallic"] = obj.metallic
                 if obj.emissive > 0.0:
                     props["emissive"] = obj.emissive
-            static_handles_str = obj.format_static_handles()
-            if static_handles_str:
-                props["handles"] = static_handles_str
-            elif obj._keyed_handles is not None:
-                props["handles"] = obj._keyed_handles
-            if obj.has_animated_handle_edits():
-                props["animation"] = "cage"
-                props["past_end"] = "hold"
+            if obj._handles is not None:
+                props["handles"] = obj._handles
             if obj.physics != "none":
                 props["physics"] = obj.physics
                 props["mass"] = obj.mass
@@ -3027,57 +1989,16 @@ class World:
         sequence: str = "main",
         track_prefix: str = "V",
     ) -> Project:
-        """Compile the entire Sovereign 4D World into a canonical `.kerf` `Project`.
+        """Compile the world into a canonical `.kerf` `Project`.
 
         The clips say everything that renders. Each mesh clip names an immutable
         `assets/<id>_<hash12>.glb`, written into `<out_dir>/assets` if it is not there yet, and
         one disabled `world_meta` clip names the world anchor `.glb` when the world has something
-        only it can hold (camera base keys, the SH probe, retimes, ...).
+        only it can hold (camera base keys, retimes, an edited object's placement, ...).
         """
         return self._compile(name, sequence, track_prefix, write_assets=True)[0]
 
     # -- the world anchor ----------------------------------------------------------------------
-
-    def _trial_resolver(self) -> Any:
-        """Stands in for reading this world's object `.glb`s: what each would load as."""
-
-        def resolve(cid: str, _raw_file: str) -> WorldObject | None:
-            src = self._objects.get(cid)
-            if src is None:
-                return None
-            if not src._owns_mesh():
-                # Its file is read as any `.glb` is: a Kerf object's without its arrays (no
-                # `numpy` when it was loaded), or an opaque mesh.
-                if src.glb_path is None or not src.glb_path.is_file():
-                    return None
-                try:
-                    return _object_from_glb(cid, read_glb(src.glb_path), src.glb_path)
-                except (OSError, ValueError):
-                    return None
-            return self._as_loaded(src)
-
-        return resolve
-
-    @staticmethod
-    def _as_loaded(src: WorldObject) -> WorldObject:
-        """`src` as its own `.glb` would load: canonical content only, in its rounded form."""
-        return WorldObject(
-            id=src.id,
-            kind=src.kind,
-            mid_world=src.mid_world,
-            tall_world=float(src.tall_world if src._glb_tall_world is None else src._glb_tall_world),
-            bbox_min=src.bbox_min,
-            bbox_max=src.bbox_max,
-            handles=[CageHandleInfo.from_dict(h) for h in src._canonical_handles()],
-            base_track=_track_from_canon(_canon_track(src.base_track)),
-            _handle_deltas={k: list(tr) for k, tr in src._canonical_handle_tracks().items()},
-            _mesh_positions_world=src._mesh_positions_world,
-            _mesh_uvs=src._mesh_uvs,
-            _mesh_triangles=src._mesh_triangles,
-            _cage_joints=src._cage_joints,
-            _cage_weights=src._cage_weights,
-            _atlas_stats=dict(src._atlas_stats),
-        )
 
     def _anchor_meta(
         self,
@@ -3090,15 +2011,13 @@ class World:
         `.glb`s without it would get wrong. An empty dict means no anchor is needed.
 
         Two kinds of entry. What a load needs before it reads the clips (the exact frame rate
-        and length, camera base keys, the SH probe, retimes) is decided here directly. The rest
+        and length, camera base keys, retimes) is decided here directly. The rest
         is found by loading the document with only those and comparing: whatever differs is
         stored, and a load applies it last, on top of that same result.
         """
         pre: dict[str, Any] = {}
         if self.camera.delta_applied:
             pre["camera_base_keys"] = [k.to_dict() for k in self.camera._base_keys]
-        if self.sh_probe is not None:
-            pre["sh_probe"] = self.sh_probe
         doc_rate = _doc_rate(doc_text, sequence)
         if doc_rate != self.fps:
             pre["fps"] = float(self.fps)
@@ -3132,18 +2051,9 @@ class World:
         if objects:
             pre["objects"] = {oid: dict(rec) for oid, rec in objects.items()}
         # Loading the document on trial is most of what a save costs, and a save that changes
-        # nothing asks for the same load again. What it loads as hangs on the text, on `pre`,
-        # and on the files of objects whose mesh this world does not hold (a `.glb` this world
-        # wrote is named by its content, so the text says it).
-        files = []
-        for obj in self.objects:
-            if not obj._owns_mesh() and obj.glb_path is not None:
-                try:
-                    stat = obj.glb_path.stat()
-                    files.append((obj.id, str(obj.glb_path), stat.st_mtime_ns, stat.st_size))
-                except OSError:
-                    files.append((obj.id, str(obj.glb_path), None, None))
-        key = (doc_text, sequence, str(self.out_dir), json.dumps(pre, sort_keys=True, default=repr), tuple(files))
+        # nothing asks for the same load again. What it loads as hangs on the text and on `pre`
+        # alone: the load reads no object's file.
+        key = (doc_text, sequence, str(self.out_dir), json.dumps(pre, sort_keys=True, default=repr))
         if self._trial_memo is not None and self._trial_memo[0] == key:
             trial = self._trial_memo[1]
         else:
@@ -3152,7 +2062,6 @@ class World:
                 base_dir=self.out_dir,
                 out_dir=self._scratch_dir(),
                 sequence=sequence,
-                resolver=self._trial_resolver(),
                 meta=pre,
             )
             self._trial_memo = (key, trial)
@@ -3176,18 +2085,17 @@ class World:
             if obj.parent_id != got.parent_id:
                 rec["parent_id"] = obj.parent_id
                 doc["parent_id"] = got.parent_id
-            if obj.id not in trial._glb_loaded:
-                # No Kerf-authored `.glb` holds this object's base: once an edit (or a moving
-                # parent) parts it from the pose the clip shows, only the anchor has it. The
-                # stored, rounded form is what is compared, so a loaded world decides the same.
-                stored = _canon_track(obj.base_track)
-                if not _tracks_close(_track_from_canon(stored), got.base_track) or not _tracks_close(
-                    obj.delta_track, got.delta_track
-                ):
-                    rec["base_track"] = stored
-                for key in ("mid_world", "bbox_min", "bbox_max"):
-                    if not all(_num_close(a, b) for a, b in zip(getattr(obj, key), getattr(got, key))):
-                        rec[key] = [float(v) for v in getattr(obj, key)]
+            # No object's `.glb` holds its base: once an edit (or a moving parent) parts it from
+            # the pose the clip shows, only the anchor has it. The stored, rounded form is what is
+            # compared, so a loaded world decides the same.
+            stored = _canon_track(obj.base_track)
+            if not _tracks_close(_track_from_canon(stored), got.base_track) or not _tracks_close(
+                obj.delta_track, got.delta_track
+            ):
+                rec["base_track"] = stored
+            for key in ("mid_world", "bbox_min", "bbox_max"):
+                if not all(_num_close(a, b) for a, b in zip(getattr(obj, key), getattr(got, key))):
+                    rec[key] = [float(v) for v in getattr(obj, key)]
             fields: dict[str, Any] = {}
             for key in _META_FIELDS:
                 a, b = getattr(obj, key), getattr(got, key)
@@ -3297,7 +2205,7 @@ class World:
     def _stale_clips(self, owned_now: dict[str, str]) -> tuple[list[str], list[str]]:
         """`(clips to delete, clips to switch off)`: clips this world put in the document for
         things it no longer has. A light is switched off, not deleted: a deleted id is retired
-        for good and lights get the same ids again (`relight`, `apply_sh_lighting`)."""
+        for good and lights get the same ids again (`relight`, the lights `to_project` adds)."""
         delete = [cid for cid, kind in self._owned_clips.items() if kind == "object" and cid not in owned_now]
         disable = [cid for cid, kind in self._owned_clips.items() if kind == "light" and cid not in owned_now]
         return delete, disable
@@ -3542,7 +2450,7 @@ class World:
 
     @classmethod
     def load(cls, path: str | Path) -> World:
-        """Load a saved Sovereign 4D World from its directory, or from the `project.kerf` in it.
+        """Load a saved world from its directory, or from the `project.kerf` in it.
 
         `<dir>/project.kerf` and the `.glb` files it names are the world. A `world.json`
         manifest, which a world was saved as before its document held it, is not read.
@@ -3573,14 +2481,14 @@ class World:
         base_dir: Path,
         out_dir: Path,
         sequence: str | None = None,
-        resolver: Any = None,
         meta: dict[str, Any] | None = None,
     ) -> World:
-        """Build a world from `.kerf` text: canonical content from the object `.glb`s, what the
-        clips cannot say from the anchor (`meta`, read from the `world_meta` clip's `.glb` when
-        not given), and every edit derived as `effective (-) base`."""
+        """Build a world from `.kerf` text: what the clips cannot say from the anchor (`meta`,
+        read from the `world_meta` clip's `.glb` when not given), and every edit derived as
+        `effective (-) base`."""
         parsed = _parse_kerf_doc(text, default_fps=30.0, target_sequence=sequence, folder=base_dir)
         clips: dict[str, dict[str, Any]] = parsed["clips"]
+        _refuse_footage_objects(clips, base_dir)
         if meta is None:
             meta = {}
             anchor_file = next((clips[cid].get("props", {}).get("file") for cid in clips if _is_anchor_id(cid)), None)
@@ -3600,30 +2508,11 @@ class World:
         if "duration_s" in meta:
             duration = float(meta["duration_s"])
         world = cls(size=parsed["size"] or (1280, 720), fps=fps, duration_s=duration, out_dir=out_dir)
-        world.sh_probe = meta.get("sh_probe")
         base_keys = meta.get("camera_base_keys")
         if base_keys:
             world.camera = WorldCamera([CameraKey.from_dict(k) for k in base_keys], aspect=world.aspect)
-        world._sync_parsed(parsed, base_dir=base_dir, fresh=True, meta=meta, resolver=resolver)
+        world._sync_parsed(parsed, base_dir=base_dir, fresh=True, meta=meta)
         return world
-
-    def _file_resolver(self, base_dir: Path) -> Any:
-        """Reads the `.glb` a mesh clip names; gives the object a Kerf object `.glb` describes."""
-
-        def resolve(cid: str, raw_file: str) -> WorldObject | None:
-            file = _resolve_doc_file(raw_file, base_dir)
-            if file is None or not file.is_file():
-                return None
-            try:
-                data = file.read_bytes()
-                obj = _object_from_glb(cid, read_glb(data), file)
-            except (OSError, ValueError):
-                return None  # not a readable Kerf object: an opaque mesh, as before
-            if obj is not None:
-                obj._glb_memo = (None, hashlib.sha256(data).hexdigest()[:12], None, file)
-            return obj
-
-        return resolve
 
     def sync_from_project(
         self,
@@ -3635,11 +2524,10 @@ class World:
 
         The engine reads the document, or runs the script on this world's document, and what
         its `clip ... gen=camera|mesh|light|title` blocks or `set <id> ...` lines say updates
-        camera keys, SH/standard lights, object poses (handling parent-local inverse conversion),
-        visibility (`enabled=false`), material mode (`unlit`), PBR scalars
-        (`roughness`/`metallic`/`emissive`), and static declarative `handles` without triggering
-        `.glb` rebuilds. What only the anchor holds (base keys, retimes, ...) stays as this world
-        has it.
+        camera keys, lights, object poses (handling parent-local inverse conversion), visibility
+        (`enabled=false`), material mode (`unlit`), PBR scalars (`roughness`/`metallic`/
+        `emissive`) and a mesh clip's `handles`, none of which writes a `.glb`. What only the
+        anchor holds (base keys, retimes, ...) stays as this world has it.
         """
         p = Path(project_path).resolve()
         if p.is_dir():
@@ -3688,15 +2576,12 @@ class World:
         base_dir: Path,
         fresh: bool,
         meta: dict[str, Any] | None = None,
-        resolver: Any = None,
     ) -> None:
         """Apply a parsed `.kerf` document or edit script to this world.
 
         `fresh` is a load: the world was just made from the document's header, every clip is the
         whole truth, and `meta` (the anchor) supplies what the clips cannot say.
         """
-        if resolver is None:
-            resolver = self._file_resolver(base_dir)
         meta = meta or {}
         meta_objs: dict[str, Any] = (meta.get("objects") or {}) if fresh else {}
         fps = self.fps
@@ -3889,7 +2774,6 @@ class World:
 
         # Ensure new objects exist, and settle parents and visibility, before pose resolution.
         new_obj_ids: set[str] = set()
-        loaded_glb_ids: list[str] = []
         for cid in obj_cids:
             centry = clips[cid]
             oprops = centry["props"]
@@ -3907,29 +2791,22 @@ class World:
                         title_color=str(oprops.get("color", "#ffffff")),
                         title_size=size,
                     )
-                    new_obj_ids.add(cid)
                 else:
                     raw_file = oprops.get("file")
-                    has_file = isinstance(raw_file, str) and bool(raw_file.strip())
-                    baked = resolver(cid, raw_file) if has_file else None
-                    if baked is not None:
-                        obj = baked
-                        loaded_glb_ids.append(cid)
-                    else:
-                        tall = max(1e-4, _eval_kf_float(oprops.get("height", 0.25), 0.0, 0.25))
-                        half = 0.5 * tall
-                        obj = WorldObject(
-                            id=cid,
-                            kind="python_3d",
-                            tall_world=tall,
-                            bbox_min=(-half, -half, -half),
-                            bbox_max=(half, half, half),
-                            glb_path=_resolve_doc_file(raw_file, base_dir) if has_file else None,
-                            material_mode="unlit_footage" if _is_true(oprops.get("unlit")) else "relightable_pbr",
-                            roughness=None,
-                            metallic=None,
-                        )
-                        new_obj_ids.add(cid)
+                    tall = max(1e-4, _eval_kf_float(oprops.get("height", 0.25), 0.0, 0.25))
+                    half = 0.5 * tall
+                    obj = WorldObject(
+                        id=cid,
+                        kind="python_3d",
+                        tall_world=tall,
+                        bbox_min=(-half, -half, -half),
+                        bbox_max=(half, half, half),
+                        glb_path=_resolve_doc_file(raw_file, base_dir),
+                        material_mode="unlit_footage" if _is_true(oprops.get("unlit")) else "relightable_pbr",
+                        roughness=None,
+                        metallic=None,
+                    )
+                new_obj_ids.add(cid)
                 retime = (meta_objs.get(cid) or {}).get("retime")
                 if retime:
                     # The poses below are read against the base at the object's own time.
@@ -4031,24 +2908,12 @@ class World:
                     obj.title_size = _keep_exact(obj.title_size, _eval_kf_float(oprops["size"], 0.0, obj.title_size))
 
             if "handles" in oprops:
-                # Keyed handles are kept whole and say no static handle: `_parse_handles_str` reads none in them.
-                keyed_h = oprops["handles"] if isinstance(oprops["handles"], _KeyedText) else None
-                obj._keyed_handles = keyed_h
-                raw_h = "" if keyed_h is not None else str(oprops["handles"])
-                parsed_h = _parse_handles_str(raw_h, obj.handles)
-                # Remove prior static handles; keep any animated tracks untouched unless overridden.
-                for hk in list(obj._handle_deltas):
-                    if not obj._is_handle_track_animated(obj._handle_deltas[hk]):
-                        del obj._handle_deltas[hk]
-                for h_idx, h_se3 in parsed_h.items():
-                    if not h_se3.is_identity():
-                        obj._handle_deltas[h_idx] = [(0.0, h_se3)]
+                # Kept as the document says them, plain or keyed: the SDK does not read inside.
+                said_h = oprops["handles"]
+                obj._handles = said_h if isinstance(said_h, _KeyedText) else str(said_h)
             elif is_full_clip or "handles" in cleared:
-                # A whole clip without `handles=` (or one that resets it) has no static handle edit.
-                obj._keyed_handles = None
-                for hk in list(obj._handle_deltas):
-                    if not obj._is_handle_track_animated(obj._handle_deltas[hk]):
-                        del obj._handle_deltas[hk]
+                # A whole clip without `handles=` (or one that resets it) has none.
+                obj._handles = None
 
             if is_full_clip:
                 # A whole clip says all of its easing again.
@@ -4115,7 +2980,6 @@ class World:
                     obj.delta_track = self._settle_delta(obj, self._deltas_to(obj, world_poses), oprops)
 
         if not fresh:
-            self._adopt_loaded_glbs(loaded_glb_ids)
             return
 
         # A load: finish with what only the anchor knows, on top of what the clips gave.
@@ -4183,16 +3047,6 @@ class World:
             ):
                 self._lights.clear()
                 self._light_order.clear()
-        self._adopt_loaded_glbs(loaded_glb_ids)
-
-    def _adopt_loaded_glbs(self, ids: Sequence[str]) -> None:
-        """The file an object was read from is its `.glb` until its canonical content changes."""
-        self._glb_loaded.update(ids)
-        for cid in ids:
-            obj = self._objects[cid]
-            memo = obj._glb_memo
-            if memo is not None and memo[0] is None:
-                obj._glb_memo = (obj._glb_state_key(self.duration_s), memo[1], None, memo[3])
 
     def _deltas_to(self, obj: WorldObject, world_poses: Sequence[tuple[int, SE3]]) -> list[tuple[float, SE3]]:
         """The edit that takes `obj`'s base to each of `world_poses` (`(frame, pose)`), per key."""
@@ -4303,7 +3157,7 @@ _WORLD_PROPS_BY_GEN: dict[str, frozenset[str]] = {
     "mesh": frozenset(
         {
             "file", "height", "x", "y", "z", "rotate_x", "rotate_y", "rotation", "scale", "opacity", "three_d",
-            "unlit", "geodesic", "cubic", "roughness", "metallic", "emissive", "handles", "animation", "past_end",
+            "unlit", "geodesic", "cubic", "roughness", "metallic", "emissive", "handles",
             "physics", "mass", "restitution", "friction",
         }
     ),
@@ -4460,12 +3314,51 @@ def _resolve_doc_file(raw_file: Any, base_dir: Path) -> Path | None:
     return fp if fp.is_absolute() else (base_dir / fp).resolve()
 
 
+_FOOTAGE_OBJECT_SCHEMA = "kerf.world.object.v1"
+"""What an object a Kerf of before `cli` contract 2 made from footage named its `.glb` by. Such
+a file is refused, not read: what it held (the track it was solved on, its cage) is no part of an
+authored world, and reading it as one would change what the world means without a word."""
+
+
+def _glb_schema(file: Path) -> str | None:
+    """`asset.extras.kerf.schema` of a `.glb`, read from its header and JSON chunk alone (its
+    geometry is not read), or None where it says none or is no `.glb`."""
+    try:
+        with open(file, "rb") as handle:
+            head = handle.read(20)
+            if len(head) < 20 or head[:4] != b"glTF":
+                return None
+            length, kind = struct.unpack_from("<II", head, 12)
+            if kind != 0x4E4F534A:
+                return None
+            gltf = json.loads(handle.read(length))
+    except (OSError, ValueError):
+        return None
+    kerf = ((gltf.get("asset") or {}).get("extras") or {}).get("kerf") if isinstance(gltf, dict) else None
+    schema = kerf.get("schema") if isinstance(kerf, dict) else None
+    return schema if isinstance(schema, str) else None
+
+
+def _refuse_footage_objects(clips: dict[str, dict[str, Any]], base_dir: Path) -> None:
+    """Refuse a world holding an object an earlier Kerf made from footage."""
+    for cid, clip in clips.items():
+        if _is_anchor_id(cid):
+            continue
+        file = _resolve_doc_file(clip.get("props", {}).get("file"), base_dir)
+        if file is not None and file.suffix.lower() == ".glb" and file.is_file() and _glb_schema(file) == _FOOTAGE_OBJECT_SCHEMA:
+            raise ValueError(
+                f"`{cid}` is an object an earlier Kerf made from footage (`{file.name}`, "
+                f"`{_FOOTAGE_OBJECT_SCHEMA}`). Kerf now authors worlds and no longer reads those: "
+                "author it again with `add_scene3d`, or open this world with the Kerf that saved it"
+            )
+
+
 def _read_world_anchor(file: Path | None) -> dict[str, Any]:
     """`asset.extras.kerf` of a world anchor `.glb` without its `schema` key ({} if it is not one)."""
     if file is None or not file.is_file():
         warnings.warn(
             f"the world anchor `{file}` named by the `{WORLD_META_ID}` clip is missing; what only it "
-            "held (camera base keys, SH probe, retimes, ...) loads as defaults",
+            "held (camera base keys, retimes, ...) loads as defaults",
             RuntimeWarning,
             stacklevel=4,
         )
@@ -4481,7 +3374,7 @@ def _read_world_anchor(file: Path | None) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Reverse-Sync `.kerf` Parser, Camera Track Sampling & Border-Replicated Warps
+# Reading `.kerf` documents and edit scripts (by the engine)
 # ---------------------------------------------------------------------------
 
 
@@ -4544,43 +3437,6 @@ def _eval_kf_float(val: Any, t: float, default: float = 0.0) -> float:
         return fv if math.isfinite(fv) else default
     except (TypeError, ValueError):
         return default
-
-
-def _parse_handles_str(text: str, known_handles: Sequence[CageHandleInfo]) -> dict[int, SE3]:
-    """Parse `handles="index_or_name:dx,dy,dz[,rx,ry,rz] ..."` matching `three_d/mesh.rs::parse_handles`."""
-    out: dict[int, SE3] = {}
-    for tok in re.split(r"[\s;]+", text.strip()):
-        if not tok or ":" not in tok:
-            continue
-        target, coords = tok.split(":", 1)
-        target = target.strip()
-        if not target:
-            continue
-        raw_nums = [s.strip() for s in coords.split(",")]
-        if len(raw_nums) not in (3, 6):
-            continue
-        try:
-            nums = [float(s) for s in raw_nums]
-        except ValueError:
-            continue
-        if not all(math.isfinite(v) for v in nums):
-            continue
-        dx, dy, dz = nums[0], nums[1], nums[2]
-        rx, ry, rz = (nums[3], nums[4], nums[5]) if len(nums) == 6 else (0.0, 0.0, 0.0)
-        delta = SE3.from_kerf_euler_deg(rx, ry, rz, (dx, dy, dz))
-
-        matched: list[int] = []
-        if target.isdigit():
-            matched.append(int(target))
-        else:
-            needle = target.lower()
-            matched = [h.index for h in known_handles if h.name.lower() == needle]
-            if not matched:
-                matched = [h.index for h in known_handles if needle in h.name.lower()]
-        for h_idx in matched:
-            prev = out.get(h_idx)
-            out[h_idx] = _compose_direct(delta, prev) if prev is not None else delta
-    return out
 
 
 def _parse_kerf_doc(
@@ -4678,7 +3534,7 @@ def _sets_of_script(
             elif name == "enabled":
                 clip["props"]["enabled"] = enabled.get(cid, True)
             elif name == "handles" and name in written:
-                # Keyed cage handles are kept as the script writes them, as a document's are.
+                # Keyed handles are kept as the script writes them, as a document's are.
                 clip["props"][name] = _KeyedText(written[name])
             elif name in full["props"]:
                 clip["props"][name] = full["props"][name]
@@ -4731,7 +3587,7 @@ def _clips_of_view(
                 if not isinstance(value, list):
                     props[name] = value
                 elif name == "handles":
-                    # Cage handles keyed over time are text the world writes back as it was
+                    # Handles keyed over time are text the world writes back as it was
                     # written (`24f`, not the `1s` the engine would print), so that text is
                     # taken as the document has it.
                     written = (clip.get("written") or {}).get("handles")
@@ -4769,6 +3625,11 @@ def _clips_of_view(
         "clips": clips,
         "clip_order": clip_order,
     }
+
+
+# ---------------------------------------------------------------------------
+# Measuring a reference video
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -4858,235 +3719,3 @@ def segment_video(
         label_paths=[str(path) for path in report["label_paths"]] if out_dir is not None else [],
         frame_numbers=[int(n) for n in report["frame_numbers"]],
     )
-
-
-def _layer_labels_of(video: Path, layers: dict[str, Any] | None, fps: float, folder: Path) -> dict[str, Any] | None:
-    """The label maps of the frames read of `video`, as `kerf world observe` takes them: found
-    by `kerf world segment` on the frames `kerf world frames` named for it (`layers`, numbered
-    at `fps`), which hold under a moving camera too, and kept in `folder`. None where no frames were named, it
-    cannot be asked, or its frames are not those."""
-    if layers is None:
-        return None
-    try:
-        found = segment_video(
-            video,
-            max_frames=len(layers["frame_numbers"]),
-            start_s=float(layers["from_secs"]),
-            end_s=float(layers["to_secs"]),
-            out_dir=folder,
-            frame_rate=fps,
-        )
-    except _contract.ContractMismatch:
-        raise
-    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError):
-        return None
-    if found.frame_numbers != list(layers["frame_numbers"]) or len(found.label_paths) != len(found.frame_numbers):
-        return None
-    return {
-        "width": int(found.labels.shape[2]),
-        "height": int(found.labels.shape[1]),
-        "paths": [found.label_paths[at] for at in layers["at"]],
-    }
-
-
-# ---------------------------------------------------------------------------
-# What the engine makes: what a video's frames show (`kerf world observe`) and built worlds (`kerf world build`)
-# ---------------------------------------------------------------------------
-
-
-def _linear_rgb_to_hex(rgb: Sequence[float]) -> str:
-    vals: list[int] = []
-    for c in rgb[:3]:
-        lin = max(0.0, min(1.0, float(c)))
-        s = lin * 12.92 if lin <= 0.0031308 else 1.055 * (lin ** (1.0 / 2.4)) - 0.055
-        vals.append(max(0, min(255, int(round(s * 255.0)))))
-    return f"#{vals[0]:02x}{vals[1]:02x}{vals[2]:02x}"
-
-
-def _observed_by_engine(
-    frame_paths: Sequence[str],
-    size: tuple[int, int],
-    camera_keys: Sequence[CameraKey] | None,
-    layer_labels: dict[str, Any] | None,
-    *,
-    find_movers: bool,
-    estimate_depth: bool,
-) -> tuple[list[Any] | None, list[Any] | None, str]:
-    """What `kerf world observe` says of a video's frames, each a file of raw RGB `size` large:
-    what moves in each (or None), each one's depth ahead of its camera in frame heights (or
-    None), and where the depths are from (`none`, `measured`, `guessed`, or `flat_under_motion`
-    where none can be given). `layer_labels` is their motion layers' label maps, at a size of
-    their own, where those were found."""
-    if not (find_movers or estimate_depth) and layer_labels is None:
-        return None, None, "none"
-    width, height = size
-    with tempfile.TemporaryDirectory(prefix="kerf_world_observe_") as td:
-        tmp = Path(td)
-        seen: list[dict[str, Any]] = []
-        for fi, rgb_p in enumerate(frame_paths):
-            one: dict[str, Any] = {"rgb_path": str(rgb_p)}
-            if camera_keys is not None:
-                one["camera"] = camera_keys[fi].to_rust_dict()
-            seen.append(one)
-        spec: dict[str, Any] = {
-            "width": int(width),
-            "height": int(height),
-            "frames": seen,
-            "find_movers": find_movers,
-            "estimate_depth": estimate_depth,
-            "out_dir": str(tmp / "out"),
-        }
-        if layer_labels is not None:
-            spec["layer_labels"] = layer_labels
-        spec_p = tmp / "observe.json"
-        spec_p.write_text(json.dumps(spec), encoding="utf-8")
-        said = json.loads(_kerf_ran(_find_kerf_bin(), ["world", "observe", str(spec_p)]).stdout)
-
-        def read(paths: Any, dtype: str) -> list[Any] | None:
-            if paths is None:
-                return None
-            return [np.frombuffer(Path(p).read_bytes(), dtype=dtype).reshape((height, width)).copy() for p in paths]
-
-        masks = read(said.get("mask_paths"), "u1")
-        return (
-            [mask > 0 for mask in masks] if masks is not None else None,
-            read(said.get("depth_paths"), "<f4"),
-            str(said["depth"]),
-        )
-
-
-def _coerce_mask(mask: Any) -> np.ndarray:
-    """A layer's mask in one frame as a boolean picture, at its own size."""
-    arr = np.asarray(mask)
-    if arr.ndim == 3:
-        arr = arr[..., 0]
-    if arr.ndim != 2:
-        raise ValueError(f"a mask is a 2D array, got shape {arr.shape}")
-    if arr.size == 0:
-        raise ValueError(f"a mask of shape {arr.shape} has no pixels")
-    return arr > 0
-
-
-def _read_built(made: dict[str, Any], aw: int, ah: int) -> dict[str, Any]:
-    """One object of a `kerf world build` report, with the files it names read."""
-    report = made["bake"]
-    positions = np.frombuffer(Path(made["positions_f64_path"]).read_bytes(), dtype="<f8").reshape((-1, 3)).copy()
-    out: dict[str, Any] = {
-        "id": report["id"],
-        "positions_world": positions,
-        "uvs": np.frombuffer(Path(made["uvs_f32_path"]).read_bytes(), dtype="<f4").reshape((-1, 2)).copy(),
-        "triangles": np.frombuffer(Path(made["triangles_u32_path"]).read_bytes(), dtype="<u4").reshape((-1, 3)).copy(),
-        "atlas_rgb": np.frombuffer(Path(report["out_atlas_rgb_path"]).read_bytes(), dtype=np.uint8).reshape((ah, aw, 3)).copy(),
-        "mid_world": report["mid_world"],
-        "tall_world": report["tall_world"],
-        "bbox_min": report["bbox_min"],
-        "bbox_max": report["bbox_max"],
-        "observed_ratio": report["observed_ratio"],
-        "observed_texels": report["observed_texels"],
-        "filled_texels": report["filled_texels"],
-        "handles": report.get("handles"),
-        "cage_joints": None,
-        "cage_weights": None,
-        "light_probe": report.get("light_probe"),
-        "track": [
-            (
-                float(key["at"]),
-                SE3(
-                    R=tuple(tuple(float(v) for v in row) for row in key["pose"]["r"]),  # type: ignore[arg-type]
-                    t=tuple(float(v) for v in key["pose"]["t"]),  # type: ignore[arg-type]
-                ),
-            )
-            for key in made["track"]
-        ],
-    }
-    joints, weights = made.get("cage_joints_path"), made.get("cage_weights_path")
-    if joints and weights and Path(joints).is_file() and Path(weights).is_file():
-        out["cage_joints"] = np.frombuffer(Path(joints).read_bytes(), dtype="<u2").reshape((len(positions), 4)).copy()
-        out["cage_weights"] = np.frombuffer(Path(weights).read_bytes(), dtype="<f4").reshape((len(positions), 4)).copy()
-    gain = report.get("specular_gain")
-    if gain is not None and float(gain) > 0.0:
-        out["specular_gain"] = float(gain)
-        if report.get("specular_dir_world") is not None:
-            out["specular_dir_world"] = [float(v) for v in report["specular_dir_world"]]
-        if report.get("specular_exponent") is not None:
-            out["specular_exponent"] = float(report["specular_exponent"])
-        lobe = report.get("out_specular_rgb_path")
-        if lobe and Path(lobe).is_file():
-            raw = Path(lobe).read_bytes()
-            if len(raw) == ah * aw * 3:
-                out["specular_rgb"] = np.frombuffer(raw, dtype=np.uint8).reshape((ah, aw, 3)).copy()
-    return out
-
-
-def _build_in_engine(
-    *,
-    rgb_frames: list[np.ndarray],
-    camera_keys: list[CameraKey],
-    depths: list[np.ndarray] | None,
-    layers: list[dict[str, Any]],
-    ref_frame: int,
-    default_depth: float,
-    fg_relief: float,
-    bg_grid: tuple[int, int],
-    fg_grid: tuple[int, int],
-    atlas_size: tuple[int, int],
-    k_handles: int,
-) -> list[dict[str, Any]]:
-    """A world's objects as `kerf world build` makes them from frames: the background first,
-    then each layer that any frame shows, each with its mesh, its track and its baked atlas."""
-    aw, ah = int(atlas_size[0]), int(atlas_size[1])
-    with tempfile.TemporaryDirectory(prefix="kerf_world_build_") as td:
-        tmp = Path(td)
-        observations: list[dict[str, Any]] = []
-        for fi, (rgb, key) in enumerate(zip(rgb_frames, camera_keys)):
-            h, w, _ = rgb.shape
-            rgb_p = tmp / f"obs_{fi}.rgb"
-            rgb_p.write_bytes(np.ascontiguousarray(rgb, dtype=np.uint8).tobytes())
-            seen: dict[str, Any] = {
-                "width": int(w),
-                "height": int(h),
-                "rgb_path": str(rgb_p),
-                "camera": key.to_rust_dict(),
-                "at": float(key.t),
-            }
-            if depths is not None:
-                depth_p = tmp / f"obs_{fi}.depth.f32"
-                depth_p.write_bytes(np.ascontiguousarray(depths[fi], dtype="<f4").tobytes())
-                seen["depth_f32_path"] = str(depth_p)
-                seen["depth_size"] = [int(depths[fi].shape[1]), int(depths[fi].shape[0])]
-            observations.append(seen)
-        layer_specs: list[dict[str, Any]] = []
-        for li, layer in enumerate(layers):
-            mask_paths: list[str] = []
-            for fi, mask in enumerate(layer["masks"]):
-                mask_p = tmp / f"layer_{li}_mask_{fi}.u8"
-                mask_p.write_bytes(np.ascontiguousarray(mask, dtype=np.uint8).tobytes())
-                mask_paths.append(str(mask_p))
-            spec: dict[str, Any] = {
-                "id": layer["id"],
-                "mask_paths": mask_paths,
-                "mask_sizes": [[int(mask.shape[1]), int(mask.shape[0])] for mask in layer["masks"]],
-            }
-            if layer["poses"] is not None:
-                spec["poses"] = [pose.to_rigid_pose_dict() for pose in layer["poses"]]
-            layer_specs.append(spec)
-        spec_p = tmp / "build.json"
-        spec_p.write_text(
-            json.dumps(
-                {
-                    "observations": observations,
-                    "layers": layer_specs,
-                    "ref_frame": int(ref_frame),
-                    "default_depth": default_depth,
-                    "fg_relief": fg_relief,
-                    "bg_grid": [max(4, int(bg_grid[0])), max(4, int(bg_grid[1]))],
-                    "fg_grid": [max(4, int(fg_grid[0])), max(4, int(fg_grid[1]))],
-                    "atlas": [aw, ah],
-                    "k_handles": int(k_handles),
-                    "out_dir": str(tmp / "out"),
-                }
-            ),
-            encoding="utf-8",
-        )
-        proc = _kerf_ran(_find_kerf_bin(), ["world", "build", str(spec_p)])
-        return [_read_built(made, aw, ah) for made in json.loads(proc.stdout)["objects"]]

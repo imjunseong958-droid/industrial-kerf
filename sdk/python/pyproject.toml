@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 dynamic = ["version"]
 
 [project.optional-dependencies]
-# Worlds from frames and video (`World.from_video`), and reading meshes as arrays.
+# Motion layers of a video (`segment_video`), pictures (`kerf.vision`), and reading meshes as arrays.
 world = ["numpy", "pillow"]
 
 [tool.setuptools]

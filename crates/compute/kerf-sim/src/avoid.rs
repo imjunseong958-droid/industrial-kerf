@@ -1,6 +1,6 @@
 //! Control Barrier Function (CBF) multi-actor collision avoidance on the ground plane.
 //!
-//! When multiple reconstructed actors are retimed on independent clocks (e.g. actor A at `0.5x`
+//! When multiple actors are retimed on independent clocks (e.g. actor A at `0.5x`
 //! and actor B at `1.5x`), their nominal ground trajectories $p_i^{\text{nom}}(t) \in \mathbb{R}^2$
 //! can intersect. Frame-by-frame lateral shoving creates velocity discontinuities and foot slip.
 //!

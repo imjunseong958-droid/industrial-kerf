@@ -6785,7 +6785,7 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
                     "end_turn",
                     vec![json!({
                         "type": "text",
-                        "text": "Reconstructed 3D proxy via zero-model autoBlock, added Frame-0 anchored 20-degree orbit camera, and wired wan-vace spectral_rms render steps."
+                        "text": "Fitted an authored 3D proxy to the footage via zero-model autoBlock, added Frame-0 anchored 20-degree orbit camera, and wired wan-vace spectral_rms render steps."
                     })],
                 ),
             };
@@ -7504,8 +7504,8 @@ fn moving_camera_pgl3_homography_and_interior_flow_adjoint() {
     );
 }
 
-/// Writes a bar with a cage of three handles (top, middle, bottom) as a baked layer's `.glb`
-/// has one: 0.16 wide, 0.6 tall and 0.1 deep in glTF's axes, in rings a bend can show between.
+/// Writes a bar with a cage of three handles (top, middle, bottom) as a skinned `.glb` has
+/// one: 0.16 wide, 0.6 tall and 0.1 deep in glTF's axes, in rings a bend can show between.
 fn cage_bar_glb(path: &Path) {
     const RINGS: usize = 25;
     let anchors = [0.25f32, 0.0, -0.25];
@@ -9304,7 +9304,7 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
     let assets = dir.path().join("assets");
     std::fs::create_dir_all(&assets).unwrap();
     let hero = assets.join("hero_0123456789ab.glb");
-    // One triangle and a cage handle, as a baked layer's file has thousands and a few.
+    // One triangle, as a model's file has thousands.
     let triangle: Vec<u8> = [-0.2f32, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.4, 0.0]
         .iter()
         .flat_map(|value| value.to_le_bytes())
@@ -9312,19 +9312,10 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
     world_glb(
         &hero,
         &json!({
-            "asset": {"version": "2.0", "extras": {"kerf": {
-                "schema": "kerf.world.object.v1", "kind": "video_layer",
-                "mid_world": [0.4, -0.1, 2.0], "tall_world": 0.5,
-                "base_track": [[0.0, {"t": [0.4, -0.1, 2.0], "euler_deg": [0, 0, 0], "q": [0, 0, 0, 1]}]],
-            }}},
+            "asset": {"version": "2.0", "generator": "Scene3D"},
             "scene": 0,
-            "scenes": [{"nodes": [0, 1]}],
-            "nodes": [
-                {"name": "hero", "mesh": 0},
-                {"name": "handle_0_head", "extras": {"kerf": {"handle": {
-                    "index": 0, "name": "handle_0_head", "vertex_index": 2, "anchor_world": [0.4, -0.35, 2.0],
-                }}}},
-            ],
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "hero", "mesh": 0}],
             "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
             "buffers": [{"byteLength": 36}],
             "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
@@ -9340,6 +9331,7 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
             "camera_base_keys": [
                 {"t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 35.0},
             ],
+            "objects": {"hero": {"base_track": [[0.0, {"t": [0.4, -0.1, 2.0], "euler_deg": [0, 0, 0], "q": [0, 0, 0, 1]}]]}},
         }}}}),
         &[],
     );
@@ -9363,16 +9355,15 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
         "lights": [],
         // The anchor is where the world keeps what the document cannot say, not a thing in it.
         "objects": [{
-            "id": "hero", "kind": "video_layer", "visible": true,
+            "id": "hero", "kind": "python_3d", "visible": true,
             "origin": [0.4, -0.1, 2.0], "rot_deg": [0.0, 0.0, 0.0], "height": 0.5,
             "material": "unlit_footage", "physics": "none",
-            "handles": [{"i": 0, "name": "handle_0_head", "at": [0.4, -0.35, 2.0]}],
         }],
     });
     assert_eq!(ok(&router, "look", json!({"world": true})), expected);
 
     // The document is the runtime's: an edit shows in the sheet as it is made, and what it
-    // moved a thing by is how far the thing now is from the track its file has.
+    // moved a thing by is how far the thing now is from the track the anchor keeps for it.
     router.set_permissions(Some(kerf_mcp::permissions::Permissions {
         mode: kerf_mcp::permissions::Mode::Auto,
         ..kerf_mcp::permissions::Permissions::default()
@@ -9383,7 +9374,7 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
     expected["objects"][0]["se3_delta"] = json!([0.1, 0.0, 0.0]);
     assert_eq!(ok(&router, "look", json!({"world": true})), expected);
 
-    // A file that is no `.glb` is refused by its name; one that is gone leaves its object in.
+    // A file that is no `.glb` is refused by its name.
     let whole = std::fs::read(&hero).unwrap();
     std::fs::write(&hero, &whole[..whole.len() - 8]).unwrap();
     let refused = error(&router, "look", json!({"world": true}));
@@ -9393,12 +9384,10 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
         said.contains("hero_0123456789ab.glb") && said.contains("cut short"),
         "{said}"
     );
+    // A file that is gone leaves its object in, still held to the track the anchor keeps.
     std::fs::remove_file(&hero).unwrap();
     let object = expected["objects"][0].as_object_mut().unwrap();
     object.insert("missing".into(), json!(true));
-    object.insert("kind".into(), json!("python_3d"));
-    object.remove("handles");
-    object.remove("se3_delta");
     assert_eq!(ok(&router, "look", json!({"world": true})), expected);
 }
 

@@ -1,9 +1,8 @@
 //! Canonical perspective-correct incremental software Z-buffer rasterizer.
 //!
-//! Used by both `kerf-world` (multi-frame projective UV atlas self-occlusion) and
-//! `kerf-solve` (Reynolds adjoint visibility and visible-surface interior flow)
-//! so every depth buffer across the 4D spacetime engine shares one exact,
-//! incremental edge-function implementation.
+//! Used by `kerf-solve` (Reynolds adjoint visibility and visible-surface interior flow), so
+//! every depth buffer its solvers draw shares one exact, incremental edge-function
+//! implementation.
 
 /// Sentinel triangle index for uncovered background pixels.
 pub const NO_TRI: u32 = u32::MAX;
@@ -28,14 +27,6 @@ impl DepthRasterConfig {
         min_area: 1e-6,
         edge_eps: 1e-6,
         pixel_center_offset: 0.5,
-    };
-
-    /// Conservative tolerance configuration used for atlas self-occlusion Z-buffers
-    /// where projected coordinates are pre-shifted to integer pixel centers.
-    pub const ATLAS: Self = Self {
-        min_area: 1e-8,
-        edge_eps: 1e-4,
-        pixel_center_offset: 0.0,
     };
 }
 
@@ -229,20 +220,6 @@ pub fn rasterize_zbuf_with_tri_id(
         Some(&mut tbuf),
     );
     (zbuf, tbuf)
-}
-
-/// Allocate and rasterize an `f32` depth buffer with an explicit [`DepthRasterConfig`].
-pub fn rasterize_zbuf_f32_with_config(
-    projected: &[Option<[f64; 3]>],
-    triangles: &[[u32; 3]],
-    width: usize,
-    height: usize,
-    cfg: DepthRasterConfig,
-) -> Vec<f32> {
-    let wh = width.saturating_mul(height);
-    let mut zbuf = vec![f64::INFINITY; wh];
-    rasterize_depth_tris(projected, triangles, width, height, cfg, &mut zbuf, None);
-    zbuf.into_iter().map(|z| z as f32).collect()
 }
 
 #[cfg(test)]

@@ -4,11 +4,10 @@
 //!
 //! A world is the clips of the first sequence of its `project.kerf` and the `.glb` files they
 //! name. The document says what shows: the camera's keys, the lights, each object's place,
-//! material and physics. A `.glb` says, in the `extras` of its JSON, what the document cannot:
-//! an object's file its kind, the track it was solved on and its cage's handles
-//! (`kerf.world.object.v1`), and the anchor that the disabled clip `world_meta` names the
-//! camera's keys before its delta, the light probe, and what else a world keeps that no clip
-//! holds (`kerf.world.v2`). Only the header and the JSON chunk of a `.glb` are read: its
+//! material and physics. The anchor, the `.glb` that the disabled clip `world_meta` names, says
+//! in the `extras` of its JSON what the document cannot: the camera's keys before its delta,
+//! each object's base track, and what else a world keeps that no clip holds
+//! (`kerf.world.v2`). Only the header and the JSON chunk of a `.glb` are read: its
 //! geometry may be tens of megabytes, and none of it is in the sheet.
 //!
 //! The numbers are those `World.matrix_sheet()` of `sdk/python/kerf/world.py` gives for the same
@@ -17,7 +16,7 @@
 //! frame's aspect, and a camera's is not. An object is where its showing parents carry it, as
 //! the compositor carries it: a parent that does not show carries nothing.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -57,10 +56,11 @@ fn is_anchor(id: &str) -> bool {
             .and_then(|rest| rest.strip_prefix('_'))
             .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
 }
-/// The schema of the anchor's `asset.extras.kerf`, and of an object file's.
+/// The schema of the anchor's `asset.extras.kerf`.
 pub const ANCHOR_SCHEMA: &str = "kerf.world.v2";
-/// The schema of an object file's `asset.extras.kerf`.
-pub const OBJECT_SCHEMA: &str = "kerf.world.object.v1";
+/// What an object a Kerf of before `cli` contract 2 made from footage named its `.glb` by: such
+/// a world is refused, as the Python SDK refuses it, not read as if it were authored.
+const FOOTAGE_OBJECT_SCHEMA: &str = "kerf.world.object.v1";
 
 /// A camera's numbers, as its clip and the anchor's keys name them.
 const LENS: [&str; 7] = ["x", "y", "z", "pan", "tilt", "roll", "fov"];
@@ -73,8 +73,6 @@ const POSE: [&str; 6] = ["x", "y", "z", "rotate_x", "rotate_y", "rotation"];
 /// track its file holds to six.
 const SAME_PLACE: f64 = 1e-4;
 const SAME_TURN: f64 = 1e-5;
-/// How near to nothing a handle's move is nothing, as Python's `SE3.is_identity` has it.
-const NO_MOVE: f64 = 1e-7;
 
 type Vector = [f64; 3];
 /// A camera key: its time in seconds, and its numbers in the order of [`LENS`].
@@ -308,9 +306,6 @@ impl<'a> World<'a> {
         sheet.insert("camera".into(), self.camera(&anchor, at));
         sheet.insert("objects".into(), Value::Array(objects));
         sheet.insert("lights".into(), Value::Array(lights));
-        if let Some(probe) = anchor.probe() {
-            sheet.insert("sh_probe".into(), probe);
-        }
         if anchor.missing {
             sheet.insert("anchor_missing".into(), json!(true));
         }
@@ -558,34 +553,30 @@ impl<'a> World<'a> {
 
     fn object(&self, clip: &Clip, shows: bool, anchor: &Anchor, at: Time) -> Result<Value> {
         let title = generator(clip) == Some("title");
-        let (file, missing) = match self.file_of(clip).filter(|_| !title) {
-            None => (None, false),
+        let missing = match self.file_of(clip).filter(|_| !title) {
+            None => false,
             // A `.gltf` is all JSON, with no extras of Kerf's, which only writes `.glb`.
-            Some(path) if has_extension(&path, "gltf") => (None, !path.is_file()),
-            Some(path) => {
-                let read = read_glb(&path)?;
-                let missing = read.is_none();
-                (read.as_ref().map(ObjectFile::of), missing)
-            }
+            Some(path) if has_extension(&path, "gltf") => !path.is_file(),
+            Some(path) => match read_glb(&path)? {
+                None => true,
+                Some(gltf) if gltf.kerf(FOOTAGE_OBJECT_SCHEMA).is_some() => {
+                    return Err(EngineError::msg(format!(
+                        "`{}` is an object an earlier Kerf made from footage (`{}`, \
+                         `{FOOTAGE_OBJECT_SCHEMA}`). Kerf now authors worlds and no longer reads \
+                         those: author it again, or read this world with the Kerf that saved it",
+                        clip.id,
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )));
+                }
+                Some(_) => false,
+            },
         };
-        let file = file.unwrap_or_default();
         let record = anchor.object(clip.id.as_str());
         let time = clip.time_at(at);
         let pose = self.pose(clip, at);
         let (rotate_x, rotate_y, rotation) = pose.rot.to_euler_yxz_deg();
-        let height = if title {
-            number(clip, "size", time)
-        } else {
-            match (param(clip, "height"), file.tall) {
-                (None, Some(tall)) => tall,
-                _ => number(clip, "height", time),
-            }
-        };
-        let kind = match &file.kind {
-            _ if title => "title_3d",
-            Some(kind) => kind.as_str(),
-            None => "python_3d",
-        };
+        let height = number(clip, if title { "size" } else { "height" }, time);
+        let kind = if title { "title_3d" } else { "python_3d" };
         let unlit = title || words(clip, "unlit", time) == "true";
 
         let mut object = Map::new();
@@ -611,12 +602,8 @@ impl<'a> World<'a> {
             }),
         );
         object.insert("physics".into(), json!(words(clip, "physics", time)));
-        // The track it is held to: its own file's, or the anchor's for a file Kerf did not write.
-        let base = if file.base.is_empty() {
-            track_of(record.and_then(|record| record.get("base_track")))
-        } else {
-            file.base
-        };
+        // The track it is held to, as the anchor keeps it.
+        let base = track_of(record.and_then(|record| record.get("base_track")));
         let retime = record
             .and_then(|record| record.get("retime"))
             .and_then(numbers::<2>)
@@ -634,25 +621,6 @@ impl<'a> World<'a> {
         });
         if let Some(parent) = parent {
             object.insert("parent".into(), json!(parent));
-        }
-        if !file.handles.is_empty() {
-            let mut moved = file.moved;
-            moved.extend(handles_moved(&words(clip, "handles", time), &file.handles));
-            let handles: Vec<Value> = file
-                .handles
-                .iter()
-                .map(|handle| {
-                    let mut entry = Map::new();
-                    entry.insert("i".into(), json!(handle.index));
-                    entry.insert("name".into(), json!(handle.name));
-                    entry.insert("at".into(), places(handle.at));
-                    if moved.contains(&handle.index) {
-                        entry.insert("edited".into(), json!(true));
-                    }
-                    Value::Object(entry)
-                })
-                .collect();
-            object.insert("handles".into(), Value::Array(handles));
         }
         if missing {
             object.insert("missing".into(), json!(true));
@@ -744,146 +712,6 @@ impl Anchor {
                 None => true,
             }
     }
-
-    /// The light probe, as the sheet says it.
-    fn probe(&self) -> Option<Value> {
-        let probe = self
-            .says
-            .get("sh_probe")?
-            .as_object()
-            .filter(|probe| !probe.is_empty())?;
-        let list = |name: &str, default: Vector| -> Value {
-            let told: Option<Vec<f64>> = probe
-                .get(name)
-                .and_then(Value::as_array)
-                .and_then(|list| list.iter().map(Value::as_f64).collect());
-            told.unwrap_or_else(|| default.to_vec())
-                .into_iter()
-                .map(|number| json!(rounded(number, 3)))
-                .collect()
-        };
-        let intensity = probe
-            .get("key_intensity")
-            .and_then(Value::as_f64)
-            .unwrap_or(1.0);
-        Some(json!({
-            "ambient_rgb": list("ambient_rgb", [0.4, 0.4, 0.4]),
-            "key_shine_dir": list("key_shine_dir", [0.0, 0.7, 0.7]),
-            "key_intensity": rounded(intensity, 3),
-        }))
-    }
-}
-
-/// What an object's `.glb` says of it beside its geometry.
-#[derive(Default)]
-struct ObjectFile {
-    kind: Option<String>,
-    /// How tall it is in the world.
-    tall: Option<f64>,
-    /// The track it was solved on, before any edit.
-    base: Track,
-    handles: Vec<Handle>,
-    /// The handles its own animation moves, by index.
-    moved: BTreeSet<u64>,
-}
-
-/// A handle of an object's cage, as its joint's node says it.
-struct Handle {
-    index: u64,
-    name: String,
-    at: Vector,
-}
-
-impl ObjectFile {
-    fn of(gltf: &Gltf) -> Self {
-        let says = gltf.kerf(OBJECT_SCHEMA);
-        let get = |name: &str| says.and_then(|says| says.get(name));
-        let mut handles: Vec<Handle> = gltf
-            .nodes
-            .iter()
-            .filter_map(|node| node.extras.as_ref()?.get("kerf")?.get("handle"))
-            .filter_map(|handle| {
-                Some(Handle {
-                    index: handle.get("index")?.as_u64()?,
-                    name: handle.get("name")?.as_str()?.to_owned(),
-                    at: handle
-                        .get("anchor_world")
-                        .and_then(numbers::<3>)
-                        .unwrap_or_default(),
-                })
-            })
-            .collect();
-        handles.sort_by_key(|handle| handle.index);
-        let moved = get("handle_tracks")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .filter(|(_, track)| {
-                track_of(Some(track))
-                    .iter()
-                    .any(|(_, by)| !is_nothing(by.rot, by.trans, NO_MOVE, NO_MOVE))
-            })
-            .filter_map(|(index, _)| index.parse().ok())
-            .collect();
-        Self {
-            kind: get("kind").and_then(Value::as_str).map(str::to_owned),
-            tall: get("tall_world")
-                .and_then(Value::as_f64)
-                .filter(|tall| tall.is_finite()),
-            base: track_of(get("base_track")),
-            handles,
-            moved,
-        }
-    }
-}
-
-/// The handles a clip's `handles` moves, by index: those it names by number or by name
-/// (as [`kerf_model::handles::read`] reads them, which is how the compositor does) whose moves
-/// do not come to nothing.
-fn handles_moved(text: &str, handles: &[Handle]) -> BTreeSet<u64> {
-    let mut moves: BTreeMap<u64, Se3> = BTreeMap::new();
-    for said in kerf_model::handles::read(text) {
-        let target = said.target.trim().to_lowercase();
-        let by = said.by;
-        let turn = said.turn.map_or(Quat::IDENTITY, |[rx, ry, rz]| {
-            Quat::from_euler_yxz_deg(rx, ry, rz)
-        });
-        let named = |fits: &dyn Fn(&str) -> bool| -> Vec<u64> {
-            handles
-                .iter()
-                .filter(|handle| fits(&handle.name.to_lowercase()))
-                .map(|handle| handle.index)
-                .collect()
-        };
-        let targets = if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
-            target.parse().map(|index| vec![index]).unwrap_or_default()
-        } else if target.is_empty() {
-            Vec::new()
-        } else {
-            let exact = named(&|name| name == target);
-            if exact.is_empty() {
-                named(&|name| name.contains(&target))
-            } else {
-                exact
-            }
-        };
-        for index in targets {
-            let so_far = moves.entry(index).or_insert(Se3::IDENTITY);
-            *so_far = Se3::new(
-                (turn * so_far.rot).normalized(),
-                [
-                    so_far.trans[0] + by[0],
-                    so_far.trans[1] + by[1],
-                    so_far.trans[2] + by[2],
-                ],
-            );
-        }
-    }
-    moves
-        .into_iter()
-        .filter(|(_, by)| !is_nothing(by.rot, by.trans, NO_MOVE, NO_MOVE))
-        .map(|(index, _)| index)
-        .collect()
 }
 
 /// Whether a turn and a move are none: the move within `place` each way, and the turn's
@@ -1027,13 +855,11 @@ fn places(at: Vector) -> Value {
     json!(at.map(|number| rounded(number, 3)))
 }
 
-/// What of a `.glb`'s JSON is read: the `extras` of its `asset` and of its nodes.
+/// What of a `.glb`'s JSON is read: the `extras` of its `asset`.
 #[derive(Deserialize)]
 struct Gltf {
     #[serde(default)]
     asset: Option<Extended>,
-    #[serde(default)]
-    nodes: Vec<Extended>,
 }
 
 /// A thing of a glTF file that may carry `extras`, which are any JSON its writer likes.

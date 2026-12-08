@@ -1,8 +1,6 @@
 //! Runtime registry assembling zero-model defaults and optional neural oracles.
 
 use crate::audio::{AudioOracle, SilentAudioOracle};
-use crate::depth::{DepthOracle, FlatPlaneDepthOracle};
-use crate::matte::{AlphaChannelMatteOracle, MatteOracle};
 use crate::physics::{BacktrackingGradientOptimizer, MonotoneGuardedOptimizer, PhysicsOptimizer};
 #[cfg(feature = "render")]
 use crate::render::RenderOracle;
@@ -13,8 +11,6 @@ use std::sync::Arc;
 /// Snapshot of active oracle descriptors for provenance, telemetry, and agent inspection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OracleManifest {
-    pub depth: OracleDescriptor,
-    pub matte: OracleDescriptor,
     pub physics: OracleDescriptor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render: Option<OracleDescriptor>,
@@ -29,8 +25,6 @@ pub struct OracleManifest {
 /// [`MonotoneGuardedOptimizer`]).
 #[derive(Clone)]
 pub struct OracleRegistry {
-    pub depth: Arc<dyn DepthOracle>,
-    pub matte: Arc<dyn MatteOracle>,
     pub physics: Arc<dyn PhysicsOptimizer>,
     #[cfg(feature = "render")]
     pub render: Option<Arc<dyn RenderOracle>>,
@@ -47,23 +41,11 @@ impl OracleRegistry {
     /// Construct the deterministic zero-model default oracle stack.
     pub fn zero_model() -> Self {
         Self {
-            depth: Arc::new(FlatPlaneDepthOracle),
-            matte: Arc::new(AlphaChannelMatteOracle),
             physics: Arc::new(BacktrackingGradientOptimizer::default()),
             #[cfg(feature = "render")]
             render: None,
             audio: Arc::new(SilentAudioOracle),
         }
-    }
-
-    pub fn with_depth(mut self, depth: Arc<dyn DepthOracle>) -> Self {
-        self.depth = depth;
-        self
-    }
-
-    pub fn with_matte(mut self, matte: Arc<dyn MatteOracle>) -> Self {
-        self.matte = matte;
-        self
     }
 
     /// Install a neural or custom [`PhysicsOptimizer`] guarded by the current analytical fallback
@@ -93,8 +75,6 @@ impl OracleRegistry {
         #[cfg(not(feature = "render"))]
         let render = None;
         OracleManifest {
-            depth: self.depth.descriptor(),
-            matte: self.matte.descriptor(),
             physics: self.physics.descriptor(),
             render,
             audio: self.audio.descriptor(),
@@ -106,9 +86,8 @@ impl OracleRegistry {
 mod tests {
     use super::*;
     use crate::{
-        AcousticFrameRequest, DepthFrameRef, EnergyEvaluation, MatteRequest, OptimizeConfig,
-        OptimizeOutcome, OracleBackendKind, OracleContext, OracleError, OracleResult,
-        VariationalEnergy, VariationalState,
+        AcousticFrameRequest, EnergyEvaluation, OptimizeConfig, OptimizeOutcome, OracleBackendKind,
+        OracleContext, OracleError, OracleResult, VariationalEnergy, VariationalState,
     };
     use kerf_geom::lie::Se3;
 
@@ -189,43 +168,9 @@ mod tests {
     }
 
     #[test]
-    fn zero_model_registry_runs_depth_matte_physics_and_audio_offline() {
+    fn zero_model_registry_runs_physics_and_audio_offline() {
         let reg = OracleRegistry::zero_model();
         let ctx = OracleContext::default();
-
-        // Depth
-        let rgba = vec![128u8; 4 * 4 * 4];
-        let depth = reg
-            .depth
-            .estimate_depth(
-                DepthFrameRef {
-                    width: 4,
-                    height: 4,
-                    rgba_u8: &rgba,
-                    fov_deg: 40.0,
-                },
-                &ctx,
-            )
-            .expect("zero-model depth succeeds");
-        assert_eq!(depth.depth.len(), 16);
-        assert_eq!(depth.source.kind, OracleBackendKind::ZeroModel);
-
-        // Matte
-        let matte = reg
-            .matte
-            .estimate_matte(
-                MatteRequest {
-                    width: 4,
-                    height: 4,
-                    rgba_u8: &rgba,
-                    prompt: None,
-                    seed_box_norm: None,
-                },
-                &ctx,
-            )
-            .expect("zero-model matte succeeds");
-        assert_eq!(matte.alpha.len(), 16);
-        assert!((matte.alpha[0] - (128.0 / 255.0)).abs() < 1e-6);
 
         // Variational Physics (with pinned DOF 0 and free DOFs 1, 2)
         let pot = QuadraticPotential {
@@ -265,7 +210,7 @@ mod tests {
         assert_eq!(audio.interleaved_f32.len(), 256);
 
         let manifest = reg.manifest();
-        assert_eq!(manifest.depth.kind, OracleBackendKind::ZeroModel);
+        assert_eq!(manifest.physics.kind, OracleBackendKind::ZeroModel);
         assert!(manifest.render.is_none());
     }
 
@@ -320,20 +265,6 @@ mod tests {
         let reg = OracleRegistry::zero_model();
         let ctx = OracleContext::default();
         ctx.request_cancel();
-        let err = reg
-            .depth
-            .estimate_depth(
-                DepthFrameRef {
-                    width: 2,
-                    height: 2,
-                    rgba_u8: &[0u8; 16],
-                    fov_deg: 40.0,
-                },
-                &ctx,
-            )
-            .expect_err("cancelled context must error");
-        assert!(matches!(err, OracleError::Cancelled));
-
         // Even with max_iters == 0, cancelled context must return Cancelled.
         let pot = QuadraticPotential {
             target: vec![1.0],

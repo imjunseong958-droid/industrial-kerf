@@ -1,4 +1,4 @@
-//! 4D inverse solvers (adjoint fit, cage fit, camera tracking, interior flow, world frames/segment/sheet)
+//! 4D inverse solvers (adjoint fit, cage fit, camera tracking and sampling, interior flow, world segment/sheet)
 //! and media/audio analysis & QC.
 
 pub mod adjoint_fit;
@@ -19,7 +19,6 @@ pub mod stands;
 pub mod sync;
 pub mod transcription;
 pub mod unheard;
-pub mod world_cage;
 pub mod world_frames;
 pub mod world_segment;
 pub mod world_sheet;

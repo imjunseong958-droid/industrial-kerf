@@ -49,43 +49,29 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// The version of what `kerf`'s commands take and print for a program to read: their names
 /// and flags, and the JSON they write (`check --view`, `edit`, `inspect`, `bundle`, `world
-/// track`, `world segment`, `world frames`, `world bake`, `world build`, `world cage`,
-/// `world observe`, `world sheet`, `index`, `picture`, `scene`).
+/// track`, `world segment`, `world sheet`, `index`, `picture`, `scene`, `look`).
 ///
 /// It goes up when what is already there changes its meaning: a command or flag renamed or
 /// taken away, a field of that JSON renamed, retyped or taken away. Adding a command, a
 /// flag or a field does not move it. The Python SDK names the one it was written against
 /// and refuses a `kerf` of another, rather than misread it.
-const CLI_CONTRACT: u32 = 1;
+const CLI_CONTRACT: u32 = 2;
 
-/// What this `kerf` has that the first of its contract did not, each by a name: a program
-/// that relies on one looks for it here, where the contract's version, which additions do
-/// not move, cannot tell it. A name is never taken back within a contract's version.
-const FEATURES: [&str; 17] = [
+/// What this `kerf` has, each by a name: a program that relies on one looks for it here, where
+/// the contract's version, which additions do not move, cannot tell it. A name is never taken
+/// back within a contract's version. Version 2 took back what made a world out of a video
+/// (`world-build`, `world-observe`, `world-frames`, `world-build-sizes`, `world-cage`): Kerf
+/// authors its scenes and measures its references, and makes no 3D of footage.
+const FEATURES: [&str; 12] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
     "proposals-json",
     // `kerf index <media>`: a media file's cuts, sound and beats, as JSON.
     "index",
-    // `kerf world build <spec>` and `kerf world fill-depth`: a world's meshes, tracks and
-    // filled depths made by the engine.
-    "world-build",
-    // `kerf world observe <spec>`: what moves in a video's frames and how far things are.
-    "world-observe",
-    // `kerf picture <spec>`: a picture's foreground, its guessed nearness, a relief mesh of
-    // it, and pictures resized and cropped.
+    // `kerf picture <spec>`: a picture's foreground, and pictures, depths and masks resized and
+    // cropped.
     "picture",
-    // `kerf world frames`: the frames of a video a world is made from and their times; with
-    // it `world track --sample-at`, `world segment`'s `frame_numbers`, and `world observe`
-    // reading label maps at their own size (`layer_labels`).
-    "world-frames",
-    // `kerf world build` reading frames, depths (`depth_size`) and masks (`mask_sizes`) at
-    // their own sizes and fitting them to the first frame's.
-    "world-build-sizes",
-    // `kerf world cage <spec>`: a world object's vertices in its `.glb`'s frame, its cage's
-    // joints and bind matrices, and the keys its handles move by.
-    "world-cage",
     // `kerf scene <spec>`: a scene's `.glb` and its textures made by the engine.
     "scene",
     // `kerf worker`: commands asked for a line at a time and answered by one process.
@@ -119,7 +105,6 @@ fn contract() -> serde_json::Value {
         "mcp": kerf_tools::docs::MCP_PROTOCOL_VERSION,
         "schemas": [
             world_sheet::ANCHOR_SCHEMA,
-            world_sheet::OBJECT_SCHEMA,
             world_sheet::SCHEMA,
         ],
         "features": FEATURES,
@@ -352,7 +337,7 @@ enum Command {
         #[arg(long, value_name = "0-255")]
         flash_luma: Option<f64>,
     },
-    /// Work on one picture as a JSON spec asks, by its `op`: `mask` (what is not the border's colour), `nearness` (a guess of how near each pixel is), `mold` (a relief mesh of it), `resize` (a picture, depth or mask at another size) or `crop` (what a mask covers, fitted in a square). Pictures are raw bytes in files the spec names; paths are from the spec's folder. No project or daemon needed.
+    /// Work on one picture as a JSON spec asks, by its `op`: `mask` (what is not the border's colour), `resize` (a picture, depth or mask at another size) or `crop` (what a mask covers, fitted in a square). Pictures are raw bytes in files the spec names; paths are from the spec's folder. No project or daemon needed.
     Picture {
         /// The JSON spec.
         spec: PathBuf,
@@ -380,13 +365,13 @@ enum Command {
         #[arg(long)]
         images: bool,
     },
-    /// Sovereign 4D World operations: multi-frame projective UV atlas baking, video camera tracking, motion-layer segmentation, and matrix sheets.
+    /// Measure a reference video and read an authored world: camera tracking (`track`), motion layers (`segment`), and a world's matrix sheet (`sheet`).
     World(direct::WorldArgs),
     /// Execute a standard Python authoring script with the `kerf` SDK (`sdk/python/kerf`) on `PYTHONPATH`.
     Run(direct::RunArgs),
     /// Print, as one line of JSON, what this `kerf` speaks: its version, the version of
     /// what its commands print (`cli`), kerfd's protocol (`ipc`), MCP's (`mcp`), the schemas
-    /// its world files name, and the `features` added since that version of its commands.
+    /// its world files name, and by name the `features` a program may look for.
     /// What a script or an SDK checks before relying on it.
     Contract,
     /// Answer commands written to the input a line at a time, each `{"args": [...], "cwd": "..."}`, with a line of JSON: what the command printed and the code it ended with, or `{"unsupported": true}` for one that has to be started by itself. Ends when its input does. What the Python SDK runs its commands through.

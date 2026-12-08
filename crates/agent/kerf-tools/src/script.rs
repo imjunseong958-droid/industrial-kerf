@@ -64,7 +64,7 @@ struct RunInput {
 
 pub(super) fn metadata() -> (&'static str, Value, ToolAnnotations) {
     (
-        "Run a Python authoring script with the `kerf` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), 4D footage worlds (`World`), math-computed filters/transitions (`Kernel`/`Transition`), and timeline changes staged as a proposal (`Project.stage_proposal()`). Returns exit status, the end of stdout/stderr, and the files it `wrote`. Runs in `auto` mode; otherwise the script is saved and the user is asked (`asked`). See `look(help=\"python\")`.",
+        "Run a Python authoring script with the `kerf` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), authored 4D scenes (`World`), math-computed filters/transitions (`Kernel`/`Transition`), and timeline changes staged as a proposal (`Project.stage_proposal()`). Returns exit status, the end of stdout/stderr, and the files it `wrote`. Runs in `auto` mode; otherwise the script is saved and the user is asked (`asked`). See `look(help=\"python\")`.",
         input_schema::<RunInput>(),
         ToolAnnotations {
             read_only_hint: Some(false),
@@ -619,7 +619,7 @@ pub fn python_exe(chosen: Option<&Path>) -> PathBuf {
     PathBuf::from(if cfg!(windows) { "python" } else { "python3" })
 }
 
-/// The `kerf` program the SDK stages proposals and bakes worlds with: the running program
+/// The `kerf` program the SDK stages proposals and asks the engine with: the running program
 /// when it is `kerf` (`kerf run`), else `KERF_BIN`, else the one beside the running program.
 fn kerf_bin() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();

@@ -198,47 +198,6 @@ pub(crate) struct WorldArgs {
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum WorldAction {
-    /// Bake a multi-frame projective UV atlas, harmonic K-handle cage, and SH light probe from a single (`WorldBakeSpec`) or multi-object batch (`WorldBakeBatchSpec`) JSON spec.
-    Bake {
-        /// Path to a `WorldBakeSpec` or `WorldBakeBatchSpec` JSON file (or `-` to read from stdin).
-        spec: PathBuf,
-        /// Optional output raw RGB atlas path (single-object specs only; overrides `out_atlas_rgb_path`).
-        #[arg(long)]
-        out_atlas: Option<PathBuf>,
-    },
-    /// Build a world from frames: the background as a shell, each masked layer as a body in front of it with its track, and every atlas baked. Reads a `WorldBuildSpec` and answers a `WorldBuildReport`, both JSON.
-    Build {
-        /// Path to a `WorldBuildSpec` JSON file; the paths in it are from its folder.
-        spec: PathBuf,
-    },
-    /// Say what a video's frames show before a world is built from them: what moves in front of the background, and how far things are. Reads a `WorldObserveSpec` and answers a `WorldObserveReport`, both JSON.
-    Observe {
-        /// Path to a `WorldObserveSpec` JSON file; the paths in it are from its folder.
-        spec: PathBuf,
-    },
-    /// Work out what a world object's `.glb` holds in numbers: its vertices in the file's frame, where its cage's joints rest, the matrices that bind its skin to them, and the keys its handles move by. Reads a `WorldCageSpec` and answers a `WorldCageReport`, both JSON.
-    Cage {
-        /// Path to a `WorldCageSpec` JSON file; the paths in it are from its folder.
-        spec: PathBuf,
-    },
-    /// Fill the holes of a depth map from what is around them, in inverse depth: a tilted wall is carried across a hole as the wall it is.
-    FillDepth {
-        /// The depth map: `width*height` little-endian 32-bit floats, a row after a row.
-        #[arg(long)]
-        depth: PathBuf,
-        /// Which pixels are known: `width*height` bytes, 0 for a hole.
-        #[arg(long)]
-        valid: PathBuf,
-        /// The map's size in pixels, as `WIDTHxHEIGHT`.
-        #[arg(long, value_name = "WxH")]
-        size: String,
-        /// Averaging sweeps of the correction at a hole's edge, which reaches about their square root in pixels.
-        #[arg(long, value_name = "N", default_value_t = 40)]
-        sweeps: usize,
-        /// Where the filled map is written, as it was read.
-        #[arg(long)]
-        out: PathBuf,
-    },
     /// Track moving-camera SE(3)/SO(3) poses (with automatic cut splitting and cross-shot Sim(3) relocalization) from a standalone video file.
     Track {
         /// Path to a local video file (e.g. `.mp4`, `.mov`).
@@ -263,17 +222,6 @@ pub(crate) enum WorldAction {
         /// The size in pixels of the frames the `--sample-at` cameras are for, as `WIDTHxHEIGHT`.
         #[arg(long, value_name = "WxH")]
         frame_size: Option<String>,
-    },
-    /// Read frames of a video for a world to be made from: up to `--max-frames` of them from its first to its last, each as raw RGB in a file, and as one line of JSON their numbers in the video, the times it shows them at, how long it plays, and the frames to look for motion layers on (`world segment`).
-    Frames {
-        /// Path to a local video file (e.g. `.mp4`, `.mov`).
-        video: PathBuf,
-        /// The most frames to read.
-        #[arg(long, value_name = "N", default_value_t = 8)]
-        max_frames: usize,
-        /// Folder for the frames `f_0001.rgb`, `f_0002.rgb`, ...: `width*height*3` bytes each, a row after a row.
-        #[arg(long, value_name = "DIR")]
-        out_dir: PathBuf,
     },
     /// Print the compact `< 4 KB` Sovereign 4D World Matrix Sheet (`kerf.world.sheet.v1`), computed from a world's `project.kerf` and the `.glb` files its clips name.
     Sheet {
@@ -1111,165 +1059,6 @@ pub(crate) fn run_edit(
 
 pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Result<()> {
     match &args.action {
-        WorldAction::Bake { spec, out_atlas } => {
-            let (raw, base_dir) = if spec.as_os_str() == "-" {
-                use std::io::Read;
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                let base = requested_dir
-                    .map(Path::to_path_buf)
-                    .or_else(|| std::env::current_dir().ok())
-                    .unwrap_or_else(|| PathBuf::from("."));
-                (buf, base)
-            } else {
-                let raw = std::fs::read_to_string(spec)
-                    .map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
-                let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.clone());
-                let base = abs
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("."));
-                (raw, base)
-            };
-            let doc: Value = serde_json::from_str(&raw)
-                .map_err(|e| anyhow!("parsing WorldBakeSpec JSON: {e}"))?;
-            if doc
-                .as_object()
-                .and_then(|obj| obj.get("objects"))
-                .is_some_and(Value::is_array)
-            {
-                if out_atlas.is_some() {
-                    bail!(
-                        "`--out-atlas` is only supported for single-object WorldBakeSpec; set `out_atlas_rgb_path` per object in a batch spec"
-                    );
-                }
-                let batch: kerf_engine::analysis::world_atlas::WorldBakeBatchSpec =
-                    serde_json::from_value(doc)
-                        .map_err(|e| anyhow!("parsing WorldBakeBatchSpec JSON: {e}"))?;
-                let report = kerf_engine::analysis::world_atlas::run_world_bake_batch_spec(
-                    &batch, &base_dir,
-                )
-                .map_err(|e| anyhow!("{e}"))?;
-                crate::say!("{}", serde_json::to_string(&report)?);
-                return Ok(());
-            }
-            let mut parsed: kerf_engine::analysis::world_atlas::WorldBakeSpec =
-                serde_json::from_value(doc)
-                    .map_err(|e| anyhow!("parsing WorldBakeSpec JSON: {e}"))?;
-            if let Some(out) = out_atlas {
-                let candidate = if out.is_absolute() {
-                    out.clone()
-                } else if let Some(dir) = requested_dir {
-                    dir.join(out)
-                } else {
-                    out.clone()
-                };
-                parsed.out_atlas_rgb_path =
-                    Some(std::path::absolute(&candidate).unwrap_or(candidate));
-            }
-            let report =
-                kerf_engine::analysis::world_atlas::run_world_bake_spec(&parsed, &base_dir)
-                    .map_err(|e| anyhow!("{e}"))?;
-            crate::say!("{}", serde_json::to_string(&report)?);
-            Ok(())
-        }
-        WorldAction::Build { spec } => {
-            let raw = std::fs::read_to_string(spec)
-                .map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
-            let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.clone());
-            let base = abs
-                .parent()
-                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-            let parsed: kerf_engine::analysis::world_build::WorldBuildSpec =
-                serde_json::from_str(&raw).map_err(|e| {
-                    crate::coded(crate::USAGE, format!("parsing WorldBuildSpec JSON: {e}"))
-                })?;
-            let report = kerf_engine::analysis::world_build::run_world_build_spec(&parsed, &base)
-                .map_err(|e| anyhow!("{e}"))?;
-            crate::say!("{}", serde_json::to_string(&report)?);
-            Ok(())
-        }
-        WorldAction::Observe { spec } => {
-            let raw = std::fs::read_to_string(spec)
-                .map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
-            let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.clone());
-            let base = abs
-                .parent()
-                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-            let parsed: kerf_engine::analysis::world_observe::WorldObserveSpec =
-                serde_json::from_str(&raw).map_err(|e| {
-                    crate::coded(crate::USAGE, format!("parsing WorldObserveSpec JSON: {e}"))
-                })?;
-            let report =
-                kerf_engine::analysis::world_observe::run_world_observe_spec(&parsed, &base)
-                    .map_err(|e| anyhow!("{e}"))?;
-            crate::say!("{}", serde_json::to_string(&report)?);
-            Ok(())
-        }
-        WorldAction::Cage { spec } => {
-            let raw = std::fs::read_to_string(spec)
-                .map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
-            let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.clone());
-            let base = abs
-                .parent()
-                .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-            let parsed: kerf_engine::analysis::world_cage::WorldCageSpec =
-                serde_json::from_str(&raw).map_err(|e| {
-                    crate::coded(crate::USAGE, format!("parsing WorldCageSpec JSON: {e}"))
-                })?;
-            let report = kerf_engine::analysis::world_cage::run_world_cage_spec(&parsed, &base)
-                .map_err(|e| anyhow!("{e}"))?;
-            crate::say!("{}", serde_json::to_string(&report)?);
-            Ok(())
-        }
-        WorldAction::FillDepth {
-            depth,
-            valid,
-            size,
-            sweeps,
-            out,
-        } => {
-            let (width, height) = size
-                .split_once('x')
-                .and_then(|(w, h)| Some((w.parse::<usize>().ok()?, h.parse::<usize>().ok()?)))
-                .filter(|(w, h)| *w > 0 && *h > 0)
-                .ok_or_else(|| crate::coded(crate::USAGE, "--size is WIDTHxHEIGHT, in pixels"))?;
-            let pixels = width
-                .checked_mul(height)
-                .filter(|pixels| pixels.checked_mul(4).is_some())
-                .ok_or_else(|| {
-                    crate::coded(crate::USAGE, "--size is more pixels than a map has")
-                })?;
-            let read = |path: &Path, each: usize| -> Result<Vec<u8>> {
-                let bytes =
-                    std::fs::read(path).map_err(|e| anyhow!("reading {}: {e}", path.display()))?;
-                if bytes.len() != pixels * each {
-                    return Err(crate::coded(
-                        crate::USAGE,
-                        format!(
-                            "{} holds {} bytes, and {width}x{height} is {}",
-                            path.display(),
-                            bytes.len(),
-                            pixels * each
-                        ),
-                    ));
-                }
-                Ok(bytes)
-            };
-            let depth: Vec<f32> = read(depth, 4)?
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|bytes| f32::from_le_bytes(*bytes))
-                .collect();
-            let valid: Vec<bool> = read(valid, 1)?.iter().map(|known| *known != 0).collect();
-            let filled = kerf_engine::analysis::world_depth::fill_depth(
-                &depth, &valid, width, height, *sweeps,
-            );
-            let bytes: Vec<u8> = filled.iter().flat_map(|d| d.to_le_bytes()).collect();
-            std::fs::write(out, bytes).map_err(|e| anyhow!("writing {}: {e}", out.display()))?;
-            Ok(())
-        }
         WorldAction::Track {
             video,
             no_split_cuts,
@@ -1339,36 +1128,6 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 )?;
             }
             crate::say!("{}", serde_json::to_string(&said)?);
-            Ok(())
-        }
-        WorldAction::Frames {
-            video,
-            max_frames,
-            out_dir,
-        } => {
-            let base_dir = requested_dir
-                .map(Path::to_path_buf)
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from("."));
-            // As `world track` reads its video: under `--dir`, unless it is only found from here.
-            let video_path = match requested_dir {
-                Some(dir)
-                    if video.is_relative() && !dir.join(video).is_file() && video.is_file() =>
-                {
-                    std::path::absolute(video).unwrap_or_else(|_| video.clone())
-                }
-                _ => video.clone(),
-            };
-            let report = kerf_engine::analysis::world_frames::read_video_frames(
-                &kerf_engine::analysis::world_frames::WorldFramesSpec {
-                    video_path,
-                    max_frames: *max_frames,
-                    out_dir: out_dir.clone(),
-                },
-                &base_dir,
-            )
-            .map_err(|e| anyhow!("{e}"))?;
-            crate::say!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
         WorldAction::Sheet { world } => {

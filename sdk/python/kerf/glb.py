@@ -3,7 +3,7 @@
 A script says what a scene holds and `kerf` makes the file (`kerf scene`):
 - Full glTF 2.0 PBR materials (`baseColorFactor`, embedded PNG `baseColorTexture`,
   `metallicFactor`, `roughnessFactor`, `emissiveFactor` + `KHR_materials_emissive_strength`,
-  `doubleSided`, and `KHR_materials_unlit` for 1:1 unlit video/photo relief molds).
+  `doubleSided`, and `KHR_materials_unlit` for a texture drawn as it is, unlit).
 - Outward-wound right-handed Y-up primitives (`box`, `beveled_box`, `cylinder`, `cone`,
   `sphere`, `torus`, `plane`, `quad`, `tube`, `lathe`, `truss_span`, and raw `mesh`).
 - Hierarchical node groups and glTF keyframe animations.
@@ -1031,7 +1031,7 @@ class Scene3D:
         """Add glTF keyframe animation channels on a node by index or name.
 
         Multiple calls sharing the same `name` merge their channels into one animation clip so
-        multi-joint harmonic cages play synchronously under a single glTF animation name.
+        the joints of one skin play synchronously under a single glTF animation name.
         """
         if translations is None and rotations_deg is None and rotations_quat is None and scales is None:
             return

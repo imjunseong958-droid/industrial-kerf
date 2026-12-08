@@ -121,7 +121,7 @@ pub fn compute_allowed(from: ComputeSlot, to: ComputeSlot) -> bool {
 /// on none in its row or after.
 ///
 /// - Row 0: leaf I/O & codec crates (`kerf-media`, `kerf-decode`)
-/// - Row 1: pure 4D world (`kerf-world`) and the compositor (`kerf-compose`)
+/// - Row 1: pictures and the scene builder (`kerf-world`) and the compositor (`kerf-compose`)
 /// - Row 2: render pipeline (`kerf-render`) and live playback (`kerf-playback`)
 /// - Row 3: multi-step recipes (`kerf-recipe`) and 4D inverse solvers (`kerf-solve`)
 /// - Row 4: thin engine facade (`kerf-engine`)

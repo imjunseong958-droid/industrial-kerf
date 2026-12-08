@@ -192,7 +192,7 @@ daemon; the `KERFD_BIN` environment variable does the same.
 
 For a program rather than a person: `kerf contract` prints, as one line of
 JSON, the version of `kerf` and of what it speaks (its commands' output, kerfd's
-protocol, MCP, the world schemas, and by name the `features` added since);
+protocol, MCP, the world schemas, and by name the `features` a program may look for);
 `kerf proposals`, `kerf accept` and
 `kerf reject` print JSON with `--json`; and `--errors json` on any command
 writes a failure as one last line of stderr, `{"error": {"code", "message"}}`,
@@ -261,7 +261,7 @@ tools cover the work:
 | `edit` | Run an edit script. It becomes a proposal, returned with the document diff, check findings, and a before/after preview: the frames either side of each cut it made or moved, the middle of a clip it changed in place, and the frame that shows most of a title, shape, particles or solid it added or changed. `extend` runs the script on top of a pending proposal and makes the two one proposal; `revise` replaces it; `forward`, alone, brings a proposal the project changed under onto the project as it is, as its next version, or is refused by the name of the clip that changed. |
 | `render` | Render the sequence (or another `sequence`), or `from`–`to`, as a draft or full-quality file — of the project, or of a pending `proposal`; `job` reads progress, `cancel` stops it; `handoff` exports `.otio`/`.fcpxml`; `bundle` writes a lossless `.kpb` multi-pass G-buffer bundle. |
 | `make` | Run the recipe steps (`render`, `generate`, `join`) under a media to produce a new take; `wait` blocks until finished, `job`/`cancel` inspect or stop it; `preview` (`auto` mode) runs a synchronous neural lookdev preview (`POST /v1/preview`). |
-| `run` | Run a Python authoring script with the `kerf` SDK (`sdk/python/kerf`: `Scene3D` for procedural `.glb` scenes, `World` for 4D footage worlds, `Project.stage_proposal()` for timeline changes as a proposal). The source is kept as `scripts/<name>.py` and run in the project folder; the answer has its exit status, the end of what it printed, and the files it wrote. A script is a program run as the person, so it runs only in `auto`; otherwise it is saved and the person is asked. `kerf run <script.py>` runs one from a terminal. The SDK is carried in the program, so an installed Kerf needs only Python 3 (with NumPy and Pillow for textures made from images, vision and worlds); `KERF_PYTHON_SDK` names another copy. The SDK asks its commands of one `kerf` that stays for as long as the script runs (`kerf worker`) and ends with it, in place of starting one for each; `KERF_WORKER=0` starts one for each. |
+| `run` | Run a Python authoring script with the `kerf` SDK (`sdk/python/kerf`: `Scene3D` for procedural `.glb` scenes, `World` for authored 4D scenes, `Project.stage_proposal()` for timeline changes as a proposal). The source is kept as `scripts/<name>.py` and run in the project folder; the answer has its exit status, the end of what it printed, and the files it wrote. A script is a program run as the person, so it runs only in `auto`; otherwise it is saved and the person is asked. `kerf run <script.py>` runs one from a terminal. The SDK is carried in the program, so an installed Kerf needs only Python 3 (with NumPy and Pillow for textures made from images and for frame masks and crops, and NumPy for a video's motion layers); `KERF_PYTHON_SDK` names another copy. The SDK asks its commands of one `kerf` that stays for as long as the script runs (`kerf worker`) and ends with it, in place of starting one for each; `KERF_WORKER=0` starts one for each. |
 
 An edit's check findings include what an editor would catch, as warnings:
 black stretches with nothing on screen, picture that leaves the frame's
@@ -312,14 +312,11 @@ The Python package's `analyze_video_beats_and_cuts` is this command.
 
 `kerf picture <spec.json>` works on one picture, with no project, as the spec's
 `op` asks: `mask` writes what is not the colour of the picture's border,
-`nearness` a guess of how near each pixel is, `mold` the picture as a
-relief mesh (its corners, where each is in the picture, and its triangles),
 `resize` a picture, depth or mask at another size, and `crop` what a mask
 covers of a picture, fitted in a square.
 Pictures go in and come out as raw bytes in files the spec names, from the
-spec's own folder. The Python package's `extract_foreground_mask`,
-`estimate_depth_proxy`, `mold_frame_to_glb` and `extract_instance_crop` are
-this command, and so is every resize of a frame, a depth or a mask it does.
+spec's own folder. The Python package's `extract_foreground_mask` and
+`extract_instance_crop` are this command.
 
 When media is imported, `kerfd` indexes it in the background — one FFmpeg
 pass for scene cuts and a loudness envelope, a hundredth of a second at a
@@ -346,7 +343,12 @@ someone talking: `speech-cleanup` takes out phrases said and taken again,
 doubled words and fillers, and long pauses; `target-length` brings an edit
 down to a length you name, pauses first and whole sentences last; and
 `wait-speedup` plays the waits of a screen recording fast where the screen
-shows something going on, and cuts them where it does not. Bundled skills
+shows something going on, and cuts them where it does not. `proxy-scene` is
+for a shot that follows a reference video in 3D: the agent measures the
+reference (its camera, cuts, horizon, mattes, and color), authors a 3D scene,
+compares the scene's passes with the measurements until they agree, and has a
+model make the pixels. Kerf does not take depth or geometry out of footage to
+use as the picture: a measurement is a target to fit. Bundled skills
 are compiled into `kerf-skills`; user (`~/.kerf/skills`) and project
 (`.kerf/skills`) skills override them by name. An agent's instructions
 list the skills, sixteen at most, each by its name and what it is for; the

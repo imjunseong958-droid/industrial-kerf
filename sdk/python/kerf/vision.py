@@ -1,11 +1,12 @@
-"""Direct 1:1 Video/Image -> Textured 3D Relief Mold, Beat/Cut Analysis, and DriveBlox Crops.
+"""Measurements of reference pictures and videos: a frame's foreground, DriveBlox instance
+crops, and a video's beats and cuts.
 
 What is worked out of a picture here is worked out by the engine; this module hands it the
-pixels (`numpy` + `PIL`) and writes what comes back:
-1. Mold any real video frame or masked subject into a **1:1 pixel-faithful 2.5D/3D `.glb` mesh**,
-   its relief rounded from a mask or taken from a depth map (`kerf picture`).
-2. Read a video's beats, onsets, cuts and white flashes (`kerf index`).
-3. Extract clean DriveBlox instance reference crops for `InstanceMemoryBank` registration.
+pixels (`numpy` + `PIL`) and reads what comes back:
+1. What of a frame is not the colour of its border, as a mask (`kerf picture`, op `mask`).
+2. Clean DriveBlox instance reference crops for `InstanceMemoryBank` registration (`kerf
+   picture`, op `crop`).
+3. A video's beats, onsets, cuts and white flashes (`kerf index`).
 """
 
 from __future__ import annotations
@@ -27,7 +28,6 @@ try:
 except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
-from .glb import Material, Scene3D, _encode_png_rgb
 from .project import _find_kerf_bin, _kerf_ran
 
 
@@ -79,14 +79,6 @@ def _asked_of_the_engine(
         return said, {key: np.fromfile(tmp / name, dtype=dtype) for key, (name, dtype) in outs.items()}
 
 
-def _mask_plane(mask: Any) -> Any:
-    """A mask as the engine reads one: a 2D array of bytes, 255 where it is on."""
-    m = np.asarray(mask) > 0
-    if m.ndim != 2 or m.size == 0:
-        raise ValueError(f"a mask is a 2D array with pixels in it, got shape {m.shape}")
-    return m.astype(np.uint8) * 255
-
-
 def extract_foreground_mask(
     frame: str | Path | Image.Image | np.ndarray,
     *,
@@ -110,131 +102,6 @@ def extract_foreground_mask(
         keep_largest=bool(keep_largest),
     )
     return read["out"].reshape(h, w) > 0
-
-
-def _resized_rgb(rgb: Any, out_h: int, out_w: int) -> Any:
-    """An RGB picture of bytes at another size, resized by the engine (`kerf picture`) and
-    kept sharp."""
-    if rgb.shape[:2] == (out_h, out_w):
-        return rgb
-    plane = np.asarray(rgb, dtype=np.uint8)
-    if out_h < 1 or out_w < 1 or plane.shape[0] < 1 or plane.shape[1] < 1:
-        raise ValueError(f"nothing of shape {plane.shape[:2]} is resized to {(out_h, out_w)}")
-    _said, read = _asked_of_the_engine(
-        "resize",
-        None,
-        {"src": plane},
-        {"out": ("out.bin", np.uint8)},
-        what="rgb",
-        width=int(out_w),
-        height=int(out_h),
-    )
-    return read["out"].reshape((out_h, out_w) + plane.shape[2:])
-
-
-def estimate_depth_proxy(
-    frame: str | Path | object,
-    *,
-    mask: Any | None = None,
-) -> np.ndarray:
-    """A guess of how near each pixel of a frame is, `float32` in `[0, 1]` (`1.0` nearest),
-    made by the engine (`kerf picture`) from the frame alone: lower in the frame and sharper
-    is nearer, and what `mask` covers stands in front of the rest, rounded toward its middle."""
-    rgb = _load_rgb(frame)
-    h, w, _ = rgb.shape
-    planes = {} if mask is None else {"mask": _mask_plane(mask)}
-    _said, read = _asked_of_the_engine("nearness", rgb, planes, {"out": ("near.f32", "<f4")})
-    return read["out"].reshape(h, w).astype(np.float32)
-
-
-def mold_frame_to_glb(
-    frame: str | Path | Image.Image | np.ndarray,
-    out_glb: str | Path,
-    *,
-    mask: np.ndarray | None = None,
-    depth_map: np.ndarray | None = None,
-    relief: float = 0.22,
-    grid_w: int = 72,
-    grid_h: int = 48,
-    unlit: bool = True,
-    roughness: float = 0.65,
-    metallic: float = 0.0,
-    solid_back: bool = True,
-    tex_max_dim: int = 768,
-) -> dict[str, Any]:
-    """Mold a video frame (or masked subject) into a 1:1 textured 2.5D/3D `.glb` relief mesh.
-
-    The mesh is the engine's (`kerf picture`); the frame is its texture.
-
-    - Preserves **1:1 original pixels** via embedded PNG `baseColorTexture` with exact UV alignment.
-    - When `unlit=True` (default), emits `KHR_materials_unlit` so every line, eye, and highlight
-      renders identically to the input frame even while a 3D camera orbits around it.
-    - When `mask` is supplied (and no `depth_map`), the relief is rounded: highest where the
-      mask is deepest, and the triangles outside the mask are left out.
-    - With a `depth_map` (more being nearer), the relief follows it.
-    - When neither `mask` nor `depth_map` is given, the whole frame is a gentle bowl with its
-      brightness as a fine relief (a 2.5D parallax backdrop).
-    - `grid_w` and `grid_h` are from 4 to 4096 cells, and at most 1,048,576 together.
-    """
-    rgb = _load_rgb(frame)
-    h_img, w_img, _ = rgb.shape
-    aspect = w_img / max(1, h_img)
-
-    # Downscale texture cleanly if larger than `tex_max_dim` to keep `.glb` compact & fast.
-    if max(w_img, h_img) > tex_max_dim:
-        sc = tex_max_dim / max(w_img, h_img)
-        rgb = _resized_rgb(rgb, max(2, int(round(h_img * sc))), max(2, int(round(w_img * sc))))
-    png_bytes = _encode_png_rgb(rgb)
-
-    if not math.isfinite(relief):
-        raise ValueError("`relief` is a finite number")
-    planes: dict[str, Any] = {}
-    if mask is not None:
-        planes["mask"] = _mask_plane(mask)
-    if depth_map is not None:
-        depth = np.asarray(depth_map, dtype="<f4")
-        if depth.ndim != 2 or depth.size == 0:
-            raise ValueError(f"a depth map is a 2D array with pixels in it, got shape {depth.shape}")
-        planes["depth"] = depth
-    said, read = _asked_of_the_engine(
-        "mold",
-        rgb,
-        planes,
-        {
-            "out_positions": ("positions.f64", "<f8"),
-            "out_uvs": ("uvs.f64", "<f8"),
-            "out_indices": ("indices.u32", "<u4"),
-        },
-        relief=float(relief),
-        grid=[max(4, int(grid_w)), max(4, int(grid_h))],
-        solid_back=bool(solid_back),
-    )
-    if not said["triangles"]:
-        raise ValueError("mask excluded all grid cells; lower threshold or pass mask=None")
-    positions = [tuple(p) for p in read["out_positions"].reshape(-1, 3).tolist()]
-    uvs = [tuple(uv) for uv in read["out_uvs"].reshape(-1, 2).tolist()]
-    indices = read["out_indices"].tolist()
-
-    scene = Scene3D(name="video_mold")
-    mat = Material(
-        color="#ffffff",
-        roughness=roughness,
-        metallic=metallic,
-        texture=png_bytes,
-        double_sided=not said["closed"],
-        unlit=unlit,
-    )
-    scene.mesh(positions, indices, uvs=uvs, mat=mat, name="relief")
-    saved = scene.save(out_glb)
-    return {
-        "glb": str(saved),
-        "vertices": len(positions),
-        "triangles": len(indices) // 3,
-        "aspect": round(aspect, 4),
-        "unlit": unlit,
-        "relief": relief,
-        "bytes": saved.stat().st_size,
-    }
 
 
 def extract_instance_crop(

@@ -1492,15 +1492,15 @@ pub(super) struct Part {
     pub emissive: Option<[f32; 3]>,
     /// Explicit glTF `doubleSided` (`Some(false)` enables back-face culling on closed surfaces).
     pub double_sided: Option<bool>,
-    /// `true` when `extensions.KHR_materials_unlit` is present (1:1 unlit albedo / relief molds).
+    /// `true` when `extensions.KHR_materials_unlit` is present (1:1 unlit albedo).
     pub unlit: bool,
-    /// The specular picture a world bake left with it, where its material says one and the part
+    /// The specular picture its file carries with it, where its material says one and the part
     /// has a picture laid over it, whose places it is read at.
     pub specular: Option<SpecularMap>,
 }
 
-/// A baked specular picture and the one lobe it shines in, as a world bake fitted them
-/// (`evaluate_rank2_atlas` in `kerf-engine`) and wrote them to `materials[].extras.specularImage`:
+/// A baked specular picture and the one lobe it shines in, as its file says them in
+/// `materials[].extras.specularImage`:
 /// the light a place sends its viewer is `gain * S(uv) * max(n.h, 0)^exponent` more than its
 /// color, where `h = unit(v + dir_world)`, `v` is the way from the place to the eye and `n` the
 /// way it faces, turned toward the eye. It is light the shot already had in it, so it is added
@@ -1858,7 +1858,7 @@ impl File<'_> {
         Ok(Some((place, wrap)))
     }
 
-    /// The specular picture a world bake left with `material` (`extras.specularImage`), as a
+    /// The specular picture a file carries with `material` (`extras.specularImage`), as a
     /// place among `out`'s pictures with its lobe. It is something Kerf adds to a file, and so
     /// one said wrong is none and fails nothing: a number missing or of no use
     /// ([`SpecularMap::lobe`]), a texture the file does not have, a picture that cannot be read.
@@ -2653,7 +2653,7 @@ mod json {
         pub specular_image: SpecularImage,
     }
 
-    /// The specular picture a world bake left with a material, and the numbers of its lobe
+    /// The specular picture a file carries with a material, and the numbers of its lobe
     /// ([`super::SpecularMap`]).
     #[derive(Default, Deserialize)]
     #[serde(default)]

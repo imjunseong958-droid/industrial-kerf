@@ -1,31 +1,16 @@
 //! What one picture says with nothing beside it to go by: what in it is not its border's
-//! colour, how near each pixel looks, and the picture as a sheet in relief — what
-//! `kerf picture` does.
+//! colour, the picture, a depth or a mask at another size, and what a mask covers of it cut
+//! into a square — what `kerf picture` does.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::world_build::{distance_inside, linspace, resampled};
-use crate::world_observe::{
-    nearness_guessed, resized_bytes, resized_bytes_by, resized_nearest, Between,
-};
+use crate::resample::{resampled, resized_lanczos, resized_nearest};
 use kerf_media::error::{EngineError, Result};
 
 /// The longer side of the picture the largest piece of a mask is found on, in pixels.
 const PIECES_SIDE: f64 = 160.0;
-
-/// The longer side of the mask a relief's roundness is measured on, in pixels.
-const ROUND_SIDE: f64 = 512.0;
-
-/// Where a mask is read at another size than its own, a place is inside it when the mask
-/// covers this much of it.
-const INSIDE: f32 = 0.35;
-
-/// The most cells a relief's grid has a side, and in all: a cell costs some hundreds of bytes
-/// to mold.
-const MOST_CELLS_A_SIDE: usize = 4096;
-const MOST_CELLS: usize = 1 << 20;
 
 /// A grey picture of one byte or one float a pixel, with its size.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -53,17 +38,6 @@ pub enum PictureSpec {
         #[serde(default)]
         keep_largest: bool,
         /// Where the mask is written: `width * height` bytes of 0 or 255.
-        out: PathBuf,
-    },
-    /// How near each pixel looks, 0 (far) to 1 (near).
-    Nearness {
-        rgb_path: PathBuf,
-        width: u32,
-        height: u32,
-        /// What is in front: bytes, 0 where it is not, of any size.
-        #[serde(default)]
-        mask: Option<Plane>,
-        /// Where it is written: `width * height` little-endian `f32`.
         out: PathBuf,
     },
     /// A picture, depth or mask at another size.
@@ -95,33 +69,6 @@ pub enum PictureSpec {
         /// Where the square is written: `size * size * 3` bytes.
         out: PathBuf,
     },
-    /// The picture as a sheet in relief, a frame high and as wide as the picture is.
-    Mold {
-        rgb_path: PathBuf,
-        width: u32,
-        height: u32,
-        /// What of the picture the sheet is: bytes, 0 where it is not, of any size.
-        #[serde(default)]
-        mask: Option<Plane>,
-        /// A depth for the relief, more being nearer: little-endian `f32`, of any size.
-        #[serde(default)]
-        depth: Option<Plane>,
-        /// How far the relief stands out at its highest, in frame heights. With none, the
-        /// sheet is flat and is not closed behind.
-        relief: f64,
-        /// The sheet's grid, cells across and down: 4 a side where fewer are asked for, at
-        /// most 4096 a side and 1,048,576 in all.
-        grid: [usize; 2],
-        /// Whether the sheet is closed behind.
-        #[serde(default)]
-        solid_back: bool,
-        /// Where its corners are written: `N * 3` little-endian `f64`.
-        out_positions: PathBuf,
-        /// Where each corner is in the picture: `N * 2` little-endian `f64`.
-        out_uvs: PathBuf,
-        /// Its triangles: `T * 3` little-endian `u32`.
-        out_indices: PathBuf,
-    },
 }
 
 /// What a plane holds and how it is read at another size.
@@ -136,18 +83,10 @@ pub enum Resized {
     Mask,
 }
 
-/// What `kerf picture` answers.
+/// What `kerf picture` answers: each op writes its picture where the spec says, and answers
+/// nothing more.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct PictureReport {
-    /// A relief's corners and triangles; zero triangles where the mask left no cell.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vertices: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub triangles: Option<usize>,
-    /// Whether the relief was closed behind.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closed: Option<bool>,
-}
+pub struct PictureReport {}
 
 fn half() -> f32 {
     0.5
@@ -201,7 +140,7 @@ fn cropped(
     let scale = size as f64 / cw.max(ch) as f64;
     let fit = |n: usize| ((n as f64 * scale).round_ties_even() as usize).clamp(1, size);
     let (nw, nh) = (fit(cw), fit(ch));
-    let cut = resized_bytes_by(&cut, (cw, ch), (nw, nh), 3, Between::Lanczos);
+    let cut = resized_lanczos(&cut, (cw, ch), (nw, nh), 3);
     let mut ground = [0u8; 3];
     for (c, colour) in ground.iter_mut().enumerate() {
         let at = |x: usize, y: usize| f64::from(cut[(y * nw + x) * 3 + c]);
@@ -361,239 +300,6 @@ pub(crate) fn not_the_border(
     }
 }
 
-/// A sheet's corners, where each is in its picture, and its triangles.
-struct Relief {
-    positions: Vec<[f64; 3]>,
-    uvs: Vec<[f64; 2]>,
-    indices: Vec<u32>,
-    closed: bool,
-}
-
-/// How far each corner of a `gw` by `gh` grid stands out of the picture, in frame heights.
-fn relief_heights(
-    rgb: &[u8],
-    (w, h): (usize, usize),
-    mask: Option<(&[bool], usize, usize)>,
-    depth: Option<(&[f32], usize, usize)>,
-    inside: &[f32],
-    relief: f32,
-    (gw, gh): (usize, usize),
-) -> Vec<f32> {
-    if let Some((depth, dw, dh)) = depth {
-        // By the depth given, from its least to its most over what the mask covers.
-        let finite: Vec<bool> = depth.iter().map(|d| d.is_finite()).collect();
-        let counted: Vec<bool> = match mask {
-            Some((mask, mw, mh)) => {
-                let on_depth: Vec<bool> = if (mw, mh) == (dw, dh) {
-                    mask.to_vec()
-                } else {
-                    let as_f32: Vec<f32> = mask.iter().map(|m| f32::from(u8::from(*m))).collect();
-                    resampled(&as_f32, mw, mh, dw, dh)
-                        .iter()
-                        .map(|c| *c >= INSIDE)
-                        .collect()
-                };
-                let both: Vec<bool> = finite
-                    .iter()
-                    .zip(&on_depth)
-                    .map(|(f, m)| *f && *m)
-                    .collect();
-                if both.iter().any(|b| *b) {
-                    both
-                } else {
-                    finite.clone()
-                }
-            }
-            None => finite.clone(),
-        };
-        let of = || {
-            depth
-                .iter()
-                .zip(&counted)
-                .filter(|(_, c)| **c)
-                .map(|(d, _)| *d)
-        };
-        let normal: Vec<f32> = if counted.iter().any(|c| *c) {
-            let (least, most) = (
-                of().fold(f32::INFINITY, f32::min),
-                of().fold(f32::NEG_INFINITY, f32::max),
-            );
-            let span = (f64::from(most) - f64::from(least)).max(1e-6) as f32;
-            depth
-                .iter()
-                .zip(&finite)
-                .map(|(d, f)| (((if *f { *d } else { least }) - least) / span).clamp(0.0, 1.0))
-                .collect()
-        } else {
-            vec![0.0; depth.len()]
-        };
-        return resampled(&normal, dw, dh, gw + 1, gh + 1)
-            .iter()
-            .zip(inside)
-            .map(|(z, m)| z * relief * m)
-            .collect();
-    }
-    if let Some((mask, mw, mh)) = mask {
-        // Round: highest where the mask is widest, falling to nothing at its edge.
-        let (mut on, mut ow, mut oh) = (mask.to_vec(), mw, mh);
-        if (mw.max(mh) as f64) > ROUND_SIDE {
-            let scale = ROUND_SIDE / mw.max(mh) as f64;
-            let side = |n: usize| ((n as f64 * scale).round_ties_even() as usize).max(4);
-            let as_f32: Vec<f32> = mask.iter().map(|m| f32::from(u8::from(*m))).collect();
-            (ow, oh) = (side(mw), side(mh));
-            on = resampled(&as_f32, mw, mh, ow, oh)
-                .iter()
-                .map(|c| *c >= INSIDE)
-                .collect();
-        }
-        let far: Vec<f32> = distance_inside(&on, ow, oh)
-            .iter()
-            .map(|d| *d as f32)
-            .collect();
-        let far: Vec<f32> = resampled(&far, ow, oh, gw + 1, gh + 1)
-            .iter()
-            .zip(inside)
-            .map(|(d, m)| d * m)
-            .collect();
-        let most = far.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        return if f64::from(most) > 1e-6 {
-            far.iter()
-                .map(|d| (d.max(0.0) / most).sqrt() * relief)
-                .collect()
-        } else {
-            vec![0.0; far.len()]
-        };
-    }
-    // The whole picture: a gentle bowl toward the middle, and a little by how bright it is.
-    let grey: Vec<u8> = rgb
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .map(|c| {
-            ((u32::from(c[0]) * 19595 + u32::from(c[1]) * 38470 + u32::from(c[2]) * 7471 + 0x8000)
-                >> 16) as u8
-        })
-        .collect();
-    let grey = resized_bytes(&grey, (w, h), (gw + 1, gh + 1), 1);
-    let across: Vec<f32> = linspace(-1.0, 1.0, gw + 1)
-        .iter()
-        .map(|v| *v as f32)
-        .collect();
-    let down: Vec<f32> = linspace(-1.0, 1.0, gh + 1)
-        .iter()
-        .map(|v| *v as f32)
-        .collect();
-    (0..(gw + 1) * (gh + 1))
-        .map(|at| {
-            let (xx, yy) = (across[at % (gw + 1)], down[at / (gw + 1)]);
-            let bowl = (1.0 - 0.35 * (xx * xx + yy * yy)).clamp(0.0, 1.0);
-            (0.65 * bowl + 0.35 * (f32::from(grey[at]) / 255.0)) * relief
-        })
-        .collect()
-}
-
-/// A picture as a sheet in relief: a frame high, as wide as the picture is, facing +z, each
-/// corner where it is in the picture. With a mask, only the cells with three corners or more
-/// inside it. Closed, it has a back shallower than its front and a wall around its edge.
-fn molded(
-    rgb: &[u8],
-    (w, h): (usize, usize),
-    mask: Option<(&[bool], usize, usize)>,
-    depth: Option<(&[f32], usize, usize)>,
-    relief: f64,
-    grid: [usize; 2],
-    solid_back: bool,
-) -> Relief {
-    let (gw, gh) = (grid[0].max(4), grid[1].max(4));
-    let row = gw + 1;
-    let aspect = w as f64 / h as f64;
-    let inside: Vec<f32> = match mask {
-        Some((mask, mw, mh)) => {
-            let as_f32: Vec<f32> = mask.iter().map(|m| f32::from(u8::from(*m))).collect();
-            resampled(&as_f32, mw, mh, gw + 1, gh + 1)
-                .iter()
-                .map(|c| f32::from(u8::from(*c >= INSIDE)))
-                .collect()
-        }
-        None => vec![1.0; row * (gh + 1)],
-    };
-    let heights = relief_heights(rgb, (w, h), mask, depth, &inside, relief as f32, (gw, gh));
-
-    let mut face: Vec<[usize; 3]> = Vec::new();
-    for iy in 0..gh {
-        for ix in 0..gw {
-            let a = iy * row + ix;
-            let (b, c, d) = (a + 1, a + row, a + row + 1);
-            if [a, b, c, d].iter().filter(|at| inside[**at] > 0.0).count() < 3 {
-                continue;
-            }
-            face.push([a, c, d]);
-            face.push([a, d, b]);
-        }
-    }
-    let mut number = vec![u32::MAX; row * (gh + 1)];
-    for at in face.iter().flatten() {
-        number[*at] = 0;
-    }
-    let used: Vec<usize> = (0..number.len()).filter(|at| number[*at] == 0).collect();
-    for (new, at) in used.iter().enumerate() {
-        number[*at] = new as u32;
-    }
-    let place = |at: usize, z: f64| -> ([f64; 3], [f64; 2]) {
-        let (u, v) = ((at % row) as f64 / gw as f64, (at / row) as f64 / gh as f64);
-        ([(u - 0.5) * aspect, 0.5 - v, z], [u, v])
-    };
-    let (mut positions, mut uvs): (Vec<[f64; 3]>, Vec<[f64; 2]>) = used
-        .iter()
-        .map(|at| place(*at, f64::from(heights[*at])))
-        .unzip();
-    let face: Vec<[u32; 3]> = face.iter().map(|t| t.map(|at| number[at])).collect();
-    let mut indices: Vec<u32> = face.iter().flatten().copied().collect();
-    let closed = solid_back && relief > 1e-6;
-    if closed {
-        let front = positions.len() as u32;
-        for at in &used {
-            let (p, uv) = place(*at, -f64::from(heights[*at]) * 0.65);
-            positions.push(p);
-            uvs.push(uv);
-        }
-        for [a, b, c] in &face {
-            indices.extend([front + a, front + c, front + b]);
-        }
-        // A wall along every edge only one triangle has, on corners of its own, so that
-        // the face's shading does not run round onto it.
-        let mut edges: Vec<(u32, u32)> = face
-            .iter()
-            .flat_map(|[a, b, c]| [(*a, *b), (*b, *c), (*c, *a)])
-            .collect();
-        edges.sort_unstable();
-        edges.dedup();
-        for &(u, v) in &edges {
-            if edges.binary_search(&(v, u)).is_ok() {
-                continue;
-            }
-            let (ub, vb) = ((front + u) as usize, (front + v) as usize);
-            let (u, v) = (u as usize, v as usize);
-            let thin = |f: usize, b: usize| (positions[f][2] - positions[b][2]).abs() < 1e-6;
-            if thin(u, ub) && thin(v, vb) {
-                continue;
-            }
-            let base = positions.len() as u32;
-            for at in [u, ub, vb, v] {
-                positions.push(positions[at]);
-                uvs.push(uvs[at]);
-            }
-            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
-    }
-    Relief {
-        positions,
-        uvs,
-        indices,
-        closed,
-    }
-}
-
 /// Do what `spec` asks of its picture. Paths in it are from `base_dir`.
 pub fn run_picture_spec(spec: &PictureSpec, base_dir: &Path) -> Result<PictureReport> {
     let base_dir = &std::path::absolute(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
@@ -660,34 +366,6 @@ pub fn run_picture_spec(spec: &PictureSpec, base_dir: &Path) -> Result<PictureRe
             write(out, mask.iter().map(|m| u8::from(*m) * 255).collect())?;
             Ok(PictureReport::default())
         }
-        PictureSpec::Nearness {
-            rgb_path,
-            width,
-            height,
-            mask,
-            out,
-        } => {
-            let (w, h) = sized(*width, *height)?;
-            let rgb = read(rgb_path, w * h * 3, "picture")?;
-            let mask: Option<Vec<bool>> = mask
-                .as_ref()
-                .map(|m| -> Result<Vec<bool>> {
-                    let (mw, mh) = sized(m.width, m.height)?;
-                    let on = read(&m.path, mw * mh, "mask")?;
-                    if (mw, mh) == (w, h) {
-                        return Ok(on.iter().map(|b| *b != 0).collect());
-                    }
-                    let cover: Vec<f32> = on.iter().map(|b| f32::from(u8::from(*b != 0))).collect();
-                    Ok(resampled(&cover, mw, mh, w, h)
-                        .iter()
-                        .map(|c| *c >= INSIDE)
-                        .collect())
-                })
-                .transpose()?;
-            let near = nearness_guessed(&rgb, (w, h), mask.as_deref());
-            write(out, near.iter().flat_map(|v| v.to_le_bytes()).collect())?;
-            Ok(PictureReport::default())
-        }
         PictureSpec::Resize {
             what,
             src,
@@ -706,12 +384,11 @@ pub fn run_picture_spec(spec: &PictureSpec, base_dir: &Path) -> Result<PictureRe
                     .collect()
             };
             let made: Vec<u8> = match what {
-                Resized::Rgb => resized_bytes_by(
+                Resized::Rgb => resized_lanczos(
                     &read(&src.path, sw * sh * 3, "picture")?,
                     (sw, sh),
                     (w, h),
                     3,
-                    Between::Lanczos,
                 ),
                 Resized::Depth => {
                     let depth = floats(&read(&src.path, sw * sh * 4, "depth")?);
@@ -765,84 +442,6 @@ pub fn run_picture_spec(spec: &PictureSpec, base_dir: &Path) -> Result<PictureRe
                 .transpose()?;
             write(out, cropped(&rgb, (w, h), mask.as_deref(), size, *pad_frac))?;
             Ok(PictureReport::default())
-        }
-        PictureSpec::Mold {
-            rgb_path,
-            width,
-            height,
-            mask,
-            depth,
-            relief,
-            grid,
-            solid_back,
-            out_positions,
-            out_uvs,
-            out_indices,
-        } => {
-            let (w, h) = sized(*width, *height)?;
-            if grid.iter().any(|cells| *cells > MOST_CELLS_A_SIDE)
-                || grid[0].max(4) * grid[1].max(4) > MOST_CELLS
-            {
-                return Err(EngineError::msg(format!(
-                    "a grid is at most {MOST_CELLS_A_SIDE} cells a side and {MOST_CELLS} in all"
-                )));
-            }
-            let rgb = read(rgb_path, w * h * 3, "picture")?;
-            let mask = mask
-                .as_ref()
-                .map(|m| -> Result<(Vec<bool>, usize, usize)> {
-                    let (mw, mh) = sized(m.width, m.height)?;
-                    let on: Vec<bool> = read(&m.path, mw * mh, "mask")?
-                        .iter()
-                        .map(|b| *b != 0)
-                        .collect();
-                    Ok((on, mw, mh))
-                })
-                .transpose()?;
-            let depth = depth
-                .as_ref()
-                .map(|d| -> Result<(Vec<f32>, usize, usize)> {
-                    let (dw, dh) = sized(d.width, d.height)?;
-                    let far: Vec<f32> = read(&d.path, dw * dh * 4, "depth")?
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|b| f32::from_le_bytes(*b))
-                        .collect();
-                    Ok((far, dw, dh))
-                })
-                .transpose()?;
-            let made = molded(
-                &rgb,
-                (w, h),
-                mask.as_ref().map(|(m, mw, mh)| (m.as_slice(), *mw, *mh)),
-                depth.as_ref().map(|(d, dw, dh)| (d.as_slice(), *dw, *dh)),
-                *relief,
-                *grid,
-                *solid_back,
-            );
-            if made.positions.iter().flatten().any(|v| !v.is_finite()) {
-                return Err(EngineError::msg(
-                    "the relief is not finite: `relief` or the depth is too large",
-                ));
-            }
-            let flat = |values: &mut dyn Iterator<Item = f64>| -> Vec<u8> {
-                values.flat_map(f64::to_le_bytes).collect()
-            };
-            write(
-                out_positions,
-                flat(&mut made.positions.iter().flatten().copied()),
-            )?;
-            write(out_uvs, flat(&mut made.uvs.iter().flatten().copied()))?;
-            write(
-                out_indices,
-                made.indices.iter().flat_map(|i| i.to_le_bytes()).collect(),
-            )?;
-            Ok(PictureReport {
-                vertices: Some(made.positions.len()),
-                triangles: Some(made.indices.len() / 3),
-                closed: Some(made.closed),
-            })
         }
     }
 }
