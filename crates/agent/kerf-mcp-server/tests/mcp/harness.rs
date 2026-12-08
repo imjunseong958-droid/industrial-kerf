@@ -8903,6 +8903,10 @@ fn make_preview_gates_permissions_uploads_kpb_and_returns_inline_images() {
         session.len() == 16 && session.chars().all(|c| c.is_ascii_hexdigit()),
         "{session}"
     );
+    assert_eq!(
+        pv["session"], session,
+        "the result names the session it was kept warm by"
+    );
     let kpb_sha = req0["guide"].as_str().unwrap();
     assert_eq!(req0["guides"]["bundle"].as_str(), Some(kpb_sha));
     let kpb_bytes = uploaded.lock().unwrap().get(kpb_sha).unwrap().clone();
@@ -9011,8 +9015,10 @@ fn a_preview_through_a_program_on_this_computer_reads_its_request() {
     use kerf_mcp::permissions::{Mode, Permissions};
 
     let dir = TempDir::new().unwrap();
-    // It copies the guide the request names to where the request says its file goes.
-    let run = r#"["sh", "-c", "cp \"$(sed -n 's/.*\"guide\": \"\\(.*\\)\".*/\\1/p' \"$1\")\" \"$(sed -n 's/.*\"out\": \"\\(.*\\)\".*/\\1/p' \"$1\")\"", "model", "{request}"]"#;
+    // It copies the guide the request names to where the request says its file goes, and
+    // names a blank of its own, `{steps}`: what a preview asks for speed, which a program
+    // says it takes by its blank.
+    let run = r#"["sh", "-c", "cp \"$(sed -n 's/.*\"guide\": \"\\(.*\\)\".*/\\1/p' \"$1\")\" \"$(sed -n 's/.*\"out\": \"\\(.*\\)\".*/\\1/p' \"$1\")\"", "model", "{request}", "{steps}"]"#;
     let gen_file = dir.path().join("generation.json");
     std::fs::write(
         &gen_file,

@@ -89,12 +89,9 @@ pub mod path {
 /// `guide_depth` holds what the depth pass says each pixel is. The names are the ones a
 /// `generate` line is read with ([`kerf_model::making`]), so the two cannot drift apart.
 pub mod reads {
-    pub use kerf_model::making::{names_a_guide, FILES, MOVES, REGIONS, SIGNAL};
-
-    pub const GUIDE: &str = FILES[0];
-    pub const FIRST: &str = FILES[1];
-    pub const LAST: &str = FILES[2];
-    pub const REF: &str = FILES[3];
+    pub use kerf_model::making::{
+        names_a_guide, FILES, FIRST, GUIDE, LAST, MOVES, REF, REGIONS, SIGNAL,
+    };
 
     /// What a line hands a model beside its files.
     pub const OTHERS: [&str; 3] = [SIGNAL, MOVES, REGIONS];

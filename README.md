@@ -460,12 +460,15 @@ A model says what it reads (`takes.reads`, or each model a server lists):
 `guide`, `first`, `last`, `ref`, `signal`, `moves`, `regions`, and
 `guide_<name>` for a guide beside the first. A pass Kerf draws goes under its
 own name (`guide_depth`, `guide_relative`, `guide_normals`, `guide_motion`,
-`guide_ids`, `guide_clay`, `guide_picture`), as its `pass=` draws it, and a
-preview draws each pass its model reads. A server's model that names something
+`guide_ids`, `guide_clay`, `guide_picture`), as its `pass=` draws it. A preview
+draws each pass its model reads beside the guide's own (motion only for a clip),
+as files of their own, or inside one `.kpb` where the model reads
+`guide_bundle`, whose `clay` is the guide. A server's model that names something
 this Kerf never hands is still listed, so a newer server works with an older
 Kerf; a program's `takes` that does is refused as a slip. A preview sets what
 it asks for speed (`steps`, `warm_start`, `decode`, `session`, …) only where
-the model's `more` names it. An older Kerf's `~/.kerf/models.json` is read no more:
+the model's `more` names it, or a program's command has a blank for it; what a
+line or the agent sets is sent as it is said. An older Kerf's `~/.kerf/models.json` is read no more:
 its entries go under `providers`.
 
 `services/kerf-gen` is Kerf's own server: the standard library's HTTP server,

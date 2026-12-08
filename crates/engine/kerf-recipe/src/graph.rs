@@ -793,7 +793,14 @@ impl Building<'_> {
             size: ask.size.map(sized),
             makes: ask.out.clone(),
             about: takes.and_then(|takes| takes.about.clone()),
-            reads: takes.and_then(|takes| takes.reads.clone()),
+            // Only what a line hands a model: a name a later Kerf hands is no port here.
+            reads: takes.and_then(|takes| takes.reads.as_ref()).map(|reads| {
+                reads
+                    .iter()
+                    .filter(|read| kerf_generate_api::reads::known(read))
+                    .cloned()
+                    .collect()
+            }),
             model_size: takes.and_then(|takes| takes.size).map(sized),
             model_rate: takes.and_then(|takes| takes.rate),
             model_seconds: takes.and_then(|takes| takes.seconds),

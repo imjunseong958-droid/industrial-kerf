@@ -13,9 +13,7 @@ pub mod command;
 pub mod endpoint;
 pub mod settings;
 
-use kerf_generate_api::{
-    Catalog, CatalogModel, GenerateError, Generation, HostResult as Result, ModelSpec,
-};
+use kerf_generate_api::{Catalog, CatalogModel, GenerateError, Generation, HostResult as Result};
 use settings::{ProviderSettings, Settings};
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
@@ -121,33 +119,34 @@ impl Generator {
         &self.unreached
     }
 
-    /// What `model` says it takes, by the name a line gives it (its own, or
-    /// `<provider>/<name>`), where it is set up and says.
-    fn model_spec(&self, model: &str) -> Option<&ModelSpec> {
-        let found = if let Some((provider, name)) = model.split_once('/') {
-            self.catalog
-                .models
-                .iter()
-                .find(|m| m.provider == provider && m.name == name)
-        } else {
-            self.catalog.models.iter().find(|m| m.name == model)
-        };
-        found.and_then(|m| m.spec.as_ref())
-    }
-
     /// Return the declared `reads` list for `model` (e.g. `["guide", "guide_depth", ...]`), or empty
     /// when unknown.
     pub fn model_reads(&self, model: &str) -> Vec<String> {
-        self.model_spec(model)
+        self.catalog
+            .spec(model)
             .and_then(|s| s.reads.clone())
             .unwrap_or_default()
     }
 
-    /// The names `model` says a line can set for it (`takes.more`), or none when unknown.
+    /// The names `model` says a line can set for it (`takes.more`), and for a program on this
+    /// computer the blanks its command names too (`{steps}`), or none when unknown.
     pub fn model_more(&self, model: &str) -> Vec<String> {
-        self.model_spec(model)
-            .map(|s| s.more.keys().cloned().collect())
-            .unwrap_or_default()
+        let Ok(found) = self.catalog.find(model) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = found
+            .spec
+            .iter()
+            .flat_map(|spec| spec.more.keys().cloned())
+            .collect();
+        if let Some((_, ProviderSettings::Command { run, .. })) = self
+            .settings
+            .providers()
+            .find(|(name, _)| *name == found.provider)
+        {
+            names.extend(command::blanks(run));
+        }
+        names
     }
 
     /// Pick the first configured guide-following model suitable for live neural preview

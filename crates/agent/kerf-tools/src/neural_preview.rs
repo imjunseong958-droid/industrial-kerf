@@ -165,21 +165,9 @@ pub fn resolve_step_source(dir: &Path, src: &Source, work_dir: &Path, tag: &str)
     }
 }
 
-/// Every pass Kerf draws, in the order a preview hands those a model reads beside its guide
-/// (`guide_<pass>`, as [`kerf_generate::api::reads`] names them), each with whether a still
-/// has it: motion is between frames, so a still has none.
-const SIDE_PASSES: [(Pass, bool); 7] = [
-    (Pass::Depth, true),
-    (Pass::Relative, true),
-    (Pass::Normals, true),
-    (Pass::Ids, true),
-    (Pass::Motion, false),
-    (Pass::Clay, true),
-    (Pass::Picture, true),
-];
-
-/// The passes a model that reads `model_reads` is handed beside a guide of `primary`: each it
-/// reads as `guide_<pass>`, which is not the guide itself, not given already by the step
+/// The passes a model that reads `model_reads` is handed beside a guide of `primary`: each pass
+/// Kerf draws ([`Pass::ALL`]) it reads as `guide_<pass>` (as [`kerf_generate::api::reads`]
+/// names them), which is not the guide itself, not given already by the step
 /// (`existing_guides`, by name), and drawn at all for a `still`.
 fn side_passes<'a>(
     primary: Pass,
@@ -187,19 +175,16 @@ fn side_passes<'a>(
     existing_guides: &'a [(String, String)],
     still: bool,
 ) -> impl Iterator<Item = Pass> + 'a {
-    SIDE_PASSES
-        .into_iter()
-        .filter(move |&(pass, in_a_still)| {
-            pass != primary
-                && (!still || in_a_still)
-                && model_reads
-                    .iter()
-                    .any(|read| read.strip_prefix("guide_") == Some(pass.name()))
-                && !existing_guides
-                    .iter()
-                    .any(|(existing, _)| existing == pass.name())
-        })
-        .map(|(pass, _)| pass)
+    Pass::ALL.into_iter().filter(move |&pass| {
+        pass != primary
+            && (!still || pass.in_a_still())
+            && model_reads
+                .iter()
+                .any(|read| read.strip_prefix("guide_") == Some(pass.name()))
+            && !existing_guides
+                .iter()
+                .any(|(existing, _)| existing == pass.name())
+    })
 }
 
 /// Build the `.kpb` bundle pass list respecting `primary` (`spec.pass`), the model's advertised

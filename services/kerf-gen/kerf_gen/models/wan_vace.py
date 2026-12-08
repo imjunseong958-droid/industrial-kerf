@@ -81,6 +81,7 @@ SPEC = {
         "preview": False,
         "warm_start": True,
         "warm_steps": 2,
+        "warm_sigma": None,
         "decode": "vae",
         "session": "",
         "edit_lambda": 0.0,

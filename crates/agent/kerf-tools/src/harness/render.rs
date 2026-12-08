@@ -205,21 +205,13 @@ impl KerfMcpRouter {
         };
         let mut pass_specs: Vec<(&str, kerf_compose::Pass)> = Vec::with_capacity(names.len());
         for name in &names {
-            let p = match name.trim().to_ascii_lowercase().as_str() {
-                "clay" => kerf_compose::Pass::Clay,
-                "picture" => kerf_compose::Pass::Picture,
-                "depth" => kerf_compose::Pass::Depth,
-                "relative" => kerf_compose::Pass::Relative,
-                "normals" => kerf_compose::Pass::Normals,
-                "ids" => kerf_compose::Pass::Ids,
-                "motion" => kerf_compose::Pass::Motion,
-                other => {
-                    return Err(McpError::new(
+            let p =
+                kerf_compose::Pass::parse(&name.trim().to_ascii_lowercase()).ok_or_else(|| {
+                    McpError::new(
                         McpCode::InvalidArguments,
-                        format!("unknown bundle pass `{other}`"),
-                    ));
-                }
-            };
+                        format!("unknown bundle pass `{}`", name.trim()),
+                    )
+                })?;
             pass_specs.push((name.as_str(), p));
         }
         let rep = write_multipass_bundle_with_catalog(
