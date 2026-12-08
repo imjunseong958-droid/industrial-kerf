@@ -2418,5 +2418,101 @@ class PoseNumbers(unittest.TestCase):
         self.assertEqual(_fmt_value("optics.depth_fog", key="stdlib"), "optics.depth_fog")
 
 
+class KernelAuthoringTests(unittest.TestCase):
+    def test_stdlib_catalog_constants_cover_all_32_unique_ids(self):
+        from kerf import STDLIB_ALL, STDLIB_EFFECTS, STDLIB_FX, STDLIB_OPTICS, STDLIB_TRANSITIONS
+
+        self.assertEqual(len(STDLIB_ALL), 32)
+        self.assertEqual(len(set(STDLIB_ALL)), 32)
+        self.assertEqual(STDLIB_FX, STDLIB_OPTICS + STDLIB_EFFECTS)
+        self.assertEqual(STDLIB_ALL, STDLIB_FX + STDLIB_TRANSITIONS)
+
+    def test_kernel_and_transition_builders_validate_inputs_and_emit_project(self):
+        from kerf import Kernel, Project, Transition
+
+        with self.assertRaises(ValueError):
+            Kernel.stdlib("transition.dissolve")
+        with self.assertRaises(ValueError):
+            Transition.stdlib("optics.depth_fog")
+        with self.assertRaises(ValueError):
+            Kernel.op("not_an_op")
+        with self.assertRaises(ValueError):
+            Kernel.conv1d([0.5, 0.5])  # even tap count rejected
+        with self.assertRaises(ValueError):
+            Kernel.conv1d([1.0], axis=(0.0, 0.0))
+        with self.assertRaises(ValueError):
+            Kernel.tone_curve([0.0, 0.0, 1.0], [0.0, 0.5, 1.0], degree=2)
+        with self.assertRaises(ValueError):
+            Kernel.cdl(power=(1e-13, 1.0, 1.0))
+
+        sharpen = Kernel.conv1d([-0.25, 1.5, -0.25], normalize=False)
+        self.assertIn("vec4(acc.xyz, color.w)", sharpen.params["code"])
+
+        proj = Project("ktest")
+        seq = proj.sequence("s1", rate=24, size=(128, 72))
+        c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#cc4422")
+        c2 = seq.solid("c2", track="V1", at="24f", dur="24f", color="#2266cc")
+        with self.assertRaises(TypeError):
+            c1.fx(Transition.dissolve())
+        with self.assertRaises(TypeError):
+            seq.transition(c1, c2, fx=Kernel.stdlib("grade.filmic"))
+        c1.fx(Kernel.color_matrix([[1.1, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.9]]))
+        c1.fx(Kernel.cdl(slope=(1.05, 1.0, 0.95), offset=(0.01, 0.0, -0.01), power=(1.0, 1.0, 1.0), saturation=1.1))
+        c1.fx(Kernel.tone_curve([0.0, 0.25, 0.5, 0.75, 1.0], [0.0, 0.2, 0.55, 0.85, 1.0]))
+        c1.fx(Kernel.gaussian_1d(1.5, axis="x"))
+        seq.transition(
+            c1,
+            c2,
+            fx=Transition.dsl("mix(a, b, smoothstep(0.0, 1.0, u))"),
+            dur="12f",
+        )
+        doc = proj.to_kerf()
+        self.assertIn("fx kernel.fx@1 code=", doc)
+        self.assertIn("transition tr_1 from=c1 to=c2 fx=kernel.transition@1", doc)
+
+        # Updating a kernel.fx from dsl -> stdlib emits reset=... containing code and op.
+        proj2 = Project("ktest")
+        seq2 = proj2.sequence("s1", rate=24, size=(128, 72))
+        u1 = seq2.solid("c1", track="V1", at="0f", dur="24f", color="#cc4422")
+        u2 = seq2.solid("c2", track="V1", at="24f", dur="24f", color="#2266cc")
+        u1.fx(Kernel.stdlib("grade.filmic", p0=0.8))
+        seq2.transition(u1, u2, id="tr_1", fx=Transition.dissolve(), dur="12f")
+        script = proj2.to_edit_script(existing_doc=doc)
+        self.assertIn("fx c1 set 1 reset=op,code,", script)
+        self.assertIn("transition set tr_1 dur=12f align=center reset=code,", script)
+
+    def test_compile_check_verifies_python_generated_kernels_against_real_rust_compiler(self):
+        from kerf import DocumentError, Kernel, Transition, compile_check
+        from kerf.project import _locate_kerf_bin
+
+        try:
+            kerf_bin = _locate_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("kerf binary not built")
+
+        for spec in (
+            Kernel.color_matrix([[1.05, 0.02, 0.0], [0.0, 1.0, 0.0], [0.0, -0.02, 0.95]]),
+            Kernel.cdl(slope=(1.1, 1.0, 0.9), offset=(0.01, 0.0, 0.0), power=(1.05, 1.0, 0.95), saturation=1.15),
+            Kernel.tone_curve([0.0, 0.25, 0.5, 0.75, 1.0], [0.0, 0.18, 0.52, 0.84, 1.0]),
+            Kernel.gaussian_1d(1.2, axis="x"),
+            Kernel.conv1d([-0.25, 1.5, -0.25], axis="y", normalize=False),
+            Transition.dsl("let d = length(uv - vec2(0.5, 0.5)); mix(a, b, smoothstep(u - 0.1, u + 0.1, d))"),
+            Transition.wipe(angle_deg=35.0, softness=0.08),
+            Transition.dip(color="#111111"),
+            Transition.whip_blur(strength=1.2),
+        ):
+            res = compile_check(spec, kerf_bin=kerf_bin)
+            self.assertTrue(res["ok"], f"expected valid kernel, got {res}")
+
+        with self.assertRaises(DocumentError) as fx_err:
+            compile_check("vec4(does_not_exist, 1.0)", kind="fx", kerf_bin=kerf_bin)
+        self.assertIn("does_not_exist", str(fx_err.exception))
+
+        with self.assertRaises(DocumentError) as tr_err:
+            compile_check("mix(a, b, unknown_var)", kind="transition", kerf_bin=kerf_bin)
+        self.assertIn("unknown_var", str(tr_err.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
+

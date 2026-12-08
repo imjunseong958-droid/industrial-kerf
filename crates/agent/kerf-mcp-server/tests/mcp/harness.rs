@@ -350,10 +350,15 @@ fn turn0_uses_progressive_disclosure_and_serves_skills_and_manuals_on_demand() {
     let topics = listed_help["topics"].as_array().unwrap();
     assert!(topics.iter().any(|t| t["topic"] == "cuts"));
     assert!(topics.iter().any(|t| t["topic"] == "python"));
+    assert!(topics.iter().any(|t| t["topic"] == "kernel"));
     assert!(topics.iter().any(|t| t["topic"] == "reference"));
     assert!(topics.iter().all(|t| t["topic"] != "synth"));
     let cuts_doc = ok(&router, "look", json!({"help": "cuts"}));
     assert!(cuts_doc["body"].as_str().unwrap().contains("fadesInSound"));
+    let kernel_doc = ok(&router, "look", json!({"help": "kernel"}));
+    let kernel_body = kernel_doc["body"].as_str().unwrap();
+    assert!(kernel_body.contains("sample(color|a|b|aux|depth|normal|velocity|ids, uv)"));
+    assert!(kernel_body.contains("for i in 0..8"));
     let full_ref = ok(&router, "look", json!({"help": "reference"}));
     assert!(full_ref["body"]
         .as_str()

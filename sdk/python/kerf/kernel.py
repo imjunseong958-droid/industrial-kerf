@@ -1,0 +1,519 @@
+"""Python authoring helpers for Kerf's programmable 4D kernel engine (`kernel.fx@1` & `kernel.transition@1`).
+
+Follows the same dual-layer architecture as [`Scene3D`]: compute color matrices,
+tone curves, FIR/Gaussian stencils, keyframes, and procedural math expressions in
+Python (with optional NumPy), then compile deterministically into Kerf Kernel DSL
+executed at full speed on Kerf's Rust/WGSL E-Graph-fused engine.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+from pathlib import Path
+from typing import Any, Sequence
+
+KERNEL_OPS: tuple[str, ...] = (
+    "map",
+    "blur",
+    "unsharp",
+    "bloom",
+    "bokeh",
+    "sdf_outline",
+)
+
+STDLIB_OPTICS: tuple[str, ...] = (
+    "optics.chromatic",
+    "optics.depth_fog",
+    "optics.depth_dof",
+    "optics.velocity_blur",
+    "optics.normal_relight",
+    "optics.depth_edge",
+    "optics.lens_distort",
+    "optics.film_halation",
+    "optics.anamorphic_flare",
+    "optics.id_isolate",
+)
+
+STDLIB_EFFECTS: tuple[str, ...] = (
+    "grade.exposure",
+    "grade.filmic",
+    "grade.teal_orange",
+    "grade.vignette",
+    "grade.mono_silver",
+    "grade.cdl",
+    "grade.basic",
+    "grade.film_grain",
+    "stylize.duotone",
+    "stylize.scanlines",
+    "stylize.glitch",
+    "matte.luma",
+)
+
+STDLIB_TRANSITIONS: tuple[str, ...] = (
+    "transition.dissolve",
+    "transition.luma_wipe",
+    "transition.radial_wave",
+    "transition.chromatic_dissolve",
+    "transition.whip_blur",
+    "transition.glitch_cut",
+    "transition.iris_reveal",
+    "transition.burn_edge",
+    "transition.dip",
+    "transition.wipe",
+)
+
+STDLIB_FX: tuple[str, ...] = STDLIB_OPTICS + STDLIB_EFFECTS
+STDLIB_ALL: tuple[str, ...] = STDLIB_FX + STDLIB_TRANSITIONS
+
+_STDLIB_FX_SET = frozenset(STDLIB_FX)
+_STDLIB_TRANSITION_SET = frozenset(STDLIB_TRANSITIONS)
+_KERNEL_OP_SET = frozenset(KERNEL_OPS)
+_ALLOWED_USER_PARAMS = frozenset({"p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "c0", "c1"})
+_MAX_CONV1D_TAPS = 33
+
+
+_F32_MAX = 3.4028234e38
+
+
+def _f(value: float) -> str:
+    """Format a finite float32-representable literal for Kerf Kernel DSL (always includes a decimal point)."""
+    v = float(value)
+    if not math.isfinite(v) or abs(v) > _F32_MAX:
+        raise ValueError(f"non-finite or f32-overflow kernel constant: {value!r}")
+    if abs(v) < 1e-12:
+        return "0.0"
+    s = f"{v:.7g}"
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    return s
+
+
+def _filter_user_params(params: dict[str, Any], *, allow_mix: bool) -> dict[str, Any]:
+    allowed = _ALLOWED_USER_PARAMS | ({"mix"} if allow_mix else set())
+    unknown = sorted(set(params) - allowed)
+    if unknown:
+        raise ValueError(
+            f"unknown kernel parameter(s) {', '.join(unknown)}; expected subset of {sorted(allowed)}"
+        )
+    return {k: v for k, v in params.items() if v is not None}
+
+
+def _solve_linear_system(a: list[list[float]], b: list[float]) -> list[float]:
+    """Small dense Gaussian elimination with partial pivoting (pure-Python fallback when NumPy is absent)."""
+    n = len(b)
+    m = [row[:] + [rhs] for row, rhs in zip(a, b)]
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(m[r][col]))
+        if abs(m[pivot][col]) < 1e-12:
+            raise ValueError("singular tone-curve system; check for duplicate x points")
+        if pivot != col:
+            m[col], m[pivot] = m[pivot], m[col]
+        div = m[col][col]
+        for j in range(col, n + 1):
+            m[col][j] /= div
+        for r in range(n):
+            if r == col:
+                continue
+            factor = m[r][col]
+            if factor != 0.0:
+                for j in range(col, n + 1):
+                    m[r][j] -= factor * m[col][j]
+    return [m[i][n] for i in range(n)]
+
+
+def _fit_polynomial(xs: list[float], ys: list[float], degree: int) -> list[float]:
+    """Fit least-squares polynomial coefficients `[c0, c1, ..., c_d]` (ascending powers)."""
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+
+        coeffs_desc = np.polyfit(np.asarray(xs, dtype=float), np.asarray(ys, dtype=float), degree)
+        return [float(c) for c in reversed(coeffs_desc)]
+    except ImportError:
+        # Normal equations (A^T A) c = A^T y for small degree (<= 7) on [0, 1].
+        m = degree + 1
+        ata = [[0.0] * m for _ in range(m)]
+        aty = [0.0] * m
+        for x, y in zip(xs, ys):
+            powers = [1.0]
+            for _ in range(degree):
+                powers.append(powers[-1] * x)
+            for i in range(m):
+                aty[i] += powers[i] * y
+                for j in range(m):
+                    ata[i][j] += powers[i] * powers[j]
+        return _solve_linear_system(ata, aty)
+
+
+def _horner_expr(var: str, coeffs_asc: Sequence[float]) -> str:
+    """Emit a Horner-form polynomial expression in `var` for ascending coefficients `[c0..cd]`."""
+    expr = _f(coeffs_asc[-1])
+    for c in reversed(coeffs_asc[:-1]):
+        expr = f"({expr} * {var} + {_f(c)})"
+    return expr
+
+
+@dataclass(frozen=True)
+class Kernel:
+    """Programmable `kernel.fx@1` specification authored from Python and executed by Rust/WGSL."""
+
+    fx: str = "kernel.fx@1"
+    params: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def stdlib(cls, id: str, **params: Any) -> Kernel:
+        """Select one of Kerf's built-in mathematical stdlib kernels (`optics.*`, `grade.*`, `stylize.*`, `matte.*`)."""
+        if id not in _STDLIB_FX_SET:
+            raise ValueError(
+                f"unknown kernel.fx stdlib `{id}`; expected one of {STDLIB_FX}"
+            )
+        clean = _filter_user_params(params, allow_mix=True)
+        return cls(params={"stdlib": id, **clean})
+
+    @classmethod
+    def op(cls, op: str, **params: Any) -> Kernel:
+        """Select one of the 6 unified operators (`map`, `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`)."""
+        if op not in _KERNEL_OP_SET:
+            raise ValueError(f"unknown kernel.fx op `{op}`; expected one of {KERNEL_OPS}")
+        clean = _filter_user_params(params, allow_mix=True)
+        return cls(params={"op": op, **clean})
+
+    @classmethod
+    def dsl(cls, code: str, **params: Any) -> Kernel:
+        """Compile an inline Kerf Kernel DSL expression (`vec4` or `vec3` result) executed on CPU/GPU."""
+        src = str(code).strip()
+        if not src:
+            raise ValueError("Kernel.dsl() requires non-empty Kerf Kernel DSL code")
+        clean = _filter_user_params(params, allow_mix=True)
+        return cls(params={"code": src, **clean})
+
+    @classmethod
+    def color_matrix(
+        cls,
+        matrix: Sequence[Sequence[float]],
+        offset: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        srgb: bool = False,
+        mix: Any = 1.0,
+    ) -> Kernel:
+        """Compile a Python/NumPy 3×3 color matrix + RGB offset into fused premult-safe Kernel DSL."""
+        rows = [[float(v) for v in row] for row in matrix]
+        if len(rows) != 3 or any(len(r) != 3 for r in rows):
+            raise ValueError("color_matrix expects a 3×3 matrix")
+        off = [float(v) for v in offset]
+        if len(off) != 3:
+            raise ValueError("color_matrix offset expects 3 values (r, g, b)")
+        for v in [x for r in rows for x in r] + off:
+            if not math.isfinite(v):
+                raise ValueError("color_matrix entries and offset must be finite")
+
+        def _row_expr(r: list[float], b: float) -> str:
+            return (
+                f"({_f(r[0])} * rgb.x + {_f(r[1])} * rgb.y + {_f(r[2])} * rgb.z + {_f(b)})"
+            )
+
+        in_space = "let rgb = lin_to_srgb(raw);" if srgb else "let rgb = raw;"
+        out_space = "let out_rgb = srgb_to_lin(mapped);" if srgb else "let out_rgb = mapped;"
+        code = (
+            "let a = clamp(color.w, 0.0, 1.0); "
+            "let raw = color.xyz / max(a, 1e-6); "
+            f"{in_space} "
+            f"let mapped = vec3({_row_expr(rows[0], off[0])}, "
+            f"{_row_expr(rows[1], off[1])}, {_row_expr(rows[2], off[2])}); "
+            f"{out_space} "
+            "vec4(out_rgb * a, color.w)"
+        )
+        return cls.dsl(code, mix=mix)
+
+    @classmethod
+    def cdl(
+        cls,
+        slope: Sequence[float] = (1.0, 1.0, 1.0),
+        offset: Sequence[float] = (0.0, 0.0, 0.0),
+        power: Sequence[float] = (1.0, 1.0, 1.0),
+        saturation: float = 1.0,
+        *,
+        mix: Any = 1.0,
+    ) -> Kernel:
+        """Compile an exact 10-DoF sign-preserving ASC CDL grade into one fused Kernel DSL stage."""
+        sl = [float(v) for v in slope]
+        of = [float(v) for v in offset]
+        pw = [float(v) for v in power]
+        sat = float(saturation)
+        if len(sl) != 3 or len(of) != 3 or len(pw) != 3:
+            raise ValueError("cdl expects 3-element slope, offset, and power tuples")
+        if any(p < 1e-6 or not math.isfinite(p) for p in pw):
+            raise ValueError("cdl power values must be finite and >= 1e-6")
+        if not math.isfinite(sat):
+            raise ValueError("cdl saturation must be finite")
+
+        code = (
+            "let a = clamp(color.w, 0.0, 1.0); "
+            "let raw = color.xyz / max(a, 1e-6); "
+            f"let sop = raw * vec3({_f(sl[0])}, {_f(sl[1])}, {_f(sl[2])}) "
+            f"+ vec3({_f(of[0])}, {_f(of[1])}, {_f(of[2])}); "
+            f"let p = vec3({_f(pw[0])}, {_f(pw[1])}, {_f(pw[2])}); "
+            "let pwr = sign(sop) * pow(abs(sop), p); "
+            "let y = luma(pwr); "
+            f"let out_rgb = mix(vec3(y, y, y), pwr, {_f(sat)}); "
+            "vec4(out_rgb * a, color.w)"
+        )
+        return cls.dsl(code, mix=mix)
+
+    @classmethod
+    def tone_curve(
+        cls,
+        xs: Sequence[float],
+        ys: Sequence[float],
+        *,
+        degree: int | None = None,
+        srgb: bool = True,
+        mix: Any = 1.0,
+    ) -> Kernel:
+        """Fit a smooth polynomial to `(xs, ys)` control points in Python and compile to Horner Kernel DSL.
+
+        Extrapolates linearly above `max(max(xs), 1.0)` using the fitted derivative at that
+        breakpoint so HDR highlights stay smooth and never explode.
+        """
+        x_list = [float(x) for x in xs]
+        y_list = [float(y) for y in ys]
+        if len(x_list) != len(y_list) or len(x_list) < 2:
+            raise ValueError("tone_curve requires matching xs and ys with at least 2 points")
+        if any(not math.isfinite(v) for v in x_list + y_list):
+            raise ValueError("tone_curve points must be finite")
+        deg = min(len(x_list) - 1, 5) if degree is None else int(degree)
+        if not (1 <= deg <= 7) or deg >= len(x_list):
+            raise ValueError(
+                f"tone_curve degree must be in 1..=min(7, len(xs)-1), got {deg}"
+            )
+        if len(set(x_list)) <= deg:
+            raise ValueError(
+                f"tone_curve requires at least {deg + 1} distinct x values for degree {deg}"
+            )
+        coeffs = _fit_polynomial(x_list, y_list, deg)
+        x_max = max(max(x_list), 1.0)
+        # Slope at x = x_max for smooth HDR linear tail above x_max (clamped non-negative).
+        slope_at_top = max(
+            sum(k * c * (x_max ** (k - 1)) for k, c in enumerate(coeffs) if k >= 1),
+            0.0,
+        )
+        poly_r = _horner_expr("x.x", coeffs)
+        poly_g = _horner_expr("x.y", coeffs)
+        poly_b = _horner_expr("x.z", coeffs)
+        in_space = "let s = lin_to_srgb(max(raw, vec3(0.0)));" if srgb else "let s = max(raw, vec3(0.0));"
+        out_space = (
+            "let out_rgb = srgb_to_lin(max(curved, vec3(0.0)));"
+            if srgb
+            else "let out_rgb = max(curved, vec3(0.0));"
+        )
+        code = (
+            "let a = clamp(color.w, 0.0, 1.0); "
+            "let raw = color.xyz / max(a, 1e-6); "
+            f"{in_space} "
+            f"let x = clamp(s, vec3(0.0), vec3({_f(x_max)})); "
+            f"let over = max(s - vec3({_f(x_max)}), vec3(0.0)); "
+            f"let curved = vec3({poly_r}, {poly_g}, {poly_b}) + over * {_f(slope_at_top)}; "
+            f"{out_space} "
+            "vec4(out_rgb * a, color.w)"
+        )
+        return cls.dsl(code, mix=mix)
+
+    @classmethod
+    def conv1d(
+        cls,
+        weights: Sequence[float],
+        *,
+        axis: str | tuple[float, float] = "x",
+        step_px: float = 1.0,
+        normalize: bool = True,
+        convolve_alpha: bool | None = None,
+        mix: Any = 1.0,
+    ) -> Kernel:
+        """Compile an odd-length 1D FIR filter computed in Python/NumPy into an unrolled Kernel DSL stencil.
+
+        By default (`convolve_alpha=None`), blurs (`normalize=True` and all weights >= 0) convolve
+        RGBA premultiplied alpha smoothly, while sharpening/edge kernels (negative weights or
+        `normalize=False`) preserve the original pixel alpha `color.w` to avoid alpha overshoot or
+        accidental transparency.
+        """
+        w = [float(v) for v in weights]
+        if not w or len(w) % 2 == 0:
+            raise ValueError("conv1d requires an odd non-empty sequence of weights")
+        if len(w) > _MAX_CONV1D_TAPS:
+            raise ValueError(f"conv1d supports at most {_MAX_CONV1D_TAPS} taps, got {len(w)}")
+        if any(not math.isfinite(v) for v in w):
+            raise ValueError("conv1d weights must be finite")
+        step = float(step_px)
+        if not math.isfinite(step) or step <= 0.0:
+            raise ValueError("conv1d step_px must be positive and finite")
+        if normalize:
+            total = sum(w)
+            if abs(total) < 1e-12:
+                raise ValueError("cannot normalize conv1d weights whose sum is zero")
+            w = [v / total for v in w]
+
+        if axis == "x":
+            dx, dy = 1.0, 0.0
+        elif axis == "y":
+            dx, dy = 0.0, 1.0
+        elif isinstance(axis, (tuple, list)) and len(axis) == 2:
+            dx, dy = float(axis[0]), float(axis[1])
+            if not (math.isfinite(dx) and math.isfinite(dy)) or (dx == 0.0 and dy == 0.0):
+                raise ValueError("conv1d axis vector must be finite and non-zero")
+        else:
+            raise ValueError("conv1d axis must be 'x', 'y', or a (dx, dy) 2-tuple")
+
+        blur_alpha = (
+            convolve_alpha
+            if convolve_alpha is not None
+            else (normalize and all(v >= 0.0 for v in w))
+        )
+
+        half = len(w) // 2
+        terms: list[str] = []
+        for idx, weight in enumerate(w):
+            offset = idx - half
+            if abs(weight) < 1e-12:
+                continue
+            if offset == 0:
+                terms.append(f"sample(color, uv) * {_f(weight)}")
+            else:
+                terms.append(f"sample(color, uv + step_uv * {_f(float(offset))}) * {_f(weight)}")
+        if not terms:
+            return cls.dsl("vec4(0.0, 0.0, 0.0, color.w)", mix=mix)
+        accum = " + ".join(terms)
+        if blur_alpha:
+            code = (
+                f"let step_uv = vec2({_f(dx * step)}, {_f(dy * step)}) / max(size, vec2(1.0, 1.0)); "
+                f"{accum}"
+            )
+        else:
+            code = (
+                f"let step_uv = vec2({_f(dx * step)}, {_f(dy * step)}) / max(size, vec2(1.0, 1.0)); "
+                f"let acc = {accum}; "
+                "vec4(acc.xyz, color.w)"
+            )
+        return cls.dsl(code, mix=mix)
+
+    @classmethod
+    def gaussian_1d(
+        cls,
+        sigma_px: float,
+        *,
+        axis: str | tuple[float, float] = "x",
+        radius: int | None = None,
+        mix: Any = 1.0,
+    ) -> Kernel:
+        """Compute exact discrete 1D Gaussian weights in Python and compile to a Kernel DSL pass."""
+        sigma = float(sigma_px)
+        if not math.isfinite(sigma) or sigma <= 0.0:
+            raise ValueError("gaussian_1d sigma_px must be positive and finite")
+        r = min(max(int(math.ceil(3.0 * sigma)), 1), _MAX_CONV1D_TAPS // 2) if radius is None else int(radius)
+        if r < 1 or 2 * r + 1 > _MAX_CONV1D_TAPS:
+            raise ValueError(f"gaussian_1d radius must be in 1..={_MAX_CONV1D_TAPS // 2}")
+        weights = [math.exp(-0.5 * (k / sigma) ** 2) for k in range(-r, r + 1)]
+        return cls.conv1d(weights, axis=axis, step_px=1.0, normalize=True, mix=mix)
+
+
+@dataclass(frozen=True)
+class Transition:
+    """Programmable `kernel.transition@1` specification authored from Python and executed by Rust/WGSL."""
+
+    fx: str = "kernel.transition@1"
+    params: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def stdlib(cls, id: str, **params: Any) -> Transition:
+        """Select one of Kerf's built-in mathematical transition kernels (`transition.*`)."""
+        if id not in _STDLIB_TRANSITION_SET:
+            raise ValueError(
+                f"unknown kernel.transition stdlib `{id}`; expected one of {STDLIB_TRANSITIONS}"
+            )
+        clean = _filter_user_params(params, allow_mix=False)
+        return cls(params={"stdlib": id, **clean})
+
+    @classmethod
+    def dsl(cls, code: str, **params: Any) -> Transition:
+        """Compile an inline Kerf Kernel DSL transition mixing `a`, `b`, and progress `u` (0..1)."""
+        src = str(code).strip()
+        if not src:
+            raise ValueError("Transition.dsl() requires non-empty Kerf Kernel DSL code")
+        clean = _filter_user_params(params, allow_mix=False)
+        return cls(params={"code": src, **clean})
+
+    @classmethod
+    def dissolve(cls) -> Transition:
+        return cls.stdlib("transition.dissolve")
+
+    @classmethod
+    def wipe(cls, *, angle_deg: Any = 0.0, softness: Any = 0.04) -> Transition:
+        return cls.stdlib("transition.wipe", p0=angle_deg, p1=softness)
+
+    @classmethod
+    def dip(cls, *, color: str = "#000000") -> Transition:
+        return cls.stdlib("transition.dip", c0=color)
+
+    @classmethod
+    def whip_blur(cls, *, strength: Any = 1.0) -> Transition:
+        return cls.stdlib("transition.whip_blur", p0=strength)
+
+
+def compile_check(
+    target: Kernel | Transition | str,
+    *,
+    kind: str = "fx",
+    kerf_bin: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compile-check a [`Kernel`], [`Transition`], or raw DSL string against the real Rust `kerf` compiler.
+
+    Pipes a minimal in-memory `.kerf` document to `kerf check -` without writing any files.
+    Raises [`kerf.DocumentError`] with the exact byte offset and error message when the DSL fails to
+    compile, or returns the `kerf check` JSON dict (`{"ok": True, ...}`) when valid.
+    """
+    import json
+
+    from .project import DocumentError, KerfError, Project
+
+    proj = Project("_kernel_check")
+    seq = proj.sequence("s1", rate=24, size=(64, 64))
+    if isinstance(target, Kernel):
+        c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
+        c1.fx(target)
+    elif isinstance(target, Transition):
+        c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
+        c2 = seq.solid("c2", track="V1", at="24f", dur="24f", color="#ffffff")
+        seq.transition(c1, c2, fx=target, dur="12f")
+    elif isinstance(target, str):
+        if kind == "fx":
+            c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
+            c1.fx(Kernel.dsl(target))
+        elif kind == "transition":
+            c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
+            c2 = seq.solid("c2", track="V1", at="24f", dur="24f", color="#ffffff")
+            seq.transition(c1, c2, fx=Transition.dsl(target), dur="12f")
+        else:
+            raise ValueError(f"compile_check kind must be 'fx' or 'transition', got {kind!r}")
+    else:
+        raise TypeError("compile_check expects a Kernel, Transition, or DSL code string")
+
+    try:
+        res = proj._run_kerf(["check", "-"], input_text=proj.to_kerf(), kerf_bin=kerf_bin)
+        return json.loads(res.stdout)
+    except KerfError as err:
+        detail = str(err)
+        # Extract structured document/kernel `errors` from JSON stdout; re-raise non-document KerfErrors.
+        for line in reversed(detail.splitlines()):
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    payload = json.loads(line)
+                    errs = payload.get("errors")
+                    if isinstance(errs, list) and errs:
+                        msgs = [
+                            str(e.get("message", e)) if isinstance(e, dict) else str(e)
+                            for e in errs
+                        ]
+                        raise DocumentError("; ".join(msgs)) from err
+                except json.JSONDecodeError:
+                    pass
+        raise

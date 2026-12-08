@@ -322,7 +322,7 @@ pub(crate) const MEDIA: RowDef = RowDef {
 pub(crate) const RENDER: RowDef = RowDef {
     code: "render",
     name: "Renders",
-    codes: &["unrenderable"],
+    codes: &["unrenderable", "kernel.compile"],
     noun: "unrenderable",
     limit: None,
 };
@@ -468,6 +468,46 @@ pub fn check_with_catalog(project: &Project, catalog: &Catalog, dir: &Path) -> C
             ));
         }
     }
+    let mut kernel_error_sequences = std::collections::HashSet::new();
+    for err in kerf_compose::validate_kernels(project) {
+        kernel_error_sequences.insert(err.sequence.clone());
+        let mut finding = Finding::new(
+            Severity::Error,
+            "kernel.compile",
+            Some(err.entity.as_str()),
+            err.message,
+        );
+        finding.sequence = Some(err.sequence);
+        findings.push(finding);
+    }
+    // Propagate kernel compile failures across nested sequence clips so an outer sequence
+    // embedding a broken inner sequence does not emit a duplicate generic `unrenderable` row.
+    if !kernel_error_sequences.is_empty() {
+        loop {
+            let mut grew = false;
+            for sequence in &project.sequences {
+                if kernel_error_sequences.contains(sequence.id.as_str()) {
+                    continue;
+                }
+                let embeds_broken = sequence.tracks.iter().filter(|t| t.enabled).any(|t| {
+                    t.clips.iter().filter(|c| c.enabled).any(|c| {
+                        matches!(
+                            &c.content,
+                            Content::Sequence { sequence: nested, .. }
+                                if kernel_error_sequences.contains(nested.as_str())
+                        )
+                    })
+                });
+                if embeds_broken {
+                    kernel_error_sequences.insert(sequence.id.to_string());
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
     for sequence in &project.sequences {
         let id = sequence.id.as_str();
         // A sequence with nothing on it yet is no fault of a cut: a new project's first one
@@ -483,6 +523,9 @@ pub fn check_with_catalog(project: &Project, catalog: &Catalog, dir: &Path) -> C
             );
             finding.sequence = Some(id.to_owned());
             findings.push(finding);
+            continue;
+        }
+        if kernel_error_sequences.contains(id) {
             continue;
         }
         if let Err(error) = kerf_engine::render::renderable_with_catalog(project, catalog, Some(id))

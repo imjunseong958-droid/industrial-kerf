@@ -631,6 +631,41 @@ pub(crate) fn run_check(
 
     match kerf_lang::parse_document(&current_text, catalog) {
         Ok(mut parsed) => {
+            let kernel_errors = kerf_engine::compose::validate_kernels(&parsed.project);
+            if !kernel_errors.is_empty() {
+                let formatted: Vec<Value> = kernel_errors
+                    .iter()
+                    .map(|err| {
+                        json!({
+                            "code": "kernel.compile",
+                            "sequence": err.sequence,
+                            "entity": err.entity,
+                            "line": Value::Null,
+                            "column": Value::Null,
+                            "message": err.message,
+                        })
+                    })
+                    .collect();
+                let mut out = json!({
+                    "ok": false,
+                    "path": path,
+                    "errors": formatted,
+                    "fixes": extract_suggested_scripts(&parsed.warnings),
+                    "applied_fixes": applied_scripts,
+                });
+                if !failed_fixes.is_empty() {
+                    out["failed_fixes"] = json!(failed_fixes);
+                }
+                if view {
+                    out["view"] = document_view(&parsed.project, catalog, &current_text, view_fps);
+                }
+                crate::say!("{}", serde_json::to_string(&out)?);
+                bail!(
+                    "{} validation error(s) in {}",
+                    kernel_errors.len(),
+                    path.display()
+                );
+            }
             let fixes = extract_suggested_scripts(&parsed.warnings);
             // As the document writes it: before its paths are made the folder's.
             let read =

@@ -1566,3 +1566,79 @@ pub(super) fn sequence_audio_at(sequence: &SequencePlan, at: Time) -> ([f32; 4],
     }
     (bands, onset)
 }
+
+/// A Kernel DSL compile failure discovered during static project validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelCompileError {
+    /// Sequence containing the clip or transition.
+    pub sequence: String,
+    /// Clip id (for `kernel.fx`) or transition id (for `kernel.transition`).
+    pub entity: String,
+    /// Human-readable error including entity context and byte offset from `kerf-kernel`.
+    pub message: String,
+}
+
+/// Compile-check every inline `code` expression on `kernel.fx` (`op=map`) and
+/// `kernel.transition` across all sequences in `project`.
+///
+/// Unknown `stdlib` ids are validated by `kerf_model::validate`; this function focuses on
+/// compiling inline Kernel DSL `code` so syntax, type, and limit errors surface at check/edit
+/// time instead of failing silently at render time.
+pub fn validate_kernels(project: &kerf_model::Project) -> Vec<KernelCompileError> {
+    let mut errors = Vec::new();
+    for sequence in &project.sequences {
+        for track in &sequence.tracks {
+            if !track.enabled {
+                continue;
+            }
+            for clip in &track.clips {
+                if !clip.enabled {
+                    continue;
+                }
+                for (index, effect) in clip.effects.iter().enumerate() {
+                    if !effect.enabled
+                        || effect.fx.as_str() != KERNEL_FX
+                        || kernel_op(&effect.params) != KernelOp::Map
+                    {
+                        continue;
+                    }
+                    let code = static_text(&effect.params, "code").unwrap_or("").trim();
+                    if code.is_empty() {
+                        continue;
+                    }
+                    if let Err(err) = compile_cached(&[code.to_owned()]) {
+                        errors.push(KernelCompileError {
+                            sequence: sequence.id.to_string(),
+                            entity: clip.id.to_string(),
+                            message: format!(
+                                "clip `{}` effect #{} (`kernel.fx`): {err}",
+                                clip.id,
+                                index + 1
+                            ),
+                        });
+                    }
+                }
+            }
+            for transition in &track.transitions {
+                if transition.fx.as_str() != KERNEL_TRANSITION {
+                    continue;
+                }
+                let code = static_text(&transition.params, "code").unwrap_or("").trim();
+                if code.is_empty() {
+                    continue;
+                }
+                if let Err(err) = compile_cached(&[code.to_owned()]) {
+                    errors.push(KernelCompileError {
+                        sequence: sequence.id.to_string(),
+                        entity: transition.id.to_string(),
+                        message: format!(
+                            "transition `{}` (`kernel.transition`): {err}",
+                            transition.id
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    errors
+}

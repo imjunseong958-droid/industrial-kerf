@@ -37,13 +37,14 @@ output and the files it wrote. Runs in `auto` mode, otherwise saved and the user
 
 ## Dual-layer authoring & on-demand manuals
 - Use built-in tools for timeline editing, deterministic inspection/QC, Rust fitting/tracking, \
-G-buffer bundles, neural preview, and proposals. Author procedural 3D `.glb` assets and 4D \
-reconstructed footage worlds in Python with the `kerf` SDK (`Scene3D`, `Project`, `World`) via \
+G-buffer bundles, neural preview, and proposals. Author procedural 3D `.glb` assets, 4D \
+reconstructed footage worlds, and math-computed filters/transitions (`Kernel`/`Transition` + NumPy) \
+in Python with the `kerf` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`) via \
 the `run` tool and stage non-destructively with `Project.stage_proposal()` / \
 `World.stage_proposal()` (`look(help=\"python\")`).
 - Detailed field glossaries live on demand in `look(help=\"<topic>\")` (or `kerf://manual/<topic>`): \
 `cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, \
-`stability`, `edit`, `presets`, `steps`, `handoff`, `python`, `reference`.
+`stability`, `edit`, `presets`, `steps`, `handoff`, `python`, `kernel`, `reference`.
 - Load matching editorial playbooks on demand via `look(skill=\"<name>\")` (or `kerf://skill/<name>`).
 
 ## Editorial standards
@@ -152,7 +153,7 @@ fn true_or_object(_: &mut SchemaGenerator) -> Schema {
 pub(super) struct LookInput {
     /// Load a full editorial playbook by exact name (or `""` to list all). Use alone.
     pub(super) skill: Option<String>,
-    /// Load a detailed tool/workflow manual (`cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, `stability`, `edit`, `presets`, `steps`, `handoff`, `python`, `reference`; `""` lists topics). Use alone.
+    /// Load a detailed tool/workflow manual (`cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, `stability`, `edit`, `presets`, `steps`, `handoff`, `python`, `kernel`, `reference`; `""` lists topics). Use alone.
     pub(super) help: Option<String>,
     /// Inspect a `.kerfpreset` file (slots, `fits`, `made`). Use alone; see `help: "presets"`.
     pub(super) preset: Option<String>,

@@ -47,7 +47,7 @@ const UNSEEN: &[&str] = &[".git", "target", "node_modules", "__pycache__"];
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RunInput {
-    /// Python source to save as `scripts/<name>.py` and run. `from kerf import Scene3D, Material, Project, World` is available (`look(help="python")`).
+    /// Python source to save as `scripts/<name>.py` and run. `from kerf import Scene3D, Material, Project, World, Kernel, Transition` is available (`look(help="python")`).
     script: Option<String>,
     /// Instead of `script`: a `.py` file already in the project (relative path) to run.
     file: Option<String>,
@@ -64,7 +64,7 @@ struct RunInput {
 
 pub(super) fn metadata() -> (&'static str, Value, ToolAnnotations) {
     (
-        "Run a Python authoring script with the `kerf` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), 4D footage worlds (`World`), and timeline changes staged as a proposal (`Project.stage_proposal()`). Returns exit status, the end of stdout/stderr, and the files it `wrote`. Runs in `auto` mode; otherwise the script is saved and the user is asked (`asked`). See `look(help=\"python\")`.",
+        "Run a Python authoring script with the `kerf` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), 4D footage worlds (`World`), math-computed filters/transitions (`Kernel`/`Transition`), and timeline changes staged as a proposal (`Project.stage_proposal()`). Returns exit status, the end of stdout/stderr, and the files it `wrote`. Runs in `auto` mode; otherwise the script is saved and the user is asked (`asked`). See `look(help=\"python\")`.",
         input_schema::<RunInput>(),
         ToolAnnotations {
             read_only_hint: Some(false),
