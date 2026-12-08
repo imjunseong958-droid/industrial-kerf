@@ -1,6 +1,8 @@
-//! A picture's foreground, resized and cropped pictures (`kerf picture`), and the procedural
-//! glTF scene builder (`kerf scene`). Pure Rust with zero FFmpeg or GPU dependencies.
+//! Picture foreground/resize/crop helpers (`kerf picture`), the procedural glTF scene builder
+//! (`kerf scene`), and deterministic multi-frame camera projection onto authored meshes
+//! (`kerf scene`, `op: "project"`). Pure Rust with zero FFmpeg or GPU dependencies.
 
 pub mod picture;
+pub mod projection;
 mod resample;
 pub mod scene_glb;

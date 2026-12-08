@@ -313,6 +313,19 @@ pub fn png_of(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Greyscale bytes (`width * height`), a row after a row, as an 8-bit PNG.
+pub fn png_grey_of(grey: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder.set_depth(png::BitDepth::Eight);
+    let failed = |e: png::EncodingError| EngineError::msg(format!("writing a PNG: {e}"));
+    let mut writer = encoder.write_header().map_err(failed)?;
+    writer.write_image_data(grey).map_err(failed)?;
+    writer.finish().map_err(failed)?;
+    Ok(out)
+}
+
 /// What `kerf scene` reads with `op: "png"`: a picture's raw bytes to write as a PNG.
 #[derive(Clone, Debug, Deserialize)]
 pub struct PngSpec {

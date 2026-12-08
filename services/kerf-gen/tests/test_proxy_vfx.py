@@ -414,6 +414,33 @@ class ProxyVfxTest(unittest.TestCase):
             self.assertEqual(len(loaded), 1)
             self.assertEqual(loaded[0].size, (32, 24))
 
+    def test_solar_renderer_forwards_guide_projected(self):
+        from kerf_gen.models import solar_renderer
+
+        self.assertIn("guide_projected", solar_renderer.SPEC["reads"])
+        payload = solar_renderer.build_payload(
+            {
+                "guide": "c.mp4",
+                "guides": {
+                    "depth": "d.mp4",
+                    "normals": "n.mp4",
+                    "motion": "m.mp4",
+                    "ids": "i.mp4",
+                    "trust": "t.mp4",
+                    "projected": "p.mp4",
+                },
+                "prompt": "test",
+            },
+            "out.mp4",
+        )
+        self.assertEqual(payload["guide_projected"], "p.mp4")
+
+        payload_none = solar_renderer.build_payload(
+            {"guide": "c.mp4", "guides": {}, "prompt": "test"},
+            "out.mp4",
+        )
+        self.assertIsNone(payload_none["guide_projected"])
+
     def test_lagrangian_3d_advection_disocclusion_bridge_and_mdl_multipass_bandwidth(self):
         try:
             import numpy as np
@@ -428,6 +455,7 @@ class ProxyVfxTest(unittest.TestCase):
         for mod in (wan_vace, solar_renderer):
             for key in ("guide", "guide_depth", "guide_normals", "guide_motion", "guide_ids", "guide_trust"):
                 self.assertIn(key, mod.SPEC["reads"])
+        self.assertIn("guide_projected", solar_renderer.SPEC["reads"])
 
         payload = solar_renderer.build_payload(
             {
@@ -438,6 +466,7 @@ class ProxyVfxTest(unittest.TestCase):
                     "motion": "m.mp4",
                     "ids": "i.mp4",
                     "trust": "t.mp4",
+                    "projected": "p.mp4",
                 },
                 "prompt": "test",
             },
@@ -445,6 +474,7 @@ class ProxyVfxTest(unittest.TestCase):
         )
         self.assertEqual(payload["guide_motion"], "m.mp4")
         self.assertEqual(payload["guide_ids"], "i.mp4")
+        self.assertEqual(payload["guide_projected"], "p.mp4")
 
         # 2. 3D-guided Lagrangian advection enforces strict zero-edit identity when `prev_c == new_c`
         #    (never drifting moving objects along inter-frame optical flow), and uses Kerf's

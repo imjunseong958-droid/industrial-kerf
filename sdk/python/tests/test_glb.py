@@ -563,5 +563,144 @@ class GlbByWorkerOrAlone(unittest.TestCase):
         self.assertEqual(read_glb(scene.to_glb_bytes()).json["nodes"][0]["mesh"], 0)
 
 
+class ProjectMeshTexturesTests(unittest.TestCase):
+    def test_projects_raw_and_png_frames_with_sheaf_and_optional_fill_without_numpy(self):
+        from kerf import ProjectedTextures, project_mesh_textures
+        from kerf.glb import Material
+
+        positions = [
+            [-0.4, -0.35, 0.0],
+            [0.4, -0.35, 0.0],
+            [0.4, 0.35, 0.0],
+            [-0.4, 0.35, 0.0],
+        ]
+        # Map quad to left half of UV space so right half stays unobserved.
+        uvs = [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]
+        triangles = [[0, 1, 2], [0, 2, 3]]
+        w, h = 64, 40
+        frame0 = bytes([160, 110, 80]) * (w * h)
+        # Frame 1 scaled darker in sRGB (~half brightness) to test sheaf exposure harmonization.
+        frame1 = bytes([118, 80, 58]) * (w * h)
+        # Frame 2 identical to frame0 passed as a PNG produced by the engine.
+        png_obs = kg.tex_checker(w, h, a="#a06e50", b="#a06e50", cells=2)
+        identity_pose = {
+            "r": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "t": [0.0, 0.0, 0.0],
+        }
+        full_mask = bytes([255]) * (w * h)
+
+        projected = project_mesh_textures(
+            positions,
+            uvs,
+            triangles,
+            [
+                {"rgb_bytes": frame0, "width": w, "height": h, "mask": full_mask, "object_pose": identity_pose},
+                {"rgb_bytes": frame1, "width": w, "height": h, "camera": {"x": 0.02}},
+                {"image": png_obs, "camera": {"x": -0.02}},
+            ],
+            width=32,
+            height=32,
+            fill_holes="anisotropic",
+            pde_iters=8,
+            fit_specular=False,
+            exposure_mode="scalar",
+            estimate_lighting=True,
+            include_raw_fields=True,
+        )
+        self.assertIsInstance(projected, ProjectedTextures)
+        self.assertTrue(projected.rgb_png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(projected.trust_png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(projected.residual_png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertIsNotNone(projected.filled_png)
+        self.assertTrue(projected.filled_png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(projected.observed_ratio, 0.95)
+        self.assertGreater(projected.mean_precision, 0.5)
+        self.assertLess(projected.mean_residual, 0.03)
+        self.assertEqual(len(projected.precision_f32), 32 * 32 * 4)
+        self.assertEqual(len(projected.anisotropy_f32), 32 * 32 * 12)
+        self.assertIsNotNone(projected.sh_probe)
+        self.assertEqual(len(projected.sheaf["gains"]), 3)
+        self.assertAlmostEqual(projected.sheaf["gains"][0][0], 1.0, places=6)
+        self.assertLess(projected.sheaf["gains"][1][0], 0.75)
+        # Ephemeral tempdir output keys must be stripped from returned report.
+        for path_key in ("out", "filled_out", "trust_out", "residual_out", "precision_out", "anisotropy_out"):
+            self.assertNotIn(path_key, projected.report)
+        self.assertNotIn("kerf_proj_", str(projected.report))
+
+        # Half-masked single observation drops observed ratio accordingly.
+        half_mask = bytearray([255]) * (w * h)
+        for y in range(h):
+            for x in range(w // 2, w):
+                half_mask[y * w + x] = 0
+        masked = project_mesh_textures(
+            positions,
+            uvs,
+            triangles,
+            [{"rgb_bytes": frame0, "width": w, "height": h, "mask": bytes(half_mask)}],
+            width=32,
+            height=32,
+            fit_specular=False,
+        )
+        self.assertGreater(masked.observed_ratio, 0.35)
+        self.assertLess(masked.observed_ratio, 0.60)
+
+        # 2D list mask uses NumPy `> 0` semantics (negative & NaN are invalid = 0).
+        neg_mask = [[-1.0, float("nan"), 0.0, 0.0] for _ in range(3)]
+        all_masked = project_mesh_textures(
+            positions,
+            uvs,
+            triangles,
+            [{"rgb_bytes": bytes([200, 150, 100]) * 12, "width": 4, "height": 3, "mask": neg_mask}],
+            width=8,
+            height=8,
+            fit_specular=False,
+        )
+        self.assertEqual(all_masked.observed_ratio, 0.0)
+
+        # Output PNG plugs straight into an authored Scene3D GLB material.
+        scene = Scene3D("projected")
+        scene.quad(1.0, 1.0, mat=Material(texture=projected.filled_png, unlit=True))
+        doc = read_glb(scene.to_glb_bytes())
+        self.assertEqual(len(doc.json["images"]), 1)
+
+    def test_rejects_invalid_projection_inputs(self):
+        from kerf import project_mesh_textures
+
+        positions = [[-0.4, -0.35, 0.0], [0.4, -0.35, 0.0], [0.4, 0.35, 0.0]]
+        uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]
+        triangles = [[0, 1, 2]]
+        frame = bytes([128, 128, 128]) * 6
+        png_obs = kg.tex_checker(3, 2, a="#808080", b="#808080", cells=1)
+        eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        base_obs = [{"rgb_bytes": frame, "width": 3, "height": 2}]
+
+        bad_calls = [
+            # Out-of-bounds triangle index
+            lambda: project_mesh_textures(positions, uvs, [[0, 1, 9]], base_obs, width=8, height=8),
+            # Float/bool triangle index & bool atlas dimension
+            lambda: project_mesh_textures(positions, uvs, [[0.5, 1, 2]], base_obs, width=8, height=8),
+            lambda: project_mesh_textures(positions, uvs, [[False, True, 2]], base_obs, width=8, height=8),
+            lambda: project_mesh_textures(positions, uvs, triangles, base_obs, width=True, height=8),
+            # Quad instead of triangle / 4D vertex instead of 3D
+            lambda: project_mesh_textures(positions, uvs, [[0, 1, 2, 0]], base_obs, width=8, height=8),
+            lambda: project_mesh_textures([[0, 0, 0, 1], positions[1], positions[2]], uvs, triangles, base_obs, width=8, height=8),
+            # Both rgb_bytes and image
+            lambda: project_mesh_textures(positions, uvs, triangles, [{"rgb_bytes": frame, "image": png_obs, "width": 3, "height": 2}], width=8, height=8),
+            # Unknown observation key & unknown camera key
+            lambda: project_mesh_textures(positions, uvs, triangles, [{"rgb_bytes": frame, "width": 3, "height": 2, "pose": {}}], width=8, height=8),
+            lambda: project_mesh_textures(positions, uvs, triangles, [{"rgb_bytes": frame, "width": 3, "height": 2, "camera": {"yaw": 10.0}}], width=8, height=8),
+            # Dual r and R in object_pose & non-iterable pose
+            lambda: project_mesh_textures(positions, uvs, triangles, [{"rgb_bytes": frame, "width": 3, "height": 2, "object_pose": {"r": eye, "R": eye, "t": [0, 0, 0]}}], width=8, height=8),
+            lambda: project_mesh_textures(positions, uvs, triangles, [{"rgb_bytes": frame, "width": 3, "height": 2, "object_pose": {"r": 1.0, "t": [0, 0, 0]}}], width=8, height=8),
+            # Scalar, ragged, and transposed (W, H) 2D masks
+            lambda: project_mesh_textures(positions, uvs, triangles, [{"rgb_bytes": frame, "width": 3, "height": 2, "mask": True}], width=8, height=8),
+            lambda: project_mesh_textures(positions, uvs, triangles, [{"rgb_bytes": frame, "width": 3, "height": 2, "mask": [[1, 1, 1], [1, 1]]}], width=8, height=8),
+            lambda: project_mesh_textures(positions, uvs, triangles, [{"rgb_bytes": frame, "width": 3, "height": 2, "mask": [[1, 1], [1, 1], [1, 1]]}], width=8, height=8),
+        ]
+        for fn in bad_calls:
+            with self.assertRaises(ValueError):
+                fn()
+
+
 if __name__ == "__main__":
     unittest.main()

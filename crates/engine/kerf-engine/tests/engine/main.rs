@@ -10,6 +10,7 @@ mod media_index;
 mod models;
 mod placed;
 mod program_render;
+mod projection_specular;
 mod recipe_render;
 mod shot_fixtures;
 mod shows;

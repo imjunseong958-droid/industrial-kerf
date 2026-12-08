@@ -4395,10 +4395,14 @@ dependencies = [
 name = "kerf-world"
 version = "0.1.8"
 dependencies = [
+ "kerf-geom",
  "kerf-media",
+ "kerf-raster",
  "png 0.18.1",
+ "rayon",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
