@@ -19,12 +19,12 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 #[inline(always)]
 pub(crate) fn hash21_bits(x: f32, y: f32) -> f32 {
     let xi = if x.is_finite() {
-        (x + 1e-4).floor() as i32 as u32
+        (x.clamp(-2_147_483_000.0, 2_147_483_000.0) + 1e-4).floor() as i32 as u32
     } else {
         0
     };
     let yi = if y.is_finite() {
-        (y + 1e-4).floor() as i32 as u32
+        (y.clamp(-2_147_483_000.0, 2_147_483_000.0) + 1e-4).floor() as i32 as u32
     } else {
         0
     };
@@ -70,6 +70,14 @@ pub trait Num:
     fn rem_euclid(self, by: Self) -> Self;
     /// `yes` where this is at most `limit`, else `no`. The CPU works out the one it takes, and WGSL both.
     fn if_at_most<const N: usize>(
+        self,
+        limit: Self,
+        yes: impl FnOnce() -> [Self; N],
+        no: impl FnOnce() -> [Self; N],
+    ) -> [Self; N];
+
+    /// `yes` where this is strictly less than `limit`, else `no` (IEEE-754: `NaN < x` is false).
+    fn if_less<const N: usize>(
         self,
         limit: Self,
         yes: impl FnOnce() -> [Self; N],
@@ -200,6 +208,19 @@ impl Num for f32 {
         no: impl FnOnce() -> [f32; N],
     ) -> [f32; N] {
         if self <= limit {
+            yes()
+        } else {
+            no()
+        }
+    }
+    #[inline(always)]
+    fn if_less<const N: usize>(
+        self,
+        limit: f32,
+        yes: impl FnOnce() -> [f32; N],
+        no: impl FnOnce() -> [f32; N],
+    ) -> [f32; N] {
+        if self < limit {
             yes()
         } else {
             no()
@@ -365,6 +386,23 @@ impl Num for Traced {
         std::array::from_fn(|at| {
             Traced::of(&format!(
                 "select({}, {}, {} <= {})",
+                no[at].name(),
+                yes[at].name(),
+                self.name(),
+                limit.name()
+            ))
+        })
+    }
+    fn if_less<const N: usize>(
+        self,
+        limit: Traced,
+        yes: impl FnOnce() -> [Traced; N],
+        no: impl FnOnce() -> [Traced; N],
+    ) -> [Traced; N] {
+        let (yes, no) = (yes(), no());
+        std::array::from_fn(|at| {
+            Traced::of(&format!(
+                "select({}, {}, {} < {})",
                 no[at].name(),
                 yes[at].name(),
                 self.name(),

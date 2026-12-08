@@ -191,11 +191,14 @@ impl KerfMcpRouter {
                 round4(g.saturation),
             )
         } else {
-            // Preserve all 10 ASC CDL degrees of freedom (including per-channel RGB power):
-            // both stages are `op=map` so Kerf's E-Graph fuses them into a single GPU pass.
+            // Preserve all 10 ASC CDL degrees of freedom (including per-channel RGB power) using a
+            // constant parameterized sign-preserving kernel so GPU_CACHE compiles once (0% thrash)
+            // and negative BT.2020/wide-gamut channels are never clipped before saturation.
+            // Both stages are `op=map`, so Kerf's E-Graph fuses them into a single GPU pass.
+            const CDL_POWER_SAT_DSL: &str = "let a = color.w; let rgb = color.xyz / max(a, 1e-5); let mag = abs(rgb); let p = sign(rgb) * pow(max(mag, vec3(1e-7)), max(vec3(p0, p1, p2), vec3(0.05))) * step(vec3(1e-7), mag); vec4(mix(vec3(luma(p)), p, max(p3, 0.0)) * a, a)";
             format!(
                 "fx {} add kernel.fx@1 stdlib=\"grade.cdl\" p0={} p1={} p2={} p3={} p4={} p5={} p6=1 p7=1\n\
-                 fx {} add kernel.fx@1 code=\"let a = color.w; let rgb = color.xyz / max(a, 1e-5); let p = pow(max(rgb, vec3(0.0)), vec3({}, {}, {})); vec4(max(mix(vec3(luma(p)), p, {}), vec3(0.0)) * a, a)\"",
+                 fx {} add kernel.fx@1 code=\"{CDL_POWER_SAT_DSL}\" p0={} p1={} p2={} p3={}",
                 req.clip,
                 round4(g.slope[0]),
                 round4(g.slope[1]),

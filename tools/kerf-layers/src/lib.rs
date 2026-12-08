@@ -5,8 +5,7 @@
 //! - `core` (layer 0): pure 4D spacetime primitives, model, DSL, geometry, color, interchange,
 //!   collab, protocol, paths, secrets, sidecar, text, generation API, and oracle contracts.
 //! - `compute` (layer 1): low-level GPU/CPU/OpenCL kernels, rasterizer, draw, physics (`Base`),
-//!   and isolated media domains (`effects`, `motion`, `vfx`, `image`, `color`) that may not
-//!   depend on each other.
+//!   and isolated media domains (`motion`, `vfx`, `color`) that may not depend on each other.
 //! - `engine` (layer 2): leaf I/O/decode, pure 4D world, compositor, playback, render,
 //!   recipe, 4D solvers, and engine facade, ordered in rows ([`ENGINE_ROWS`]).
 //! - `agent` (layer 3): runtime, services, providers, QC, tools, MCP server library, and bridge,
@@ -172,7 +171,13 @@ pub fn path_dependencies(manifest: &str) -> Result<Vec<String>, toml::de::Error>
         .flat_map(|targets| targets.values().filter_map(Value::as_table));
     let mut found = Vec::new();
     for table in std::iter::once(&manifest).chain(for_one_target) {
-        for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        for kind in [
+            "dependencies",
+            "dev-dependencies",
+            "dev_dependencies",
+            "build-dependencies",
+            "build_dependencies",
+        ] {
             let named = table.get(kind).and_then(Value::as_table);
             for dependency in named.into_iter().flat_map(Table::values) {
                 if let Some(path) = dependency.get("path").and_then(Value::as_str) {
@@ -516,7 +521,7 @@ fn direct_dependencies(manifest: &Table) -> Vec<(String, String, Value)> {
         .flat_map(|targets| targets.values().filter_map(Value::as_table));
     let mut found = Vec::new();
     for table in std::iter::once(manifest).chain(for_one_target) {
-        for kind in ["dependencies", "build-dependencies"] {
+        for kind in ["dependencies", "build-dependencies", "build_dependencies"] {
             if let Some(deps) = table.get(kind).and_then(Value::as_table) {
                 for (key, value) in deps {
                     let package = value

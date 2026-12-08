@@ -33,9 +33,9 @@ const GAUSS_W10_90_PER_SIGMA: f64 = 2.563_103_131_089_201;
 const REC709_W2_MINUS_THIRD: f64 = 0.2126 * 0.2126 + 0.7152 * 0.7152 + 0.0722 * 0.0722 - 1.0 / 3.0;
 /// `1 / sqrt(12)`: exact standard deviation of `Uniform(-0.5, 0.5)`.
 const UNIFORM_UNIT_SIGMA: f64 = 0.288_675_134_594_812_9;
-/// Perlin quintic fade (`6t^5 - 15t^4 + 10t^3`) 2D value-noise std: `181 / (231 * sqrt(12))`
-/// for smooth fractional grain sizes `s > 1`.
-const VALUE_NOISE_SMOOTH_SIGMA: f64 = 181.0 / 231.0 * UNIFORM_UNIT_SIGMA;
+/// Cubic Hermite fade (`3t^2 - 2t^3`) 2D value-noise std: `26 / (35 * sqrt(12))`
+/// matching `grade.film_grain` for smooth fractional grain sizes `s > 1`.
+const VALUE_NOISE_SMOOTH_SIGMA: f64 = 26.0 / 35.0 * UNIFORM_UNIT_SIGMA;
 /// Minimum Gaussian blur sigma (`boxes_for_gauss` rounds to `[0, 0, 0]` below `sqrt(1/3)`).
 const MIN_EFFECTIVE_GAUSS_SIGMA: f64 = 0.58;
 /// Immerkaer (1996) 3×3 Laplacian-difference kernel L2 norm: `sqrt(1+4+1 + 4+16+4 + 1+4+1) = 6`.
@@ -107,7 +107,7 @@ pub struct SensorMatchSolution {
     pub add_unsharp_amount: f64,
     /// Recommended unsharp mask radius/sigma in pixels (`p1` on `kernel.fx@1 op=unsharp`).
     pub add_unsharp_radius: f64,
-    /// Calibrated film grain intensity (`0` when target is cleaner than source; emitted as `p0` strength on `grade.film_grain`).
+    /// Calibrated film grain intensity (`0` when target is cleaner than source; emitted as `p0 = clamp(grain_intensity * 0.25, 0, 1)` on `grade.film_grain`).
     pub grain_intensity: f64,
     /// Calibrated film grain cell size in pixels (`p1` on `grade.film_grain`).
     pub grain_size: f64,
@@ -833,12 +833,23 @@ pub fn measure_fingerprint(rgba: &[u8], width: usize, height: usize) -> SensorFi
         };
         let corr_len = invert_correlation_length(dec_ratio);
 
-        // If noise is virtually uncorrelated (ell < 0.35 px), Immerkaer is unbiased and maximally
-        // immune to faint spatial shading; for correlated grain (ell >= 0.35 px), bilinear-detrended
-        // std captures the true total variance (which Immerkaer's high-pass kernel underestimates).
+        // Analytically compensate Immerkaer's separable 3×3 Laplacian high-pass attenuation
+        // `G_imm(ell) = 1 - (4/3) exp(-1/(2 ell^2)) + (1/3) exp(-2/ell^2)` when noise is
+        // spatially correlated (G_imm = 1 for white noise), then blend smoothly into the
+        // bilinear-detrended estimator for coarser grain.
+        let g_imm = if corr_len > 0.20 {
+            let inv_ell2 = 1.0 / (corr_len * corr_len);
+            let r1 = (-0.5 * inv_ell2).exp();
+            let r2 = (-2.0 * inv_ell2).exp();
+            (1.0 - (4.0 / 3.0) * r1 + (1.0 / 3.0) * r2).clamp(0.25, 1.0)
+        } else {
+            1.0
+        };
+        let imm_y_corr = med_imm_y / g_imm;
+        let imm_rb_corr = med_imm_rb / g_imm;
         let blend = ((corr_len - 0.35) / 0.5).clamp(0.0, 1.0);
-        let luma_hi = (1.0 - blend) * med_imm_y + blend * med_det_y;
-        let chroma_rb = (1.0 - blend) * med_imm_rb + blend * med_det_rb;
+        let luma_hi = (1.0 - blend) * imm_y_corr + blend * med_det_y;
+        let chroma_rb = (1.0 - blend) * imm_rb_corr + blend * med_det_rb;
 
         // Stratify NLF samples across tonal zones (shadows / midtones / highlights), taking the
         // quietest 25% of blocks within each populated zone so shot-noisy bright flats are not
@@ -862,7 +873,7 @@ pub fn measure_fingerprint(rgba: &[u8], width: usize, height: usize) -> SensorFi
             // `blocks` is already sorted ascending by `grad_energy`, so `zone` preserves that order.
             let take = zone.len().div_ceil(4).clamp(2, 48).min(zone.len());
             for b in &zone[..take] {
-                let s = (1.0 - blend) * b.sigma_y_immerkaer + blend * b.sigma_y_detrended;
+                let s = (1.0 - blend) * (b.sigma_y_immerkaer / g_imm) + blend * b.sigma_y_detrended;
                 nlf_samples.push((b.mean_u, s * s));
             }
         }
@@ -943,10 +954,13 @@ pub fn solve_sensor_match(
         // white-noise jitter) to grain cell size in pixels.
         let size = (1.0 + 1.35 * (target.correlation_length_px - 0.35).max(0.0)).clamp(1.0, 8.0);
         // Exact analytical variance inversion (`amp = intensity * 0.25`):
-        // sigma_plane interpolates from `1/sqrt(12)` at size=1.0 to `181/(231*sqrt(12))` for size>=1.5.
+        // sigma_plane interpolates from `1/sqrt(12)` at size=1.0 to `26/(35*sqrt(12))` for size>=1.5.
         let t_frac = ((size - 1.0) / 0.5).clamp(0.0, 1.0);
         let sigma_plane = (1.0 - t_frac) * UNIFORM_UNIT_SIGMA + t_frac * VALUE_NOISE_SMOOTH_SIGMA;
-        let luma_mix_gain = (1.0 / 3.0 + sat * sat * REC709_W2_MINUS_THIRD).sqrt();
+        // `grade.film_grain` clamps `sat = 1 - clamp(p2, 0, 1)` to `[0, 1]`, so calibrate luma gain
+        // using the actually emitted saturation rather than unclamped `sat > 1`.
+        let sat_emitted = sat.clamp(0.0, 1.0);
+        let luma_mix_gain = (1.0 / 3.0 + sat_emitted * sat_emitted * REC709_W2_MINUS_THIRD).sqrt();
         let intensity =
             ((sigma_y_add / 255.0) / (0.25 * sigma_plane * luma_mix_gain)).clamp(0.0, 20.0);
 

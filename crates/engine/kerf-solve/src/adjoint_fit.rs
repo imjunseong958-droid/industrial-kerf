@@ -893,7 +893,7 @@ pub fn eval_reynolds_adjoint(
     const NO_TRI: u32 = kerf_raster::zbuf::NO_TRI;
     let (zbuf, tbuf) = kerf_raster::zbuf::rasterize_zbuf_with_tri_id(&proj, triangles, w, h);
 
-    // 2. Exact SDF area integral E(theta) and rendered mask.
+    // 2. Exact SDF area integral E_sdf(theta) and rendered mask.
     let mut fg = vec![false; wh];
     let mut energy_sum = 0.0;
     for i in 0..wh {
@@ -903,7 +903,6 @@ pub fn eval_reynolds_adjoint(
         }
     }
     let norm = 1.0 / wh as f64;
-    let energy = energy_sum * norm;
     let mask = BinaryMask {
         width: w,
         height: h,
@@ -918,6 +917,7 @@ pub fn eval_reynolds_adjoint(
     //    boundary pixel we reconstruct the exact perspective-correct surface point on winning
     //    triangle `ti` and accumulate `dE/dtheta = (1/WH) * sum phi((p+q)/2) * (dp/dtheta . n)`.
     let mut grad = vec![0.0; n_params];
+    let mut edge_energy_sum = 0.0;
     const DIRS: [(isize, isize); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
     for y in 0..h {
@@ -1004,8 +1004,9 @@ pub fn eval_reynolds_adjoint(
                 // Optional zero-model Sobel image-edge alignment force:
                 // E_edge = alpha * (1/WH) * oint psi_edge(p) ds
                 if target.edge_weight > 1e-6
-                    && let Some((_, dpsi_u, dpsi_v)) = target.sample_edge_with_grad(su, sv)
+                    && let Some((psi_val, dpsi_u, dpsi_v)) = target.sample_edge_with_grad(su, sv)
                 {
+                    edge_energy_sum += psi_val;
                     coeff += norm * target.edge_weight * (dpsi_u * nx + dpsi_v * ny);
                 }
                 g_world[0] += coeff * (nx * du_dx[0] + ny * dv_dx[0]);
@@ -1033,6 +1034,8 @@ pub fn eval_reynolds_adjoint(
             }
         }
     }
+
+    let energy = (energy_sum + target.edge_weight * edge_energy_sum) * norm;
 
     ReynoldsEval {
         energy,

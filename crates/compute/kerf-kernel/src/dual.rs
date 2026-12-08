@@ -305,6 +305,20 @@ impl Num for Dual {
     }
 
     #[inline(always)]
+    fn if_less<const N: usize>(
+        self,
+        limit: Self,
+        yes: impl FnOnce() -> [Self; N],
+        no: impl FnOnce() -> [Self; N],
+    ) -> [Self; N] {
+        if self.value < limit.value {
+            yes()
+        } else {
+            no()
+        }
+    }
+
+    #[inline(always)]
     fn sample_lut1d(
         self,
         lut: Option<&crate::egraph::ToneLut1D>,

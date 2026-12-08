@@ -3,8 +3,7 @@
 # the repository, and say where it went.
 #
 #   scripts/fetch-real-footage.sh [folder]     # default: target/real-footage
-#   KERF_REAL_FOOTAGE=target/real-footage cargo test --release -p kerf-image \
-#       --test real_footage -- --ignored --nocapture
+#   KERF_REAL_FOOTAGE=target/real-footage cargo test --release -- --ignored --nocapture
 #
 # The frames are from Netflix's Chimera (2014), Creative Commons Attribution 4.0
 # International (licenses/README.md): uncompressed DCI 4K TIFFs, P3 primaries and

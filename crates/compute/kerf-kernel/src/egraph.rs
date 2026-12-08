@@ -1904,6 +1904,7 @@ enum ScalarNode {
     Lut1D(EClassId, u8, u16),
     Sample2D(u8, EClassId, EClassId, u8),
     SelectAtMost(EClassId, EClassId, EClassId, EClassId),
+    SelectLess(EClassId, EClassId, EClassId, EClassId),
 }
 
 impl ENode for ScalarNode {
@@ -1951,7 +1952,7 @@ impl ENode for ScalarNode {
                 *a = f(*a);
                 *b = f(*b);
             }
-            Self::SelectAtMost(l, r, y, n) => {
+            Self::SelectAtMost(l, r, y, n) | Self::SelectLess(l, r, y, n) => {
                 *l = f(*l);
                 *r = f(*r);
                 *y = f(*y);
@@ -1994,7 +1995,7 @@ impl ENode for ScalarNode {
                 f(a);
                 f(b);
             }
-            Self::SelectAtMost(l, r, y, n) => {
+            Self::SelectAtMost(l, r, y, n) | Self::SelectLess(l, r, y, n) => {
                 f(l);
                 f(r);
                 f(y);
@@ -2029,7 +2030,8 @@ fn class_non_negative(eg: &EGraph<ScalarNode>, id: EClassId, depth: u8) -> bool 
         | ScalarNode::Sqrt(_)
         | ScalarNode::Hypot(_, _)
         | ScalarNode::Exp(_)
-        | ScalarNode::Fract(_) => true,
+        | ScalarNode::Fract(_)
+        | ScalarNode::Hash21(_, _) => true,
         ScalarNode::Lut1D(_, _, _) => true,
         ScalarNode::Max(a, b) => {
             class_non_negative(eg, a, depth - 1) || class_non_negative(eg, b, depth - 1)
@@ -2047,7 +2049,7 @@ fn class_non_negative(eg: &EGraph<ScalarNode>, id: EClassId, depth: u8) -> bool 
         | ScalarNode::LinearToSrgb(a)
         | ScalarNode::LinearToSrgbExact(a)
         | ScalarNode::SrgbToLinear(a) => class_non_negative(eg, a, depth - 1),
-        ScalarNode::SelectAtMost(_, _, y, n) => {
+        ScalarNode::SelectAtMost(_, _, y, n) | ScalarNode::SelectLess(_, _, y, n) => {
             class_non_negative(eg, y, depth - 1) && class_non_negative(eg, n, depth - 1)
         }
         _ => false,
@@ -2153,6 +2155,12 @@ pub(crate) fn saturate_ir_graph(
                 id_map[*yes as usize].unwrap(),
                 id_map[*no as usize].unwrap(),
             ),
+            IrOp::SelectLess { lhs, rhs, yes, no } => ScalarNode::SelectLess(
+                id_map[*lhs as usize].unwrap(),
+                id_map[*rhs as usize].unwrap(),
+                id_map[*yes as usize].unwrap(),
+                id_map[*no as usize].unwrap(),
+            ),
         };
         let Some(cid) = eg.add(snode) else {
             return (graph.clone(), roots.to_vec());
@@ -2183,7 +2191,10 @@ pub(crate) fn saturate_ir_graph(
                 match *node {
                     ScalarNode::Add(a, b) => {
                         if let (Some(x), Some(y)) = (class_lit(&eg, a), class_lit(&eg, b)) {
-                            merges.push((*cid, ScalarNode::Lit(f32_bits(x + y)), false));
+                            let s = x + y;
+                            if s.is_finite() {
+                                merges.push((*cid, ScalarNode::Lit(f32_bits(s)), false));
+                            }
                         } else if class_lit(&eg, a) == Some(0.0) {
                             unions.push((*cid, b, false));
                         } else if class_lit(&eg, b) == Some(0.0) {
@@ -2214,6 +2225,7 @@ pub(crate) fn saturate_ir_graph(
                                                 None
                                             };
                                             if let Some(c2) = c2
+                                                && (c1 + c2).is_finite()
                                                 && let Some(sum) =
                                                     eg.add(ScalarNode::Lit(f32_bits(c1 + c2)))
                                             {
@@ -2229,11 +2241,13 @@ pub(crate) fn saturate_ir_graph(
                                     for ns in eg.nodes(side).to_vec() {
                                         if let ScalarNode::Add(l, r) = ns {
                                             if let Some(c1) = class_lit(&eg, r)
+                                                && (c1 + c2).is_finite()
                                                 && let Some(c) =
                                                     eg.add(ScalarNode::Lit(f32_bits(c1 + c2)))
                                             {
                                                 merges.push((*cid, ScalarNode::Add(l, c), false));
                                             } else if let Some(c1) = class_lit(&eg, l)
+                                                && (c1 + c2).is_finite()
                                                 && let Some(c) =
                                                     eg.add(ScalarNode::Lit(f32_bits(c1 + c2)))
                                             {
@@ -2247,7 +2261,10 @@ pub(crate) fn saturate_ir_graph(
                     }
                     ScalarNode::Mul(a, b) => {
                         if let (Some(x), Some(y)) = (class_lit(&eg, a), class_lit(&eg, b)) {
-                            merges.push((*cid, ScalarNode::Lit(f32_bits(x * y)), false));
+                            let p = x * y;
+                            if p.is_finite() {
+                                merges.push((*cid, ScalarNode::Lit(f32_bits(p)), false));
+                            }
                         } else if class_lit(&eg, a) == Some(0.0) || class_lit(&eg, b) == Some(0.0) {
                             merges.push((*cid, ScalarNode::Lit(f32_bits(0.0)), false));
                         } else if class_lit(&eg, a) == Some(1.0) {
@@ -2263,6 +2280,7 @@ pub(crate) fn saturate_ir_graph(
                                         match ns {
                                             ScalarNode::Mul(l, r) => {
                                                 if let Some(c1) = class_lit(&eg, r)
+                                                    && (c1 * c2).is_finite()
                                                     && let Some(c) =
                                                         eg.add(ScalarNode::Lit(f32_bits(c1 * c2)))
                                                 {
@@ -2272,6 +2290,7 @@ pub(crate) fn saturate_ir_graph(
                                                         false,
                                                     ));
                                                 } else if let Some(c1) = class_lit(&eg, l)
+                                                    && (c1 * c2).is_finite()
                                                     && let Some(c) =
                                                         eg.add(ScalarNode::Lit(f32_bits(c1 * c2)))
                                                 {
@@ -2304,8 +2323,11 @@ pub(crate) fn saturate_ir_graph(
                                                         } else {
                                                             continue;
                                                         };
-                                                        if let Some(kc) = eg
-                                                            .add(ScalarNode::Lit(f32_bits(c1 * c2)))
+                                                        if (c1 * c2).is_finite()
+                                                            && (b1 * c2).is_finite()
+                                                            && let Some(kc) = eg.add(
+                                                                ScalarNode::Lit(f32_bits(c1 * c2)),
+                                                            )
                                                             && let Some(kb) = eg.add(
                                                                 ScalarNode::Lit(f32_bits(b1 * c2)),
                                                             )
@@ -2497,7 +2519,9 @@ pub(crate) fn saturate_ir_graph(
             ScalarNode::LinearToSrgb(a)
             | ScalarNode::LinearToSrgbExact(a)
             | ScalarNode::SrgbToLinear(a) => Some(c(a)? + 18),
-            ScalarNode::SelectAtMost(l, r, y, n) => Some(c(l)? + c(r)? + c(y)? + c(n)? + 4),
+            ScalarNode::SelectAtMost(l, r, y, n) | ScalarNode::SelectLess(l, r, y, n) => {
+                Some(c(l)? + c(r)? + c(y)? + c(n)? + 4)
+            }
         }
     });
 
@@ -2558,6 +2582,12 @@ pub(crate) fn saturate_ir_graph(
                     channel,
                 },
                 ScalarNode::SelectAtMost(l, r, y, n) => IrOp::SelectAtMost {
+                    lhs: self.emit(l)?.0,
+                    rhs: self.emit(r)?.0,
+                    yes: self.emit(y)?.0,
+                    no: self.emit(n)?.0,
+                },
+                ScalarNode::SelectLess(l, r, y, n) => IrOp::SelectLess {
                     lhs: self.emit(l)?.0,
                     rhs: self.emit(r)?.0,
                     yes: self.emit(y)?.0,

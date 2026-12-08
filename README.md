@@ -37,8 +37,8 @@ what is written, warnings and errors otherwise; `kerfd` takes it from the
 environment it starts with.
 
 A crate's folder under `crates/` (`core`, `compute`, `engine`, `agent`) says
-what it may depend on, and compute domains (`effects`, `motion`, `vfx`, `image`,
-`color`) may not depend on each other, so each can be rewritten alone;
+what it may depend on, and compute domains (`motion`, `vfx`, `color`) may not
+depend on each other, so each can be rewritten alone;
 `tools/kerf-layers` fails the tests otherwise. The crates of `agent` keep an
 order among themselves there as well (`kerf-runtime` and the services first,
 `kerf-bridge` last), while thin executable shells (`kerf`, `kerfd`, `kerf-mcp`,
@@ -47,10 +47,9 @@ order among themselves there as well (`kerf-runtime` and the services first,
 Renders, previews, and playback all draw from the same document, with media
 paths resolved against the project, and sound crossfades play across their cuts
 on the clips' handles. A feature the picture or the sound cannot take is
-reported with the clip it is on. Live playback runs a media clip's raster
-effects on each picture, except keys and mattes, whose transparency needs the
-tracks below, and time effects, which read the clip's other frames, and it asks
-for a rendered preview whenever it would show something different.
+reported with the clip it is on. Live playback runs a media clip's effects
+on each picture, and asks for a rendered preview whenever a clip reads
+other tracks or frames.
 
 A shot a renderer or a video model makes comes in as media with the steps
 that make it written under it in the document; each making is a take, and
@@ -58,35 +57,26 @@ the document says which one the media is. Kerf
 ships no model: a person sets up what reaches theirs in
 `~/.kerf/generation.json` (see [Generation](#generation)).
 
-Kerf draws with its own renderer, in linear light, with drawing carried from
-[FilmCraft](https://github.com/storytold/filmcraft) (MIT/Apache), for renders,
-previews, and live playback. A frame is drawn on the GPU when every part of it
-has a kernel there, and otherwise on the CPU, which stays the reference;
-`KERF_GPU=0` keeps everything on the CPU. A card that only computes, such as
-an AMD Instinct, has no graphics driver to be reached by: with its vendor's
-OpenCL installed, Kerf draws on it through that, and `KERF_GPU=opencl` asks
-for OpenCL on any machine. A video editor's
-transitions (pushes, whips, zooms, flashes, light leaks, glitches, irises)
-and effects (Lumetri, blurs, keys and track mattes, lens and tracking fixes,
-burn-ins, 360° video) are FilmCraft's, less those that
-make a look a model makes better or do what a clip's own keyframes and depth
-already do. Kerf also keeps
-22 effects from [EffectCraft](https://github.com/storytold/effectcraft)
-(MIT/Apache) that FilmCraft has nothing like: restoration, key and matte clean-up, curves and finer color, a few
-blurs and distortions, and the audio visualizers. An effect's parameters are
-written in the catalog's terms (a point as an `_x` and a `_y` across the
-picture, a file as a path, another track by id, a mask by name), and an id
-EffectCraft had that Kerf no longer does is an error that names what to use
-instead. Playful effects are looks: text
-files in the Kerf language that combine those effects, keyframes, and masks
-behind a few parameters, bundled with Kerf or kept in a project's
-`.kerf/looks`, and expanded when a program draws.
+Kerf draws with its own renderer, in linear light, with core drawing and color
+primitives carried from [FilmCraft](https://github.com/storytold/filmcraft) and
+[EffectCraft](https://github.com/storytold/effectcraft) (MIT/Apache), for
+renders, previews, and live playback. A frame is drawn on the GPU when every
+part of it has a kernel there, and otherwise on the CPU, which stays the
+reference; `KERF_GPU=0` keeps everything on the CPU. A card that only computes,
+such as an AMD Instinct, has no graphics driver to be reached by: with its
+vendor's OpenCL installed, Kerf draws on it through that, and `KERF_GPU=opencl`
+asks for OpenCL on any machine. All visual effects and video transitions run
+through the unified programmable kernel engine (`kernel.fx@1` and
+`kernel.transition@1`), backed by an E-Graph-optimized SSA IR (`kerf-kernel`)
+that compiles to CPU (`f32`), Forward-Mode AD (`Dual`), and OpenCL-safe WGSL
+with a 6-operator basis (`map`, `blur`, `unsharp`, `bloom`, `bokeh`,
+`sdf_outline`) and 32 standard-library kernels (`optics.*`, `grade.*`,
+`stylize.*`, `matte.*`, `transition.*`). On `gen=camera@1`, camera effects read
+3D scene `depth`, `normal`, `velocity`, and `ids` AOVs directly.
 Media can carry transparency too (`alpha=true`, found from the
 pixel format on import), which compositing keeps, and depth and color (`bits=10
 color=rec2100-hlg`, found from its tags on import, or written by hand for log footage), which
-drawing honors, with HDR and log tone mapped for an SDR picture. The effect
-catalog's tables are generated; after changing the effects, run
-`UPDATE_CATALOG=1 cargo test -p kerf-fx`.
+drawing honors, with HDR and log tone mapped for an SDR picture.
 
 Every editor action is declared once, in `kerf-bridge::registry`, with its shortcuts in
 the Kerf, Premiere Pro, and Final Cut Pro keymaps and the reason it may be
@@ -267,7 +257,7 @@ tools cover the work:
 
 | Tool | Purpose |
 |---|---|
-| `look` | No arguments: the annotated document and proposal state, `toMake`, the media that have yet to be made from their steps or whose steps read something that changed since, by name, `cast` and `styles`, who and what the project's shots show and how they look, `brand`, its colors, fonts, and words, and `models`, the models a recipe can ask, each with what it takes (the size and rate of its guide, its longest shot, the files it reads). `media`: that media's index, and the takes its recipe has made — where it is used, scene cuts, pauses, loudest moments, sound onsets, and tempo, and with `transcript: true` what is said (`words: true` times each word). `sheet: N`: a contact sheet of N frames over `from`–`to`, of `media` or the sequence, as one image. `at`: up to eight full-size frames — source frames of `media`, or program frames of the sequence (optional `pass` for G-buffers `clay`/`depth`/`relative`/`normals`/`motion`/`ids`). `transcript: true` without `media`: what the sequence says as it plays. `cuts: true`: whether each cut of the sequence's sound is in a pause or goes through a word or a sound, by each media's own levels, and the pauses and repeated words it still plays. `scopes: true` with `at`: what scopes read there, as numbers, for grading by measuring. `flicker`: physics-grounded temporal stability (Watson TCSF flicker, Lagrangian global/local shimmer, cuts, excursions). `matchSensor`: L5 optical PSF and Poisson–Gaussian sensor grain matching (`blur.gaussian@1`/`blur.unsharp@2`/`noise.addgrain@1`). `track`: follow a point, surface, object, or camera over `from`–`to`, with a line to make a clip follow it; `trackCamera`: zero-model GRIC SO(3)/SE(3) moving-camera tracker; `fit`: Reynolds-Transport boundary-integral 7-DoF/4D rigid adjoint fitting. `sequence` picks a sequence other than the first. `proposal`: the same, as a pending proposal would make the project. `effects`: the catalog entries for a look or moment ("neon glow", "zoom hit"), best first, each with when to use it; `effect`: one entry's parameters; `skill`/`help`: on-demand editorial playbooks and tool manuals. |
+| `look` | No arguments: the annotated document and proposal state, `toMake`, the media that have yet to be made from their steps or whose steps read something that changed since, by name, `cast` and `styles`, who and what the project's shots show and how they look, `brand`, its colors, fonts, and words, and `models`, the models a recipe can ask, each with what it takes (the size and rate of its guide, its longest shot, the files it reads). `media`: that media's index, and the takes its recipe has made — where it is used, scene cuts, pauses, loudest moments, sound onsets, and tempo, and with `transcript: true` what is said (`words: true` times each word). `sheet: N`: a contact sheet of N frames over `from`–`to`, of `media` or the sequence, as one image. `at`: up to eight full-size frames — source frames of `media`, or program frames of the sequence (optional `pass` for G-buffers `clay`/`depth`/`relative`/`normals`/`motion`/`ids`). `transcript: true` without `media`: what the sequence says as it plays. `cuts: true`: whether each cut of the sequence's sound is in a pause or goes through a word or a sound, by each media's own levels, and the pauses and repeated words it still plays. `scopes: true` with `at`: what scopes read there, as numbers, for grading by measuring. `flicker`: physics-grounded temporal stability (Watson TCSF flicker, Lagrangian global/local shimmer, cuts, excursions). `matchSensor`: L5 optical PSF and Poisson–Gaussian sensor grain matching (`kernel.fx@1` `op=blur`/`unsharp` and `stdlib="grade.film_grain"`). `track`: follow a point, surface, object, or camera over `from`–`to`, with a line to make a clip follow it; `trackCamera`: zero-model GRIC SO(3)/SE(3) moving-camera tracker; `fit`: Reynolds-Transport boundary-integral 7-DoF/4D rigid adjoint fitting. `sequence` picks a sequence other than the first. `proposal`: the same, as a pending proposal would make the project. `effects`: the catalog entries for a look or moment ("neon glow", "zoom hit"), best first, each with when to use it; `effect`: one entry's parameters; `skill`/`help`: on-demand editorial playbooks and tool manuals. |
 | `edit` | Run an edit script. It becomes a proposal, returned with the document diff, check findings, and a before/after preview: the frames either side of each cut it made or moved, the middle of a clip it changed in place, and the frame that shows most of a title, shape, particles or solid it added or changed. `extend` runs the script on top of a pending proposal and makes the two one proposal; `revise` replaces it; `forward`, alone, brings a proposal the project changed under onto the project as it is, as its next version, or is refused by the name of the clip that changed. |
 | `render` | Render the sequence (or another `sequence`), or `from`–`to`, as a draft or full-quality file — of the project, or of a pending `proposal`; `job` reads progress, `cancel` stops it; `handoff` exports `.otio`/`.fcpxml`; `bundle` writes a lossless `.kpb` multi-pass G-buffer bundle. |
 | `make` | Run the recipe steps (`render`, `generate`, `join`) under a media to produce a new take; `wait` blocks until finished, `job`/`cancel` inspect or stop it; `preview` (`auto` mode) runs a synchronous neural lookdev preview (`POST /v1/preview`). |
@@ -531,7 +521,7 @@ process environment. The generated configuration has this shape:
 }
 ```
 
-`kerf-mcp` serves the agent tools above — `look`, `edit`, `render`, and `make`.
+`kerf-mcp` serves the agent tools above — `look`, `edit`, `render`, `make`, and `run`.
 The server instructions carry the short form of the language reference and the
 list of skills; `look` with no arguments, or the resource `kerf://document`,
 returns the annotated document, and `kerf://reference` the whole reference.

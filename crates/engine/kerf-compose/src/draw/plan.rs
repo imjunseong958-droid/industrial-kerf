@@ -23,6 +23,8 @@ pub(super) struct SequencePlan {
     pub(super) physics_digest: Option<u64>,
     /// Content digest of precomputed audio-reactive feature curves referenced by expressions.
     pub(super) audio_digest: Option<u64>,
+    /// Precomputed sequence audio feature table for audio-reactive programmable kernels.
+    pub(super) audio_table: Option<Arc<kerf_model::AudioTable>>,
 }
 
 pub(super) struct SoundPlan {

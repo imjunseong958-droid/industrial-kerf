@@ -1535,8 +1535,12 @@ fn kpow(x: f32, y: f32) -> f32 {
 }
 
 fn khash21(x: f32, y: f32) -> f32 {
-    let xi = bitcast<u32>(i32(floor(x + 1e-4)));
-    let yi = bitcast<u32>(i32(floor(y + 1e-4)));
+    let x_ok = (x - x) == 0.0;
+    let y_ok = (y - y) == 0.0;
+    let xc = select(0.0, clamp(x, -2147483000.0, 2147483000.0), x_ok);
+    let yc = select(0.0, clamp(y, -2147483000.0, 2147483000.0), y_ok);
+    let xi = select(0u, bitcast<u32>(i32(floor(xc + 1e-4))), x_ok);
+    let yi = select(0u, bitcast<u32>(i32(floor(yc + 1e-4))), y_ok);
     var h = xi * 374761393u + yi * 668265263u;
     h = (h ^ (h >> 13u)) * 1274126177u;
     h = h ^ (h >> 16u);

@@ -253,6 +253,33 @@ pub fn reference(catalog: &Catalog) -> String {
         out.push_str(&fx_listed(fx));
     }
 
+    writeln!(
+        out,
+        "\n## Kernel stdlib (`stdlib=...`, inspect parameters with `look(effect=id)`)"
+    )
+    .expect("writing to a String cannot fail");
+    for (heading, kind) in [
+        (
+            "Optics (`kernel.fx@1`)",
+            kerf_model::kernel_stdlib::KernelStdlibKind::Optics,
+        ),
+        (
+            "Effects (`kernel.fx@1`)",
+            kerf_model::kernel_stdlib::KernelStdlibKind::Effect,
+        ),
+        (
+            "Transitions (`kernel.transition@1`)",
+            kerf_model::kernel_stdlib::KernelStdlibKind::Transition,
+        ),
+    ] {
+        let ids: Vec<String> = kerf_model::kernel_stdlib::ALL
+            .iter()
+            .filter(|e| e.kind == kind)
+            .map(|e| format!("`{}`", e.id))
+            .collect();
+        writeln!(out, "- {heading}: {}", ids.join(", ")).expect("writing to a String cannot fail");
+    }
+
     writeln!(out, "\n## 3D/4D generators").expect("writing to a String cannot fail");
     for fx in catalog
         .all()
@@ -265,7 +292,7 @@ pub fn reference(catalog: &Catalog) -> String {
 
 const UNIFIED_KERNELS: &str = "## Unified programmable kernels
 All visual effects and video transitions run through `kernel.fx@1` and `kernel.transition@1`:
-- `kernel.fx@1` provides the 5-operator basis via `op`: `map` (E-Graph-fused pure Kernel DSL reading color plus 3D scene `depth`, `normal`, `velocity`, and `ids` AOVs on `gen=camera@1`), `blur` (multiscale Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (multiscale HDR anamorphic bloom), `bokeh` (SVD low-rank polygonal optical bokeh), and `sdf_outline` (JFA distance-field outline).
+- `kernel.fx@1` provides the 6-operator basis via `op`: `map` (E-Graph-fused pure Kernel DSL reading color plus 3D scene `depth`, `normal`, `velocity`, and `ids` AOVs on `gen=camera@1`), `blur` (multiscale Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (multiscale HDR anamorphic bloom), `bokeh` (SVD low-rank polygonal optical bokeh), and `sdf_outline` (JFA distance-field outline).
 - `kernel.transition@1` mixes outgoing `a` and incoming `b` by progress `u` (0..1) using `stdlib` (default `transition.dissolve`) or inline `code`.";
 
 /// Secondary 3D physics, PBR material, and outline-border properties summarized on one line in

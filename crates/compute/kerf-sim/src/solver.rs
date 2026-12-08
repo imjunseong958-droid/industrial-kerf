@@ -2232,7 +2232,9 @@ pub fn rollout_position_and_jacobian_v0(
         return ([0.0; 3], [[0.0; 3]; 3]);
     }
     let step_flicks = spec.step_flicks.max(1);
-    let target_step = (arrive_at.flicks().max(0) / step_flicks) as u64;
+    let flicks = arrive_at.flicks().max(0);
+    let target_step = (flicks / step_flicks) as u64;
+    let rem = flicks % step_flicks;
     let substeps = spec.substeps.max(1);
     let h = spec.dt_seconds() / f64::from(substeps);
 
@@ -2246,23 +2248,41 @@ pub fn rollout_position_and_jacobian_v0(
     let gravity_jet: Vec3<Jet64<3>> = vec3_from_f64(spec.gravity);
     let mut scratch = SubstepScratch::default();
 
+    let run_one_step =
+        |step: u64, dyn_bodies: &mut [DynBody<'_, Jet64<3>>], scratch: &mut SubstepScratch| {
+            let step_time_flicks = step as i64 * step_flicks;
+            for sub_idx in 0..substeps {
+                let t_sub_flicks =
+                    step_time_flicks + ((i64::from(sub_idx) * step_flicks) / i64::from(substeps));
+                step_substep(
+                    gravity_jet,
+                    &spec.constraints,
+                    dyn_bodies,
+                    h,
+                    t_sub_flicks,
+                    scratch,
+                );
+            }
+        };
+
     for step in 0..target_step {
-        let step_time_flicks = step as i64 * spec.step_flicks;
-        for sub_idx in 0..substeps {
-            let t_sub_flicks =
-                step_time_flicks + ((i64::from(sub_idx) * spec.step_flicks) / i64::from(substeps));
-            step_substep(
-                gravity_jet,
-                &spec.constraints,
-                &mut dyn_bodies,
-                h,
-                t_sub_flicks,
-                &mut scratch,
-            );
-        }
+        run_one_step(step, &mut dyn_bodies, &mut scratch);
     }
 
-    let p = dyn_bodies[body_idx].trans;
+    let p = if rem == 0 {
+        dyn_bodies[body_idx].trans
+    } else {
+        let p_lo = dyn_bodies[body_idx].trans;
+        run_one_step(target_step, &mut dyn_bodies, &mut scratch);
+        let p_hi = dyn_bodies[body_idx].trans;
+        let alpha = Jet64::constant(rem as f64 / step_flicks as f64);
+        let one_minus = Jet64::constant(1.0) - alpha;
+        [
+            p_lo[0] * one_minus + p_hi[0] * alpha,
+            p_lo[1] * one_minus + p_hi[1] * alpha,
+            p_lo[2] * one_minus + p_hi[2] * alpha,
+        ]
+    };
     (
         [p[0].val, p[1].val, p[2].val],
         [p[0].grad, p[1].grad, p[2].grad],
@@ -2863,5 +2883,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn director_matches_world_timeline_on_fractional_ntsc_ticks_and_respects_spawn() {
+        use crate::cache::WorldTimeline;
+        use crate::director::{solve_launch_velocity, TrajectoryGoal};
+
+        let mut spec = WorldSpec::default();
+        spec.bodies.push(RigidBody::dynamic_sphere(
+            [0.0, 0.5, 0.0],
+            [0.0; 3],
+            0.1,
+            1.0,
+        ));
+        // 29.97fps frame 17 has a non-zero sub-tick remainder against 120Hz `step_flicks`.
+        let ntsc = kerf_model::Rate::new(30_000, 1001).unwrap();
+        let arrive_at = ntsc.time_of(17);
+        assert_ne!(arrive_at.flicks() % spec.step_flicks, 0);
+
+        let target = [1.2, 0.8, -0.4];
+        let goal = TrajectoryGoal {
+            body: 0,
+            target_pos: target,
+            arrive_at,
+        };
+        let sol = solve_launch_velocity(&spec, &goal, 25, 1e-6).expect("director converges");
+        assert!(
+            sol.error < 1e-5,
+            "director residual too high: {}",
+            sol.error
+        );
+
+        let mut verify_spec = spec.clone();
+        verify_spec.bodies[0].twist.v = sol.initial_velocity;
+        let mut timeline = WorldTimeline::new(verify_spec, 30, 16);
+        let state = timeline.state_at(arrive_at);
+        let pos = state.bodies[0].pose.trans;
+        let dist = ((pos[0] - target[0]).powi(2)
+            + (pos[1] - target[1]).powi(2)
+            + (pos[2] - target[2]).powi(2))
+        .sqrt();
+        assert!(
+            dist < 1e-5,
+            "WorldTimeline::state_at disagreed with director on 29.97fps: dist={dist:.3e}, pos={pos:?}"
+        );
+
+        // Late-spawn guard: arrive_at <= spawn_flicks must be rejected.
+        let mut late_spec = spec;
+        late_spec.bodies[0].spawn_flicks = arrive_at.flicks();
+        assert!(solve_launch_velocity(&late_spec, &goal, 10, 1e-4).is_none());
     }
 }

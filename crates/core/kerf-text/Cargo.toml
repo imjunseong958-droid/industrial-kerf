@@ -19,7 +19,7 @@ unicode-bidi = "0.3.18"
 # UAX #14 line breaking (Apache-2.0).
 unicode-linebreak = "0.1.5"
 # UAX #29 extended grapheme clusters (MIT OR Apache-2.0).
-unicode-segmentation = "1.13"
+unicode-segmentation.workspace = true
 # PNG decoding for colour bitmap glyphs (CBDT / sbix emoji) (MIT OR Apache-2.0).
 png = "0.18"
 

@@ -116,7 +116,7 @@ fn box_rows(px: &mut [f32], w: usize, r: usize, repeat: bool) {
 
 fn transpose(image: &Image) -> Image {
     let (w, h) = (image.w, image.h);
-    let mut out = Image::new(h, w);
+    let mut out = Image::with_encoding(h, w, image.encoding);
     const BLOCK: usize = 32;
     out.px
         .par_chunks_mut(h * 4 * BLOCK)
@@ -154,5 +154,13 @@ mod tests {
             .sum();
         assert!((total - 1.0).abs() < 1e-4, "{total}");
         assert!(image.get(20, 20)[3] < 0.1 && image.get(23, 20)[3] > 0.0);
+    }
+
+    #[test]
+    fn blurring_preserves_color_encoding() {
+        let mut image = Image::with_encoding(17, 17, kerf_raster::ColorEncoding::SrgbEncoded);
+        image.px[0..4].copy_from_slice(&[0.5, 0.5, 0.5, 1.0]);
+        gaussian(&mut image, 2.0, 2.0, false);
+        assert_eq!(image.encoding, kerf_raster::ColorEncoding::SrgbEncoded);
     }
 }

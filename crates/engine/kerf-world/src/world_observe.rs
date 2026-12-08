@@ -781,6 +781,18 @@ pub fn run_world_observe_spec(
     spec: &WorldObserveSpec,
     base_dir: &Path,
 ) -> Result<WorldObserveReport> {
+    let registry = crate::oracle::default_world_registry();
+    run_world_observe_spec_with_oracles(spec, base_dir, &registry)
+}
+
+/// Same as [`run_world_observe_spec`], routing monocular depth estimation through `registry` so
+/// pluggable [`kerf_oracle::DepthOracle`] backends (zero-model or neural) participate directly in
+/// production world observation.
+pub fn run_world_observe_spec_with_oracles(
+    spec: &WorldObserveSpec,
+    base_dir: &Path,
+    registry: &kerf_oracle::OracleRegistry,
+) -> Result<WorldObserveReport> {
     let base_dir = &std::path::absolute(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
     let from = |p: &Path| {
         if p.is_absolute() {
@@ -931,23 +943,56 @@ pub fn run_world_observe_spec(
         // depth for it, and a depth guessed from one picture cannot stand beside a camera
         // that was solved: the world is left flat, each layer in front of the background.
         (Some(_), true) => (DepthSource::FlatUnderMotion, None),
-        (None, true) => (
-            DepthSource::Guessed,
-            Some(
-                frames
-                    .par_iter()
-                    .enumerate()
-                    .map(|(at, frame)| {
-                        let mask = masks.as_ref().map(|masks| masks[at].as_slice());
-                        // From 1.1 frame heights at the nearest to 3.2 at the farthest.
-                        nearness_guessed(frame, (w, h), mask)
-                            .iter()
-                            .map(|near| 1.1 + 2.1 * (1.0 - near.clamp(0.0, 1.0)))
-                            .collect()
-                    })
-                    .collect(),
-            ),
-        ),
+        (None, true) => {
+            let depth_oracle = &registry.depth;
+            let is_default_zero_model =
+                depth_oracle.descriptor().id == "kerf.zero_model.analytical_depth";
+            let oracle_ctx = kerf_oracle::OracleContext::default();
+            (
+                DepthSource::Guessed,
+                Some(
+                    frames
+                        .par_iter()
+                        .enumerate()
+                        .map(|(at, frame)| {
+                            let mask = masks.as_ref().map(|masks| masks[at].as_slice());
+                            if mask.is_none() || !is_default_zero_model {
+                                let mut rgba = Vec::with_capacity(pixels * 4);
+                                for px in frame.as_chunks::<3>().0 {
+                                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                                }
+                                let raw_fov =
+                                    keys.as_ref().map_or(Camera::RESTING_FOV, |ks| ks[at].fov);
+                                let fov_deg = if raw_fov.is_finite() {
+                                    raw_fov.clamp(1.0, 170.0)
+                                } else {
+                                    Camera::RESTING_FOV
+                                };
+                                let frame_ref = kerf_oracle::DepthFrameRef {
+                                    width: w as u32,
+                                    height: h as u32,
+                                    rgba_u8: &rgba,
+                                    fov_deg,
+                                };
+                                if let Ok(map) = depth_oracle.estimate_depth(frame_ref, &oracle_ctx)
+                                    && map.width == w as u32
+                                    && map.height == h as u32
+                                    && map.depth.len() == pixels
+                                    && map.depth.iter().all(|z| z.is_finite() && *z > 0.0)
+                                {
+                                    return map.depth;
+                                }
+                            }
+                            // Mover-aware analytical fallback: 1.1 (nearest) to 3.2 (farthest).
+                            nearness_guessed(frame, (w, h), mask)
+                                .iter()
+                                .map(|near| 1.1 + 2.1 * (1.0 - near.clamp(0.0, 1.0)))
+                                .collect()
+                        })
+                        .collect(),
+                ),
+            )
+        }
     };
 
     let out_dir = from(&spec.out_dir);

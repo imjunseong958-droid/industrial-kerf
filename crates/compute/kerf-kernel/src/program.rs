@@ -9,7 +9,7 @@
 //!    2D texture/AOV sampling.
 //! 3. **GPU (`WGSL`)**: OpenCL-safe compute shader via [`CompiledProgram::emit_wgsl`], targeting
 //!    either the 4-binding `kerf_gpu::kernel_layout` (effects & binary transitions) or the
-//!    7-binding AOV layout (`src`, `aux`, `depth`, `normal`, `velocity`) for 3D camera optics.
+//!    8-binding AOV layout (`src`, `aux`, `depth`, `normal`, `velocity`, `ids`) for 3D camera optics.
 //!
 //! Multiple kernel stages compose as an **operator monoid** ([`CompiledProgram::compose`]):
 //! chaining $K$ programs wires each stage's output into the next stage's `color` input inside a
@@ -19,10 +19,12 @@
 use crate::dual::Dual;
 use crate::egraph::EGraphLimits;
 use crate::fusion::{FUSED_HELPERS, MAX_FUSED_VEC4S};
-use crate::ir::{Graph, GraphStats, Sym};
+pub use crate::ir::CpuScratch;
+use crate::ir::{CpuPixelInput, CpuPlan, Graph, GraphStats, Sym};
 use crate::Num;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::OnceLock;
 
 /// Maximum kernel source size in bytes (16 KiB).
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024;
@@ -286,6 +288,30 @@ impl<'a> ImageView<'a> {
                 + N::lit(p11[c]) * w11
         })
     }
+
+    /// Nearest-neighbor clamped sampling at normalized UV `(u, v)`.
+    ///
+    /// Used for discrete categorical buffers (`TEX_IDS`) where bilinear blending would invent
+    /// nonexistent object IDs along object silhouettes.
+    #[inline]
+    pub fn sample_nearest(&self, u: f32, v: f32) -> [f32; 4] {
+        if self.w == 0 || self.h == 0 || self.px.len() < self.w * self.h * 4 {
+            return [0.0; 4];
+        }
+        let u_s = if u.is_finite() {
+            u.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let v_s = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ix = (u_s * self.w as f32).floor() as isize;
+        let iy = (v_s * self.h as f32).floor() as isize;
+        self.at(ix, iy)
+    }
 }
 
 /// Complete set of input buffers bound for CPU / Dual evaluation of a compiled program.
@@ -328,13 +354,32 @@ pub struct ProgramShader {
 }
 
 /// An E-Graph-optimized, validated, deterministic kernel program ready for CPU, Dual AD, and GPU.
-#[derive(Clone)]
 pub struct CompiledProgram {
     graph: Graph,
     roots: [Sym; 4],
+    cpu_plan: CpuPlan,
+    wgsl_cache: OnceLock<ProgramShader>,
     inputs: InputMask,
     stage_count: usize,
     stats: GraphStats,
+}
+
+impl Clone for CompiledProgram {
+    fn clone(&self) -> Self {
+        let wgsl_cache = OnceLock::new();
+        if let Some(shader) = self.wgsl_cache.get() {
+            let _ = wgsl_cache.set(shader.clone());
+        }
+        Self {
+            graph: self.graph.clone(),
+            roots: self.roots,
+            cpu_plan: self.cpu_plan.clone(),
+            wgsl_cache,
+            inputs: self.inputs,
+            stage_count: self.stage_count,
+            stats: self.stats,
+        }
+    }
 }
 
 impl fmt::Debug for CompiledProgram {
@@ -434,10 +479,13 @@ impl CompiledProgram {
 
         let (opt_graph, opt_roots) = raw_graph.saturate_egraph(&roots, EGraphLimits::default());
         let roots_arr = [opt_roots[0], opt_roots[1], opt_roots[2], opt_roots[3]];
+        let cpu_plan = opt_graph.compile_cpu_plan(roots_arr);
         let (_, _, stats) = opt_graph.emit_wgsl_body(&roots_arr, "    ");
         Ok(Self {
             graph: opt_graph,
             roots: roots_arr,
+            cpu_plan,
+            wgsl_cache: OnceLock::new(),
             inputs,
             stage_count: sources.len(),
             stats,
@@ -460,14 +508,33 @@ impl CompiledProgram {
         2 + 4 * self.stage_count
     }
 
-    /// Evaluate the compiled program on CPU (`f32`) at pixel `(x, y)` using a caller-packed
-    /// uniform slice (avoids per-pixel uniform packing allocations during full-frame loops).
-    pub fn eval_pixel_packed(
+    /// 128-bit deterministic content fingerprint of the compiled, E-Graph-optimized program
+    /// (suitable as a collision-free GPU pipeline cache key without formatting WGSL per frame).
+    #[inline]
+    pub fn fingerprint(&self) -> (u64, u64) {
+        let (h1, h2) = self.cpu_plan.fingerprint();
+        let meta = ((self.inputs.0 as u64) << 32) ^ (self.stage_count as u64);
+        (
+            h1 ^ meta.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            h2.wrapping_add(meta.rotate_left(23)),
+        )
+    }
+
+    /// Cached WGSL shader artifact built once on first GPU cache miss.
+    pub fn wgsl_cached(&self) -> &ProgramShader {
+        self.wgsl_cache.get_or_init(|| self.emit_wgsl())
+    }
+
+    /// Zero-allocation CPU (`f32`) evaluation at pixel `(x, y)` using a caller-owned
+    /// [`CpuScratch`] buffer and caller-packed uniforms.
+    #[inline]
+    pub fn eval_pixel_scratch(
         &self,
         ctx: &EvalContext<'_>,
         packed: &[[f32; 4]],
         x: usize,
         y: usize,
+        scratch: &mut CpuScratch,
     ) -> [f32; 4] {
         let src_px = ctx.color.at(x as isize, y as isize);
         let mix = ctx.uniforms.mix.clamp(0.0, 1.0);
@@ -481,17 +548,35 @@ impl CompiledProgram {
         let uv_x = (px_f + 0.5) / w;
         let uv_y = (py_f + 0.5) / h;
 
-        let out = self.graph.eval_generic::<f32>(
-            &self.roots,
-            |name| resolve_input_f32(name, src_px, [px_f, py_f], [w, h], [uv_x, uv_y], packed),
+        let raw = self.cpu_plan.eval_f32(
+            scratch,
+            CpuPixelInput {
+                src_px,
+                px: [px_f, py_f],
+                size: [w, h],
+                uv: [uv_x, uv_y],
+            },
+            packed,
             |tex, u, v| sample_ctx_f32(ctx, tex, u, v),
         );
-        let raw = [out[0], out[1], out[2], out[3]];
         if (mix - 1.0).abs() <= 1e-6 {
             raw
         } else {
             std::array::from_fn(|i| src_px[i] + (raw[i] - src_px[i]) * mix)
         }
+    }
+
+    /// Evaluate the compiled program on CPU (`f32`) at pixel `(x, y)` using a caller-packed
+    /// uniform slice (avoids per-pixel uniform packing allocations during full-frame loops).
+    pub fn eval_pixel_packed(
+        &self,
+        ctx: &EvalContext<'_>,
+        packed: &[[f32; 4]],
+        x: usize,
+        y: usize,
+    ) -> [f32; 4] {
+        let mut scratch = CpuScratch::new();
+        self.eval_pixel_scratch(ctx, packed, x, y, &mut scratch)
     }
 
     /// Evaluate the compiled program on CPU (`f32`) at pixel `(x, y)`.
@@ -500,14 +585,16 @@ impl CompiledProgram {
         self.eval_pixel_packed(ctx, &packed, x, y)
     }
 
-    /// Evaluate the compiled program over an entire RGBA32F buffer on CPU (sequential row-major).
+    /// Evaluate the compiled program over an entire RGBA32F buffer on CPU (sequential row-major,
+    /// reusing a single [`CpuScratch`] across all pixels with zero per-pixel heap allocations).
     pub fn eval_image(&self, ctx: &EvalContext<'_>) -> Vec<f32> {
         let (w, h) = (ctx.color.w, ctx.color.h);
         let packed = ctx.uniforms.pack();
         let mut out = vec![0.0f32; w * h * 4];
+        let mut scratch = CpuScratch::new();
         for y in 0..h {
             for x in 0..w {
-                let px = self.eval_pixel_packed(ctx, &packed, x, y);
+                let px = self.eval_pixel_scratch(ctx, &packed, x, y, &mut scratch);
                 let base = (y * w + x) * 4;
                 out[base..base + 4].copy_from_slice(&px);
             }
@@ -524,6 +611,17 @@ impl CompiledProgram {
         y: usize,
         seed: DualSeed,
     ) -> [Dual; 4] {
+        let src_px = ctx.color.at(x as isize, y as isize);
+        let mix = ctx.uniforms.mix.clamp(0.0, 1.0);
+        if mix <= 0.0 {
+            return std::array::from_fn(|i| {
+                if seed == DualSeed::ColorChannel(i) {
+                    Dual::variable(src_px[i])
+                } else {
+                    Dual::constant(src_px[i])
+                }
+            });
+        }
         let packed = ctx.uniforms.pack();
         let w = ctx.color.w.max(1) as f32;
         let h = ctx.color.h.max(1) as f32;
@@ -531,7 +629,6 @@ impl CompiledProgram {
         let py_f = y as f32;
         let uv_x = (px_f + 0.5) / w;
         let uv_y = (py_f + 0.5) / h;
-        let src_px = ctx.color.at(x as isize, y as isize);
 
         let out = self.graph.eval_generic::<Dual>(
             &self.roots,
@@ -549,7 +646,6 @@ impl CompiledProgram {
             |tex, u, v| sample_ctx_dual(ctx, tex, u, v),
         );
         let raw = [out[0], out[1], out[2], out[3]];
-        let mix = ctx.uniforms.mix.clamp(0.0, 1.0);
         if (mix - 1.0).abs() <= 1e-6 {
             raw
         } else {
@@ -568,8 +664,8 @@ impl CompiledProgram {
     /// Emit a complete OpenCL-safe WGSL `@compute` shader (`fn fused`) for this program.
     ///
     /// Uses the standard 4-binding `kerf_gpu::kernel_layout` when `!inputs.needs_aov_layout()`,
-    /// or the 7-binding `kerf_gpu::aov_kernel_layout` when `depth`, `normal`, or `velocity` AOVs
-    /// are referenced.
+    /// or the 8-binding `kerf_gpu::aov_kernel_layout` when `depth`, `normal`, `velocity`, or `ids`
+    /// AOVs are referenced.
     pub fn emit_wgsl(&self) -> ProgramShader {
         let (body, root_exprs, stats) = self.graph.emit_wgsl_body(&self.roots, "    ");
         let aov = self.inputs.needs_aov_layout();
@@ -604,15 +700,16 @@ impl CompiledProgram {
                  let size = textureDimensions(dst);\n\
                  if id.x >= size.x || id.y >= size.y { return; }\n\
                  let p = vec2<i32>(id.xy);\n\
+                 let c = textureLoad(src, p, 0);\n\
+                 let mix_w = clamp(u.p[0u].w, 0.0, 1.0);\n\
+                 if mix_w <= 0.0 { textureStore(dst, p, c); return; }\n\
                  let sz = vec2<f32>(f32(size.x), f32(size.y));\n\
                  let px = vec2<f32>(f32(id.x), f32(id.y));\n\
-                 let uv = (px + vec2<f32>(0.5, 0.5)) / sz;\n\
-                 let c = textureLoad(src, p, 0);\n",
+                 let uv = (px + vec2<f32>(0.5, 0.5)) / sz;\n",
         );
         wgsl.push_str(&body);
         wgsl.push_str(&format!(
             "    let raw_out = vec4<f32>({}, {}, {}, {});\n\
-                 let mix_w = clamp(u.p[0u].w, 0.0, 1.0);\n\
                  let final_out = mix(c, raw_out, mix_w);\n\
                  textureStore(dst, p, final_out);\n\
              }}\n",
@@ -761,25 +858,11 @@ fn sample_2d_ids(u_in: f32, v_in: f32) -> vec4<f32> {
     if dims.x <= 1u && dims.y <= 1u {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
-    let wf = f32(dims.x);
-    let hf = f32(dims.y);
-    let fx = clamp(u_in, 0.0, 1.0) * wf - 0.5;
-    let fy = clamp(v_in, 0.0, 1.0) * hf - 0.5;
-    let x0 = i32(floor(fx));
-    let y0 = i32(floor(fy));
-    let tx = fx - f32(x0);
-    let ty = fy - f32(y0);
     let mx = i32(dims.x) - 1;
     let my = i32(dims.y) - 1;
-    let cx0 = clamp(x0, 0, mx);
-    let cy0 = clamp(y0, 0, my);
-    let cx1 = clamp(x0 + 1, 0, mx);
-    let cy1 = clamp(y0 + 1, 0, my);
-    let p00 = textureLoad(aov_ids, vec2<i32>(cx0, cy0), 0);
-    let p10 = textureLoad(aov_ids, vec2<i32>(cx1, cy0), 0);
-    let p01 = textureLoad(aov_ids, vec2<i32>(cx0, cy1), 0);
-    let p11 = textureLoad(aov_ids, vec2<i32>(cx1, cy1), 0);
-    return mix(mix(p00, p10, tx), mix(p01, p11, tx), ty);
+    let cx = clamp(i32(floor(clamp(u_in, 0.0, 1.0) * f32(dims.x))), 0, mx);
+    let cy = clamp(i32(floor(clamp(v_in, 0.0, 1.0) * f32(dims.y))), 0, my);
+    return textureLoad(aov_ids, vec2<i32>(cx, cy), 0);
 }
 "#;
 
@@ -886,6 +969,7 @@ fn sample_ctx_f32(ctx: &EvalContext<'_>, tex: u8, u: f32, v: f32) -> [f32; 4] {
         _ => None,
     };
     match view {
+        Some(img) if tex == TEX_IDS => img.sample_nearest(u, v),
         Some(img) => img.sample_bilinear_num(u, v, (u, v)),
         None => default_tex_pixel(tex),
     }
@@ -902,6 +986,10 @@ fn sample_ctx_dual(ctx: &EvalContext<'_>, tex: u8, u: Dual, v: Dual) -> [Dual; 4
         _ => None,
     };
     match view {
+        Some(img) if tex == TEX_IDS => {
+            let p = img.sample_nearest(u.value, v.value);
+            std::array::from_fn(|i| Dual::constant(p[i]))
+        }
         Some(img) => img.sample_bilinear_num(u, v, (u.value, v.value)),
         None => {
             let d = default_tex_pixel(tex);
@@ -1266,10 +1354,10 @@ impl<'a> Parser<'a> {
     }
 
     fn enter(&mut self) -> Result<(), CompileError> {
-        self.depth += 1;
-        if self.depth > MAX_AST_DEPTH {
+        if self.depth >= MAX_AST_DEPTH {
             return Err(self.err("expression nesting exceeds safety limit"));
         }
+        self.depth += 1;
         Ok(())
     }
 
@@ -1426,33 +1514,59 @@ impl<'a> Parser<'a> {
 
     fn parse_add(&mut self) -> Result<Expr, CompileError> {
         let mut lhs = self.parse_mul()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek().map(|t| &t.kind) {
                 Some(TokKind::Plus) => BinOp::Add,
                 Some(TokKind::Minus) => BinOp::Sub,
                 _ => break,
             };
+            if let Err(err) = self.enter() {
+                self.depth -= chain;
+                return Err(err);
+            }
+            chain += 1;
             let pos = self.pos();
             self.at += 1;
-            let rhs = self.parse_mul()?;
+            let rhs = match self.parse_mul() {
+                Ok(v) => v,
+                Err(err) => {
+                    self.depth -= chain;
+                    return Err(err);
+                }
+            };
             lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs), pos);
         }
+        self.depth -= chain;
         Ok(lhs)
     }
 
     fn parse_mul(&mut self) -> Result<Expr, CompileError> {
         let mut lhs = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek().map(|t| &t.kind) {
                 Some(TokKind::Star) => BinOp::Mul,
                 Some(TokKind::Slash) => BinOp::Div,
                 _ => break,
             };
+            if let Err(err) = self.enter() {
+                self.depth -= chain;
+                return Err(err);
+            }
+            chain += 1;
             let pos = self.pos();
             self.at += 1;
-            let rhs = self.parse_unary()?;
+            let rhs = match self.parse_unary() {
+                Ok(v) => v,
+                Err(err) => {
+                    self.depth -= chain;
+                    return Err(err);
+                }
+            };
             lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs), pos);
         }
+        self.depth -= chain;
         Ok(lhs)
     }
 
@@ -1469,7 +1583,13 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix(&mut self) -> Result<Expr, CompileError> {
         let mut expr = self.parse_primary()?;
+        let mut chain = 0usize;
         while matches!(self.peek().map(|t| &t.kind), Some(TokKind::Dot)) {
+            if let Err(err) = self.enter() {
+                self.depth -= chain;
+                return Err(err);
+            }
+            chain += 1;
             let pos = self.pos();
             self.at += 1;
             let field = match self.next() {
@@ -1477,10 +1597,14 @@ impl<'a> Parser<'a> {
                     kind: TokKind::Ident(s),
                     ..
                 }) => s.clone(),
-                _ => return Err(self.err("expected swizzle after `.`")),
+                _ => {
+                    self.depth -= chain;
+                    return Err(self.err("expected swizzle after `.`"));
+                }
             };
             expr = Expr::Swizzle(Box::new(expr), field, pos);
         }
+        self.depth -= chain;
         Ok(expr)
     }
 
@@ -1809,12 +1933,13 @@ impl Lowerer<'_> {
                 let ns = nv.as_slice();
                 let mut out = Vec::with_capacity(ys.len());
                 for i in 0..ys.len() {
-                    // Canonicalize all 4 comparisons onto `lhs <= rhs` (`if_at_most`).
+                    // Preserve IEEE-754 NaN semantics: any comparison involving NaN is false
+                    // (taking the `else` branch `ns[i]`).
                     let sel = match op {
                         CmpOp::Le => l.if_at_most(r, || [ys[i]], || [ns[i]])[0],
-                        CmpOp::Gt => l.if_at_most(r, || [ns[i]], || [ys[i]])[0],
+                        CmpOp::Gt => r.if_less(l, || [ys[i]], || [ns[i]])[0],
                         CmpOp::Ge => r.if_at_most(l, || [ys[i]], || [ns[i]])[0],
-                        CmpOp::Lt => r.if_at_most(l, || [ns[i]], || [ys[i]])[0],
+                        CmpOp::Lt => l.if_less(r, || [ys[i]], || [ns[i]])[0],
                     };
                     out.push(sel);
                 }
@@ -2030,16 +2155,18 @@ impl Lowerer<'_> {
             self.mask = self.mask.union(InputMask::VELOCITY);
             let uv = self.lower_expr(&args[0])?.as_f2(pos, "`velocity` uv")?;
             let px = Graph::sample_2d(TEX_VELOCITY, uv[0], uv[1]);
-            // Matches `Pass::Motion` encoding: `to_linear(0.5 + delta / (2 * MOST_MOTION))` where
-            // `MOST_MOTION = 0.125 * H`, masked by alpha coverage so empty background stays still.
+            // Matches `Pass::Motion` encoding: premultiplied `to_linear(0.5 + delta / (2 * MOST_MOTION))`
+            // where `MOST_MOTION = 0.125 * H`. Unpremultiply before inverting sRGB so semi-covered
+            // object silhouettes decode to the true velocity rather than a dark/negative bias.
             let zero = Sym::lit(0.0);
             let one = Sym::lit(1.0);
             let half = Sym::lit(0.5);
             let scale = Sym::lit(0.25);
             let cov = px[3].clamp(zero, one);
+            let inv_cov = cov.max(Sym::lit(1e-6));
             return Ok(Val::F2([
-                (px[0].max(zero).linear_to_srgb() - half) * scale * cov,
-                (px[1].max(zero).linear_to_srgb() - half) * scale * cov,
+                ((px[0] / inv_cov).max(zero).linear_to_srgb() - half) * scale * cov,
+                ((px[1] / inv_cov).max(zero).linear_to_srgb() - half) * scale * cov,
             ]));
         }
 

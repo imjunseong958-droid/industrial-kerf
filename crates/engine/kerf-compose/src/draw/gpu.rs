@@ -1508,7 +1508,8 @@ impl Drawing {
         let a = side(frame, outgoing)?;
         let b = side(frame, incoming)?;
         let p = progress(at, pair.start, pair.end) as f32;
-        let mixed = kernel::run_transition_gpu(frame, &pair.params, &a, &b, p, at)?;
+        let audio = kernel::sequence_audio_at(sequence, at);
+        let mixed = kernel::run_transition_gpu(frame, &pair.params, &a, &b, p, at, audio)?;
         frame.release(a);
         frame.release(b);
         let out = if self.is_hard() {

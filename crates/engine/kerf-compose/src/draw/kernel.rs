@@ -18,12 +18,10 @@ use kerf_draw::effect::{EffectRun, Files, PictureEffect};
 use kerf_gpu::pyramid::{kawase_schedule, BloomSpec, LowRankPsf};
 use kerf_gpu::{wgpu, Frame as GpuFrame, Gpu, Picture as GpuPicture};
 use kerf_kernel::program::{
-    CompiledProgram, EvalContext, ImageView, InputMask, ProgramUniforms, StageParams,
+    CompiledProgram, CpuScratch, EvalContext, ImageView, InputMask, ProgramUniforms, StageParams,
     MAX_COMPOSED_STAGES,
 };
 use kerf_kernel::stdlib::{self, StdlibKernel};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Catalog id of the programmable clip/camera kernel effect.
@@ -371,9 +369,9 @@ pub(super) fn run_program_cpu(
         .px
         .par_chunks_mut(row_len)
         .enumerate()
-        .for_each(|(y, row)| {
+        .for_each_init(CpuScratch::new, |scratch, (y, row)| {
             for x in 0..w {
-                let px = program.eval_pixel_packed(&ctx, &packed, x, y);
+                let px = program.eval_pixel_scratch(&ctx, &packed, x, y, scratch);
                 let base = x * 4;
                 row[base..base + 4].copy_from_slice(&px);
             }
@@ -387,6 +385,7 @@ pub(super) fn run_transition_cpu(
     b: &Image,
     u: f32,
     at: Time,
+    (audio, onset): ([f32; 4], f32),
 ) -> Option<Image> {
     let (src, stdlib_def) = resolve_transition_source(params).ok()?;
     let program = compile_cached(&[src]).ok()?;
@@ -394,9 +393,9 @@ pub(super) fn run_transition_cpu(
     let uniforms = ProgramUniforms {
         time: at.seconds() as f32,
         progress: u,
-        onset: 0.0,
+        onset,
         mix: 1.0,
-        audio: [0.0; 4],
+        audio,
         stages: vec![stage],
     };
     let mut out = a.clone();
@@ -1391,17 +1390,13 @@ struct CachedGpuProgram {
     aov: bool,
 }
 
-type GpuProgramCache = Mutex<HashMap<(usize, u64, bool), Arc<CachedGpuProgram>>>;
+type GpuProgramCache = Mutex<HashMap<(usize, (u64, u64), bool), Arc<CachedGpuProgram>>>;
 
 fn gpu_program_pipeline(gpu: &Gpu, program: &CompiledProgram) -> Option<Arc<CachedGpuProgram>> {
     static GPU_CACHE: OnceLock<GpuProgramCache> = OnceLock::new();
-    let shader = program.emit_wgsl();
-    let mut hasher = DefaultHasher::new();
-    shader.wgsl.hash(&mut hasher);
-    let hash = hasher.finish();
     let device_key = std::ptr::from_ref(gpu) as usize;
-    let aov = shader.inputs.needs_aov_layout();
-    let key = (device_key, hash, aov);
+    let aov = program.inputs().needs_aov_layout();
+    let key = (device_key, program.fingerprint(), aov);
 
     let cache = GPU_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     {
@@ -1411,6 +1406,7 @@ fn gpu_program_pipeline(gpu: &Gpu, program: &CompiledProgram) -> Option<Arc<Cach
         }
     }
 
+    let shader = program.wgsl_cached();
     let built = gpu
         .build(|device| {
             let layout = if aov {
@@ -1420,7 +1416,7 @@ fn gpu_program_pipeline(gpu: &Gpu, program: &CompiledProgram) -> Option<Arc<Cach
             };
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("kerf-program-kernel"),
-                source: wgpu::ShaderSource::Wgsl(shader.wgsl.into()),
+                source: wgpu::ShaderSource::Wgsl(shader.wgsl.as_str().into()),
             });
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("kerf-program-kernel"),
@@ -1510,6 +1506,7 @@ pub(super) fn run_transition_gpu(
     b: &GpuPicture,
     u: f32,
     at: Time,
+    (audio, onset): ([f32; 4], f32),
 ) -> Option<GpuPicture> {
     let (src, stdlib_def) = resolve_transition_source(params).ok()?;
     let program = compile_cached(&[src]).ok()?;
@@ -1517,9 +1514,9 @@ pub(super) fn run_transition_gpu(
     let uniforms = ProgramUniforms {
         time: at.seconds() as f32,
         progress: u,
-        onset: 0.0,
+        onset,
         mix: 1.0,
-        audio: [0.0; 4],
+        audio,
         stages: vec![stage],
     };
     run_program_gpu(
@@ -1532,7 +1529,40 @@ pub(super) fn run_transition_gpu(
     )
 }
 
+/// True if the `kernel.fx` or `kernel.transition` parameter block compiles to a program that
+/// reads `audio` or `onset` reactive uniforms.
+pub(super) fn params_read_audio(params: &Params, is_transition: bool) -> bool {
+    if !is_transition && kernel_op(params) != KernelOp::Map {
+        return false;
+    }
+    let resolved = if is_transition {
+        resolve_transition_source(params)
+    } else {
+        resolve_fx_source(params)
+    };
+    let Ok((src, _)) = resolved else {
+        return false;
+    };
+    compile_cached(&[src])
+        .map(|prog| prog.inputs().contains(InputMask::AUDIO))
+        .unwrap_or(false)
+}
+
 /// Sample audio envelopes `(audio=[rms, bass, mid, high], onset)` for a sequence at `at`.
-pub(super) fn sequence_audio_at(_sequence: &SequencePlan, _at: Time) -> ([f32; 4], f32) {
-    ([0.0; 4], 0.0)
+pub(super) fn sequence_audio_at(sequence: &SequencePlan, at: Time) -> ([f32; 4], f32) {
+    let Some(table) = &sequence.audio_table else {
+        return ([0.0; 4], 0.0);
+    };
+    let t = at.seconds();
+    let mut bands = [0.0f32; 4];
+    let mut onset = 0.0f32;
+    for sound in &sequence.sounds {
+        let id = sound.id.as_str();
+        bands[0] = bands[0].max(table.sample(id, kerf_model::AudioBand::Audio, t) as f32);
+        bands[1] = bands[1].max(table.sample(id, kerf_model::AudioBand::Bass, t) as f32);
+        bands[2] = bands[2].max(table.sample(id, kerf_model::AudioBand::Mid, t) as f32);
+        bands[3] = bands[3].max(table.sample(id, kerf_model::AudioBand::High, t) as f32);
+        onset = onset.max(table.sample(id, kerf_model::AudioBand::Onset, t) as f32);
+    }
+    (bands, onset)
 }
