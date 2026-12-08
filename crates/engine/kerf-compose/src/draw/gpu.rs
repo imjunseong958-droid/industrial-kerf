@@ -2180,9 +2180,7 @@ impl Drawing {
                 frame.raster_guide(
                     &binned,
                     &depth.scene.seen(),
-                    kerf_gpu::depth::GuideMode::Ids {
-                        hard: self.is_hard(),
-                    },
+                    kerf_gpu::depth::GuideMode::Ids { hard: true },
                     &id_colors,
                     depths,
                 )?
