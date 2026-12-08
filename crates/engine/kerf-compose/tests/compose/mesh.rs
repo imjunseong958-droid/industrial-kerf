@@ -4454,3 +4454,653 @@ fn a_cage_s_handles_are_where_what_hangs_on_them_is_and_go_as_far_as_they_say() 
     );
     assert!(unskinned.mesh_handles("m", at).is_empty());
 }
+
+/// An RGBA PNG file (color type 6) of `width` by `height`, uncompressed zlib blocks.
+fn png_rgba(width: u32, height: u32, color: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+    fn crc(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (!(crc & 1)).wrapping_add(1));
+            }
+        }
+        !crc
+    }
+    let mut raw = Vec::new();
+    for y in 0..height {
+        raw.push(0);
+        for x in 0..width {
+            raw.extend(color(x, y));
+        }
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in &raw {
+        a = (a + u32::from(*byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    let mut packed = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (index, block) in blocks.iter().enumerate() {
+        packed.push(u8::from(index + 1 == blocks.len()));
+        packed.extend((block.len() as u16).to_le_bytes());
+        packed.extend((!(block.len() as u16)).to_le_bytes());
+        packed.extend(*block);
+    }
+    packed.extend(((b << 16) | a).to_be_bytes());
+    let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        file.extend((data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend(data);
+        file.extend(&body);
+        file.extend(crc(&body).to_be_bytes());
+    };
+    let mut header = Vec::new();
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &packed);
+    chunk(b"IEND", &[]);
+    file
+}
+
+fn render_project_pass(
+    folder: &std::path::Path,
+    body: &str,
+    pass: Pass,
+    accel: kerf_compose::Accel,
+) -> Frame {
+    let mut project = parse_document(
+        &format!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n{body}"
+        ),
+        Catalog::builtin(),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:?}"))
+    .project;
+    project.resolve_paths(Catalog::builtin(), folder);
+    let comp = Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass,
+            accel,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("compositor: {e}"));
+    comp.frame(Rate::FPS_24.time_of(1), 1.0)
+}
+
+#[test]
+fn gltf_pbr_maps_normal_metallic_roughness_emissive_occlusion() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("tempdir");
+    // 1. normalTexture: left half flat (128, 128, 255), right half tilted UP +Y (128, 240, 180)
+    //    in OpenGL/glTF tangent convention (+Y = -dp/dv = sky -Y in Kerf).
+    for (name, uvs) in [
+        ("norm.glb", [0.0f32, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]),
+        // Horizontally mirrored UVs: right side of quad now reads left texel, left reads right;
+        // bitangent sign must keep green +Y tilted UP toward sky (-Y) on both orientations!
+        (
+            "norm_mirror.glb",
+            [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ),
+    ] {
+        let mut w = Writing::default();
+        let (pts, idx) = w.sheet();
+        let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+        let uv = w.floats(2, &uvs);
+        let img = w.view(&png(8, 8, |x, _| {
+            if x < 4 {
+                [128, 128, 255]
+            } else {
+                [128, 240, 180]
+            }
+        }));
+        w.glb(
+            folder.path(),
+            name,
+            &format!(
+                concat!(
+                    "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                    "\"indices\":{},\"material\":0}}]}}],",
+                    "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.8,0.8,0.8,1.0],\"roughnessFactor\":0.9}},",
+                    "\"normalTexture\":{{\"index\":0,\"scale\":1.0}},\"doubleSided\":true}}],",
+                    "\"textures\":[{{\"source\":0,\"sampler\":0}}],",
+                    "\"samplers\":[{{\"wrapS\":33071,\"wrapT\":33071}}],",
+                    "\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]"
+                ),
+                SCENE, pts, nrm, uv, idx, img
+            ),
+        );
+    }
+    // Overhead light shining downward (+Y) and away from camera (+Z) onto the front face (-Z),
+    // i.e. light source lies toward sky (-Y) and in front (-Z).
+    let sky_light = "  track V2 video\n    clip sun gen=light@1 at=0f dur=24f\n      set kind=directional x=0 y=0.95 z=0.3 intensity=1.2\n";
+    let f_norm = render_project_pass(
+        folder.path(),
+        &format!(
+            "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set file=\"norm.glb\" height=0.5\n{sky_light}"
+        ),
+        Pass::Picture,
+        Accel::Never,
+    );
+    let flat_px = pixel(&f_norm, 115, 90);
+    let bump_px = pixel(&f_norm, 205, 90);
+    assert!(
+        bump_px[0] > flat_px[0] + 40,
+        "glTF +Y green normal bump must tilt toward sky (-Y): flat={flat_px:?}, bump={bump_px:?}"
+    );
+    let f_mirror = render_project_pass(
+        folder.path(),
+        &format!(
+            "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set file=\"norm_mirror.glb\" height=0.5\n{sky_light}"
+        ),
+        Pass::Picture,
+        Accel::Never,
+    );
+    let mirror_bump = pixel(&f_mirror, 115, 90);
+    let mirror_flat = pixel(&f_mirror, 205, 90);
+    assert!(
+        mirror_bump[0] > mirror_flat[0] + 40,
+        "mirrored UV normal bump must still tilt toward sky (-Y): bump={mirror_bump:?}, flat={mirror_flat:?}"
+    );
+
+    // 2. metallicRoughnessTexture with OMITTED metallicFactor (must default to 1.0 per glTF 2.0
+    //    §3.9.2) AND reusing the same image index as both sRGB baseColorTexture & linear MR map.
+    {
+        let mut w = Writing::default();
+        let (pts, idx) = w.sheet();
+        let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+        let uv = w.floats(2, &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        // Left: G=220 (rough), B=0 (dielectric). Right: G=40 (smooth), B=255 (metallic).
+        let mr_img = w.view(&png(8, 8, |x, _| {
+            if x < 4 {
+                [200, 220, 0]
+            } else {
+                [200, 40, 255]
+            }
+        }));
+        w.glb(
+            folder.path(),
+            "mr.glb",
+            &format!(
+                concat!(
+                    "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                    "\"indices\":{},\"material\":0}}]}}],",
+                    "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.9,0.7,0.2,1.0],",
+                    "\"metallicRoughnessTexture\":{{\"index\":0}}}},\"doubleSided\":true}}],",
+                    "\"textures\":[{{\"source\":0,\"sampler\":0}}],",
+                    "\"samplers\":[{{\"wrapS\":33071,\"wrapT\":33071}}],",
+                    "\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]"
+                ),
+                SCENE, pts, nrm, uv, idx, mr_img
+            ),
+        );
+        // Same image index reused as both sRGB baseColorTexture and linear metallicRoughnessTexture.
+        let mut w2 = Writing::default();
+        let (pts2, idx2) = w2.sheet();
+        let nrm2 = w2.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+        let uv2 = w2.floats(2, &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        let shared = w2.view(&png(8, 8, |x, _| {
+            if x < 4 {
+                [220, 220, 0]
+            } else {
+                [220, 40, 255]
+            }
+        }));
+        w2.glb(
+            folder.path(),
+            "shared_img.glb",
+            &format!(
+                concat!(
+                    "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                    "\"indices\":{},\"material\":0}}]}}],",
+                    "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}},",
+                    "\"metallicRoughnessTexture\":{{\"index\":0}}}},\"doubleSided\":true}}],",
+                    "\"textures\":[{{\"source\":0,\"sampler\":0}}],",
+                    "\"samplers\":[{{\"wrapS\":33071,\"wrapT\":33071}}],",
+                    "\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]"
+                ),
+                SCENE, pts2, nrm2, uv2, idx2, shared
+            ),
+        );
+    }
+    // Off-axis directional light (outside specular peak): diffuse dielectric (B=0) stays bright
+    // while smooth conductor (B=255, diffuse_albedo=0) turns dark.
+    let side_light = "  track V2 video\n    clip sun gen=light@1 at=0f dur=24f\n      set kind=directional x=0.8 y=0 z=0.6 intensity=1.0\n";
+    let f_mr = render_project_pass(
+        folder.path(),
+        &format!(
+            "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set file=\"mr.glb\" height=0.5\n{side_light}"
+        ),
+        Pass::Picture,
+        Accel::Never,
+    );
+    let diel = pixel(&f_mr, 115, 90);
+    let metal = pixel(&f_mr, 205, 90);
+    assert!(
+        diel[0] > metal[0] + 80,
+        "omitted metallicFactor with metallicRoughnessTexture must default to 1.0: diel={diel:?}, metal={metal:?}"
+    );
+    let f_shared = render_project_pass(
+        folder.path(),
+        &format!(
+            "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set file=\"shared_img.glb\" height=0.5\n{side_light}"
+        ),
+        Pass::Picture,
+        Accel::Never,
+    );
+    let sh_l = pixel(&f_shared, 115, 90);
+    let sh_r = pixel(&f_shared, 205, 90);
+    assert!(
+        sh_l[0] > sh_r[0] + 60,
+        "shared image as sRGB baseColor + linear MR: left={sh_l:?}, right={sh_r:?}"
+    );
+
+    // 3. emissiveTexture: even with zero lights, left half black (0) and right half glowing (255).
+    {
+        let mut w = Writing::default();
+        let (pts, idx) = w.sheet();
+        let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+        let uv = w.floats(2, &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        let em_img = w.view(&png(
+            8,
+            8,
+            |x, _| if x < 4 { [0, 0, 0] } else { [255, 180, 0] },
+        ));
+        w.glb(
+            folder.path(),
+            "emissive.glb",
+            &format!(
+                concat!(
+                    "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                    "\"indices\":{},\"material\":0}}]}}],",
+                    "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.0,0.0,0.0,1.0]}},",
+                    "\"emissiveFactor\":[1.0,1.0,1.0],\"emissiveTexture\":{{\"index\":0}},\"doubleSided\":true}}],",
+                    "\"textures\":[{{\"source\":0,\"sampler\":0}}],",
+                    "\"samplers\":[{{\"wrapS\":33071,\"wrapT\":33071}}],",
+                    "\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]"
+                ),
+                SCENE, pts, nrm, uv, idx, em_img
+            ),
+        );
+    }
+    let f_em = render_project_pass(
+        folder.path(),
+        "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set file=\"emissive.glb\" height=0.5\n",
+        Pass::Picture,
+        Accel::Never,
+    );
+    assert_eq!(pixel(&f_em, 115, 90), [0, 0, 0]);
+    let glow = pixel(&f_em, 205, 90);
+    assert!(
+        glow[0] >= 250 && glow[1] >= 170 && glow[2] <= 2,
+        "glow={glow:?}"
+    );
+
+    // 4. occlusionTexture: left half R=0 (occluded), right half R=255 (unoccluded).
+    //    MUST darken indirect `ambient` light, MUST NOT darken direct `directional` light!
+    {
+        let mut w = Writing::default();
+        let (pts, idx) = w.sheet();
+        let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+        let uv = w.floats(2, &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        let occ_img = w.view(&png(
+            8,
+            8,
+            |x, _| if x < 4 { [0, 255, 255] } else { [255, 0, 0] },
+        ));
+        w.glb(
+            folder.path(),
+            "occ.glb",
+            &format!(
+                concat!(
+                    "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                    "\"indices\":{},\"material\":0}}]}}],",
+                    "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.8,0.8,0.8,1.0],\"roughnessFactor\":1.0}},",
+                    "\"occlusionTexture\":{{\"index\":0,\"strength\":0.8}},\"doubleSided\":true}}],",
+                    "\"textures\":[{{\"source\":0,\"sampler\":0}}],",
+                    "\"samplers\":[{{\"wrapS\":33071,\"wrapT\":33071}}],",
+                    "\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]"
+                ),
+                SCENE, pts, nrm, uv, idx, occ_img
+            ),
+        );
+    }
+    let f_occ_amb = render_project_pass(
+        folder.path(),
+        "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set file=\"occ.glb\" height=0.5\n  track V2 video\n    clip a gen=light@1 at=0f dur=24f\n      set kind=ambient intensity=1.0\n",
+        Pass::Picture,
+        Accel::Never,
+    );
+    let occ_l = pixel(&f_occ_amb, 115, 90);
+    let occ_r = pixel(&f_occ_amb, 205, 90);
+    assert!(
+        occ_r[0] > occ_l[0] + 80,
+        "occlusionTexture must darken indirect ambient light: left={occ_l:?}, right={occ_r:?}"
+    );
+    let f_occ_dir = render_project_pass(
+        folder.path(),
+        "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set file=\"occ.glb\" height=0.5\n  track V2 video\n    clip d gen=light@1 at=0f dur=24f\n      set kind=directional x=0 y=0 z=1 intensity=1.0\n",
+        Pass::Picture,
+        Accel::Never,
+    );
+    let dir_l = pixel(&f_occ_dir, 115, 90);
+    let dir_r = pixel(&f_occ_dir, 205, 90);
+    assert!(
+        dir_l[0].abs_diff(dir_r[0]) <= 1 && dir_l[0] > 100,
+        "occlusionTexture must NOT darken direct directional light: left={dir_l:?}, right={dir_r:?}"
+    );
+}
+
+#[test]
+fn gltf_alpha_mode_mask_and_blend() {
+    use kerf_compose::Accel;
+
+    let folder = tempfile::tempdir().expect("tempdir");
+    // 1. alphaMode=MASK with RGBA baseColorTexture: left transparent (a=40), right opaque (a=230).
+    {
+        let mut w = Writing::default();
+        let (pts, idx) = w.sheet();
+        let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+        let uv = w.floats(2, &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        let rgba_img = w.view(&png_rgba(8, 8, |x, _| {
+            if x < 4 {
+                [0, 255, 0, 40]
+            } else {
+                [0, 255, 0, 230]
+            }
+        }));
+        w.glb(
+            folder.path(),
+            "mask.glb",
+            &format!(
+                concat!(
+                    "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                    "\"indices\":{},\"material\":0}}]}}],",
+                    "\"materials\":[{{\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}}}},",
+                    "\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,\"doubleSided\":true}}],",
+                    "\"textures\":[{{\"source\":0,\"sampler\":0}}],",
+                    "\"samplers\":[{{\"wrapS\":33071,\"wrapT\":33071}}],",
+                    "\"images\":[{{\"bufferView\":{},\"mimeType\":\"image/png\"}}]"
+                ),
+                SCENE, pts, nrm, uv, idx, rgba_img
+            ),
+        );
+    }
+    let mask_scene = concat!(
+        "  track V1 video\n",
+        "    clip bg gen=solid@1 at=0f dur=24f\n",
+        "      set color=#ff0000\n",
+        "  track V2 video\n",
+        "    clip card gen=mesh@1 at=0f dur=24f\n",
+        "      set file=\"mask.glb\" height=0.5\n",
+    );
+    let f_mask = render_project_pass(folder.path(), mask_scene, Pass::Picture, Accel::Never);
+    assert_eq!(
+        pixel(&f_mask, 115, 90),
+        [255, 0, 0],
+        "left half must be cut out"
+    );
+    assert_eq!(
+        pixel(&f_mask, 205, 90),
+        [0, 255, 0],
+        "right half must stay opaque"
+    );
+    // Depth guide pass also respects MASK cutout.
+    let f_depth = render_project_pass(
+        folder.path(),
+        "  track V1 video\n    clip card gen=mesh@1 at=0f dur=24f\n      set file=\"mask.glb\" height=0.5\n",
+        Pass::Depth,
+        Accel::Never,
+    );
+    assert_eq!(
+        pixel(&f_depth, 115, 90),
+        [0, 0, 0],
+        "masked-out pixel has no depth"
+    );
+    assert!(
+        pixel(&f_depth, 205, 90)[0] > 20,
+        "opaque pixel writes depth"
+    );
+
+    // 2. alphaMode=MASK with COLOR_0 VEC4 vertex alpha (left a=0.1 cut out, right a=0.9 kept).
+    {
+        let mut w = Writing::default();
+        let (pts, idx) = w.sheet();
+        let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+        let cols = w.floats(
+            4,
+            &[
+                0.0, 0.0, 1.0, 0.1, // top-left
+                0.0, 0.0, 1.0, 0.9, // top-right
+                0.0, 0.0, 1.0, 0.9, // bottom-right
+                0.0, 0.0, 1.0, 0.1, // bottom-left
+            ],
+        );
+        w.glb(
+            folder.path(),
+            "mask_va.glb",
+            &format!(
+                concat!(
+                    "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"COLOR_0\":{}}},",
+                    "\"indices\":{},\"material\":0}}]}}],",
+                    "\"materials\":[{{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,\"doubleSided\":true}}]"
+                ),
+                SCENE, pts, nrm, cols, idx
+            ),
+        );
+    }
+    let f_va = render_project_pass(
+        folder.path(),
+        "  track V1 video\n    clip m gen=mesh@1 at=0f dur=24f\n      set file=\"mask_va.glb\" height=0.5\n",
+        Pass::Picture,
+        Accel::Never,
+    );
+    assert_eq!(pixel(&f_va, 115, 90), [0, 0, 0]);
+    assert!(pixel(&f_va, 205, 90)[2] >= 250);
+
+    // 3. alphaMode=BLEND: front green pane (a=0.5, glTF z=+0.2 -> closer to camera in Kerf!)
+    //    declared BEFORE back red pane (a=0.5, glTF z=-0.2) over opaque blue background.
+    //    Exact back-to-front Porter-Duff src-over in linear light:
+    //      red over blue -> [0.5, 0, 0.5], then green over that -> [0.25, 0.5, 0.25]!
+    for (name, front_first) in [("blend_fb.glb", true), ("blend_bf.glb", false)] {
+        let mut w = Writing::default();
+        let make_quad = |z: f32| [-1.0, 1.0, z, 1.0, 1.0, z, 1.0, 0.0, z, -1.0, 0.0, z];
+        let p_front = w.floats(3, &make_quad(0.2));
+        let p_back = w.floats(3, &make_quad(-0.2));
+        let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+        let idx = w.shorts(&[0, 1, 2, 0, 2, 3]);
+        let prim_front = format!(
+            "{{\"attributes\":{{\"POSITION\":{p_front},\"NORMAL\":{nrm}}},\"indices\":{idx},\"material\":0}}"
+        );
+        let prim_back = format!(
+            "{{\"attributes\":{{\"POSITION\":{p_back},\"NORMAL\":{nrm}}},\"indices\":{idx},\"material\":1}}"
+        );
+        let prims = if front_first {
+            format!("{prim_front},{prim_back}")
+        } else {
+            format!("{prim_back},{prim_front}")
+        };
+        w.glb(
+            folder.path(),
+            name,
+            &format!(
+                concat!(
+                    "{},\"meshes\":[{{\"primitives\":[{}]}}],",
+                    "\"materials\":[",
+                    "{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[0.0,1.0,0.0,0.5]}},\"alphaMode\":\"BLEND\",\"doubleSided\":true,\"extensions\":{{\"KHR_materials_unlit\":{{}}}}}},",
+                    "{{\"pbrMetallicRoughness\":{{\"baseColorFactor\":[1.0,0.0,0.0,0.5]}},\"alphaMode\":\"BLEND\",\"doubleSided\":true,\"extensions\":{{\"KHR_materials_unlit\":{{}}}}}}",
+                    "]"
+                ),
+                SCENE, prims
+            ),
+        );
+    }
+    let expected = [
+        linear_to_srgb(0.25),
+        linear_to_srgb(0.5),
+        linear_to_srgb(0.25),
+    ];
+    for name in ["blend_fb.glb", "blend_bf.glb"] {
+        let f_blend = render_project_pass(
+            folder.path(),
+            &format!(
+                "  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color=#0000ff\n  track V2 video\n    clip glass gen=mesh@1 at=0f dur=24f\n      set file=\"{name}\" height=0.5\n"
+            ),
+            Pass::Picture,
+            Accel::Never,
+        );
+        let got = pixel(&f_blend, 160, 90);
+        assert!(
+            (0..3).all(|c| got[c].abs_diff(expected[c]) <= 2),
+            "{name}: got {got:?}, expected {expected:?} (order-independent back-to-front BLEND)"
+        );
+    }
+}
+
+#[test]
+fn gltf_pbr_maps_and_mask_match_on_gpu() {
+    use kerf_compose::Accel;
+
+    if kerf_gpu::shared().is_none() {
+        eprintln!("gltf PBR maps on GPU: no GPU here");
+        return;
+    }
+    let folder = tempfile::tempdir().expect("tempdir");
+    let mut w = Writing::default();
+    let (pts, idx) = w.sheet();
+    let nrm = w.floats(3, &[0.0, 0.0, 1.0].repeat(4));
+    let uv = w.floats(2, &[0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+    let base_img = w.view(&png_rgba(16, 16, |x, y| {
+        let alpha = if x < 3 { 40 } else { 255 };
+        if (x / 4 + y / 4) % 2 == 0 {
+            [220, 180, 140, alpha]
+        } else {
+            [110, 150, 210, alpha]
+        }
+    }));
+    let norm_img = w.view(&png(16, 16, |x, _| {
+        if x < 8 {
+            [128, 128, 255]
+        } else {
+            [160, 220, 190]
+        }
+    }));
+    let mr_img = w.view(&png(
+        16,
+        16,
+        |_, y| {
+            if y < 8 {
+                [0, 200, 0]
+            } else {
+                [0, 70, 230]
+            }
+        },
+    ));
+    let em_img = w.view(&png(16, 16, |x, y| {
+        if x >= 12 && y >= 12 {
+            [180, 90, 20]
+        } else {
+            [0, 0, 0]
+        }
+    }));
+    let occ_img = w.view(&png(
+        16,
+        16,
+        |x, _| if x < 8 { [60, 0, 0] } else { [255, 0, 0] },
+    ));
+    w.glb(
+        folder.path(),
+        "pbr_all.glb",
+        &format!(
+            concat!(
+                "{},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{},\"NORMAL\":{},\"TEXCOORD_0\":{}}},",
+                "\"indices\":{},\"material\":0}}]}}],",
+                "\"materials\":[{{",
+                "\"pbrMetallicRoughness\":{{\"baseColorTexture\":{{\"index\":0}},\"metallicRoughnessTexture\":{{\"index\":2}}}},",
+                "\"normalTexture\":{{\"index\":1,\"scale\":0.9}},",
+                "\"emissiveFactor\":[0.8,0.8,0.8],\"emissiveTexture\":{{\"index\":3}},",
+                "\"occlusionTexture\":{{\"index\":4,\"strength\":0.75}},",
+                "\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,\"doubleSided\":true",
+                "}}],",
+                "\"textures\":[{{\"source\":0,\"sampler\":0}},{{\"source\":1,\"sampler\":0}},{{\"source\":2,\"sampler\":0}},{{\"source\":3,\"sampler\":0}},{{\"source\":4,\"sampler\":0}}],",
+                "\"samplers\":[{{\"wrapS\":33071,\"wrapT\":33071}}],",
+                "\"images\":[",
+                "{{\"bufferView\":{},\"mimeType\":\"image/png\"}},",
+                "{{\"bufferView\":{},\"mimeType\":\"image/png\"}},",
+                "{{\"bufferView\":{},\"mimeType\":\"image/png\"}},",
+                "{{\"bufferView\":{},\"mimeType\":\"image/png\"}},",
+                "{{\"bufferView\":{},\"mimeType\":\"image/png\"}}",
+                "]"
+            ),
+            SCENE, pts, nrm, uv, idx, base_img, norm_img, mr_img, em_img, occ_img
+        ),
+    );
+    let lights = concat!(
+        "  track V2 video\n",
+        "    clip sun gen=light@1 at=0f dur=24f\n",
+        "      set kind=directional x=-0.4 y=0.7 z=0.6 intensity=1.1\n",
+        "  track V3 video\n",
+        "    clip amb gen=light@1 at=0f dur=24f\n",
+        "      set kind=ambient intensity=0.35\n",
+    );
+    let at = Rate::FPS_24.time_of(1);
+    let gpu = baked(
+        folder.path(),
+        "pbr_all.glb",
+        "rotate_y=20 rotate_x=-15",
+        lights,
+        Accel::Always,
+    );
+    assert!(
+        gpu.draws_on_gpu(at, 1.0),
+        "pbr_all.glb must run on GPU raster_lit_ext"
+    );
+    let drawn = gpu
+        .frame_on_gpu(at, 1.0)
+        .expect("pbr_all.glb should not fall back to CPU");
+    let cpu = baked(
+        folder.path(),
+        "pbr_all.glb",
+        "rotate_y=20 rotate_x=-15",
+        lights,
+        Accel::Never,
+    )
+    .frame(at, 1.0);
+    let (mut sum, mut off, mut most) = (0u64, 0u64, 0u8);
+    for (a, b) in drawn
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(cpu.rgba.as_chunks::<4>().0)
+    {
+        let worst = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap_or(0);
+        sum += u64::from(worst);
+        off += u64::from(worst > 2);
+        most = most.max(worst);
+    }
+    let pixels = f64::from(cpu.width * cpu.height);
+    let mean = sum as f64 / pixels;
+    let off_pct = off as f64 / pixels;
+    assert!(
+        mean <= 0.15 && off_pct <= 0.002 && most <= 6,
+        "GPU vs CPU parity failed: mean={mean:.4}, off>2={:.4}%, most={most}",
+        off_pct * 100.0
+    );
+    // Regression: guide passes on `alphaMode=MASK` must fall back cleanly to CPU masked depth
+    // rather than drawing unmasked lit RGB via `shade_gbuffer` under `Accel::Always`.
+    let body = "  track V1 video\n    clip thing gen=mesh@1 at=0f dur=24f\n      set file=\"pbr_all.glb\" height=0.5\n";
+    let d_gpu = render_project_pass(folder.path(), body, Pass::Depth, Accel::Always);
+    let d_cpu = render_project_pass(folder.path(), body, Pass::Depth, Accel::Never);
+    assert_eq!(
+        d_gpu.rgba, d_cpu.rgba,
+        "MASK depth guide pass must match CPU"
+    );
+}

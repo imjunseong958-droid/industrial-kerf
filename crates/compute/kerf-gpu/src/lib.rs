@@ -2315,7 +2315,7 @@ impl<'a> Frame<'a> {
     /// textures always uphold their linear-light invariant.
     pub fn image(&mut self, image: &FrameBuffer) -> Picture {
         let linear: std::borrow::Cow<'_, FrameBuffer> = match image.encoding {
-            ColorEncoding::Linear => std::borrow::Cow::Borrowed(image),
+            ColorEncoding::Linear | ColorEncoding::RawData => std::borrow::Cow::Borrowed(image),
             ColorEncoding::SrgbEncoded => std::borrow::Cow::Owned(image.to_linear()),
         };
         let (w, h) = (linear.w as u32, linear.h as u32);
@@ -4055,11 +4055,13 @@ mod tests {
     fn every_kernel_here_is_written_out_for_opencl() {
         let by_depth = depth::by_depth_source();
         let baked = depth::baked_depth_source();
+        let extended = depth::extended_depth_source();
         assert_ne!(
             baked,
             include_str!("depth.wgsl"),
             "nothing turns the baked specular on"
         );
+        assert_ne!(extended, baked, "nothing turns extended materials on");
         for (name, source) in [
             ("picture", include_str!("picture.wgsl")),
             ("smear", include_str!("smear.wgsl")),
@@ -4074,6 +4076,7 @@ mod tests {
             ("output", include_str!("output.wgsl")),
             ("depth", include_str!("depth.wgsl")),
             ("depth, baked specular", baked.as_str()),
+            ("depth, extended materials", extended.as_str()),
             ("raster_bin", include_str!("raster_bin.wgsl")),
             ("raster_guide", include_str!("raster_guide.wgsl")),
             ("depth_prep", include_str!("depth_prep.wgsl")),

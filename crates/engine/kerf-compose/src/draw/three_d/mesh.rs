@@ -55,6 +55,8 @@ const BAND: usize = 16;
 pub(in crate::draw) struct Mesh {
     points: Vec<Vector>,
     normals: Vec<Vector>,
+    /// Per-vertex `[u, v]` coordinates in `[0, 1]²` for built-in procedural shapes (`file.is_none()`).
+    uvs: Vec<[f32; 2]>,
     triangles: Vec<[u32; 3]>,
     parts: Vec<Part>,
     /// The file it was read from, which has its parts' pictures and its corners' colors and
@@ -69,10 +71,26 @@ struct Part {
     end: usize,
     /// Its color, in linear light.
     color: [f32; 3],
+    /// Linear base-color alpha factor (`baseColorFactor[3]`, default `1.0`).
+    alpha: f32,
+    /// glTF 2.0 `alphaMode` (`OPAQUE`, `MASK`, or `BLEND`).
+    alpha_mode: super::gltf::AlphaMode,
+    /// glTF 2.0 `alphaCutoff` used when `alpha_mode == AlphaMode::Mask` (default `0.5`).
+    alpha_cutoff: f32,
     /// The picture laid over it: which of its file's, and what it does past its edges.
     texture: Option<(usize, [Wrap; 2])>,
+    /// Linear tangent-space normal map `(tex_idx, wrap, scale)`.
+    normal_texture: Option<(usize, [Wrap; 2], f32)>,
+    /// Linear metallic-roughness map `(tex_idx, wrap)` (`G = roughness`, `B = metallic`).
+    metallic_roughness_texture: Option<(usize, [Wrap; 2])>,
+    /// sRGB emissive map `(tex_idx, wrap)` multiplying `emissive` factor.
+    emissive_texture: Option<(usize, [Wrap; 2])>,
+    /// Linear occlusion map `(tex_idx, wrap, strength)` (`R = occlusion`, indirect lights only).
+    occlusion_texture: Option<(usize, [Wrap; 2], f32)>,
     /// Whether it carries per-vertex colors and/or a baseColor texture.
     has_albedo: bool,
+    /// Whether this part's `COLOR_0` attribute carries non-opaque vertex alpha.
+    has_vertex_alpha: bool,
     /// Explicit glTF `metallicFactor`, if authored.
     metallic: Option<f32>,
     /// Explicit glTF `roughnessFactor`, if authored.
@@ -92,8 +110,39 @@ struct Part {
 
 impl Part {
     #[inline]
+    fn has_pbr_maps(&self) -> bool {
+        self.normal_texture.is_some()
+            || self.metallic_roughness_texture.is_some()
+            || self.emissive_texture.is_some()
+            || self.occlusion_texture.is_some()
+    }
+
+    #[inline]
+    fn has_any_texture(&self) -> bool {
+        self.texture.is_some() || self.has_pbr_maps() || self.specular.is_some()
+    }
+
+    #[inline]
+    fn needs_uv_stream(&self) -> bool {
+        self.has_albedo || self.has_pbr_maps()
+    }
+
+    #[inline]
+    fn primary_texture(&self) -> Option<usize> {
+        self.texture
+            .map(|(t, _)| t)
+            .or_else(|| self.normal_texture.map(|(t, _, _)| t))
+            .or_else(|| self.metallic_roughness_texture.map(|(t, _)| t))
+            .or_else(|| self.emissive_texture.map(|(t, _)| t))
+            .or_else(|| self.occlusion_texture.map(|(t, _, _)| t))
+    }
+
+    #[inline]
     fn has_part_override(&self) -> bool {
-        self.metallic.is_some() || self.roughness.is_some() || self.emissive.is_some()
+        self.metallic.is_some()
+            || self.roughness.is_some()
+            || self.emissive.is_some()
+            || self.has_pbr_maps()
     }
 
     /// Backward-compatible unlit rule with declarative `unlit=auto|true|false` override:
@@ -101,10 +150,11 @@ impl Part {
     /// - `unlit=false` always enables relightable Cook–Torrance PBR (even on `KHR_materials_unlit`).
     /// - `unlit=auto` (`None`):
     ///   - `KHR_materials_unlit` is unlit (1:1 albedo / baked scans).
-    ///   - Legacy textured/vertex-colored glTFs with NO explicit PBR factors on a legacy clip remain
-    ///     unlit (preserving baked scans and existing tests).
-    ///   - Any glTF authoring `metallicFactor`/`roughnessFactor`/`emissiveFactor` or any clip with
-    ///     explicit PBR/cel props shades through Cook–Torrance GGX PBR.
+    ///   - Legacy textured/vertex-colored glTFs with NO explicit PBR factors or PBR maps on a
+    ///     legacy clip remain unlit (preserving baked scans and existing tests).
+    ///   - Any glTF authoring `metallicFactor`/`roughnessFactor`/`emissiveFactor` or extended PBR
+    ///     maps (`normal`/`metallicRoughness`/`emissive`/`occlusion`), or any clip with explicit
+    ///     PBR/cel props, shades through Cook–Torrance GGX PBR.
     #[inline]
     fn is_unlit(&self, clip_mat: Material) -> bool {
         match self.unlit_override {
@@ -124,10 +174,18 @@ impl Part {
         } else {
             self.roughness.unwrap_or(1.0)
         };
+        // Per glTF 2.0 §3.9.2, omitted `metallicFactor` defaults to 1.0 when a
+        // `metallicRoughnessTexture` supplies per-texel metalness in B, while preserving Kerf's
+        // legacy dielectric 0.0 default for untextured materials.
         let metallic = if clip_mat.metallic > 0.0001 {
             clip_mat.metallic
         } else {
-            self.metallic.unwrap_or(0.0)
+            self.metallic
+                .unwrap_or(if self.metallic_roughness_texture.is_some() {
+                    1.0
+                } else {
+                    0.0
+                })
         };
         PartMaterial {
             roughness,
@@ -135,6 +193,7 @@ impl Part {
             clip_emissive: clip_mat.emissive,
             cel_bands: clip_mat.cel_bands,
             emissive_rgb: self.emissive.unwrap_or([0.0; 3]),
+            occlusion: 1.0,
             explicit_pbr: self.has_part_override()
                 || !clip_mat.is_legacy()
                 || self.unlit_override == Some(false),
@@ -166,21 +225,27 @@ impl Mesh {
         Self {
             points: Vec::new(),
             normals: Vec::new(),
+            uvs: Vec::new(),
             triangles: Vec::new(),
             parts: Vec::new(),
             file: None,
         }
     }
 
-    fn corner(&mut self, point: Vector, normal: Vector) -> u32 {
+    fn corner_uv(&mut self, point: Vector, normal: Vector, uv: [f32; 2]) -> u32 {
         self.points.push(point);
         self.normals.push(normal);
+        self.uvs.push(uv);
         (self.points.len() - 1) as u32
     }
 
-    /// Four corners in order round a flat side, as two triangles.
+    /// Four corners in order round a flat side, as two triangles, mapped onto `[0, 1]²`.
     fn side(&mut self, corners: [Vector; 4], normal: Vector) {
-        let [a, b, c, d] = corners.map(|corner| self.corner(corner, normal));
+        const QUAD_UVS: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let a = self.corner_uv(corners[0], normal, QUAD_UVS[0]);
+        let b = self.corner_uv(corners[1], normal, QUAD_UVS[1]);
+        let c = self.corner_uv(corners[2], normal, QUAD_UVS[2]);
+        let d = self.corner_uv(corners[3], normal, QUAD_UVS[3]);
         self.triangles.push([a, b, c]);
         self.triangles.push([a, c, d]);
     }
@@ -189,8 +254,16 @@ impl Mesh {
         self.parts.push(Part {
             end: self.triangles.len(),
             color,
+            alpha: 1.0,
+            alpha_mode: super::gltf::AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
             texture: None,
+            normal_texture: None,
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            occlusion_texture: None,
             has_albedo: false,
+            has_vertex_alpha: false,
             metallic: None,
             roughness: None,
             emissive: None,
@@ -308,20 +381,33 @@ impl Mesh {
         let ring: Vec<(f64, f64)> = (0..=segs)
             .map(|i| (i as f64 / segs as f64 * std::f64::consts::TAU).sin_cos())
             .collect();
-        for pair in ring.windows(2) {
+        for (i, pair) in ring.windows(2).enumerate() {
             let [(s0, c0), (s1, c1)] = [pair[0], pair[1]];
+            let u0 = i as f32 / segs as f32;
+            let u1 = (i + 1) as f32 / segs as f32;
             let n0 = [0.0, s0, c0];
             let n1 = [0.0, s1, c1];
-            let a0 = self.corner([x0, center[1] + s0 * r, center[2] + c0 * r], n0);
-            let b0 = self.corner([x1, center[1] + s0 * r, center[2] + c0 * r], n0);
-            let a1 = self.corner([x0, center[1] + s1 * r, center[2] + c1 * r], n1);
-            let b1 = self.corner([x1, center[1] + s1 * r, center[2] + c1 * r], n1);
+            let a0 = self.corner_uv([x0, center[1] + s0 * r, center[2] + c0 * r], n0, [u0, 0.0]);
+            let b0 = self.corner_uv([x1, center[1] + s0 * r, center[2] + c0 * r], n0, [u0, 1.0]);
+            let a1 = self.corner_uv([x0, center[1] + s1 * r, center[2] + c1 * r], n1, [u1, 0.0]);
+            let b1 = self.corner_uv([x1, center[1] + s1 * r, center[2] + c1 * r], n1, [u1, 1.0]);
             self.triangles.push([a0, b0, a1]);
             self.triangles.push([a1, b0, b1]);
             for (xe, nx) in [(x0, -1.0), (x1, 1.0)] {
-                let m = self.corner([xe, center[1], center[2]], [nx, 0.0, 0.0]);
-                let p0 = self.corner([xe, center[1] + s0 * r, center[2] + c0 * r], [nx, 0.0, 0.0]);
-                let p1 = self.corner([xe, center[1] + s1 * r, center[2] + c1 * r], [nx, 0.0, 0.0]);
+                let u_sign = if nx < 0.0 { -0.5 } else { 0.5 };
+                let cap0 = [0.5 + u_sign * c0 as f32, 0.5 + 0.5 * s0 as f32];
+                let cap1 = [0.5 + u_sign * c1 as f32, 0.5 + 0.5 * s1 as f32];
+                let m = self.corner_uv([xe, center[1], center[2]], [nx, 0.0, 0.0], [0.5, 0.5]);
+                let p0 = self.corner_uv(
+                    [xe, center[1] + s0 * r, center[2] + c0 * r],
+                    [nx, 0.0, 0.0],
+                    cap0,
+                );
+                let p1 = self.corner_uv(
+                    [xe, center[1] + s1 * r, center[2] + c1 * r],
+                    [nx, 0.0, 0.0],
+                    cap1,
+                );
                 if nx < 0.0 {
                     self.triangles.push([m, p1, p0]);
                 } else {
@@ -501,13 +587,15 @@ impl Mesh {
         );
         let mut mesh = Self::new();
         for band in 0..=BANDS {
+            let v = band as f32 / BANDS as f32;
             let (ring, up) = (band as f64 / BANDS as f64 * std::f64::consts::PI).sin_cos();
             for step in 0..=AROUND {
+                let u = step as f32 / AROUND as f32;
                 let (sin, cos) = (step as f64 / AROUND as f64 * std::f64::consts::TAU).sin_cos();
                 let way = [ring * cos, -up, ring * sin];
                 // A squashed ball faces more along the way it is squashed.
                 let normal = unit([way[0] / a, way[1] / b, way[2] / c]);
-                mesh.corner([way[0] * a, way[1] * b, way[2] * c], normal);
+                mesh.corner_uv([way[0] * a, way[1] * b, way[2] * c], normal, [u, v]);
             }
         }
         let row = (AROUND + 1) as u32;
@@ -532,21 +620,32 @@ impl Mesh {
         let round: Vec<(f64, f64)> = (0..=AROUND)
             .map(|step| (step as f64 / AROUND as f64 * std::f64::consts::TAU).sin_cos())
             .collect();
-        for pair in round.windows(2) {
+        for (i, pair) in round.windows(2).enumerate() {
             let [(sin, cos), (next_sin, next_cos)] = [pair[0], pair[1]];
+            let u0 = i as f32 / AROUND as f32;
+            let u1 = (i + 1) as f32 / AROUND as f32;
             let facing = |cos: f64, sin: f64| unit([cos / a, 0.0, sin / c]);
-            let top = mesh.corner([cos * a, -y, sin * c], facing(cos, sin));
-            let bottom = mesh.corner([cos * a, y, sin * c], facing(cos, sin));
-            let next_top =
-                mesh.corner([next_cos * a, -y, next_sin * c], facing(next_cos, next_sin));
-            let next_bottom =
-                mesh.corner([next_cos * a, y, next_sin * c], facing(next_cos, next_sin));
+            let top = mesh.corner_uv([cos * a, -y, sin * c], facing(cos, sin), [u0, 0.0]);
+            let bottom = mesh.corner_uv([cos * a, y, sin * c], facing(cos, sin), [u0, 1.0]);
+            let next_top = mesh.corner_uv(
+                [next_cos * a, -y, next_sin * c],
+                facing(next_cos, next_sin),
+                [u1, 0.0],
+            );
+            let next_bottom = mesh.corner_uv(
+                [next_cos * a, y, next_sin * c],
+                facing(next_cos, next_sin),
+                [u1, 1.0],
+            );
             mesh.triangles.push([top, bottom, next_top]);
             mesh.triangles.push([next_top, bottom, next_bottom]);
             for (end, normal) in [(-y, [0.0, -1.0, 0.0]), (y, [0.0, 1.0, 0.0])] {
-                let middle = mesh.corner([0.0, end, 0.0], normal);
-                let here = mesh.corner([cos * a, end, sin * c], normal);
-                let next = mesh.corner([next_cos * a, end, next_sin * c], normal);
+                let v_sign = if end < 0.0 { -0.5 } else { 0.5 };
+                let cap0 = [0.5 + 0.5 * cos as f32, 0.5 + v_sign * sin as f32];
+                let cap1 = [0.5 + 0.5 * next_cos as f32, 0.5 + v_sign * next_sin as f32];
+                let middle = mesh.corner_uv([0.0, end, 0.0], normal, [0.5, 0.5]);
+                let here = mesh.corner_uv([cos * a, end, sin * c], normal, cap0);
+                let next = mesh.corner_uv([next_cos * a, end, next_sin * c], normal, cap1);
                 mesh.triangles.push([middle, here, next]);
             }
         }
@@ -574,7 +673,8 @@ impl Mesh {
         Self {
             points,
             normals,
-            // Borrow `read.triangles` via `Mesh::tris()` with zero per-frame allocation/clone.
+            // Borrow `read.uvs` and `read.triangles` with zero per-frame allocation/clone.
+            uvs: Vec::new(),
             triangles: Vec::new(),
             parts: read
                 .parts
@@ -589,8 +689,16 @@ impl Mesh {
                         } else {
                             color
                         }),
+                    alpha: part.alpha,
+                    alpha_mode: part.alpha_mode,
+                    alpha_cutoff: part.alpha_cutoff,
                     texture: part.texture,
+                    normal_texture: part.normal_texture,
+                    metallic_roughness_texture: part.metallic_roughness_texture,
+                    emissive_texture: part.emissive_texture,
+                    occlusion_texture: part.occlusion_texture,
                     has_albedo: part.texture.is_some() || part.colored,
+                    has_vertex_alpha: part.has_vertex_alpha,
                     metallic: part.metallic,
                     roughness: part.roughness,
                     emissive: part.emissive,
@@ -723,13 +831,134 @@ impl Mesh {
         color
     }
 
+    /// Effective linear alpha `[0, 1]` at barycentric `shares` of `triangle`:
+    /// `baseColorFactor[3] * COLOR_0.a * baseColorTexture.a`.
+    fn alpha_at(
+        &self,
+        part: &Part,
+        triangle: usize,
+        shares: [f64; 3],
+        ahead: f32,
+        screen: Option<&OnScreen>,
+        sizes: &[f32],
+    ) -> f32 {
+        let mut alpha = part.alpha;
+        if let Some(file) = &self.file {
+            if part.has_vertex_alpha && !file.alphas.is_empty() {
+                let corners = self.tris()[triangle];
+                let va: f32 = corners
+                    .iter()
+                    .zip(shares)
+                    .map(|(corner, share)| file.alphas[*corner as usize] * share as f32)
+                    .sum();
+                alpha *= va.clamp(0.0, 1.0);
+            }
+            if let Some((texture, wrap)) = part.texture {
+                let places = self.places(triangle);
+                let place = [0, 1].map(|axis| {
+                    (0..3)
+                        .map(|corner| shares[corner] * places[corner][axis])
+                        .sum::<f64>()
+                });
+                let tex = &file.textures[texture];
+                let size = screen
+                    .and_then(|tri| analytical_mip_lod(tri, places, place, ahead, tex.size()))
+                    .unwrap_or_else(|| sizes.get(triangle).copied().unwrap_or(0.0));
+                alpha *= tex.at_rgba(place, size, wrap)[3];
+            }
+        }
+        if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Sample an extended glTF 2.0 texture at interpolated UV `place` with analytical LOD.
+    fn sample_lod(
+        &self,
+        texture: usize,
+        places: [[f64; 2]; 3],
+        place: [f64; 2],
+        ahead: f32,
+        screen: Option<&OnScreen>,
+        fallback_lod: f32,
+    ) -> Option<(&super::texture::Texture, f32)> {
+        let tex = self.file.as_ref()?.textures.get(texture)?;
+        let size = screen
+            .and_then(|tri| analytical_mip_lod(tri, places, place, ahead, tex.size()))
+            .unwrap_or(fallback_lod);
+        Some((tex, size))
+    }
+
     /// Where on its part's picture each corner of `triangle` is.
     fn places(&self, triangle: usize) -> [[f64; 2]; 3] {
-        self.tris()[triangle].map(|corner| {
-            self.file
-                .as_ref()
-                .map_or([0.0; 2], |file| file.uvs[corner as usize].map(f64::from))
+        self.tris()[triangle].map(|corner| match &self.file {
+            Some(file) => file.uvs[corner as usize].map(f64::from),
+            None => self
+                .uvs
+                .get(corner as usize)
+                .copied()
+                .unwrap_or([0.0; 2])
+                .map(f64::from),
         })
+    }
+}
+
+/// Perturb unit world shading normal `n` using a glTF 2.0 §3.9.3 tangent-space normal map
+/// (OpenGL convention: `+X = +dp/du`, `+Y = -dp/dv` since image `v` increases downward).
+/// Matches GPU `apply_normal_map` in `depth.wgsl`, including mirrored UVs and flipped
+/// double-sided backfaces.
+fn perturb_normal(
+    n: Vector,
+    p: [Vector; 3],
+    uv: [[f64; 2]; 3],
+    map_rgb: [f32; 3],
+    scale: f32,
+) -> Vector {
+    let e1 = minus(p[1], p[0]);
+    let e2 = minus(p[2], p[0]);
+    let du1 = uv[1][0] - uv[0][0];
+    let dv1 = uv[1][1] - uv[0][1];
+    let du2 = uv[2][0] - uv[0][0];
+    let dv2 = uv[2][1] - uv[0][1];
+    let det = du1 * dv2 - du2 * dv1;
+    if !det.is_finite() || det.abs() <= 1e-12 {
+        return n;
+    }
+    let det_sign = if det > 0.0 { 1.0 } else { -1.0 };
+    let dp_du = times(minus(times(e1, dv2), times(e2, dv1)), det_sign);
+    let dp_dv = times(minus(times(e2, du1), times(e1, du2)), det_sign);
+    let t_raw = minus(dp_du, times(n, dot(n, dp_du)));
+    let t_len = dot(t_raw, t_raw).sqrt();
+    if !t_len.is_finite() || t_len <= 1e-8 {
+        return n;
+    }
+    let t = times(t_raw, 1.0 / t_len);
+    let b_ref = cross(n, t);
+    let b_sign = if dot(b_ref, times(dp_dv, -1.0)) < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    let b = times(b_ref, b_sign);
+    let mx = (f64::from(map_rgb[0]) * 2.0 - 1.0) * f64::from(scale);
+    let my = (f64::from(map_rgb[1]) * 2.0 - 1.0) * f64::from(scale);
+    let mz = f64::from(map_rgb[2]) * 2.0 - 1.0;
+    let peak = mx.abs().max(my.abs()).max(mz.abs());
+    if !peak.is_finite() || peak <= 1e-8 {
+        return n;
+    }
+    let inv_peak = 1.0 / peak;
+    let perturbed = add(
+        add(times(t, mx * inv_peak), times(b, my * inv_peak)),
+        times(n, mz * inv_peak),
+    );
+    let p_len = dot(perturbed, perturbed).sqrt();
+    if p_len.is_finite() && p_len > 1e-8 {
+        times(perturbed, 1.0 / p_len)
+    } else {
+        n
     }
 }
 
@@ -1417,12 +1646,21 @@ impl Nearest {
     /// a frame of `frame` pixels, and the pixels those places are of: its columns and rows.
     fn over(
         triangles: &[(u32, OnScreen)],
+        size: (usize, usize),
+        track_screen_tri: bool,
+    ) -> (Self, std::ops::Range<usize>, std::ops::Range<usize>) {
+        Self::over_union(triangles, &[], size, track_screen_tri)
+    }
+
+    fn over_union(
+        triangles: &[(u32, OnScreen)],
+        extra: &[(u32, OnScreen)],
         (w, h): (usize, usize),
         track_screen_tri: bool,
     ) -> (Self, std::ops::Range<usize>, std::ops::Range<usize>) {
         let frame = (w * SAMPLES, h * SAMPLES);
         let mut reached: Option<[usize; 4]> = None;
-        for (_, corners) in triangles {
+        for (_, corners) in triangles.iter().chain(extra.iter()) {
             let Some([left, right, top, bottom]) = reach(corners, frame) else {
                 continue;
             };
@@ -1464,6 +1702,14 @@ impl Nearest {
     /// order, so every place is asked about the same triangles one after another as it would be
     /// were they scanned whole.
     fn take_all(&mut self, triangles: &[(u32, OnScreen)]) {
+        self.take_all_with(triangles, |_, _, _, _| true);
+    }
+
+    /// Like [`Self::take_all`], retaining a candidate hit only when `accept(tri_idx, of, ahead, screen_idx)` holds.
+    fn take_all_with<F>(&mut self, triangles: &[(u32, OnScreen)], accept: F)
+    where
+        F: Fn(u32, [f32; 2], f32, u32) -> bool + Sync,
+    {
         let per_band = self.across * BAND;
         if per_band == 0 || self.triangle.is_empty() {
             return;
@@ -1487,6 +1733,7 @@ impl Nearest {
         } else {
             self.screen_tri.chunks_mut(per_band).map(Some).collect()
         };
+        let accept = &accept;
         self.triangle
             .par_chunks_mut(per_band)
             .zip(self.ahead.par_chunks_mut(per_band))
@@ -1509,11 +1756,143 @@ impl Nearest {
                     };
                     for which in reaching {
                         let (index, corners) = triangles[which as usize];
-                        band.take(index, which, corners);
+                        band.take_with(index, which, corners, accept);
                     }
                 },
             );
     }
+
+    /// Collect all translucent (`alphaMode=BLEND`) subsample hits strictly in front of the
+    /// winning opaque/masked depth buffer, sorted deterministically back-to-front per subsample.
+    fn collect_blend<F>(&self, triangles: &[(u32, OnScreen)], alpha_of: F) -> Vec<Vec<BlendHit>>
+    where
+        F: Fn(u32, [f32; 2], f32, u32) -> f32 + Sync,
+    {
+        let per_band = self.across * BAND;
+        if triangles.is_empty() || per_band == 0 || self.triangle.is_empty() {
+            return Vec::new();
+        }
+        let bands = self.triangle.len().div_ceil(per_band);
+        let mut reaching: Vec<Vec<u32>> = vec![Vec::new(); bands];
+        for (which, (_, corners)) in triangles.iter().enumerate() {
+            let Some([_, _, top, bottom]) = reach(corners, self.frame) else {
+                continue;
+            };
+            if top < bottom {
+                for band in &mut reaching[(top - self.top) / BAND..=(bottom - 1 - self.top) / BAND]
+                {
+                    band.push(which as u32);
+                }
+            }
+        }
+        let (left, top, across, frame) = (self.left, self.top, self.across, self.frame);
+        let mut lists: Vec<Vec<BlendHit>> = vec![Vec::new(); self.triangle.len()];
+        let alpha_of = &alpha_of;
+        lists
+            .par_chunks_mut(per_band)
+            .zip(self.ahead.par_chunks(per_band))
+            .zip(reaching)
+            .enumerate()
+            .for_each(|(band, ((out_band, opaque_ahead), reaching))| {
+                if reaching.is_empty() {
+                    return;
+                }
+                let from = top + band * BAND;
+                let rows = from..from + out_band.len() / across;
+                for which in reaching {
+                    let (index, corners) = triangles[which as usize];
+                    let Some([t_left, t_right, t_top, t_bottom]) = reach(&corners, frame) else {
+                        continue;
+                    };
+                    let (t_top, t_bottom) = (t_top.max(rows.start), t_bottom.min(rows.end));
+                    let [(ax, ay, a), (bx, by, b), (cx, cy, c)] = corners;
+                    let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+                    let [(bx, by, b), (cx, cy, c)] = if area < 0.0 {
+                        [(cx, cy, c), (bx, by, b)]
+                    } else {
+                        [(bx, by, b), (cx, cy, c)]
+                    };
+                    let area = area.abs();
+                    let own = |(px, py): (f64, f64), (qx, qy): (f64, f64)| {
+                        let (dx, dy) = (qx - px, qy - py);
+                        dy < 0.0 || (dy == 0.0 && dx > 0.0)
+                    };
+                    let owns = [
+                        own((bx, by), (cx, cy)),
+                        own((cx, cy), (ax, ay)),
+                        own((ax, ay), (bx, by)),
+                    ];
+                    let inverse = [1.0 / a.seen[2], 1.0 / b.seen[2], 1.0 / c.seen[2]];
+                    for y in t_top..t_bottom {
+                        let py = y as f64 + 0.5;
+                        for x in t_left..t_right {
+                            let px = x as f64 + 0.5;
+                            let edges = [
+                                (cx - bx) * (py - by) - (cy - by) * (px - bx),
+                                (ax - cx) * (py - cy) - (ay - cy) * (px - cx),
+                                (bx - ax) * (py - ay) - (by - ay) * (px - ax),
+                            ];
+                            let inside = edges
+                                .iter()
+                                .zip(owns)
+                                .all(|(edge, own)| *edge > 0.0 || (*edge == 0.0 && own));
+                            if !inside {
+                                continue;
+                            }
+                            let shares =
+                                [0, 1, 2].map(|corner| edges[corner] / area * inverse[corner]);
+                            let sum = shares[0] + shares[1] + shares[2];
+                            if sum <= 0.0 {
+                                continue;
+                            }
+                            let ahead = (1.0 / sum) as f32;
+                            let at = (y - rows.start) * across + (x - left);
+                            if ahead >= opaque_ahead[at] {
+                                continue;
+                            }
+                            let shares = shares.map(|share| share / sum);
+                            let of = [0, 1].map(|corner| {
+                                (shares[0] * a.of[corner]
+                                    + shares[1] * b.of[corner]
+                                    + shares[2] * c.of[corner])
+                                    as f32
+                            });
+                            let alpha = alpha_of(index, of, ahead, which);
+                            if !alpha.is_finite() || alpha <= 1e-4 {
+                                continue;
+                            }
+                            out_band[at].push(BlendHit {
+                                ahead,
+                                triangle: index,
+                                screen_idx: which,
+                                of,
+                                alpha,
+                            });
+                        }
+                    }
+                }
+                for cell in out_band.iter_mut() {
+                    if cell.len() > 1 {
+                        cell.sort_by(|a, b| {
+                            b.ahead
+                                .total_cmp(&a.ahead)
+                                .then_with(|| b.triangle.cmp(&a.triangle))
+                        });
+                    }
+                }
+            });
+        lists
+    }
+}
+
+/// One translucent (`alphaMode=BLEND`) subsample hit queued for back-to-front compositing.
+#[derive(Clone, Copy)]
+struct BlendHit {
+    ahead: f32,
+    triangle: u32,
+    screen_idx: u32,
+    of: [f32; 2],
+    alpha: f32,
 }
 
 /// Some rows of what is nearest ([`Nearest`]), for one core to scan.
@@ -1531,8 +1910,11 @@ struct Band<'a> {
 
 impl Band<'_> {
     /// The triangle `corners` on the screen, each a place and how far ahead it is, kept where it is
-    /// the nearest yet, in the rows held here.
-    fn take(&mut self, index: u32, screen_idx: u32, corners: OnScreen) {
+    /// the nearest yet and satisfies `accept`, in the rows held here.
+    fn take_with<F>(&mut self, index: u32, screen_idx: u32, corners: OnScreen, accept: &F)
+    where
+        F: Fn(u32, [f32; 2], f32, u32) -> bool,
+    {
         let Some([left, right, top, bottom]) = reach(&corners, self.frame) else {
             return;
         };
@@ -1590,6 +1972,9 @@ impl Band<'_> {
                     (shares[0] * a.of[corner] + shares[1] * b.of[corner] + shares[2] * c.of[corner])
                         as f32
                 });
+                if !accept(index, of, ahead, screen_idx) {
+                    continue;
+                }
                 self.triangle[at] = index;
                 if let Some(screen_tri) = self.screen_tri.as_deref_mut() {
                     screen_tri[at] = screen_idx;
@@ -1929,12 +2314,26 @@ impl Beam {
 impl Standing {
     /// The mesh clip `plan` as `placement` has it, as opaque as `opacity`.
     pub fn of(scene: &Scene, plan: &ClipPlan, placement: &Placement, opacity: f32) -> Self {
-        let InWorld {
-            points, triangles, ..
-        } = in_the_world(scene, plan, placement);
-        let corners = triangles
+        let (mesh, _, points) = at_moment(scene, plan, placement);
+        let corners = mesh
+            .tris()
             .iter()
-            .map(|triangle| triangle.map(|corner| points[corner as usize]))
+            .enumerate()
+            .filter(|(ti, _)| {
+                let Some(part) = mesh.part_of(*ti) else {
+                    return true;
+                };
+                match part.alpha_mode {
+                    super::gltf::AlphaMode::Opaque => true,
+                    super::gltf::AlphaMode::Blend => part.alpha > 1e-4,
+                    super::gltf::AlphaMode::Mask => {
+                        part.texture.is_some()
+                            || part.has_vertex_alpha
+                            || part.alpha >= part.alpha_cutoff
+                    }
+                }
+            })
+            .map(|(_, triangle)| triangle.map(|corner| points[corner as usize]))
             .collect();
         Self::over(plan.clip.id.clone(), opacity, corners)
     }
@@ -2284,21 +2683,32 @@ fn draw_inner(
     // Which size of its part's picture each triangle reads, where it has one: the size at which
     // a texel is as large as a place read, by how much of the picture and of the screen the
     // triangle covers.
-    let pictured = mesh.parts.iter().any(|part| part.texture.is_some());
+    let pictured = mesh.parts.iter().any(Part::has_any_texture);
+    let is_lit_pass = matches!(shade, Shade::Lit(_));
+    let has_mask = mesh
+        .parts
+        .iter()
+        .any(|p| p.alpha_mode == super::gltf::AlphaMode::Mask);
+    let has_blend = mesh
+        .parts
+        .iter()
+        .any(|p| p.alpha_mode == super::gltf::AlphaMode::Blend);
     let mesh_tris = mesh.tris();
     let mut sizes = vec![0.0f32; if pictured { mesh_tris.len() } else { 0 }];
     // Its triangles on the screen, in their order: one that is the nearest at a place keeps it
     // from another as near that comes after.
     let mut on_screen: Vec<(u32, OnScreen)> = Vec::with_capacity(mesh_tris.len());
+    let mut blend_screen: Vec<(u32, OnScreen)> = Vec::new();
     for (index, triangle) in mesh_tris.iter().enumerate() {
         let corners = [0, 1, 2].map(|corner| Cut {
             seen: seen[triangle[corner] as usize],
             of: [0, 1, 2].map(|other| if other == corner { 1.0 } else { 0.0 }),
         });
         let cut = cut_near(&corners, near);
-        let cull_back = mesh
-            .part_of(index)
-            .is_some_and(|p| p.double_sided == Some(false));
+        let part = mesh.part_of(index);
+        let cull_back = part.is_some_and(|p| p.double_sided == Some(false));
+        let is_blend_tri =
+            is_lit_pass && part.is_some_and(|p| p.alpha_mode == super::gltf::AlphaMode::Blend);
         for last in 2..cut.len() {
             let tri_screen = [onto(cut[0]), onto(cut[last - 1]), onto(cut[last])];
             if cull_back {
@@ -2308,12 +2718,15 @@ fn draw_inner(
                     continue;
                 }
             }
-            on_screen.push((index as u32, tri_screen));
+            if is_blend_tri {
+                blend_screen.push((index as u32, tri_screen));
+            } else {
+                on_screen.push((index as u32, tri_screen));
+            }
         }
-        let texture = mesh
-            .part_of(index)
-            .and_then(|part| part.texture)
-            .and_then(|(texture, _)| mesh.file.as_ref()?.textures.get(texture));
+        let texture = part
+            .and_then(Part::primary_texture)
+            .and_then(|texture| mesh.file.as_ref()?.textures.get(texture));
         if let (Some(texture), true) = (texture, cut.len() >= 3) {
             let places = mesh.places(index);
             let on = [cut[0], cut[1], cut[2]].map(|cut| {
@@ -2337,8 +2750,56 @@ fn draw_inner(
         }
     }
 
-    let (mut nearest, columns, rows) = Nearest::over(&on_screen, (w, h), pictured);
-    nearest.take_all(&on_screen);
+    let (mut nearest, columns, rows) =
+        Nearest::over_union(&on_screen, &blend_screen, (w, h), pictured);
+    if has_mask || (has_blend && !is_lit_pass) {
+        nearest.take_all_with(&on_screen, |tri_idx, of, ahead, screen_idx| {
+            let Some(part) = mesh.part_of(tri_idx as usize) else {
+                return true;
+            };
+            match part.alpha_mode {
+                super::gltf::AlphaMode::Opaque => true,
+                super::gltf::AlphaMode::Mask => {
+                    let shares = [
+                        f64::from(of[0]),
+                        f64::from(of[1]),
+                        f64::from(1.0 - of[0] - of[1]),
+                    ];
+                    let screen_tri = on_screen.get(screen_idx as usize).map(|(_, s)| s);
+                    mesh.alpha_at(part, tri_idx as usize, shares, ahead, screen_tri, &sizes)
+                        >= part.alpha_cutoff
+                }
+                super::gltf::AlphaMode::Blend => {
+                    // Non-lit guide passes keep non-invisible translucent surfaces.
+                    let shares = [
+                        f64::from(of[0]),
+                        f64::from(of[1]),
+                        f64::from(1.0 - of[0] - of[1]),
+                    ];
+                    let screen_tri = on_screen.get(screen_idx as usize).map(|(_, s)| s);
+                    mesh.alpha_at(part, tri_idx as usize, shares, ahead, screen_tri, &sizes) > 1e-4
+                }
+            }
+        });
+    } else {
+        nearest.take_all(&on_screen);
+    }
+    let blend_hits = if !blend_screen.is_empty() {
+        nearest.collect_blend(&blend_screen, |tri_idx, of, ahead, screen_idx| {
+            let Some(part) = mesh.part_of(tri_idx as usize) else {
+                return 0.0;
+            };
+            let shares = [
+                f64::from(of[0]),
+                f64::from(of[1]),
+                f64::from(1.0 - of[0] - of[1]),
+            ];
+            let screen_tri = blend_screen.get(screen_idx as usize).map(|(_, s)| s);
+            mesh.alpha_at(part, tri_idx as usize, shares, ahead, screen_tri, &sizes)
+        })
+    } else {
+        Vec::new()
+    };
 
     // Analytical instantaneous optical flow via `kerf_geom::lie::screen_velocity_with_zoom` for
     // simulated rigid-body meshes without skeletal vertex deformation (avoids rebuilding the mesh
@@ -2391,7 +2852,11 @@ fn draw_inner(
         eye: scene.camera.eye,
         sizes: &sizes,
     };
-    let colored = |triangle: u32, of: [f32; 2], ahead: f32, screen_idx: u32| -> [f32; 3] {
+    let colored = |triangle: u32,
+                   of: [f32; 2],
+                   ahead: f32,
+                   screen_tri: Option<&OnScreen>|
+     -> [f32; 3] {
         match &shade {
             Shade::Flat(color) => *color,
             Shade::Moving(_, _, height, _) => {
@@ -2449,9 +2914,6 @@ fn draw_inner(
                     return [1.0; 3];
                 };
                 let clip_mat = scene.material(receiver);
-                let screen_tri = (screen_idx != NONE)
-                    .then(|| on_screen.get(screen_idx as usize).map(|(_, s)| s))
-                    .flatten();
                 let base_color = if part.has_albedo {
                     mesh.own_color(part, triangle as usize, shares, ahead, screen_tri, &sizes)
                 } else {
@@ -2477,7 +2939,54 @@ fn draw_inner(
                 {
                     normal = times(normal, -1.0);
                 }
-                let mat = part.resolved_material(clip_mat);
+                let mut mat = part.resolved_material(clip_mat);
+                if part.has_pbr_maps() {
+                    let places = mesh.places(triangle as usize);
+                    let uv = [0, 1].map(|axis| {
+                        (0..3)
+                            .map(|corner| shares[corner] * places[corner][axis])
+                            .sum::<f64>()
+                    });
+                    let fallback_lod = sizes.get(triangle as usize).copied().unwrap_or(0.0);
+                    if let Some((tex_idx, wrap, scale)) = part.normal_texture
+                        && let Some((tex, lod)) =
+                            mesh.sample_lod(tex_idx, places, uv, ahead, screen_tri, fallback_lod)
+                    {
+                        let raw = tex.at_linear(uv, lod, wrap);
+                        let tri_pts = corners.map(|c| points[c as usize]);
+                        normal = perturb_normal(
+                            normal,
+                            tri_pts,
+                            places,
+                            [raw[0], raw[1], raw[2]],
+                            scale,
+                        );
+                    }
+                    if let Some((tex_idx, wrap)) = part.metallic_roughness_texture
+                        && let Some((tex, lod)) =
+                            mesh.sample_lod(tex_idx, places, uv, ahead, screen_tri, fallback_lod)
+                    {
+                        let mr = tex.at_linear(uv, lod, wrap);
+                        mat.roughness = (mat.roughness * mr[1]).clamp(0.045, 1.0);
+                        mat.metallic = (mat.metallic * mr[2]).clamp(0.0, 1.0);
+                    }
+                    if let Some((tex_idx, wrap)) = part.emissive_texture
+                        && let Some((tex, lod)) =
+                            mesh.sample_lod(tex_idx, places, uv, ahead, screen_tri, fallback_lod)
+                    {
+                        let em = tex.at(uv, lod, wrap);
+                        for c in 0..3 {
+                            mat.emissive_rgb[c] *= em[c];
+                        }
+                    }
+                    if let Some((tex_idx, wrap, strength)) = part.occlusion_texture
+                        && let Some((tex, lod)) =
+                            mesh.sample_lod(tex_idx, places, uv, ahead, screen_tri, fallback_lod)
+                    {
+                        let occ_r = tex.at_linear(uv, lod, wrap)[0];
+                        mat.occlusion = 1.0 + strength.clamp(0.0, 1.0) * (occ_r - 1.0);
+                    }
+                }
                 let lit = scene.shade_with_material(receiver, mat, base_color, at, normal, true);
                 with_baked(lit, specular)
             }
@@ -2508,6 +3017,7 @@ fn draw_inner(
         .par_chunks_mut(w.max(1))
         .for_each(|row| row.fill(f32::INFINITY));
     let share = 1.0 / (SAMPLES * SAMPLES) as f32;
+    let has_blend_hits = !blend_hits.is_empty();
     // Only the pixels its triangles reach: every other is clear and infinitely far, as made.
     if let Some(ref mut n_img) = normals_img {
         out.px
@@ -2526,33 +3036,66 @@ fn draw_inner(
                         let at = nearest
                             .at(x * SAMPLES + place % SAMPLES, y * SAMPLES + place / SAMPLES);
                         let triangle = nearest.triangle[at];
-                        if triangle == NONE {
+                        let hits_b: &[BlendHit] =
+                            if has_blend_hits { &blend_hits[at] } else { &[] };
+                        if triangle == NONE && hits_b.is_empty() {
                             continue;
                         }
-                        let ahead = nearest.ahead[at];
-                        depth[x] = depth[x].min(ahead);
-                        let once = match shade {
-                            Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => false,
-                            Shade::Flat(_) => true,
-                            Shade::Lit(_) => !mesh
-                                .part_of(triangle as usize)
-                                .is_some_and(|p| p.has_albedo),
+                        let (mut sub_rgb, mut sub_a) = if triangle != NONE {
+                            let ahead = nearest.ahead[at];
+                            depth[x] = depth[x].min(ahead);
+                            let once = match shade {
+                                Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => {
+                                    false
+                                }
+                                Shade::Flat(_) => true,
+                                Shade::Lit(_) => !mesh
+                                    .part_of(triangle as usize)
+                                    .is_some_and(Part::needs_uv_stream),
+                            };
+                            let screen_tri = nearest
+                                .screen_tri
+                                .get(at)
+                                .copied()
+                                .filter(|&si| si != NONE)
+                                .and_then(|si| on_screen.get(si as usize).map(|(_, s)| s));
+                            let color = match last {
+                                Some((lit, color)) if lit == triangle && once => color,
+                                _ => colored(triangle, nearest.of[at], ahead, screen_tri),
+                            };
+                            last = Some((triangle, color));
+                            (color, 1.0f32)
+                        } else {
+                            ([0.0; 3], 0.0f32)
                         };
-                        let screen_idx = nearest.screen_tri.get(at).copied().unwrap_or(NONE);
-                        let color = match last {
-                            Some((lit, color)) if lit == triangle && once => color,
-                            _ => colored(triangle, nearest.of[at], ahead, screen_idx),
-                        };
-                        last = Some((triangle, color));
-                        for (sum, channel) in sum.iter_mut().zip(color) {
-                            *sum += channel * share;
+                        for hit in hits_b {
+                            if triangle == NONE || hit.alpha >= 0.5 {
+                                depth[x] = depth[x].min(hit.ahead);
+                            }
+                            let screen_tri =
+                                blend_screen.get(hit.screen_idx as usize).map(|(_, s)| s);
+                            let c = colored(hit.triangle, hit.of, hit.ahead, screen_tri);
+                            let inv = 1.0 - hit.alpha;
+                            for ch in 0..3 {
+                                sub_rgb[ch] = c[ch] * hit.alpha + sub_rgb[ch] * inv;
+                            }
+                            sub_a = hit.alpha + sub_a * inv;
                         }
-                        sum[3] += share;
-                        let nf = facing_at(triangle, nearest.of[at]);
-                        for (ns, ch) in n_sum.iter_mut().zip(nf) {
-                            *ns += ch * share;
+                        for ch in 0..3 {
+                            sum[ch] += sub_rgb[ch] * share;
                         }
-                        n_sum[3] += share;
+                        sum[3] += sub_a * share;
+                        let strong_blend = hits_b.iter().rev().find(|h| h.alpha >= 0.5);
+                        if let Some((n_tri, n_of)) = strong_blend
+                            .map(|h| (h.triangle, h.of))
+                            .or_else(|| (triangle != NONE).then(|| (triangle, nearest.of[at])))
+                        {
+                            let nf = facing_at(n_tri, n_of);
+                            for (ns, ch) in n_sum.iter_mut().zip(nf) {
+                                *ns += ch * share;
+                            }
+                            n_sum[3] += share;
+                        }
                     }
                     if let Shade::Flat(color) = &shade {
                         sum = if sum[3] >= 0.5 {
@@ -2582,29 +3125,56 @@ fn draw_inner(
                         let at = nearest
                             .at(x * SAMPLES + place % SAMPLES, y * SAMPLES + place / SAMPLES);
                         let triangle = nearest.triangle[at];
-                        if triangle == NONE {
+                        let hits_b: &[BlendHit] =
+                            if has_blend_hits { &blend_hits[at] } else { &[] };
+                        if triangle == NONE && hits_b.is_empty() {
                             continue;
                         }
-                        let ahead = nearest.ahead[at];
-                        depth[x] = depth[x].min(ahead);
-                        // Its own colors change within a pixel, and are read at each place.
-                        let once = match shade {
-                            Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => false,
-                            Shade::Flat(_) => true,
-                            Shade::Lit(_) => !mesh
-                                .part_of(triangle as usize)
-                                .is_some_and(|p| p.has_albedo),
+                        let (mut sub_rgb, mut sub_a) = if triangle != NONE {
+                            let ahead = nearest.ahead[at];
+                            depth[x] = depth[x].min(ahead);
+                            // Its own colors or PBR maps change within a pixel, read at each place.
+                            let once = match shade {
+                                Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => {
+                                    false
+                                }
+                                Shade::Flat(_) => true,
+                                Shade::Lit(_) => !mesh
+                                    .part_of(triangle as usize)
+                                    .is_some_and(Part::needs_uv_stream),
+                            };
+                            let screen_tri = nearest
+                                .screen_tri
+                                .get(at)
+                                .copied()
+                                .filter(|&si| si != NONE)
+                                .and_then(|si| on_screen.get(si as usize).map(|(_, s)| s));
+                            let color = match last {
+                                Some((lit, color)) if lit == triangle && once => color,
+                                _ => colored(triangle, nearest.of[at], ahead, screen_tri),
+                            };
+                            last = Some((triangle, color));
+                            (color, 1.0f32)
+                        } else {
+                            ([0.0; 3], 0.0f32)
                         };
-                        let screen_idx = nearest.screen_tri.get(at).copied().unwrap_or(NONE);
-                        let color = match last {
-                            Some((lit, color)) if lit == triangle && once => color,
-                            _ => colored(triangle, nearest.of[at], ahead, screen_idx),
-                        };
-                        last = Some((triangle, color));
-                        for (sum, channel) in sum.iter_mut().zip(color) {
-                            *sum += channel * share;
+                        for hit in hits_b {
+                            if triangle == NONE || hit.alpha >= 0.5 {
+                                depth[x] = depth[x].min(hit.ahead);
+                            }
+                            let screen_tri =
+                                blend_screen.get(hit.screen_idx as usize).map(|(_, s)| s);
+                            let c = colored(hit.triangle, hit.of, hit.ahead, screen_tri);
+                            let inv = 1.0 - hit.alpha;
+                            for ch in 0..3 {
+                                sub_rgb[ch] = c[ch] * hit.alpha + sub_rgb[ch] * inv;
+                            }
+                            sub_a = hit.alpha + sub_a * inv;
                         }
-                        sum[3] += share;
+                        for ch in 0..3 {
+                            sum[ch] += sub_rgb[ch] * share;
+                        }
+                        sum[3] += sub_a * share;
                     }
                     // An ids pass says which clip a pixel is of, and a pixel half of one is of none:
                     // there it is the mesh's or it is not.
@@ -3480,11 +4050,11 @@ pub(in crate::draw) struct PackedMeshTris {
 /// storage is exceeded.
 pub(in crate::draw) fn can_gpu_gbuffer(scene: &Scene, plan: &ClipPlan, at: Time) -> bool {
     let mesh = Mesh::of(&plan.clip, at);
-    if mesh
-        .parts
-        .iter()
-        .any(|p| p.has_part_override() || p.unlit_override == Some(false))
-    {
+    if mesh.parts.iter().any(|p| {
+        p.has_part_override()
+            || p.unlit_override == Some(false)
+            || p.alpha_mode != super::gltf::AlphaMode::Opaque
+    }) {
         return false;
     }
     let clip_mat = scene.material(&plan.clip.id);
@@ -3502,32 +4072,64 @@ pub(in crate::draw) fn can_gpu_gbuffer(scene: &Scene, plan: &ClipPlan, at: Time)
 
 /// True when `plan`'s mesh can be rasterized directly on the GPU compute rasterizer.
 ///
-/// All procedural solids (`box`, `ball`, `cylinder`), flat-colored glTFs, vertex-colored glTFs,
-/// and mipmapped textured glTFs qualify for GPU rasterization across both `Pass::Picture` and all
-/// AI guide passes, falling back to CPU `draw_gbuffer_bins` only if a glTF's packed texture atlas
-/// exceeds `max_storage_bytes` (`device.limits().max_storage_buffer_binding_size`).
+/// All procedural solids (`box`, `ball`, `cylinder`, `car`, `human`, `room`), flat-colored glTFs,
+/// vertex-colored glTFs, and mipmapped PBR-textured opaque / `alphaMode=MASK` glTFs (without
+/// `COLOR_0` vertex alpha) qualify for GPU `raster_lit`. `alphaMode=BLEND` (sorted transparency),
+/// `MASK` guide passes (`raster_guide.wgsl` does not bind `raster_tex`), and atlases exceeding
+/// `max_storage_bytes` fall back to exact CPU rasterization.
 pub(in crate::draw) fn can_gpu_raster(
     plan: &ClipPlan,
-    at: Time,
+    _at: Time,
     require_textures_fit: bool,
+    allow_mask: bool,
     max_storage_bytes: u64,
 ) -> bool {
+    let Some(path) = file_of(&plan.clip) else {
+        return true;
+    };
+    let Ok(read) = loaded(&path) else {
+        return true;
+    };
+    if read
+        .parts
+        .iter()
+        .any(|p| p.alpha_mode == super::gltf::AlphaMode::Blend)
+    {
+        return false;
+    }
+    let has_mask = read
+        .parts
+        .iter()
+        .any(|p| p.alpha_mode == super::gltf::AlphaMode::Mask);
+    if has_mask
+        && (!allow_mask
+            || read
+                .parts
+                .iter()
+                .any(|p| p.alpha_mode == super::gltf::AlphaMode::Mask && p.has_vertex_alpha))
+    {
+        return false;
+    }
     if !require_textures_fit {
         return true;
     }
-    let mesh = Mesh::of(&plan.clip, at);
-    let Some(file) = &mesh.file else {
-        return true;
-    };
-    if !mesh.parts.iter().any(|part| part.texture.is_some()) {
+    let any_tex = read.parts.iter().any(|p| {
+        p.texture.is_some()
+            || p.normal_texture.is_some()
+            || p.metallic_roughness_texture.is_some()
+            || p.emissive_texture.is_some()
+            || p.occlusion_texture.is_some()
+            || p.specular.is_some()
+    });
+    if !any_tex {
         return true;
     }
-    (file.gpu_textures().words.len() as u64).saturating_mul(4) <= max_storage_bytes
+    (read.gpu_textures().words.len() as u64).saturating_mul(4) <= max_storage_bytes
 }
 
 /// Project, near-plane clip, orient, and pack one or more 3D meshes into a single compact GPU
 /// triangle stream (`RASTER_STRIDE = 24`, `RASTER_MOTION_STRIDE = 36`, `RASTER_ALBEDO_STRIDE = 40`,
-/// or `RASTER_ALBEDO_MOTION_STRIDE = 52`), along with any packed mipmapped glTF albedo textures.
+/// or `RASTER_ALBEDO_MOTION_STRIDE = 52`), along with any packed mipmapped glTF albedo/PBR textures.
 ///
 /// Invariant: `max_nodes` equals the exact sum of clamped tile AABB areas across all emitted
 /// triangles, in tiles `1 << tile_shift` pixels wide, guaranteeing `raster_bin` never drops a
@@ -3561,7 +4163,7 @@ pub(in crate::draw) fn pack_gpu_tris(
         .collect();
     let has_albedo = moments
         .iter()
-        .any(|(mesh, _, _)| mesh.parts.iter().any(|part| part.has_albedo));
+        .any(|(mesh, _, _)| mesh.parts.iter().any(Part::needs_uv_stream));
     let stride = match (has_albedo, has_motion) {
         (false, false) => kerf_gpu::depth::RASTER_STRIDE,
         (false, true) => kerf_gpu::depth::RASTER_MOTION_STRIDE,
@@ -3573,29 +4175,27 @@ pub(in crate::draw) fn pack_gpu_tris(
     // `Arc<GpuTextureAtlas>` directly with zero CPU copy; multi-glTF batches merge cleanly.
     let mut unique_atlases: Vec<Arc<super::gltf::GpuTextureAtlas>> = Vec::new();
     let mut spec_atlas_idx: Vec<Option<usize>> = vec![None; moments.len()];
-    if has_albedo {
-        for (i, (mesh, _, _)) in moments.iter().enumerate() {
-            if !mesh.parts.iter().any(|part| part.texture.is_some()) {
-                continue;
-            }
-            let Some(file) = &mesh.file else {
-                continue;
-            };
-            let atlas = file.gpu_textures();
-            if atlas.words.is_empty() {
-                continue;
-            }
-            let pos = if let Some(pos) = unique_atlases
-                .iter()
-                .position(|a| a.cache_key == atlas.cache_key && atlas.cache_key != 0)
-            {
-                pos
-            } else {
-                unique_atlases.push(atlas.clone());
-                unique_atlases.len() - 1
-            };
-            spec_atlas_idx[i] = Some(pos);
+    for (i, (mesh, _, _)) in moments.iter().enumerate() {
+        if !mesh.parts.iter().any(Part::has_any_texture) {
+            continue;
         }
+        let Some(file) = &mesh.file else {
+            continue;
+        };
+        let atlas = file.gpu_textures();
+        if atlas.words.is_empty() {
+            continue;
+        }
+        let pos = if let Some(pos) = unique_atlases
+            .iter()
+            .position(|a| a.cache_key == atlas.cache_key && atlas.cache_key != 0)
+        {
+            pos
+        } else {
+            unique_atlases.push(atlas.clone());
+            unique_atlases.len() - 1
+        };
+        spec_atlas_idx[i] = Some(pos);
     }
     let (textures, atlas_level_base) = match unique_atlases.len() {
         0 => (None, Vec::new()),
@@ -3609,11 +4209,8 @@ pub(in crate::draw) fn pack_gpu_tris(
         }
     };
 
-    // Build compact deduplicated per-part material slots (1-based; 0 = the clip's material and no
-    // baked specular picture). A lit part has one for its own PBR numbers, for being single-sided
-    // or for `unlit=false`; any part, lit or unlit, has one for a baked specular picture, which then
-    // also holds the material the part is lit with (an unlit part's is never read). They come after
-    // the atlases because a specular picture is named by where it lies in them.
+    // Build compact deduplicated 28-float per-part material slots (1-based; 0 = the clip's
+    // material with no baked specular, no extended PBR maps, and `alphaMode=OPAQUE`).
     let mut part_materials: Vec<[f32; kerf_gpu::depth::RASTER_MATERIAL_FLOATS]> = Vec::new();
     let mut spec_part_slots: Vec<Vec<(u32, bool)>> = Vec::with_capacity(moments.len());
     for (spec_i, ((plan, _, _), (mesh, _, _))) in specs.iter().zip(&moments).enumerate() {
@@ -3623,6 +4220,8 @@ pub(in crate::draw) fn pack_gpu_tris(
         let mut slots = Vec::with_capacity(mesh.parts.len());
         for part in &mesh.parts {
             let unlit = part.is_unlit(clip_mat);
+            let is_mask = part.alpha_mode == super::gltf::AlphaMode::Mask;
+            let has_pbr_maps = !unlit && part.has_pbr_maps();
             let own = !unlit
                 && (part.has_part_override()
                     || part.double_sided == Some(false)
@@ -3638,15 +4237,57 @@ pub(in crate::draw) fn pack_gpu_tris(
                     specular.dir_world[0] as f32,
                     specular.dir_world[1] as f32,
                     specular.dir_world[2] as f32,
-                    0.0,
                 ])
             });
-            let slot = if own || baked.is_some() {
+            let slot = if own || baked.is_some() || is_mask {
                 let mut entry = [0.0; kerf_gpu::depth::RASTER_MATERIAL_FLOATS];
                 entry[..8].copy_from_slice(&part.resolved_material(clip_mat).to_gpu_slot());
-                if let Some(baked) = baked {
-                    entry[8..].copy_from_slice(&baked);
+                let mut flags = (entry[7] + 0.5) as u32;
+                if is_mask {
+                    flags |= 4;
                 }
+                if let Some(baked) = baked {
+                    entry[8..15].copy_from_slice(&baked);
+                }
+                entry[15] = part.alpha;
+                entry[16] = part.alpha_cutoff;
+                if has_pbr_maps && let Some((atlas, level_base)) = spec_atlas {
+                    let mut any_packed_map = false;
+                    if let Some((t, wrap, scale)) = part.normal_texture
+                        && let Some(&first) = atlas.first_levels.get(t)
+                    {
+                        entry[17] = (level_base + first + 1) as f32;
+                        entry[18] = super::texture::wrap_bits(wrap) as f32;
+                        entry[19] = scale;
+                        any_packed_map = true;
+                    }
+                    if let Some((t, wrap)) = part.metallic_roughness_texture
+                        && let Some(&first) = atlas.first_levels.get(t)
+                    {
+                        entry[20] = (level_base + first + 1) as f32;
+                        entry[21] = super::texture::wrap_bits(wrap) as f32;
+                        any_packed_map = true;
+                    }
+                    if let Some((t, wrap)) = part.emissive_texture
+                        && let Some(&first) = atlas.first_levels.get(t)
+                    {
+                        entry[22] = (level_base + first + 1) as f32;
+                        entry[23] = super::texture::wrap_bits(wrap) as f32;
+                        any_packed_map = true;
+                    }
+                    if let Some((t, wrap, strength)) = part.occlusion_texture
+                        && let Some(&first) = atlas.first_levels.get(t)
+                    {
+                        entry[24] = (level_base + first + 1) as f32;
+                        entry[25] = super::texture::wrap_bits(wrap) as f32;
+                        entry[26] = strength;
+                        any_packed_map = true;
+                    }
+                    if any_packed_map {
+                        flags |= 8;
+                    }
+                }
+                entry[7] = flags as f32;
                 if let Some(pos) = part_materials.iter().position(|m| {
                     m.iter()
                         .zip(&entry)
@@ -3769,7 +4410,7 @@ pub(in crate::draw) fn pack_gpu_tris(
                         let part_idx = mesh.part_index_of(tri_i);
                         let part = part_idx.map(|pi| &mesh.parts[pi]);
                         let color = part.map_or([1.0; 3], |p| p.color);
-                        let part_has_albedo = part.is_some_and(|p| p.has_albedo);
+                        let part_has_albedo = part.is_some_and(Part::needs_uv_stream);
                         let (mat_slot, part_unlit) = part_idx
                             .and_then(|pi| part_slots.get(pi).copied())
                             .unwrap_or((0, false));
@@ -3794,8 +4435,8 @@ pub(in crate::draw) fn pack_gpu_tris(
                             )
                         };
 
-                        // Pre-compute per-triangle albedo metadata (vertex colors, UVs, mipmap
-                        // LOD, texture level index, wrap bits) when `part_has_albedo && has_albedo`.
+                        // Pre-compute per-triangle albedo/PBR UV metadata (vertex colors, UVs,
+                        // fallback mipmap LOD, baseColor texture index, wrap bits).
                         let (base_c0, base_c1, base_c2, tri_vc, tri_uv, tri_lod) =
                             if part_has_albedo && has_albedo {
                                 let vc = [0, 1, 2].map(|corner| {
@@ -3810,54 +4451,50 @@ pub(in crate::draw) fn pack_gpu_tris(
                                     ]
                                 });
                                 let places = mesh.places(tri_i);
-                                let (tex_plus_1, wrap_bits, lod) =
+                                let lod = part
+                                    .and_then(Part::primary_texture)
+                                    .and_then(|tex_idx| mesh.file.as_ref()?.textures.get(tex_idx))
+                                    .map_or(0.0f32, |tex| {
+                                        let on = [cut[0], cut[1], cut[2]].map(|c| {
+                                            let (x, y, _) = onto(c);
+                                            let place = [0, 1].map(|axis| {
+                                                (0..3)
+                                                    .map(|corner| {
+                                                        c.of[corner] * places[corner][axis]
+                                                    })
+                                                    .sum::<f64>()
+                                            });
+                                            ((x, y), place)
+                                        });
+                                        let tri_area = |[a, b, c]: [(f64, f64); 3]| {
+                                            ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0))
+                                                .abs()
+                                        };
+                                        let (wide, tall) = tex.size();
+                                        let texels =
+                                            tri_area(on.map(|(_, place)| (place[0], place[1])))
+                                                * (wide * tall) as f64;
+                                        let read = tri_area(on.map(|(screen, _)| screen));
+                                        if texels > 0.0 && read > 0.0 {
+                                            (0.5 * (texels / read).log2()).max(0.0) as f32
+                                        } else {
+                                            0.0
+                                        }
+                                    });
+                                let (tex_plus_1, wrap_bits) =
                                     match (part.and_then(|p| p.texture), spec_atlas) {
                                         (Some((tex_idx, wrap)), Some((atlas, level_base))) => {
-                                            let lod = mesh
-                                                .file
-                                                .as_ref()
-                                                .and_then(|file| file.textures.get(tex_idx))
-                                                .map_or(0.0f32, |tex| {
-                                                    let on = [cut[0], cut[1], cut[2]].map(|c| {
-                                                        let (x, y, _) = onto(c);
-                                                        let place = [0, 1].map(|axis| {
-                                                            (0..3)
-                                                                .map(|corner| {
-                                                                    c.of[corner]
-                                                                        * places[corner][axis]
-                                                                })
-                                                                .sum::<f64>()
-                                                        });
-                                                        ((x, y), place)
-                                                    });
-                                                    let tri_area = |[a, b, c]: [(f64, f64); 3]| {
-                                                        ((b.0 - a.0) * (c.1 - a.1)
-                                                            - (b.1 - a.1) * (c.0 - a.0))
-                                                            .abs()
-                                                    };
-                                                    let (wide, tall) = tex.size();
-                                                    let texels =
-                                                        tri_area(on.map(|(_, place)| {
-                                                            (place[0], place[1])
-                                                        })) * (wide * tall) as f64;
-                                                    let read =
-                                                        tri_area(on.map(|(screen, _)| screen));
-                                                    if texels > 0.0 && read > 0.0 {
-                                                        (0.5 * (texels / read).log2()).max(0.0)
-                                                            as f32
-                                                    } else {
-                                                        0.0
-                                                    }
-                                                });
-                                            let entry =
-                                                level_base + atlas.first_levels[tex_idx] + 1;
-                                            (
-                                                entry as f32,
-                                                super::texture::wrap_bits(wrap) as f32,
-                                                lod,
-                                            )
+                                            if let Some(&first) = atlas.first_levels.get(tex_idx) {
+                                                let entry = level_base + first + 1;
+                                                (
+                                                    entry as f32,
+                                                    super::texture::wrap_bits(wrap) as f32,
+                                                )
+                                            } else {
+                                                (0.0, 0.0)
+                                            }
                                         }
-                                        _ => (0.0, 0.0, 0.0),
+                                        _ => (0.0, 0.0),
                                     };
                                 (tex_plus_1, wrap_bits, 0.0, vc, places, lod)
                             } else {
@@ -4481,6 +5118,40 @@ mod tests {
                         assert_eq!(roll, 0.0, "{up} {heading} {rolled}: {pan}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn builtin_procedural_meshes_carry_valid_nondegenerate_uvs() {
+        let size = [1.2, 1.8, 2.4];
+        let shapes: [(&str, Mesh); 6] = [
+            ("box", Mesh::a_box(size, [1.0; 3])),
+            ("ball", Mesh::a_ball(size, [1.0; 3])),
+            ("cylinder", Mesh::a_cylinder(size, [1.0; 3])),
+            ("car", Mesh::a_car(size, [1.0; 3])),
+            ("human", Mesh::a_human(size, [1.0; 3], 0.7, 1.0, 1.0)),
+            ("room", Mesh::a_room(size, [1.0; 3])),
+        ];
+        for (name, mesh) in shapes {
+            assert_eq!(mesh.uvs.len(), mesh.points.len(), "{name}: uv count");
+            assert!(!mesh.triangles.is_empty(), "{name}: empty triangles");
+            for (i, &[u, v]) in mesh.uvs.iter().enumerate() {
+                assert!(
+                    u.is_finite()
+                        && v.is_finite()
+                        && (-1e-6..=1.0 + 1e-6).contains(&u)
+                        && (-1e-6..=1.0 + 1e-6).contains(&v),
+                    "{name}: uv[{i}] = [{u}, {v}] out of [0, 1]^2"
+                );
+            }
+            for ti in 0..mesh.triangles.len() {
+                let [a, b, c] = mesh.places(ti);
+                let area2 = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+                assert!(
+                    area2 > 1e-8,
+                    "{name}: triangle {ti} has degenerate UV area2={area2} ({a:?}, {b:?}, {c:?})"
+                );
             }
         }
     }

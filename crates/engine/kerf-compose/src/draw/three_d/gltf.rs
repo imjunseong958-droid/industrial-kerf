@@ -216,6 +216,9 @@ pub(super) struct Read {
     pub uvs: Vec<[f32; 2]>,
     /// The color each corner is given, in linear light: white where it is given none.
     pub colors: Vec<[f32; 3]>,
+    /// Per-corner linear alpha (`1.0` when `COLOR_0` is absent or `VEC3`). Empty if all vertices
+    /// across the file are opaque (`1.0`).
+    pub alphas: Vec<f32>,
     pub triangles: Vec<[u32; 3]>,
     pub parts: Vec<Part>,
     pub textures: Vec<Texture>,
@@ -1473,16 +1476,45 @@ impl Placed {
     }
 }
 
+/// glTF 2.0 material alpha rendering mode (§3.9.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
+}
+
 /// A run of triangles of one material.
+///
+/// Note: optional PBR textures (`normal`, `metallic_roughness`, `emissive_texture`, `occlusion`)
+/// share the part's primary UV stream (`Read::uvs`, chosen from `baseColorTexture` when present,
+/// or the first attached PBR map otherwise) so triangle buffer strides stay unchanged.
 pub(super) struct Part {
     /// The triangle after its last.
     pub end: usize,
     /// Its material's color in linear light, where it has a material.
     pub color: Option<[f32; 3]>,
+    /// Linear base-color alpha factor (`baseColorFactor[3]`, default `1.0`).
+    pub alpha: f32,
+    /// glTF `alphaMode` (`OPAQUE` default, `MASK`, or `BLEND`).
+    pub alpha_mode: AlphaMode,
+    /// glTF `alphaCutoff` for `AlphaMode::Mask` (default `0.5`).
+    pub alpha_cutoff: f32,
     /// The picture laid over it: which of the file's, and what it does past its edges.
     pub texture: Option<(usize, [Wrap; 2])>,
+    /// Tangent-space normal map `(tex_idx, wrap, scale)` decoded in linear space (`+Y` up / `-dv`).
+    pub normal_texture: Option<(usize, [Wrap; 2], f32)>,
+    /// Linear metallic-roughness map `(tex_idx, wrap)` (`G = roughness`, `B = metallic`).
+    pub metallic_roughness_texture: Option<(usize, [Wrap; 2])>,
+    /// sRGB emissive map `(tex_idx, wrap)` multiplied by `emissive`.
+    pub emissive_texture: Option<(usize, [Wrap; 2])>,
+    /// Linear ambient occlusion map `(tex_idx, wrap, strength)` (`R = occ`, indirect lighting only).
+    pub occlusion_texture: Option<(usize, [Wrap; 2], f32)>,
     /// Whether its corners are given colors of their own.
     pub colored: bool,
+    /// Whether any corner in this part carries `COLOR_0` VEC4 alpha `< 1.0`.
+    pub has_vertex_alpha: bool,
     /// Explicit glTF `pbrMetallicRoughness.metallicFactor`, if authored.
     pub metallic: Option<f32>,
     /// Explicit glTF `pbrMetallicRoughness.roughnessFactor`, if authored.
@@ -1620,8 +1652,8 @@ struct File<'a> {
     buffers: Vec<Vec<u8>>,
     /// Where the file is, for what it names beside it.
     folder: &'a Path,
-    /// The pictures read so far: which of the file's, and where among what was read.
-    pictures: std::cell::RefCell<Vec<(usize, usize)>>,
+    /// The pictures read so far: `(image_index, is_srgb)` → index in `Read::textures`.
+    pictures: std::cell::RefCell<Vec<((usize, bool), usize)>>,
 }
 
 /// A material's picture on its part.
@@ -1766,12 +1798,19 @@ impl File<'_> {
     }
 
     /// The bytes of picture `index`: inside the file, or beside it.
-    fn picture(&self, index: usize) -> Result<Texture, String> {
+    fn picture(&self, index: usize, is_srgb: bool) -> Result<Texture, String> {
         let image = self.json.images.get(index).ok_or("a picture is missing")?;
         let named = |why: String| format!("its picture {index}: {why}");
+        let decode = |bytes: &[u8]| {
+            if is_srgb {
+                Texture::read(bytes).map_err(named)
+            } else {
+                Texture::read_linear(bytes).map_err(named)
+            }
+        };
         if let Some(uri) = &image.uri {
             let bytes = self.beside(uri).map_err(named)?;
-            return Texture::read(&bytes).map_err(named);
+            return decode(&bytes);
         }
         let view = image
             .buffer_view
@@ -1783,7 +1822,7 @@ impl File<'_> {
             .and_then(|buffer| self.buffers.get(buffer))
             .and_then(|buffer| buffer.get(start..start + length))
             .ok_or("a picture's bytes are missing")?;
-        Texture::read(bytes).map_err(named)
+        decode(bytes)
     }
 
     /// What `uri` names: bytes written in it, or a file beside this one.
@@ -1799,16 +1838,15 @@ impl File<'_> {
             .map_err(|error| format!("`{name}` beside it: {error}"))
     }
 
-    /// The picture a material lays over its part, as a place among `out`'s, what it does past
-    /// its edges, which of a corner's places it is read at, and how those are moved on it.
-    fn base_picture(
+    /// Read a `TextureInfo` descriptor into a [`Laid`] texture reference.
+    fn laid_texture(
         &self,
-        material: &json::Material,
+        told: &json::TextureInfo,
+        is_srgb: bool,
         out: &mut Read,
-        read: &mut Vec<(usize, usize)>,
+        read: &mut Vec<((usize, bool), usize)>,
     ) -> Result<Option<Laid>, String> {
-        let told = &material.pbr_metallic_roughness.base_color_texture;
-        let Some((texture, wrap)) = self.texture(told.index, out, read)? else {
+        let Some((texture, wrap)) = self.texture(told.index, is_srgb, out, read)? else {
             return Ok(None);
         };
         let moved = &told.extensions.khr_texture_transform;
@@ -1823,13 +1861,14 @@ impl File<'_> {
     }
 
     /// The file's texture `index` as a place among `out`'s pictures, its picture read the first
-    /// time it is asked for, and what it does past its edges. None for a texture the file does
-    /// not have, or one with no picture.
+    /// time it is asked for under `is_srgb`, and what it does past its edges. None for a texture
+    /// the file does not have, or one with no picture.
     fn texture(
         &self,
         index: Option<usize>,
+        is_srgb: bool,
         out: &mut Read,
-        read: &mut Vec<(usize, usize)>,
+        read: &mut Vec<((usize, bool), usize)>,
     ) -> Result<Option<(usize, [Wrap; 2])>, String> {
         let Some(texture) = index.and_then(|index| self.json.textures.get(index)) else {
             return Ok(None);
@@ -1840,11 +1879,12 @@ impl File<'_> {
         else {
             return Ok(None);
         };
-        let place = match read.iter().find(|(known, _)| *known == image) {
+        let key = (image, is_srgb);
+        let place = match read.iter().find(|(known, _)| *known == key) {
             Some((_, place)) => *place,
             None => {
-                out.textures.push(self.picture(image)?);
-                read.push((image, out.textures.len() - 1));
+                out.textures.push(self.picture(image, is_srgb)?);
+                read.push((key, out.textures.len() - 1));
                 out.textures.len() - 1
             }
         };
@@ -1868,11 +1908,11 @@ impl File<'_> {
         &self,
         material: &json::Material,
         out: &mut Read,
-        read: &mut Vec<(usize, usize)>,
+        read: &mut Vec<((usize, bool), usize)>,
     ) -> Option<SpecularMap> {
         let told = &material.extras.specular_image;
         let (gain, exponent, dir_world) = SpecularMap::lobe(told)?;
-        let (texture, wrap) = self.texture(Some(told.index?), out, read).ok()??;
+        let (texture, wrap) = self.texture(Some(told.index?), true, out, read).ok()??;
         Some(SpecularMap {
             texture,
             wrap,
@@ -1982,30 +2022,110 @@ impl File<'_> {
         let material = primitive
             .material
             .and_then(|material| self.json.materials.get(material));
-        let laid = match material {
+        let emissive = material.and_then(|m| {
+            let [er, eg, eb, ..] = m.emissive_factor.as_deref()? else {
+                return None;
+            };
+            if !er.is_finite() || !eg.is_finite() || !eb.is_finite() {
+                return None;
+            }
+            let strength = m
+                .extensions
+                .khr_materials_emissive_strength
+                .emissive_strength
+                .filter(|s| s.is_finite() && *s >= 0.0)
+                .unwrap_or(1.0);
+            let rgb = [
+                (er * strength).max(0.0) as f32,
+                (eg * strength).max(0.0) as f32,
+                (eb * strength).max(0.0) as f32,
+            ];
+            (rgb.iter().all(|v| v.is_finite()) && (rgb[0] > 0.0 || rgb[1] > 0.0 || rgb[2] > 0.0))
+                .then_some(rgb)
+        });
+        let occlusion_strength = material
+            .and_then(|m| m.occlusion_texture.strength)
+            .filter(|v| v.is_finite())
+            .map_or(1.0, |v| (v as f32).clamp(0.0, 1.0));
+        let (laid, normal_laid, mr_laid, emissive_laid, occ_laid) = match material {
             Some(material) => {
                 let mut read = self.pictures.borrow_mut();
-                self.base_picture(material, out, &mut read)?
+                let base = self.laid_texture(
+                    &material.pbr_metallic_roughness.base_color_texture,
+                    true,
+                    out,
+                    &mut read,
+                )?;
+                let normal =
+                    self.laid_texture(&material.normal_texture.info, false, out, &mut read)?;
+                let mr = self.laid_texture(
+                    &material.pbr_metallic_roughness.metallic_roughness_texture,
+                    false,
+                    out,
+                    &mut read,
+                )?;
+                // glTF 2.0: skip inactive `emissiveTexture` (`emissiveFactor == [0,0,0]`) and
+                // `occlusionTexture` (`strength == 0`) so they neither fail loading nor inflate
+                // the GPU texture atlas or hijack `primary_uv`.
+                let emissive_t = if emissive.is_some() {
+                    self.laid_texture(&material.emissive_texture, true, out, &mut read)?
+                } else {
+                    None
+                };
+                let occ = if occlusion_strength > 0.0 {
+                    self.laid_texture(&material.occlusion_texture.info, false, out, &mut read)?
+                } else {
+                    None
+                };
+                (base, normal, mr, emissive_t, occ)
             }
-            None => None,
+            None => (None, None, None, None, None),
         };
-        // Where each corner is on the picture, where the part has one and says where.
-        let uvs: Option<Vec<[f32; 2]>> = match &laid {
-            Some(laid) => match attributes.texcoord(laid.set) {
-                None => None,
-                Some(told) => Some(
-                    self.numbers(told, 2)?
+        // Load the single primary UV stream from the first active map whose `TEXCOORD_n` exists on
+        // this primitive; drop maps referencing a different UV set so they are never silently read
+        // from unrelated coordinates.
+        let primary_uv = [
+            laid.as_ref(),
+            normal_laid.as_ref(),
+            mr_laid.as_ref(),
+            emissive_laid.as_ref(),
+            occ_laid.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|cand| attributes.texcoord(cand.set).is_some());
+        let (uvs, primary_set): (Option<Vec<[f32; 2]>>, Option<u64>) = match primary_uv {
+            Some(first) => match attributes.texcoord(first.set) {
+                None => (None, None),
+                Some(told) => {
+                    let loaded = self
+                        .numbers(told, 2)?
                         .as_chunks::<2>()
                         .0
                         .iter()
-                        .map(|pair| laid.at(*pair))
-                        .collect::<Vec<_>>(),
-                )
-                .filter(|uvs| uvs.len() == points.len()),
+                        .map(|pair| {
+                            let [u, v] = first.at(*pair);
+                            [
+                                if u.is_finite() { u } else { 0.0 },
+                                if v.is_finite() { v } else { 0.0 },
+                            ]
+                        })
+                        .collect::<Vec<_>>();
+                    if loaded.len() == points.len() {
+                        (Some(loaded), Some(first.set))
+                    } else {
+                        (None, None)
+                    }
+                }
             },
-            None => None,
+            None => (None, None),
         };
-        let laid = laid.filter(|_| uvs.is_some());
+        let keep_map = |m: Option<Laid>| m.filter(|l| primary_set == Some(l.set));
+        let laid = keep_map(laid);
+        let normal_laid = keep_map(normal_laid);
+        let mr_laid = keep_map(mr_laid);
+        let emissive_laid = keep_map(emissive_laid);
+        let occ_laid = keep_map(occ_laid);
         // A baked specular picture is read at the places its part's own picture is, so a part
         // with no picture laid over it has none.
         let specular = match (material, &laid) {
@@ -2015,7 +2135,8 @@ impl File<'_> {
             }
             _ => None,
         };
-        // A corner's color is three numbers or, with how clear it is, four.
+        // A corner's color is three numbers or, with linear alpha, four (`VEC4`).
+        let mut vert_alphas: Option<Vec<f32>> = None;
         let colors: Option<Vec<[f32; 3]>> = match attributes.color {
             None => None,
             Some(told) => {
@@ -2023,20 +2144,49 @@ impl File<'_> {
                     4 => 4,
                     _ => 3,
                 };
-                Some(
-                    self.numbers(told, across)?
-                        .chunks(across)
-                        .map(|color| [color[0] as f32, color[1] as f32, color[2] as f32])
-                        .collect::<Vec<_>>(),
-                )
-                .filter(|colors| colors.len() == points.len())
+                let nums = self.numbers(told, across)?;
+                if nums.len() == points.len() * across {
+                    if across == 4 {
+                        let a_vec: Vec<f32> = nums
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| {
+                                if c[3].is_finite() {
+                                    (c[3] as f32).clamp(0.0, 1.0)
+                                } else {
+                                    1.0
+                                }
+                            })
+                            .collect();
+                        if a_vec.iter().any(|&a| a < 1.0) {
+                            vert_alphas = Some(a_vec);
+                        }
+                    }
+                    Some(
+                        nums.chunks_exact(across)
+                            .map(|color| [color[0] as f32, color[1] as f32, color[2] as f32])
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    None
+                }
             }
         };
+        let has_vertex_alpha = vert_alphas.is_some();
+        if has_vertex_alpha && out.alphas.is_empty() && !out.colors.is_empty() {
+            out.alphas.resize(out.colors.len(), 1.0);
+        }
         let uv = |corner: u32| uvs.as_ref().map_or([0.0; 2], |uvs| uvs[corner as usize]);
         let colored = |corner: u32| {
             colors
                 .as_ref()
                 .map_or([1.0; 3], |colors| colors[corner as usize])
+        };
+        let corner_alpha = |corner: u32| {
+            vert_alphas
+                .as_ref()
+                .map_or(1.0, |alphas| alphas[corner as usize])
         };
         // Its morph targets: how far each takes each point. One that does not say, or says
         // it of another number of points, takes none anywhere.
@@ -2058,6 +2208,7 @@ impl File<'_> {
         let first = rig.points.len();
         let first_triangle = out.triangles.len();
         let mut morphs: Vec<Vec<Vector>> = vec![Vec::new(); targets.len()];
+        let track_alphas = has_vertex_alpha || !out.alphas.is_empty();
         match &normals {
             Some(normals) => {
                 rig.points.extend(&points);
@@ -2066,6 +2217,10 @@ impl File<'_> {
                 rig.bones.extend((0..points.len() as u32).map(bone));
                 out.uvs.extend((0..points.len() as u32).map(uv));
                 out.colors.extend((0..points.len() as u32).map(colored));
+                if track_alphas {
+                    out.alphas
+                        .extend((0..points.len() as u32).map(corner_alpha));
+                }
                 out.triangles.extend(
                     corners
                         .iter()
@@ -2085,6 +2240,9 @@ impl File<'_> {
                     rig.bones.extend(three.map(bone));
                     out.uvs.extend(three.map(uv));
                     out.colors.extend(three.map(colored));
+                    if track_alphas {
+                        out.alphas.extend(three.map(corner_alpha));
+                    }
                     out.triangles.push([at, at + 1, at + 2]);
                 }
             }
@@ -2107,6 +2265,24 @@ impl File<'_> {
                 _ => [1.0; 3],
             }
         });
+        let alpha = material
+            .and_then(|m| {
+                m.pbr_metallic_roughness
+                    .base_color_factor
+                    .as_deref()
+                    .and_then(|f| f.get(3).copied())
+            })
+            .filter(|v| v.is_finite())
+            .map_or(1.0, |v| (v as f32).clamp(0.0, 1.0));
+        let alpha_mode = match material.and_then(|m| m.alpha_mode.as_deref()) {
+            Some("MASK") => AlphaMode::Mask,
+            Some("BLEND") => AlphaMode::Blend,
+            _ => AlphaMode::Opaque,
+        };
+        let alpha_cutoff = material
+            .and_then(|m| m.alpha_cutoff)
+            .filter(|v| v.is_finite())
+            .map_or(0.5, |v| (v as f32).clamp(0.0, 2.0));
         let metallic = material
             .and_then(|m| m.pbr_metallic_roughness.metallic_factor)
             .filter(|v| v.is_finite())
@@ -2115,34 +2291,28 @@ impl File<'_> {
             .and_then(|m| m.pbr_metallic_roughness.roughness_factor)
             .filter(|v| v.is_finite())
             .map(|v| (v as f32).clamp(0.045, 1.0));
-        let emissive = material.and_then(|m| {
-            let [er, eg, eb, ..] = m.emissive_factor.as_deref()? else {
-                return None;
-            };
-            if !er.is_finite() || !eg.is_finite() || !eb.is_finite() {
-                return None;
-            }
-            let strength = m
-                .extensions
-                .khr_materials_emissive_strength
-                .emissive_strength
-                .filter(|s| s.is_finite() && *s >= 0.0)
-                .unwrap_or(1.0);
-            let rgb = [
-                (er * strength).max(0.0) as f32,
-                (eg * strength).max(0.0) as f32,
-                (eb * strength).max(0.0) as f32,
-            ];
-            (rgb.iter().all(|v| v.is_finite()) && (rgb[0] > 0.0 || rgb[1] > 0.0 || rgb[2] > 0.0))
-                .then_some(rgb)
-        });
+        let normal_scale = material
+            .and_then(|m| m.normal_texture.scale)
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0);
         let double_sided = material.and_then(|m| m.double_sided);
         let unlit = material.is_some_and(|m| m.extensions.khr_materials_unlit.is_some());
+        let emissive_texture = emissive_laid.map(|l| (l.texture, l.wrap));
+        let occlusion_texture = occ_laid.map(|l| (l.texture, l.wrap, occlusion_strength));
         out.parts.push(Part {
             end: out.triangles.len(),
             color,
+            alpha,
+            alpha_mode,
+            alpha_cutoff,
             texture: laid.map(|laid| (laid.texture, laid.wrap)),
+            normal_texture: normal_laid.map(|l| (l.texture, l.wrap, normal_scale)),
+            metallic_roughness_texture: mr_laid.map(|l| (l.texture, l.wrap)),
+            emissive_texture,
+            occlusion_texture,
             colored: colors.is_some(),
+            has_vertex_alpha,
             metallic,
             roughness,
             emissive,
@@ -2334,6 +2504,7 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
         normals: Vec::new(),
         uvs: Vec::new(),
         colors: Vec::new(),
+        alphas: Vec::new(),
         triangles: Vec::new(),
         parts: Vec::new(),
         textures: Vec::new(),
@@ -2637,14 +2808,44 @@ mod json {
     pub(super) struct Material {
         #[serde(deserialize_with = "object_said")]
         pub pbr_metallic_roughness: MetallicRoughness,
+        #[serde(deserialize_with = "object_said")]
+        pub normal_texture: NormalTextureInfo,
+        #[serde(deserialize_with = "object_said")]
+        pub occlusion_texture: OcclusionTextureInfo,
+        #[serde(deserialize_with = "object_said")]
+        pub emissive_texture: TextureInfo,
         #[serde(deserialize_with = "as_said")]
         pub emissive_factor: Option<Vec<f64>>,
+        #[serde(deserialize_with = "as_said")]
+        pub alpha_mode: Option<String>,
+        #[serde(deserialize_with = "as_said")]
+        pub alpha_cutoff: Option<f64>,
         #[serde(deserialize_with = "as_said")]
         pub double_sided: Option<bool>,
         #[serde(deserialize_with = "object_said")]
         pub extensions: MaterialExtensions,
         #[serde(deserialize_with = "object_said")]
         pub extras: MaterialExtras,
+    }
+
+    /// Tangent-space normal map reference (`normalTexture`) with optional scalar XY `scale`.
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    pub(super) struct NormalTextureInfo {
+        #[serde(flatten)]
+        pub info: TextureInfo,
+        #[serde(deserialize_with = "as_said")]
+        pub scale: Option<f64>,
+    }
+
+    /// Indirect ambient occlusion map reference (`occlusionTexture`) with scalar `strength`.
+    #[derive(Default, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    pub(super) struct OcclusionTextureInfo {
+        #[serde(flatten)]
+        pub info: TextureInfo,
+        #[serde(deserialize_with = "as_said")]
+        pub strength: Option<f64>,
     }
 
     /// What Kerf reads of a material that glTF has no name for.
@@ -2700,6 +2901,8 @@ mod json {
         pub base_color_factor: Option<Vec<f64>>,
         #[serde(deserialize_with = "object_said")]
         pub base_color_texture: TextureInfo,
+        #[serde(deserialize_with = "object_said")]
+        pub metallic_roughness_texture: TextureInfo,
         #[serde(deserialize_with = "as_said")]
         pub metallic_factor: Option<f64>,
         #[serde(deserialize_with = "as_said")]

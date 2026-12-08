@@ -493,7 +493,7 @@ pub(super) fn carried_vec_of(
     }
 }
 
-/// Evaluate a shortest $SE(3)$ geodesic (or $C^2$/cubic cumulative Hermite spline when `cubic=true`
+/// Evaluate a shortest $SE(3)$ geodesic (or $C^1$ cubic cumulative Hermite spline when `cubic=true`
 /// and at least 3 distinct keyframe times exist) over the pose channels in `names` (ordered by
 /// easing-curve lookup priority at the left bracket keyframe `t0`).
 fn eval_geodesic_pose(
