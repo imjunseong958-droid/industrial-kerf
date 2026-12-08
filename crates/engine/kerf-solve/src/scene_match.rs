@@ -1022,7 +1022,7 @@ fn pattern_search(
 }
 
 /// Move `numbers` of the scene of `sequence` to match `reference`, coarse to fine: a search on the
-/// code length a pixel first, kept only where it lowers the edge distance ([`edge_cost`]) too, then
+/// code length a pixel first, of where things are and how they turn alone, kept only where it lowers the edge distance ([`edge_cost`]) too, then
 /// a search on the edge distance, in pixels. Each number is held to where it is by a Gaussian
 /// prior of weight `prior` (pixels of edge distance for a move of one [`prior_width`]; the coarse
 /// search, in bits a pixel, holds it a hundredth as hard, so a draft far off can travel); each
@@ -1080,13 +1080,39 @@ pub fn fit_scene(
     let still = vec![0.0; n];
     // Coarse: the code length leads a scene far off back near; what it reaches is kept only if
     // the edge distance, the measure that ranks a scene's versions as their depth does, agrees.
-    let coarse = pattern_search(
-        numbers,
-        &still,
-        |deltas| Ok(measure(deltas)?.0 + prior / 100.0 * held(deltas)),
-        &evaluations,
-        max_evals,
-    )?;
+    // The coarse search moves where things are and how they turn, never how big: held this loosely,
+    // a size would slide along the distance against size that the picture does not decide (a
+    // person grown and moved back looks the same), so sizes wait for the fine search's prior.
+    let placing: Vec<usize> = (0..n)
+        .filter(|k| {
+            !matches!(
+                numbers[*k].param.as_str(),
+                "scale" | "width" | "height" | "length"
+            )
+        })
+        .collect();
+    let spread = |placed: &[f64]| -> Vec<f64> {
+        let mut deltas = vec![0.0; n];
+        for (k, delta) in placing.iter().zip(placed) {
+            deltas[*k] = *delta;
+        }
+        deltas
+    };
+    let placed: Vec<ClipNumber> = placing.iter().map(|k| numbers[*k].clone()).collect();
+    let coarse = if placed.is_empty() {
+        still.clone()
+    } else {
+        spread(&pattern_search(
+            &placed,
+            &vec![0.0; placed.len()],
+            |placed| {
+                let deltas = spread(placed);
+                Ok(measure(&deltas)?.0 + prior / 100.0 * held(&deltas))
+            },
+            &evaluations,
+            max_evals,
+        )?)
+    };
     let start = if coarse != still && settled(measure(&coarse)?) < settled(measure(&still)?) {
         coarse
     } else {
