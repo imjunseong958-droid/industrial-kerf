@@ -218,7 +218,7 @@ Physics & cinematography solvers returning ready-to-run `edit` scripts:
     },
     Topic {
         name: "python",
-        summary: "Python authoring with the `kerf` SDK (`Scene3D`, `Project`, `World`) through the `run` tool & `stage_proposal()`.",
+        summary: "Python authoring with the `kerf` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`) through the `run` tool & `stage_proposal()`.",
         body: "\
 # Python authoring with the `kerf` SDK
 
@@ -226,16 +226,23 @@ Use `look`, `edit`, `render`, `make` for timeline edits, deterministic inspectio
 Use the **`run` tool** with the `kerf` SDK for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, and 4D footage world reconstruction (`World`). Pass the source as `run(script=..., name=...)`: it is kept as `scripts/<name>.py` and run in the project folder (relative paths are the project's), and the result carries `stdout`/`stderr`, `exit`, and the files it `wrote`. Reuse `name` to revise a script; `run(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, the script is saved, and the user starts it themself by sending `/run scripts/<name>.py` in the chat (the editor offers it as a button, and you are then told what it did), by switching the chat to Auto, or with `kerf run scripts/<name>.py` in a terminal.
 
 ```python
-from kerf import Project, Scene3D, Material, World
+import numpy as np
+from kerf import Kernel, Material, Project, Scene3D, Transition, World, compile_check
 
-# 1. Procedural 3D asset (.glb) + timeline edits
+# 1. Procedural 3D asset (.glb) + timeline + custom math filters/transitions
+
 scene = Scene3D()
 scene.box(size=(1.0, 0.5, 1.0), mat=Material(color=\"#d08040\", roughness=0.4))
 scene.save(\"assets/prop.glb\")
 
 proj = Project(\"demo\", dir=\".\")
 seq = proj.sequence(\"s1\", rate=24, size=(1280, 720))
-seq.mesh(\"prop1\", file=\"assets/prop.glb\", track=\"V_3d\", at=\"0f\", dur=\"48f\", y=0.2, z=2.0)
+c1 = seq.mesh(\"prop1\", file=\"assets/prop.glb\", track=\"V_3d\", at=\"0f\", dur=\"48f\", y=0.2, z=2.0)
+
+# Compute color matrix / tone curve / FIR stencil / custom DSL in Python (NumPy), execute at GPU speed in Rust/WGSL:
+c1.fx(Kernel.color_matrix([[1.08, 0.02, 0.0], [0.0, 1.0, 0.0], [0.0, -0.02, 0.94]]))
+c1.fx(Kernel.dsl(\"let g = 1.0 + p0 * audio.y; vec4(color.rgb * g, color.a)\", p0=0.4))
+compile_check(Kernel.dsl(\"vec4(color.rgb * 1.1, color.a)\"))  # optional pre-flight check
 
 # Preferred: stage non-destructively as a kerfd proposal (preserves untouched tracks & undo!)
 receipt = proj.stage_proposal(author=\"python-sdk\")
@@ -243,6 +250,7 @@ receipt = proj.stage_proposal(author=\"python-sdk\")
 script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
 ```
 
+- **Dual-layer compute rule**: compute geometry, physics, curves, matrices, beat keyframes, and procedural Kernel DSL expressions in Python (`NumPy` + `Scene3D`, `World`, `Kernel`, `Transition`); execute every pixel on Rust/WGSL via `kernel.fx@1` and `kernel.transition@1`. `proj.check()` and `compile_check(...)` compile-check all inline DSL `code` against the real Rust compiler.
 - `Project.stage_proposal()` / `World.stage_proposal()` compiles into canonical `.kerf` edit operations so untouched user tracks stay intact and the change appears as a reviewable proposal, exactly as one from `edit` does; `print()` the receipt to read it in the result.
 - Two spaces meet here. A `.glb` is glTF's: `+Y` up, `+Z` toward the viewer, any unit. The timeline is Kerf's: `+X` right, `+Y` down, `+Z` away, in frame heights. A mesh clip does not place a file's coordinates in the world: it centres the file's box and scales it to the clip's `height`, then puts that at the clip's `x`/`y`/`z`. So build a model about its own middle at any size, and place and size it with the clip.
 - The package runs the `kerf` program for what only the engine knows, and first asks it what it speaks (`kerf contract`): a `kerf` of another version of the commands is refused as `kerf.ContractMismatch`, which names both. `kerf.__version__` is the package's, and `kerf.engine_contract(path)` what a `kerf` says. A command of the engine's that fails raises `kerf.KerfError`, whose `code` says which failure it is (`RUNTIME_UNAVAILABLE`, `REVISION_CONFLICT`, ..., or `FAILED`) and whose `engine_unreachable` whether kerfd was out of reach: decide by those, not by the words.
@@ -252,6 +260,55 @@ script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
 - A world from a video has the video's frames and, unchanged, draws the video again; check that before editing it (`kerf render` both and compare). A flat background and flat layers in front are the default. `estimate_depth=True` with `track_camera=True` measures depth from the frames when the camera travels and nothing else moves; it is a guess from single pictures otherwise, and then usually worse than flat.
 - `World.save()` writes the world into `project.kerf` (its clips and the `.glb` files they name), which `look(world=true)` reads.
 - `Project.save()` writes a standalone `project.kerf` from scratch (for batch/headless creation when no daemon is active).",
+    },
+    Topic {
+        name: "kernel",
+        summary: "Kerf Kernel DSL syntax, builtins, 3D AOV samplers, audio uniforms, transitions, and Python `Kernel`/`Transition` authoring.",
+        body: "\
+# Kerf Kernel DSL (`kernel.fx@1` & `kernel.transition@1`)
+
+Every video filter and transition runs through `kernel.fx@1` (6-operator basis: `op=map|blur|unsharp|bloom|bokeh|sdf_outline`) and `kernel.transition@1`. All 32 `stdlib` ids (`look(effects=\"...\")`) are pure Kernel DSL expressions compiled through the same E-Graph SSA pipeline to CPU bytecode VM, GPU WGSL compute shaders, and forward-mode AD.
+
+## Language & return value
+- Pure functional expression returning `vec4` (premultiplied linear RGBA) or `vec3` (RGB, keeps source alpha).
+- Bindings: `let name = expr;` statements followed by a final result expression.
+- Types & constructors: `float(x)`, `vec2(...)`, `vec3(...)`, `vec4(...)`; swizzles `.x/.y/.z/.w` and `.r/.g/.b/.a` (1–4 lanes).
+- Branching: `if (lhs < rhs) { then_expr } else { else_expr }` (`<`, `<=`, `>`, `>=`, IEEE-754 NaN-safe).
+- Bounded loops: `for i in 0..8 (acc = init_expr) { next_acc_expr }` (`start..end` signed integer literals with `end > start`, max 64 iters/loop, 256 total; `i` is bound as a float).
+- Limits: 16 KiB source, AST depth 64, 8192 IR nodes. Both `edit` (`check.findings` code `kernel.compile`) and `kerf check` / Python `proj.check()` compile-check every inline `code` immediately.
+
+## Built-in variables & constants
+- Coordinates: `uv` (`vec2` in `[0,1]`), `px` (`vec2` pixel coords), `size` (`vec2` frame width, height).
+- Time & transition: `t` or `time` (seconds), `u` (transition progress `0..1`).
+- Pixels: `color` or `a` (`vec4` primary input, premultiplied linear), `b` (`vec4` incoming clip in `kernel.transition@1`).
+- Parameters: `p0`..`p7` (`float`, animatable via keyframes/expressions), `c0`, `c1` (`vec4` linear RGBA colors).
+- Audio reactive (reads real sequence audio envelopes): `audio` (`vec4(rms, bass, mid, high)` in `[0,1]`), `onset` (`float` in `[0,1]`).
+- Constants: `pi`/`PI`, `tau`/`TAU`, `e`/`E`.
+
+## Texture & 3D Camera AOV samplers (on `gen=camera@1`)
+- `sample(color|a|b|aux|depth|normal|velocity|ids, uv)` → `vec4` (bilinear except `ids`, which is exact nearest-neighbor).
+- `depth(uv)` → `float` (`0` far .. `1` near, decoded & coverage-unpremultiplied).
+- `normal(uv)` → `vec3` (decoded view-space normal in `[-1,1]`).
+- `velocity(uv)` → `vec2` (screen-space UV motion per frame).
+- `ids(uv)` → `vec4` (exact hard-edged clip ID color).
+
+## Built-in functions
+- Math: `abs`, `sqrt`, `sin`, `cos`, `tan`, `exp`, `ln`/`log`, `log10`, `floor`, `fract`, `sign`, `min`, `max`, `pow`, `mod`, `atan2`, `hypot`, `step`, `clamp`, `mix`/`lerp`, `smoothstep`.
+- Vector: `dot`, `length`, `distance`, `normalize`, `cross`, `reflect`.
+- Color & noise: `luma(v3|v4)`, `rgb_to_hsv(v3)`, `hsv_to_rgb(v3)`, `lin_to_srgb(x)`, `srgb_to_lin(x)`, `hash21(vec2)` (`0..1` deterministic hash).
+
+## Examples
+```kerf
+# Custom audio-reactive clip filter
+fx c1 add kernel.fx@1 code=\"let pulse = 1.0 + p0 * audio.y; vec4(color.rgb * pulse, color.a)\" p0=0.35
+
+# Custom 3D camera depth + rim highlight on gen=camera@1
+fx cam add kernel.fx@1 code=\"let z = depth(uv); let n = normalize(normal(uv)); let rim = pow(clamp(1.0 - max(n.z, 0.0), 0.0, 1.0), 2.5); vec4(color.rgb + c0.rgb * (rim * z * p0), color.a)\" p0=0.8 c0=#66ccff
+
+# Custom radial swirl transition mixing a, b, and u
+transition add from=c1 to=c2 fx=kernel.transition@1 dur=18f code=\"let d = uv - vec2(0.5, 0.5); let ang = (1.0 - smoothstep(0.0, 0.7, length(d))) * sin(u * pi) * p0; let cs = cos(ang); let sn = sin(ang); let ruv = vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs) + vec2(0.5, 0.5); mix(sample(a, ruv), sample(b, ruv), smoothstep(0.0, 1.0, u))\" p0=2.2
+```
+- **Python workflow**: for complex math (3×3 color matrices, polynomial tone curves, FIR/Gaussian stencils, multi-clip parameterized VFX/transitions), compute in Python with `kerf.Kernel` / `kerf.Transition` (`look(help=\"python\")`) and execute at full speed on Rust/WGSL.",
     },
     Topic {
         name: "stability",

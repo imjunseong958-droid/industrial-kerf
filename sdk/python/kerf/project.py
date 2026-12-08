@@ -486,7 +486,10 @@ def _read_document_lenient(
     refused = None
     if not said.get("ok"):
         errors = "; ".join(
-            f"line {e.get('line')}: {e.get('message')}" for e in said.get("errors", [])
+            f"line {e['line']}: {e.get('message')}"
+            if e.get("line") is not None
+            else str(e.get("message", e))
+            for e in said.get("errors", [])
         )
         refused = f"the engine does not take this document: {errors or stderr.strip()}"
     if "view" not in said:
@@ -591,8 +594,18 @@ class ClipRef:
         self._node.enabled = True
         return self
 
-    def fx(self, effect: str, **params: Any) -> ClipRef:
-        self._node.effects.append((effect, dict(params)))
+    def fx(self, effect: str | Any, **params: Any) -> ClipRef:
+        from .kernel import Kernel, Transition
+
+        if isinstance(effect, Transition):
+            raise TypeError(
+                "ClipRef.fx() expects a Kernel or effect id string, not a Transition (use seq.transition(..., fx=...))"
+            )
+        if isinstance(effect, Kernel):
+            merged = {**effect.params, **params}
+            self._node.effects.append((effect.fx, merged))
+        else:
+            self._node.effects.append((str(effect), dict(params)))
         return self
 
     def parent_to(self, parent: ClipRef | str) -> ClipRef:
@@ -727,6 +740,34 @@ class Sequence:
     ) -> ClipRef:
         p = {"kind": kind, **props}
         return self._place(id or self._next_id("shp"), "gen=shape@1", at, dur, track, parent=parent, props=p)
+
+    def solid(
+        self,
+        id: str | None = None,
+        *,
+        color: str = "#000000",
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "V1",
+        parent: ClipRef | str | None = None,
+        **props: Any,
+    ) -> ClipRef:
+        p = {"color": color, **props}
+        return self._place(id or self._next_id("sol"), "gen=solid@1", at, dur, track, parent=parent, props=p)
+
+    def adjustment(
+        self,
+        id: str | None = None,
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "V4",
+        parent: ClipRef | str | None = None,
+        **props: Any,
+    ) -> ClipRef:
+        return self._place(
+            id or self._next_id("adj"), "gen=adjustment@1", at, dur, track, parent=parent, props=props
+        )
 
     def title(
         self,
@@ -980,12 +1021,24 @@ class Sequence:
         to_clip: ClipRef | str,
         *,
         id: str | None = None,
-        fx: str = "kernel.transition@1",
+        fx: str | Any = "kernel.transition@1",
         dur: str | int | float = "12f",
         align: str = "center",
         track: str | None = None,
         **params: Any,
     ) -> str:
+        from .kernel import Kernel, Transition
+
+        if isinstance(fx, Kernel):
+            raise TypeError(
+                "Sequence.transition() expects a Transition or transition id string, not a Kernel (use clip.fx(...))"
+            )
+        if isinstance(fx, Transition):
+            fx_id = fx.fx
+            merged = {**fx.params, **params}
+        else:
+            fx_id = str(fx)
+            merged = dict(params)
         a = from_clip.id if isinstance(from_clip, ClipRef) else str(from_clip)
         b = to_clip.id if isinstance(to_clip, ClipRef) else str(to_clip)
         owner = track
@@ -1003,7 +1056,7 @@ class Sequence:
             raise ValueError(f"cannot determine owning track for transition from `{a}` to `{b}`")
         tr_id = id or self._next_id("tr")
         self._transitions.append(
-            (tr_id, owner, a, b, fx, _fmt_time(dur, float(self.rate)), align, dict(params))
+            (tr_id, owner, a, b, fx_id, _fmt_time(dur, float(self.rate)), align, merged)
         )
         return tr_id
 
@@ -1376,8 +1429,22 @@ class Project:
                                 if v is not None
                             )
                             if matched_idx is not None:
-                                if fkv:
-                                    lines.append(f"fx {clip.id} set {matched_idx} {fkv}")
+                                reset_str = ""
+                                if fx_base == "kernel.fx":
+                                    all_kfx = (
+                                        "op", "stdlib", "code",
+                                        "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7",
+                                        "c0", "c1", "mix",
+                                    )
+                                    to_reset = [
+                                        k for k in all_kfx
+                                        if k not in fx_params or fx_params[k] is None
+                                    ]
+                                    if to_reset:
+                                        reset_str = "reset=" + ",".join(to_reset)
+                                parts = " ".join(p for p in (reset_str, fkv) if p)
+                                if parts:
+                                    lines.append(f"fx {clip.id} set {matched_idx} {parts}")
                             elif fkv:
                                 lines.append(f"fx {clip.id} add {fx_id} {fkv}")
                             else:
@@ -1435,6 +1502,18 @@ class Project:
                 )
                 if replace_clips and tr_id in known_transitions:
                     tl = f"transition set {tr_id} dur={dur} align={align}"
+                    if fx.split("@", 1)[0] == "kernel.transition":
+                        all_ktr = (
+                            "stdlib", "code",
+                            "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7",
+                            "c0", "c1",
+                        )
+                        to_reset = [
+                            k for k in all_ktr
+                            if k not in params or params[k] is None
+                        ]
+                        if to_reset:
+                            tl += " reset=" + ",".join(to_reset)
                 else:
                     if tr_id in retired_ids:
                         raise ValueError(

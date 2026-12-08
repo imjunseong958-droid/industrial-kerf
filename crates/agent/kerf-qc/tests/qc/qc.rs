@@ -423,3 +423,51 @@ fn cuts_nothing_has_heard_are_said_not_to_be_checked() {
     let clean = run(&project(""));
     assert_eq!(row(&clean, "cut.in_word").value, "0 in words");
 }
+
+#[test]
+fn invalid_kernel_dsl_code_blocks_delivery_naming_clip_and_transition() {
+    let broken = project(
+        "overwrite gen=solid@1 at=00:00:00:00 dur=00:00:02:00 on=V1 as=a1 color=#ff0000\n\
+         overwrite gen=solid@1 at=00:00:02:00 dur=00:00:02:00 on=V1 as=a2 color=#0000ff\n\
+         fx a1 add kernel.fx@1 code=\"vec4(not_a_symbol, 1.0)\"\n\
+         transition add from=a1 to=a2 fx=kernel.transition@1 dur=12f as=tr1 code=\"mix(a, b, missing_var)\"",
+    );
+    let report = run(&broken);
+    assert!(!report.valid);
+    assert!(!row(&report, "render").passed);
+    let errs = with(&report, "kernel.compile");
+    assert_eq!(errs.len(), 2, "{:#?}", report.findings);
+    assert!(errs.iter().all(|f| f.severity == Severity::Error));
+    assert!(errs
+        .iter()
+        .any(|f| f.entity.as_deref() == Some("a1") && f.message.contains("effect #1")));
+    assert!(errs.iter().any(|f| f.entity.as_deref() == Some("tr1")));
+
+    // Disabling a broken clip effect clears its kernel.compile error.
+    let disabled_fx = project(
+        "overwrite gen=solid@1 at=00:00:00:00 dur=00:00:02:00 on=V1 as=a1 color=#ff0000\n\
+         fx a1 add kernel.fx@1 code=\"vec4(not_a_symbol, 1.0)\"\n\
+         fx a1 set 1 enabled=false",
+    );
+    let disabled_report = run(&disabled_fx);
+    assert!(
+        with(&disabled_report, "kernel.compile").is_empty(),
+        "{:#?}",
+        disabled_report.findings
+    );
+
+    // Valid inline DSL on both clip and transition passes cleanly.
+    let valid = project(
+        "overwrite gen=solid@1 at=00:00:00:00 dur=00:00:02:00 on=V1 as=a1 color=#ff0000\n\
+         overwrite gen=solid@1 at=00:00:02:00 dur=00:00:02:00 on=V1 as=a2 color=#0000ff\n\
+         fx a1 add kernel.fx@1 code=\"vec4(color.rgb * (1.0 + p0 * audio.y), color.a)\" p0=0.25\n\
+         transition add from=a1 to=a2 fx=kernel.transition@1 dur=12f as=tr1 code=\"mix(a, b, smoothstep(0.0, 1.0, u))\"",
+    );
+    let clean = run(&valid);
+    assert!(
+        with(&clean, "kernel.compile").is_empty(),
+        "{:#?}",
+        clean.findings
+    );
+    assert!(row(&clean, "render").passed, "{:#?}", clean.findings);
+}

@@ -169,7 +169,7 @@ pub fn reference_compact(catalog: &Catalog) -> String {
 
     writeln!(
         out,
-        "\n## Unified programmable kernels\n\
+        "\n## Unified programmable kernels (DSL guide: `look(help=\"kernel\")`)\n\
          - `kernel.fx@1` (video): `op=map|blur|unsharp|bloom|bokeh|sdf_outline`, `stdlib`, `code`, `p0..p7`, `c0`, `c1`, `mix`. E-Graph-fused DSL (`map`) reads 3D scene AOVs `depth`, `normal`, `velocity`, `ids` on `gen=camera@1`.\n\
          - `kernel.transition@1` (video): `stdlib=transition.dissolve`, `code`, `p0..p7`, `c0`, `c1` mixing `a`, `b`, and progress `u`."
     )

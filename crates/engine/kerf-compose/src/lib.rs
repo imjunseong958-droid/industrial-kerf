@@ -14,6 +14,7 @@ pub(crate) use kerf_decode::sound;
 
 use kerf_model::{Catalog, Project, Rate, Time};
 
+pub use draw::kernel::{validate_kernels, KernelCompileError};
 pub use kerf_core::ComposeError;
 
 /// Where frames are drawn.
