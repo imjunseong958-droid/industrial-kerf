@@ -471,3 +471,40 @@ fn invalid_kernel_dsl_code_blocks_delivery_naming_clip_and_transition() {
     );
     assert!(row(&clean, "render").passed, "{:#?}", clean.findings);
 }
+
+#[test]
+fn a_kernel_reading_scene_depth_where_none_is_given_is_warned_of() {
+    // Footage and a transition are given no scene passes: what they read of one is nothing.
+    let off_camera = project(
+        "overwrite gen=solid@1 at=00:00:00:00 dur=00:00:02:00 on=V1 as=a1 color=#ff0000\n\
+         overwrite gen=solid@1 at=00:00:02:00 dur=00:00:02:00 on=V1 as=a2 color=#0000ff\n\
+         fx a1 add kernel.fx@1 code=\"vec4(color.rgb * depth(uv), color.a)\"\n\
+         fx a2 add kernel.fx@1 stdlib=optics.depth_fog\n\
+         transition add from=a1 to=a2 fx=kernel.transition@1 dur=12f as=tr1 code=\"mix(a, b, sample(normal, uv).r)\"",
+    );
+    let report = run(&off_camera);
+    let warned = with(&report, "kernel.no_scene");
+    assert_eq!(warned.len(), 3, "{:#?}", report.findings);
+    assert!(warned.iter().all(|f| f.severity == Severity::Warning));
+    assert!(warned
+        .iter()
+        .any(|f| f.entity.as_deref() == Some("a1") && f.message.contains("`depth`")));
+    assert!(warned.iter().any(|f| f.entity.as_deref() == Some("a2")));
+    assert!(warned
+        .iter()
+        .any(|f| f.entity.as_deref() == Some("tr1") && f.message.contains("`normal`")));
+    // It still renders: the warning blocks nothing.
+    assert!(report.valid, "{:#?}", report.findings);
+
+    // On a camera the same program is given the scene, and nothing is said.
+    let on_camera = project(
+        "overwrite gen=camera@1 at=00:00:00:00 dur=00:00:02:00 on=V2 as=cam\n\
+         fx cam add kernel.fx@1 code=\"vec4(color.rgb * depth(uv), color.a)\"",
+    );
+    let clean = run(&on_camera);
+    assert!(
+        with(&clean, "kernel.no_scene").is_empty(),
+        "{:#?}",
+        clean.findings
+    );
+}

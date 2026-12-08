@@ -287,6 +287,7 @@ Every video filter and transition runs through `kernel.fx@1` (6-operator basis: 
 - Constants: `pi`/`PI`, `tau`/`TAU`, `e`/`E`.
 
 ## Texture & 3D Camera AOV samplers (on `gen=camera@1`)
+Only a camera's effects are given `depth`, `normal`, `velocity` and `ids`. On any other clip, footage included, and in every `kernel.transition`, they read an empty scene (depth `0`, as far as can be; a normal facing the camera; no motion; no ids), so the effect applies uniformly as if the whole frame were background (a depth fog washes the whole clip); `kerf check` warns and `edit` reports `check.findings` code `kernel.no_scene`.
 - `sample(color|a|b|aux|depth|normal|velocity|ids, uv)` → `vec4` (bilinear except `ids`, which is exact nearest-neighbor).
 - `depth(uv)` → `float` (`0` far .. `1` near, decoded & coverage-unpremultiplied).
 - `normal(uv)` → `vec3` (decoded view-space normal in `[-1,1]`).

@@ -701,6 +701,11 @@ pub(crate) fn run_check(
             warnings.extend(kerf_engine::render::still::missing_glyph_warnings(
                 &parsed.project,
             ));
+            warnings.extend(
+                kerf_engine::compose::kernel_scene_warnings(&parsed.project)
+                    .into_iter()
+                    .map(|warning| warning.message),
+            );
             let mut out = json!({
                 "ok": true,
                 "path": path,
