@@ -16,8 +16,8 @@ use kerf_engine::analysis::proxy::{
     TrackObservation,
 };
 use kerf_engine::analysis::scene_match::{
-    compare_scene, fit_scene, match_size, overlay, unconstrained, ClipNumber, Reference,
-    SceneMatch, FITTABLE,
+    check_numbers, compare_scene, fit_scene, match_size, overlay, unconstrained, ClipNumber,
+    Reference, SceneMatch, FITTABLE,
 };
 use kerf_model::{Project, Sequence, Time};
 use serde_json::{json, Value};
@@ -88,6 +88,20 @@ fn sample_times(
             seq.rate.time_of(frame)
         })
         .collect())
+}
+
+/// The reference at `times`, read at the size the scene of `seq` is compared at, each frame the
+/// one nearest its time; one that has no frame there is the caller's to mend.
+fn read_reference(
+    resolved: &Project,
+    catalog: &kerf_model::Catalog,
+    seq: &Sequence,
+    video: &Path,
+    times: &[Time],
+) -> Result<Reference, McpError> {
+    let (w, h) = match_size(resolved, catalog, Some(seq.id.as_str())).map_err(engine_error)?;
+    Reference::read(video, times, w, h, 1.0 / seq.rate.fps())
+        .map_err(|error| McpError::new(McpCode::InvalidArguments, error.to_string()))
 }
 
 /// A match as `look` says it.
@@ -494,8 +508,7 @@ impl KerfMcpRouter {
         let video = resolve_video_path(project, &self.dir, "compare.reference", &req.reference)?;
         let times = sample_times(project, seq, &req.at, req.frames)?;
         let seq_id = Some(seq.id.as_str());
-        let (w, h) = match_size(resolved, &catalog, seq_id).map_err(engine_error)?;
-        let reference = Reference::read(&video, &times, w, h).map_err(engine_error)?;
+        let reference = read_reference(resolved, &catalog, seq, &video, &times)?;
         let matched =
             compare_scene(resolved, &catalog, seq_id, &reference).map_err(engine_error)?;
         let mut said = scene_match_json(&matched);
@@ -510,10 +523,21 @@ impl KerfMcpRouter {
                     })
                 })
                 .collect();
-            let (sensitivity, flat) =
-                unconstrained(resolved, &catalog, seq_id, &numbers, &times)
-                    .map_err(|error| McpError::new(McpCode::InvalidArguments, error.to_string()))?;
-            said["sensitivity"] = json!(sensitivity
+            for clip in &req.weigh {
+                if seq.tracks.iter().all(|t| t.clip(clip).is_none()) {
+                    return Err(McpError::new(
+                        McpCode::InvalidArguments,
+                        format!(
+                            "`compare.weigh` names `{clip}`, which is no clip of `{}`",
+                            seq.id
+                        ),
+                    ));
+                }
+            }
+            let weighed = unconstrained(resolved, &catalog, seq_id, &numbers, &times)
+                .map_err(engine_error)?;
+            said["sensitivity"] = json!(weighed
+                .sensitivities
                 .iter()
                 .map(|s| json!({
                     "clip": s.number.clip,
@@ -522,15 +546,28 @@ impl KerfMcpRouter {
                     "pxPerStep": round4(s.px_per_step),
                 }))
                 .collect::<Vec<_>>());
-            said["unconstrained"] = json!(flat
+            said["unconstrained"] = json!(weighed
+                .flat
                 .iter()
                 .map(|d| json!({
+                    "clip": d.clip,
                     "pxPerStep": round4(d.px_per_step),
                     "parts": d.parts.iter().map(|(n, w)| json!({
-                        "clip": n.clip, "param": n.param, "weight": round4(*w),
+                        "param": n.param, "weight": round4(*w),
                     })).collect::<Vec<_>>(),
                 }))
                 .collect::<Vec<_>>());
+            if !weighed.skipped.is_empty() {
+                said["skipped"] = json!(weighed
+                    .skipped
+                    .iter()
+                    .map(|n| json!({
+                        "clip": n.clip,
+                        "param": n.param,
+                        "why": "worked out from time, or not a number",
+                    }))
+                    .collect::<Vec<_>>());
+            }
         }
         if let Some(rel) = &req.overlay {
             let path = safe_project_output(&self.dir, "compare.overlay", rel)?;
@@ -571,26 +608,42 @@ impl KerfMcpRouter {
                 })
             })
             .collect();
-        let prior = req.prior.unwrap_or(1e-4);
+        let prior = req.prior.unwrap_or(0.01);
         if !prior.is_finite() || prior < 0.0 {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
                 "`fitScene.prior` is a number of 0 or more",
             ));
         }
+        check_numbers(&numbers, seq).map_err(|why| {
+            McpError::new(McpCode::InvalidArguments, format!("`fitScene`: {why}"))
+        })?;
+        let standing: Vec<String> = req
+            .numbers
+            .iter()
+            .filter(|n| n.stand)
+            .map(|n| n.clip.clone())
+            .collect();
         let seq_id = Some(seq.id.as_str());
-        let (w, h) = match_size(resolved, &catalog, seq_id).map_err(engine_error)?;
-        let reference = Reference::read(&video, &times, w, h).map_err(engine_error)?;
+        let reference = read_reference(resolved, &catalog, seq, &video, &times)?;
         let fit = fit_scene(
             resolved,
             &catalog,
             seq_id,
             &numbers,
+            &standing,
             &reference,
             prior,
-            req.evals.unwrap_or(300).clamp(10, 2000),
+            req.evals.unwrap_or(600).clamp(10, 2000),
         )
-        .map_err(|error| McpError::new(McpCode::InvalidArguments, error.to_string()))?;
+        .map_err(|error| {
+            let said = error.to_string();
+            if said.contains("to keep its bottom by") {
+                McpError::new(McpCode::InvalidArguments, said)
+            } else {
+                engine_error(error)
+            }
+        })?;
         Ok(json!({
             "before": scene_match_json(&fit.before),
             "after": scene_match_json(&fit.after),

@@ -659,9 +659,9 @@ pub(crate) struct FitSceneInput {
     pub(crate) frames: Option<usize>,
     /// The numbers to move, by clip: `[{"clip": "box0", "params": ["x", "z"]}]`.
     pub(crate) numbers: Vec<FitNumbersInput>,
-    /// Weight of the prior holding each number near where it is, in bits a pixel for a move of its prior width (`x`, `y`, `scale` 0.1, `z` 0.5, `rotate_y` 10); default 0.0001.
+    /// Weight of the prior holding each number near where it is, in pixels of edge distance for a move of its prior width (`x`, `y`, `scale` 0.1, `z` 0.5, `rotate_y` 10); default 0.01.
     pub(crate) prior: Option<f64>,
-    /// Most scenes the search draws (`10..=2000`, default 300).
+    /// Most scenes the coarse search draws, the fine one half as many again (`10..=2000`, default 600).
     #[schemars(range(min = 10, max = 2000))]
     pub(crate) evals: Option<usize>,
 }
@@ -674,6 +674,9 @@ pub(crate) struct FitNumbersInput {
     pub(crate) clip: String,
     /// Which of `x`, `y`, `z`, `scale`, `rotate_y` to move.
     pub(crate) params: Vec<String>,
+    /// It stands on something: as its `scale` moves, its `y` moves so its bottom stays where it is (needs a `height`).
+    #[serde(default)]
+    pub(crate) stand: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -682,9 +685,9 @@ pub(crate) struct FitNumbersInput {
 pub(crate) struct ProxyInput {
     /// Project-relative matte video or media id to compare proxies against.
     pub(crate) matte: Option<String>,
-    /// How well the authored scene reproduces a reference video, with no matte: the bits a pixel the reference costs under the scene's regions (`bitsPerPx`, the loss to lower), how far the scene's region boundaries sit from the reference's edges (`edgePx`), frame by frame; with `weigh`, which numbers the picture does not fix; with `overlay`, a picture of the worst frame.
+    /// How well the authored scene reproduces a reference video, with no matte: how far the scene's region boundaries sit from the reference's edges (`edgePx`, the measure to lower) and the bits a pixel the reference costs under the scene's regions (`bitsPerPx`, which tells a scene far off from one near), frame by frame; with `weigh`, which numbers the picture does not fix; with `overlay`, a picture of the worst frame.
     pub(crate) compare: Option<CompareInput>,
-    /// Move the named numbers of authored clips (`x`, `y`, `z`, `scale`, `rotate_y`; a keyed one moves every key alike) to lower `compare`'s loss against a reference video, each held near where it is; returns the before/after match and a `script` of `set` lines.
+    /// Move the named numbers of authored clips (`x`, `y`, `z`, `scale`, `rotate_y`; a keyed one moves every key alike) so the scene's region boundaries sit on the reference video's edges (`compare`'s `edgePx`), each held near where it is; returns the before/after match and a `script` of `set` lines.
     #[serde(rename = "fitScene")]
     pub(crate) fit_scene: Option<FitSceneInput>,
     /// Subset of 3D proxy clip ids to evaluate (default: all 3D clips).

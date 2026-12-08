@@ -9990,10 +9990,9 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|part| part["clip"] == "card")
                 .filter_map(|part| part["param"].as_str())
                 .collect();
-            params.contains(&"z") && params.contains(&"scale")
+            direction["clip"] == "card" && params.contains(&"z") && params.contains(&"scale")
         }),
         "the card's distance against its size is not fixed by the picture: {compared}"
     );
@@ -10017,4 +10016,35 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
         fit["script"].as_str().unwrap().starts_with("set crate x="),
         "{fit}"
     );
+
+    // A crate said to stand keeps its bottom on the floor as its size moves: its `y` is said too.
+    let stood = ok(
+        &router,
+        "look",
+        json!({"proxy": {"fitScene": {"reference": "ref.mp4", "at": at, "evals": 40, "numbers": [{"clip": "crate", "params": ["scale"], "stand": true}]}}}),
+    )["fitScene"]
+        .clone();
+    let script = stood["script"].as_str().unwrap();
+    assert!(
+        script.starts_with("set crate scale=") && script.contains(" y="),
+        "{stood}"
+    );
+
+    // A reference shorter than the frames asked of it is the caller's to mend.
+    kerf_engine::render::still::write_guide_mp4(
+        &truth,
+        Some("s1"),
+        kerf_compose::Pass::Picture,
+        (320, 180),
+        12,
+        3,
+        &dir.path().join("short.mp4"),
+    )
+    .unwrap();
+    let short = error(
+        &router,
+        "look",
+        json!({"proxy": {"compare": {"reference": "short.mp4", "at": ["11f"]}}}),
+    );
+    assert_eq!(short["code"], "INVALID_ARGUMENTS", "{short}");
 }
