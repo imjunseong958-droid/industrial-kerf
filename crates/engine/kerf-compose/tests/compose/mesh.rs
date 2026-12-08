@@ -3002,8 +3002,8 @@ const BAKED_EXPONENT: f64 = 300.0;
 const BAKED_TOWARD_LIGHT: [f64; 3] = [0.2, -0.1, -1.0];
 
 /// What a material says after its picture to name the file's second texture as its baked specular
-/// picture, in a lobe of `exponent` toward the light `[x, y, z]` is the way to, as a world bake
-/// writes it.
+/// picture, in a lobe of `exponent` toward the light `[x, y, z]` is the way to, as a `Scene3D`
+/// script writes it (`Material(extras={"specularImage": ...})` of a `Scene3D.add_texture`).
 fn baked_extras(exponent: f64, [x, y, z]: [f64; 3]) -> String {
     let length = (x * x + y * y + z * z).sqrt();
     format!(
@@ -3014,9 +3014,9 @@ fn baked_extras(exponent: f64, [x, y, z]: [f64; 3]) -> String {
     )
 }
 
-/// A sheet as [`Writing::sheet`] has it, two-sided, with two pictures in the file as a world bake
-/// leaves an object: one of `BAKED_ALBEDO` laid over it, and `specular`, which only `extras` (what
-/// the material says after its picture) makes anything of. A third texture has no picture.
+/// A sheet as [`Writing::sheet`] has it, two-sided, with two pictures in the file: one of
+/// `BAKED_ALBEDO` laid over it, and `specular`, which only `extras` (what the material says
+/// after its picture) makes anything of. A third texture has no picture.
 fn baked_sheet(folder: &std::path::Path, name: &str, specular: &[u8], extras: &str) {
     let mut written = Writing::default();
     let (points, indices) = written.sheet();
@@ -3094,7 +3094,7 @@ fn linear_to_srgb(light: f64) -> u8 {
 }
 
 /// What the pixel `(x, y)` of the sheet of [`baked_sheet`] is with [`baked_halves`] as its specular
-/// picture, worked out here from what a world bake fitted and nothing of the renderer's:
+/// picture, worked out here from the lobe its file says and nothing of the renderer's:
 /// `shaded + gain * S * max(n.h, 0)^exponent` in linear light, `h` halfway between the way to the
 /// eye and the way to the light. `shaded` is the pixel without the specular picture, and `turned`
 /// says the sheet is turned half round in its own plane, its picture with it.

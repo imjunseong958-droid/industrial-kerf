@@ -21,7 +21,7 @@ SPEC = {
     "size": [WIDTH, HEIGHT],
     "rate": RATE,
     "seconds": SECONDS,
-    "reads": ["guide", "ref"],
+    "reads": ["guide"],
     "more": {"hold": 0},
 }
 

@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 /// Pluggable neural image/video/inpaint generator.
 ///
-/// Bridges Kerf's 4D render guides (`guide`, `guide_depth`, `first`, `last`, `ref`) to local or
-/// remote generative backends without pulling HTTP or server code into the core engine.
+/// Bridges what a `generate` line hands a model ([`kerf_generate_api::reads`]: its files, the
+/// guides beside the first, and what it reads beside them) to local or remote generative
+/// backends without pulling HTTP or server code into the core engine.
 pub trait RenderOracle: Send + Sync {
     fn descriptor(&self) -> OracleDescriptor;
 

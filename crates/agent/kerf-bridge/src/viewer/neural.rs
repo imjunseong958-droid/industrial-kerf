@@ -10,6 +10,7 @@ use crate::wake::Outbox;
 use crate::{emit, Event, MediaProject, Shared};
 use kerf_engine::recipe::model::Generation;
 use kerf_engine::CancellationToken;
+use kerf_generate::api::reads;
 use kerf_model::{Project, Time};
 use kerf_tools::neural_preview::{
     DEFAULT_PREVIEW_SECONDS as DEFAULT_SECONDS, PREVIEW_FPS, PREVIEW_HEIGHT, PREVIEW_WIDTH,
@@ -322,7 +323,7 @@ fn trigger(shared: &Arc<Shared>, tx: &Outbox, delay: Option<Duration>) {
                         status: NeuralPreviewStatus::Ready,
                         elapsed_ms: Some(done.elapsed_ms),
                         warm_started: done.warm_started,
-                        decode_mode: Some(done.decode_mode),
+                        decode_mode: done.decode_mode,
                         still: cfg.still,
                         bg_preserve: cfg.bg_preserve,
                         prompt: cfg.prompt,
@@ -369,7 +370,9 @@ struct NeuralDone {
     out_file: PathBuf,
     elapsed_ms: f64,
     warm_started: bool,
-    decode_mode: String,
+    /// How it decoded, as the server says, else as it was asked: none where the model takes
+    /// no `decode`, so was never asked one.
+    decode_mode: Option<String>,
     model: String,
 }
 
@@ -478,7 +481,7 @@ fn run_once(
             frames,
             decode: &cfg.decode,
             bg_preserve: cfg.bg_preserve,
-            clean_plate: cfg.bg_preserve && model_reads.iter().any(|r| r == "guide_bg"),
+            clean_plate: cfg.bg_preserve && reads::has_guide(&model_reads, reads::BG),
             prompt_override: cfg.prompt.clone(),
             first_override: None,
             extra_references,
@@ -525,8 +528,8 @@ fn run_once(
         .as_ref()
         .and_then(|s| s.get("decode_mode"))
         .and_then(serde_json::Value::as_str)
-        .unwrap_or(&cfg.decode)
-        .to_owned();
+        .map(str::to_owned)
+        .or_else(|| prepared.request.more.get("decode").cloned());
 
     Ok(NeuralDone {
         project: wrapped,
@@ -646,7 +649,19 @@ mod tests {
             let calls_c = preview_calls.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let stop_c = stop.clone();
-            let decode_owned = decode_mode.to_owned();
+            // A model that takes no `decode` (`decode_mode` empty) neither says it does nor
+            // says how it decoded.
+            let (more_owned, stats_owned) = if decode_mode.is_empty() {
+                (
+                    serde_json::json!({"warm_start": true}),
+                    serde_json::json!({"warm_started": true}),
+                )
+            } else {
+                (
+                    serde_json::json!({"warm_start": true, "decode": "vae"}),
+                    serde_json::json!({"warm_started": true, "decode_mode": decode_mode}),
+                )
+            };
             let reads_owned: Vec<String> = reads.iter().map(|s| (*s).to_owned()).collect();
 
             let thread = std::thread::spawn(move || {
@@ -663,7 +678,7 @@ mod tests {
                                         "size": [832, 480],
                                         "rate": 16,
                                         "seconds": 5.0,
-                                        "more": {"warm_start": true, "decode": "vae"}
+                                        "more": more_owned
                                     }]
                                 })
                                 .to_string();
@@ -736,7 +751,7 @@ mod tests {
                                 let resp = serde_json::json!({
                                     "out": sample_sha,
                                     "elapsed_ms": elapsed_ms,
-                                    "stats": {"warm_started": true, "decode_mode": decode_owned}
+                                    "stats": stats_owned
                                 })
                                 .to_string();
                                 write_http(
@@ -1207,6 +1222,57 @@ mod tests {
                 "{key} pass must be PNG"
             );
         }
+
+        set(
+            &shared,
+            &tx,
+            NeuralRequest {
+                enabled: false,
+                ..NeuralRequest::default()
+            },
+        );
+    }
+
+    #[test]
+    fn a_preview_of_a_model_that_takes_no_decode_reports_none() {
+        let _guard = TEST_GEN_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = proxy_project();
+        let png_bytes = sample_png_bytes(&project, dir.path());
+        let srv = MockServer::start(png_bytes, 90.0, "");
+        srv.configure_generator(dir.path());
+
+        let shared = Arc::new(crate::tests_support::shared(dir.path()));
+        *shared.model.lock().unwrap() = Some(project);
+        let (tx, rx) = crate::wake::outbox(32);
+        set(
+            &shared,
+            &tx,
+            NeuralRequest {
+                enabled: true,
+                still: Some(true),
+                decode: Some("surrogate".to_owned()),
+                ..NeuralRequest::default()
+            },
+        );
+
+        let mut ready = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ready.is_none() && Instant::now() < deadline {
+            if let Ok(Event::NeuralPreview(n)) = rx.recv_timeout(Duration::from_millis(50))
+                && n.status == NeuralPreviewStatus::Ready
+            {
+                ready = Some(n);
+            }
+        }
+        let ready = ready.expect("the preview must come ready");
+        let seen = srv.seen.lock().unwrap();
+        assert!(seen[0]["more"].get("decode").is_none(), "{}", seen[0]);
+        assert_eq!(
+            ready.decode_mode, None,
+            "a decode the model was never asked is not how it decoded"
+        );
+        drop(seen);
 
         set(
             &shared,

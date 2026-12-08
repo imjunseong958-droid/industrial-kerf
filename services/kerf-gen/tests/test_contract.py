@@ -59,6 +59,10 @@ class ContractTest(unittest.TestCase):
         vocabulary = CONTRACT["reads"]
         reads = set(vocabulary["files"]) | set(vocabulary["others"])
         guide = re.compile(vocabulary["guide"])
+        # A guide beside the first is a pass Kerf draws or one of the guides that are none, by
+        # the names the models here read them under.
+        self.assertEqual(models.GUIDES, vocabulary["guides"])
+        reads |= {f"guide_{of}" for of in vocabulary["passes"] + vocabulary["guides"]}
         for name in models.KNOWN:
             listed = server.listing({name: models.load(name)})["models"][0]
             self.assertLessEqual(set(listed), set(said), name)
@@ -66,7 +70,8 @@ class ContractTest(unittest.TestCase):
                 kind = (int, float) if isinstance(said[key], (int, float)) else type(said[key])
                 self.assertIsInstance(value, kind, f"{name}: {key}")
             for read in listed["reads"]:
-                self.assertTrue(read in reads or guide.match(read), f"{name}: {read}")
+                self.assertIn(read, reads, name)
+                self.assertTrue(read in vocabulary["files"] + vocabulary["others"] or guide.match(read), read)
 
 if __name__ == "__main__":
     unittest.main()

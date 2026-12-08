@@ -1859,9 +1859,11 @@ impl File<'_> {
     }
 
     /// The specular picture a file carries with `material` (`extras.specularImage`), as a
-    /// place among `out`'s pictures with its lobe. It is something Kerf adds to a file, and so
-    /// one said wrong is none and fails nothing: a number missing or of no use
-    /// ([`SpecularMap::lobe`]), a texture the file does not have, a picture that cannot be read.
+    /// place among `out`'s pictures with its lobe. Nothing in Kerf makes one of its own: a
+    /// `Scene3D` script says it (`Material(extras=...)` naming a `Scene3D.add_texture`), and
+    /// glTF has no name for it, so one said wrong is none and fails nothing: a number missing
+    /// or of no use ([`SpecularMap::lobe`]), a texture the file does not have, a picture that
+    /// cannot be read.
     fn specular_picture(
         &self,
         material: &json::Material,
@@ -2645,7 +2647,7 @@ mod json {
         pub extras: MaterialExtras,
     }
 
-    /// What Kerf writes of a material that glTF has no name for.
+    /// What Kerf reads of a material that glTF has no name for.
     #[derive(Default, Deserialize)]
     #[serde(default, rename_all = "camelCase")]
     pub(super) struct MaterialExtras {

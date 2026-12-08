@@ -9,6 +9,9 @@ tokenizer beside them in `diffusers/`, from `Wan-AI/Wan2.1-VACE-1.3B-diffusers`.
 
 A line can set `steps` (30), `guidance` (5), `strength`, how closely the guide is followed (1),
 and `negative`, what the picture should not have.
+
+Of `regions` it reads the prompts alone, said after the line's own: no region's mask is read,
+so what a clip says it is describes the shot and is not held to where the clip is.
 """
 import hashlib
 import math
@@ -23,7 +26,7 @@ import threading
 # minutes for the VAE's; FAST takes the first that works.
 os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
-from . import Stopped  # noqa: E402
+from . import BG, BUNDLE, MASK, TRUST, Stopped  # noqa: E402
 
 NAME = "wan-vace"
 WIDTH, HEIGHT = 832, 480
@@ -47,16 +50,18 @@ SPEC = {
     "seconds": SECONDS,
     "reads": [
         "guide",
-        "guide_bundle",
-        "guide_bg",
-        "guide_mask",
+        f"guide_{BUNDLE}",
+        f"guide_{BG}",
+        f"guide_{MASK}",
         "guide_depth",
         "guide_normals",
         "guide_motion",
         "guide_ids",
-        "guide_trust",
+        f"guide_{TRUST}",
         "first",
         "ref",
+        # Of a region only what it says it is, which the prompt ends with (`prompt_of`): where
+        # the guide shows it, its mask, is not read.
         "regions",
     ],
     "more": {
@@ -239,7 +244,8 @@ def size_of(request):
 
 
 def prompt_of(request):
-    """The prompt, with what clips of the guide say they are after it."""
+    """The prompt, with what clips of the guide say they are after it. That is all of `regions`
+    this model reads: a region's mask, where the guide shows it, places nothing."""
     said = [request.get("prompt") or ""]
     said += [region["prompt"] for region in request.get("regions") or [] if region.get("prompt")]
     return ". ".join(part.strip().rstrip(".") for part in said if part.strip())
@@ -828,7 +834,7 @@ def read_kpb_bundle(path, width, height, count):
             out[name] = frames
         else:
             arr8 = np.frombuffer(buf, dtype=np.uint8).reshape(t_avail, bh, bw, channels)
-            resample = Image.NEAREST if name in ("ids", "mask") else Image.BILINEAR
+            resample = Image.NEAREST if name in ("ids", MASK) else Image.BILINEAR
             frames = []
             for i in range(want):
                 sl = arr8[min(i, t_avail - 1)]
@@ -3692,7 +3698,7 @@ def generate(request, out, report, stopped):
     report(0.0, "reading what it is handed")
 
     guide_is_kpb = bool(guide) and _is_kpb_bundle(guide)
-    bundle_path = guides.get("bundle")
+    bundle_path = guides.get(BUNDLE)
     if not bundle_path and guide_is_kpb:
         bundle_path = guide
     bundle_passes = read_kpb_bundle(bundle_path, width, height, count) if bundle_path else {}
@@ -3724,8 +3730,8 @@ def generate(request, out, report, stopped):
         mask[0] = Image.new("L", (width, height), 0)
 
     trust_frames = None
-    if has_guide and guides.get("trust"):
-        trust_frames = read_frames(guides["trust"], width, height, count)
+    if has_guide and guides.get(TRUST):
+        trust_frames = read_frames(guides[TRUST], width, height, count)
         if trust_mode == "pixel":
             video = apply_epistemic_trust(
                 video,
@@ -3756,10 +3762,10 @@ def generate(request, out, report, stopped):
     )
     auto_lighting = _flag(more, "auto_lighting", True)
     bg_mode = _parse_bg_preserve_mode(more)
-    bg_path = guides.get("bg")
+    bg_path = guides.get(BG)
     need_bg_frames = (bg_mode is not False) or auto_lighting
     explicit_bg_frames = (
-        (read_frames(bg_path, width, height, count) if bg_path else bundle_passes.get("bg"))
+        (read_frames(bg_path, width, height, count) if bg_path else bundle_passes.get(BG))
         if need_bg_frames
         else None
     )
@@ -3772,9 +3778,9 @@ def generate(request, out, report, stopped):
     else:
         bg_frames = None
     orig_mask_frames = (
-        read_frames(guides["mask"], width, height, count)
-        if guides.get("mask")
-        else bundle_passes.get("mask")
+        read_frames(guides[MASK], width, height, count)
+        if guides.get(MASK)
+        else bundle_passes.get(MASK)
     )
     use_bg_preserve = (
         bg_mode is not False
