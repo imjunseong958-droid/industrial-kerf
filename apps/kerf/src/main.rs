@@ -103,6 +103,7 @@ fn contract() -> serde_json::Value {
         "cli": CLI_CONTRACT,
         "ipc": kerf_protocol::RequestEnvelope::PROTOCOL_VERSION,
         "mcp": kerf_tools::docs::MCP_PROTOCOL_VERSION,
+        "generation": kerf_generate::api::API_VERSION,
         "schemas": [
             world_sheet::ANCHOR_SCHEMA,
             world_sheet::SCHEMA,
@@ -370,8 +371,9 @@ enum Command {
     /// Execute a standard Python authoring script with the `kerf` SDK (`sdk/python/kerf`) on `PYTHONPATH`.
     Run(direct::RunArgs),
     /// Print, as one line of JSON, what this `kerf` speaks: its version, the version of
-    /// what its commands print (`cli`), kerfd's protocol (`ipc`), MCP's (`mcp`), the schemas
-    /// its world files name, and by name the `features` a program may look for.
+    /// what its commands print (`cli`), kerfd's protocol (`ipc`), MCP's (`mcp`), the
+    /// generation API it asks models through (`generation`), the schemas its world files
+    /// name, and by name the `features` a program may look for.
     /// What a script or an SDK checks before relying on it.
     Contract,
     /// Answer commands written to the input a line at a time, each `{"args": [...], "cwd": "..."}`, with a line of JSON: what the command printed and the code it ended with, or `{"unsupported": true}` for one that has to be started by itself. Ends when its input does. What the Python SDK runs its commands through.

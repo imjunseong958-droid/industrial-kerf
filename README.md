@@ -192,7 +192,8 @@ daemon; the `KERFD_BIN` environment variable does the same.
 
 For a program rather than a person: `kerf contract` prints, as one line of
 JSON, the version of `kerf` and of what it speaks (its commands' output, kerfd's
-protocol, MCP, the world schemas, and by name the `features` a program may look for);
+protocol, MCP, the generation API, the world schemas, and by name the `features` a
+program may look for);
 `kerf proposals`, `kerf accept` and
 `kerf reject` print JSON with `--json`; and `--errors json` on any command
 writes a failure as one last line of stderr, `{"error": {"code", "message"}}`,

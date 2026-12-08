@@ -22,6 +22,8 @@ from .keys import Keys
 from .models import Stopped
 
 REQUEST_VERSION = 1
+# The version of the Kerf generation API this server speaks, which `GET /v1` answers.
+API_VERSION = 1
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 FILE_PATH = re.compile(r"^/v1/files/([^/]+)$")
 GENERATION_PATH = re.compile(r"^/v1/generations/([0-9a-f]+)$")
@@ -40,6 +42,12 @@ class _PayloadTooLarge(ValueError):
 
 # What a request's `out` may be called: a name, whose extension says what file is wanted.
 OUT_NAME = re.compile(r"\A[A-Za-z0-9._-]{1,200}\Z")
+
+
+def api_info():
+    """What `GET /v1` answers: the API version it speaks, and what it serves beyond models,
+    files and generations."""
+    return {"api": API_VERSION, "serves": ["preview", "checkpoints", "memory"]}
 
 
 def created(job_id):
@@ -315,6 +323,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.allowed():
             return
+        if self.path == "/v1":
+            return self.answer(200, api_info())
         if self.path == "/v1/models":
             return self.answer(200, listing(self.models))
         found = CHECKPOINT_PATH.match(self.path)

@@ -62,6 +62,8 @@ class ServerTest(unittest.TestCase):
             self.assertEqual(status, 401)
             self.assertIn("API key", said["error"])
         self.assertEqual(self.ask("GET", "/v1/models")[0], 200)
+        # Which version of the API it speaks is asked first, with the key.
+        self.assertEqual(self.ask("GET", "/v1"), (200, server.api_info()))
         # One made while it runs is taken at once.
         later = keys.add(self.data, "later")
         self.assertEqual(self.ask("GET", "/v1/models", key=later)[0], 200)

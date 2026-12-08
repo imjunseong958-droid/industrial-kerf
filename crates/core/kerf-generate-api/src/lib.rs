@@ -8,6 +8,7 @@
 //!
 //! | Method and path | What it does |
 //! |---|---|
+//! | `GET /v1` | the version of the API it speaks, and what it serves beyond the rest ([`ApiInfo`]) |
 //! | `GET /v1/models` | the models it reaches, each with what it takes ([`ModelList`]) |
 //! | `HEAD`, `PUT /v1/files/{sha256}` | whether it has a file, and the file sent: one it has is not sent again |
 //! | `POST /v1/generations` | a request, its files by their SHA-256; answers [`Created`] |
@@ -27,6 +28,10 @@ use std::fmt;
 pub mod host;
 pub use host::{Catalog, CatalogModel, GenerateError, Generation, Generator, HostResult};
 
+/// The version of this API: what `GET /v1` answers ([`ApiInfo::api`]) and `kerf contract`
+/// says Kerf speaks. A server that answers another is refused by it, not misread.
+pub const API_VERSION: u32 = 1;
+
 /// The version a request says it is.
 pub const REQUEST_VERSION: u32 = 1;
 
@@ -38,6 +43,9 @@ pub const AUTHORIZATION: &str = "Authorization";
 
 /// The paths of a server's API, each under `/v1`.
 pub mod path {
+    /// `GET`: the version of the API it speaks ([`super::ApiInfo`]). A server from before it
+    /// was asked answers 404, and speaks version 1.
+    pub const INFO: &str = "/v1";
     /// `GET`: the models it reaches.
     pub const MODELS: &str = "/v1/models";
     /// `POST`: a request.
@@ -541,6 +549,26 @@ impl<'de> Deserialize<'de> for NamedModel {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelList {
     pub models: Vec<NamedModel>,
+}
+
+/// What `GET /v1` answers: the version of the API a server speaks ([`API_VERSION`]), and what
+/// it serves beyond its models, files and generations ([`serves`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiInfo {
+    pub api: u32,
+    #[serde(default)]
+    pub serves: Vec<String>,
+}
+
+/// What a server may serve beyond its models, files and generations, by the name
+/// [`ApiInfo::serves`] gives it.
+pub mod serves {
+    /// `POST /v1/preview`.
+    pub const PREVIEW: &str = "preview";
+    /// `GET /v1/checkpoints`.
+    pub const CHECKPOINTS: &str = "checkpoints";
+    /// `/v1/memory`.
+    pub const MEMORY: &str = "memory";
 }
 
 /// What `POST /v1/generations` answers: the request's id.

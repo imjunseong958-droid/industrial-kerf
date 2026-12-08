@@ -1,5 +1,5 @@
 //! The generation file as Settings ▸ Generation changes it: what the person wrote there that is
-//! not changed stays as they wrote it.
+//! not changed stays as they wrote it; and a server it sets up, as Check Connection asks it.
 
 use kerf_generate::settings::{ProviderSettings, Settings};
 
@@ -78,4 +78,53 @@ fn a_provider_that_is_neither_a_server_nor_a_program_is_refused_by_its_name() {
         let refused = Settings::parse(written).unwrap_err();
         assert!(refused.contains(why), "{written}: {refused}");
     }
+}
+
+/// A server is asked which version of the API it speaks before its models are read: one that
+/// speaks another is refused by its version, where its models might read as something else,
+/// and one from before it was asked (404) is read as it always was.
+#[test]
+fn a_server_that_speaks_another_version_of_the_api_is_refused_by_its_version() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let serve = |info: Option<&'static str>| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut asked = String::new();
+                BufReader::new(&stream).read_line(&mut asked).unwrap();
+                let (status, body) = match asked.split_whitespace().nth(1) {
+                    Some("/v1") => match info {
+                        Some(info) => ("200 OK", info),
+                        None => ("404 Not Found", r#"{"error": "no such path"}"#),
+                    },
+                    _ => (
+                        "200 OK",
+                        r#"{"models": [{"name": "shot", "reads": ["guide"]}]}"#,
+                    ),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        url
+    };
+
+    for info in [None, Some(r#"{"api": 1, "serves": ["preview"]}"#)] {
+        let listed = kerf_generate::ask_models(&serve(info), Some("key")).unwrap();
+        assert_eq!(listed[0].name, "shot", "{info:?}");
+    }
+    let refused =
+        kerf_generate::ask_models(&serve(Some(r#"{"api": 2}"#)), Some("key")).unwrap_err();
+    assert!(
+        refused.contains("version 2 of the Kerf generation API")
+            && refused.contains("speaks version 1"),
+        "{refused}"
+    );
 }

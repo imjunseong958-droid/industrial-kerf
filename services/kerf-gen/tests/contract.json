@@ -5,6 +5,14 @@
   "error": {
     "error": "no such request"
   },
+  "info": {
+    "api": 1,
+    "serves": [
+      "preview",
+      "checkpoints",
+      "memory"
+    ]
+  },
   "models": {
     "models": [
       {

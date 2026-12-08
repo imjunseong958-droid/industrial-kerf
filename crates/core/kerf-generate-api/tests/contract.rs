@@ -4,8 +4,8 @@
 //! `KERF_BLESS=1 cargo test -p kerf-generate-api --test contract`, and review the diff.
 
 use kerf_generate_api::{
-    ApiError, Created, GenerateRequest, GenerationState, ModelList, ModelSpec, Moves, NamedModel,
-    PreviewResponse, Region, Sha256, Signal,
+    serves, ApiError, ApiInfo, Created, GenerateRequest, GenerationState, ModelList, ModelSpec,
+    Moves, NamedModel, PreviewResponse, Region, Sha256, Signal,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -82,6 +82,10 @@ fn samples() -> Value {
     };
     json!({
         "request": request,
+        "info": ApiInfo {
+            api: kerf_generate_api::API_VERSION,
+            serves: [serves::PREVIEW, serves::CHECKPOINTS, serves::MEMORY].map(String::from).to_vec(),
+        },
         "created": Created { id: "0123abcd".into() },
         "preview": preview,
         "states": states,

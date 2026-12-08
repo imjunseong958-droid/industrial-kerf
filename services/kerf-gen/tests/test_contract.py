@@ -29,6 +29,7 @@ class ContractTest(unittest.TestCase):
         self.assertEqual(sorted(server.files_of(here)), sorted(store.path(sha) for sha in named))
 
     def test_what_the_server_answers_is_what_kerf_reads(self):
+        self.assertEqual(server.api_info(), CONTRACT["info"])
         self.assertEqual(server.created(CONTRACT["created"]["id"]), CONTRACT["created"])
         self.assertEqual(server.refusal(CONTRACT["error"]["error"]), CONTRACT["error"])
         queued, running, done, failed, cancelled = CONTRACT["states"]
