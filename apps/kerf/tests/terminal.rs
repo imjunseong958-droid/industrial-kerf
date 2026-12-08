@@ -1027,10 +1027,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "edit-view",
             "scene-png",
             "view-lines",
-            "view-pose-keys"
+            "view-pose-keys",
+            "look"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"world-build\", \"world-observe\", \"picture\", \"world-frames\", \"world-build-sizes\", \"world-cage\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\", \"look\")".to_owned());
 }
 
 #[test]
@@ -4992,4 +4993,114 @@ fn kerf_world_segment_help_and_smoke() {
         assert_eq!(std::fs::metadata(path).unwrap().len(), 256 * 144);
         assert!(!path.with_extension("png").exists(), "no --png, no picture");
     }
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
+)]
+fn kerf_look_exposes_rust_solvers_and_analyzers_as_json() {
+    let Some(kerfd) = kerfd() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::write(
+        dir.join("project.kerf"),
+        "kerf 1\nproject name=\"look_cli\"\n\n\
+         sequence s1 rate=24 size=128x72 audio=48000\n  \
+           track V1 video\n    \
+             clip c1 gen=solid@1 at=0f dur=24f\n      \
+               set color=#cc4422\n    \
+             clip c2 gen=solid@1 at=24f dur=24f\n      \
+               set color=#4488cc\n",
+    )
+    .unwrap();
+
+    // 1. Frame query omits `imageBase64` by default and keeps it with `--images`.
+    let (out_f, err_f, ok_f) = kerf(dir, &kerfd, &["look", r#"{"at":["4f"]}"#]);
+    assert!(ok_f, "kerf look frame failed: {err_f}\n{out_f}");
+    assert!(
+        !out_f.contains("imageBase64"),
+        "default look omits base64 images"
+    );
+    let (out_img, err_img, ok_img) = kerf(dir, &kerfd, &["look", "--images", r#"{"at":["4f"]}"#]);
+    assert!(ok_img, "kerf look --images failed: {err_img}\n{out_img}");
+    assert!(
+        out_img.contains("imageBase64"),
+        "--images retains inline base64 PNG"
+    );
+
+    // 2. Inline JSON query: numeric scopes at frame 4.
+    let (out, err, ok) = kerf(dir, &kerfd, &["look", r#"{"at":["4f"],"scopes":true}"#]);
+    assert!(ok, "kerf look scopes failed: {err}\n{out}");
+    let scopes: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(
+        scopes["readings"].as_array().is_some_and(|r| r.len() == 1),
+        "{scopes}"
+    );
+
+    // 3. Stdin `-` query: Rust matchGrade solver returns structured CDL + script.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .arg("--dir")
+        .arg(dir)
+        .arg("--kerfd")
+        .arg(&kerfd)
+        .arg("--errors")
+        .arg("json")
+        .args(["look", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"matchGrade":{"clip":"c1","targetAt":"28f"}}"#)
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "kerf look matchGrade failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let graded: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        graded["script"]
+            .as_str()
+            .is_some_and(|s| s.contains("grade.cdl")),
+        "{graded}"
+    );
+    assert!(graded["cdl"].is_object(), "{graded}");
+
+    // 4. Invalid JSON and non-object JSON fail with USAGE code.
+    let (_, bad_err, bad_ok) = kerf(dir, &kerfd, &["--errors", "json", "look", "not-json"]);
+    assert!(!bad_ok);
+    assert!(bad_err.contains("USAGE"), "{bad_err}");
+    let (_, arr_err, arr_ok) = kerf(dir, &kerfd, &["--errors", "json", "look", "[]"]);
+    assert!(!arr_ok);
+    assert!(arr_err.contains("USAGE"), "{arr_err}");
+
+    // 5. Unreachable kerfd propagates typed Refused error (`unreachable: true`).
+    let unreach_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        unreach_dir.path().join("project.kerf"),
+        "kerf 1\nproject name=\"unreach\"\n",
+    )
+    .unwrap();
+    let (_, unreach_err, unreach_ok) = kerf(
+        unreach_dir.path(),
+        &unreach_dir.path().join("no-such-kerfd"),
+        &["--errors", "json", "look", r#"{"at":["0f"],"scopes":true}"#],
+    );
+    assert!(!unreach_ok);
+    let last_line = unreach_err.lines().last().unwrap_or("");
+    let parsed: serde_json::Value = serde_json::from_str(last_line).expect(last_line);
+    assert_eq!(parsed["error"]["unreachable"], true, "{parsed}");
 }

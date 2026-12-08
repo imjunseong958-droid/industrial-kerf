@@ -61,7 +61,7 @@ const CLI_CONTRACT: u32 = 1;
 /// What this `kerf` has that the first of its contract did not, each by a name: a program
 /// that relies on one looks for it here, where the contract's version, which additions do
 /// not move, cannot tell it. A name is never taken back within a contract's version.
-const FEATURES: [&str; 16] = [
+const FEATURES: [&str; 17] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
@@ -103,6 +103,10 @@ const FEATURES: [&str; 16] = [
     // `kerf check --view` with `poseKeys`: a clip's pose numbers keyed frame by frame, on
     // the frames of `--view-fps` where a sequence has another rate.
     "view-pose-keys",
+    // `kerf look [json|-]`: read-only bridge to Kerf's built-in `look` analyzers and Rust
+    // solvers (`scopes`, `shows`, `matchGrade`, `matchSensor`, `direct`, `fit`, `trackCamera`,
+    // `flicker`, `cuts`, `sync`, `world`, ...).
+    "look",
 ];
 
 /// What `kerf contract` prints.
@@ -368,6 +372,14 @@ enum Command {
     },
     /// Search or inspect built-in effects, transitions, generators, and clip properties.
     Catalog(direct::CatalogArgs),
+    /// Run the built-in `look` analyzers and Rust solvers (`scopes`, `shows`, `matchGrade`, `matchSensor`, `trackCamera`, `direct`, `fit`, `flicker`, `cuts`, `sync`, `world`, ...) and print structured JSON.
+    Look {
+        /// JSON object of `look` arguments, `-` to read JSON from stdin, or omit for `{}`.
+        query: Option<String>,
+        /// Keep inline base64 PNG `imageBase64` fields in the JSON output (omitted by default).
+        #[arg(long)]
+        images: bool,
+    },
     /// Sovereign 4D World operations: multi-frame projective UV atlas baking, video camera tracking, motion-layer segmentation, and matrix sheets.
     World(direct::WorldArgs),
     /// Execute a standard Python authoring script with the `kerf` SDK (`sdk/python/kerf`) on `PYTHONPATH`.
@@ -665,6 +677,10 @@ fn run() -> Result<()> {
             );
         }
         Some(Command::Catalog(catalog)) => return direct::run_catalog(catalog),
+        Some(Command::Look { query, images }) => {
+            let directory = resolve_directory(&requested.unwrap_or_else(current))?;
+            return run_look(&directory, args.kerfd.as_deref(), query.as_deref(), *images);
+        }
         Some(Command::World(world)) => return direct::run_world(world, requested.as_deref()),
         Some(Command::Run(run_args)) => {
             return direct::run_python(run_args, requested.as_deref(), args.kerfd.as_deref())
@@ -886,6 +902,76 @@ pub(crate) fn in_step(state: &kerf_runtime::StateSnapshot) -> Result<()> {
 fn open_router(directory: &Path, kerfd: Option<&Path>) -> Result<KerfMcpRouter> {
     let kerfd = kerf_paths::find_kerfd(kerfd);
     KerfMcpRouter::new(directory, kerfd.as_deref()).map_err(|error| anyhow!(error))
+}
+
+fn run_look(
+    directory: &Path,
+    kerfd: Option<&Path>,
+    query: Option<&str>,
+    include_images: bool,
+) -> Result<()> {
+    let raw = match query {
+        None => "{}".to_owned(),
+        Some("-") => {
+            let mut buf = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                .context("reading `kerf look` JSON from stdin")?;
+            if buf.trim().is_empty() {
+                "{}".to_owned()
+            } else {
+                buf
+            }
+        }
+        Some(text) => text.to_owned(),
+    };
+    let arguments: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|err| coded(USAGE, format!("`kerf look` query is not valid JSON: {err}")))?;
+    if !arguments.is_object() {
+        return Err(coded(USAGE, "`kerf look` expects a JSON object"));
+    }
+    let router = open_router(directory, kerfd)?;
+    let mut response = router.call("look", arguments);
+    if response["ok"] != true {
+        let code = response["error"]["code"].as_str().unwrap_or("LOOK_ERROR");
+        let message = response["error"]["message"]
+            .as_str()
+            .unwrap_or("look operation failed");
+        if let Some(details) = response["error"].get("details")
+            && let Some(rc_val) = details.get("runtimeCode")
+            && let Ok(runtime_code) =
+                serde_json::from_value::<kerf_runtime::ErrorCode>(rc_val.clone())
+        {
+            return Err(runtime_error(kerf_runtime::RuntimeError {
+                code: runtime_code,
+                message: message.to_owned(),
+                expected_revision: details.get("expectedRevision").and_then(|v| v.as_u64()),
+                actual_revision: details.get("actualRevision").and_then(|v| v.as_u64()),
+            }));
+        }
+        return Err(coded(code, format!("{code}: {message}")));
+    }
+    let mut result = response["result"].take();
+    if !include_images {
+        fn omit_images(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    fields.remove("imageBase64");
+                    for v in fields.values_mut() {
+                        omit_images(v);
+                    }
+                }
+                serde_json::Value::Array(values) => {
+                    for v in values {
+                        omit_images(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        omit_images(&mut result);
+    }
+    crate::say!("{}", serde_json::to_string(&result)?);
+    Ok(())
 }
 
 /// The checkout this `kerf` was built in, whose `target` holds the kerfd and the editor
