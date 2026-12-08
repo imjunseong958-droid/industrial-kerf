@@ -21,11 +21,12 @@
 //! pixel noise, and a direction of the clip's numbers it barely sees is one no reference can
 //! decide. Distance against size of a thing that fills the frame is the usual one.
 //!
-//! [`fit_scene`] moves the numbers an author names to lower the two together, coarse to fine: the
-//! code length tells a scene far off from one near and leads there, and within a pixel or two the
-//! edge distance ([`edge_cost`]) decides, which, measured against the true depth of authored
-//! scenes, is the one that ranks an author's versions of a scene as their depth does. Each number
-//! is held near where the author put it by a Gaussian prior, so a direction the picture does not decide stays as the
+//! [`fit_scene`] moves the numbers an author names coarse to fine: the code length leads a draft far
+//! off back near, kept only where the edge distance ([`edge_cost`], to the reference's colour
+//! edges) clearly agrees, and the edge distance then settles it to within a compared pixel. On
+//! authored scenes with known depth both measures tell a scene far off from one near by a wide
+//! margin, and neither tells apart versions a pixel or so apart. Each number is held near where
+//! the author put it by a Gaussian prior, so a direction the picture does not decide stays as the
 //! author placed it rather than drifting along it. A clip the author says stands keeps its bottom
 //! where it is as its scale moves, so floor contact, not the loss, holds its height.
 
@@ -205,32 +206,32 @@ impl ReferenceFrame {
                 ((level(*r) * LEVELS + level(*g)) * LEVELS + level(*b)) as u16
             })
             .collect();
-        let grey: Vec<f64> = rgb
-            .iter()
-            .map(|[r, g, b]| 0.299 * f64::from(*r) + 0.587 * f64::from(*g) + 0.114 * f64::from(*b))
-            .collect();
+        // An edge is where any one colour channel steps (Sobel), so a boundary of two colours of
+        // one brightness is an edge too.
         let mut edges = vec![false; width * height];
         for y in 1..height.saturating_sub(1) {
             for x in 1..width.saturating_sub(1) {
-                let at = |dx: isize, dy: isize| {
-                    grey[((y as isize + dy) as usize) * width + (x as isize + dx) as usize]
-                };
-                let gx = at(1, -1) + 2.0 * at(1, 0) + at(1, 1)
-                    - at(-1, -1)
-                    - 2.0 * at(-1, 0)
-                    - at(-1, 1);
-                let gy = at(-1, 1) + 2.0 * at(0, 1) + at(1, 1)
-                    - at(-1, -1)
-                    - 2.0 * at(0, -1)
-                    - at(1, -1);
-                edges[y * width + x] = gx.hypot(gy) >= EDGE_STEEP;
+                edges[y * width + x] = (0..3).any(|channel| {
+                    let at = |dx: isize, dy: isize| {
+                        f64::from(
+                            rgb[((y as isize + dy) as usize) * width + (x as isize + dx) as usize]
+                                [channel],
+                        )
+                    };
+                    let gx = at(1, -1) + 2.0 * at(1, 0) + at(1, 1)
+                        - at(-1, -1)
+                        - 2.0 * at(-1, 0)
+                        - at(-1, 1);
+                    let gy = at(-1, 1) + 2.0 * at(0, 1) + at(1, 1)
+                        - at(-1, -1)
+                        - 2.0 * at(0, -1)
+                        - at(1, -1);
+                    gx.hypot(gy) >= EDGE_STEEP
+                });
             }
         }
         let edge_dt = if edges.iter().any(|edge| *edge) {
             euclidean_dt(width, height, &edges)
-                .into_iter()
-                .map(f64::sqrt)
-                .collect()
         } else {
             vec![f64::INFINITY; width * height]
         };
@@ -339,22 +340,19 @@ fn region_labels(frame: &Frame, colors: &[[u8; 3]]) -> Vec<u8> {
         .collect()
 }
 
-/// What of `frames` of `labels` each region holds: the colours of its inside, counted, and the
-/// pixels within one of where it meets another region, each with the two regions and its colour.
-struct Partition {
-    counts: Vec<u32>,
-    band: Vec<(u8, u8, u16)>,
-}
-
+/// How many pixels of each colour each region holds over `frames` of `labels`: a pixel within one
+/// of where its region meets another is half each of the two (the smoothed boundary of PWP3D, as
+/// expected counts). A camera, a lens and a codec all spread a colour a pixel or so past its
+/// edge; counted whole in either region, those pixels would pay a region to grow over them, and
+/// left out of both they would make the right boundary the dearest.
 fn partition(
     reference: &Reference,
     regions: usize,
     labels: &[Vec<u8>],
     frames: impl Iterator<Item = usize>,
-) -> Partition {
+) -> Vec<f64> {
     let (w, h) = (reference.width, reference.height);
-    let mut counts = vec![0u32; regions * BINS];
-    let mut band = Vec::new();
+    let mut counts = vec![0.0f64; regions * BINS];
     for f in frames {
         let labels = &labels[f];
         for (i, bin) in reference.frames[f].bins.iter().enumerate() {
@@ -370,66 +368,42 @@ fn partition(
                     }
                 }
             }
+            let bin = usize::from(*bin);
             match other {
-                Some(other) => band.push((own, other, *bin)),
-                None => counts[usize::from(own) * BINS + usize::from(*bin)] += 1,
+                Some(other) => {
+                    counts[usize::from(own) * BINS + bin] += 0.5;
+                    counts[usize::from(other) * BINS + bin] += 0.5;
+                }
+                None => counts[usize::from(own) * BINS + bin] += 1.0,
             }
         }
     }
-    Partition { counts, band }
+    counts
 }
 
 /// The code length of the pixels `counts` holds, in bits: each region's colours an adaptive code
 /// with the reference's Dirichlet prior, `ln Γ(n + A) - ln Γ(A) - Σ [ln Γ(c + α) - ln Γ(α)]` nats.
-fn code_bits_of(reference: &Reference, counts: &[u32]) -> f64 {
+fn code_bits_of(reference: &Reference, counts: &[f64]) -> f64 {
     let mut nats = 0.0;
     for region in counts.as_chunks::<BINS>().0 {
-        let size: u32 = region.iter().sum();
-        if size == 0 {
+        let size: f64 = region.iter().sum();
+        if size == 0.0 {
             continue;
         }
-        nats += ln_gamma(f64::from(size) + SHRINK) - ln_gamma(SHRINK);
+        nats += ln_gamma(size + SHRINK) - ln_gamma(SHRINK);
         for (bin, count) in region.iter().enumerate() {
-            if *count > 0 {
-                nats -= ln_gamma(f64::from(*count) + reference.prior[bin])
-                    - reference.ln_gamma_prior[bin];
+            if *count > 0.0 {
+                nats -= ln_gamma(count + reference.prior[bin]) - reference.ln_gamma_prior[bin];
             }
         }
     }
     nats / std::f64::consts::LN_2
 }
 
-/// The code length of a partition, in bits: each region's inside as [`code_bits_of`] says, and
-/// each pixel by a boundary by an even mix of its two regions' colours as their insides give them
-/// (the smoothed boundary of PWP3D). A camera, a lens and a codec all spread a colour a pixel or
-/// so past its edge; counted as the inside of either region, those pixels would pay a region to
-/// grow over them.
-fn partition_bits(reference: &Reference, partition: &Partition) -> f64 {
-    let regions = partition.counts.len() / BINS;
-    let sizes: Vec<f64> = partition
-        .counts
-        .as_chunks::<BINS>()
-        .0
-        .iter()
-        .map(|region| f64::from(region.iter().sum::<u32>()))
-        .collect();
-    let chance = |region: usize, bin: usize| -> f64 {
-        if region >= regions {
-            return reference.prior[bin] / SHRINK;
-        }
-        (f64::from(partition.counts[region * BINS + bin]) + reference.prior[bin])
-            / (sizes[region] + SHRINK)
-    };
-    let band: f64 = partition
-        .band
-        .iter()
-        .map(|(own, other, bin)| {
-            let bin = usize::from(*bin);
-            -(0.5 * chance(usize::from(*own), bin) + 0.5 * chance(usize::from(*other), bin)).log2()
-        })
-        .sum();
-    code_bits_of(reference, &partition.counts) + band
-}
+/// How much a coarse move must lower the edge distance, in compared pixels, to be kept: below it
+/// the edge distance does not tell two scenes apart, and a coarse move it does not clearly back is
+/// drift.
+const EDGE_MARGIN: f64 = 0.05;
 
 /// Past this far from the reference's nearest edge, in compared pixels, a boundary is as wrong as
 /// it gets: a stray edge in the reference cannot pull a fit from across the frame.
@@ -437,9 +411,8 @@ const EDGE_CAP: f64 = 6.0;
 
 /// How far, on average over every frame, the places where `labels`' regions meet are from the
 /// reference's nearest edge, in compared pixels, each capped at [`EDGE_CAP`]: what a fit lowers.
-/// Of the two measures a match gives, it is the one that ranks an author's versions of a scene
-/// as their depth does; the code length tells a scene far off from one near, but below a pixel
-/// or two it follows how the reference's codec and edges smear colour, not the scene.
+/// Colour edges, a capped distance, and a boundary shared by two regions make it about 0 once the
+/// scene sits within a compared pixel of the reference, and no lower for shrinking a clip.
 fn edge_cost(reference: &Reference, labels: &[Vec<u8>]) -> f64 {
     let (w, h) = (reference.width, reference.height);
     let mut far = 0.0;
@@ -467,7 +440,7 @@ fn edge_cost(reference: &Reference, labels: &[Vec<u8>]) -> f64 {
 
 /// The reference's code length under `labels`, in bits.
 fn code_bits(reference: &Reference, regions: usize, labels: &[Vec<u8>]) -> f64 {
-    partition_bits(
+    code_bits_of(
         reference,
         &partition(reference, regions, labels, 0..labels.len()),
     )
@@ -485,7 +458,7 @@ fn frame_matches(
     let (w, h) = (reference.width, reference.height);
     (0..labels.len())
         .map(|f| {
-            let without = partition_bits(
+            let without = code_bits_of(
                 reference,
                 &partition(
                     reference,
@@ -726,20 +699,25 @@ fn shift(project: &mut Project, seq_id: &str, number: &ClipNumber, delta: f64) -
     Ok(())
 }
 
-/// A standing clip's height at rest, from its `height`.
-fn height_of(seq: &Sequence, clip: &str) -> Result<f64> {
-    clip_of(seq, clip)
-        .and_then(|c| param_of(c, "height"))
-        .and_then(|p| p.value_at(Time::ZERO).as_number())
-        .ok_or_else(|| {
-            EngineError::msg(format!(
-                "`{clip}` is said to stand but has no `height` to keep its bottom by"
-            ))
-        })
+/// How far below its pivot a standing clip's bottom is for each unit of scale: its `height` at
+/// rest times how far its pivot (`anchor_y`, clip heights from its middle) is above its bottom.
+fn bottom_of(seq: &Sequence, clip: &str) -> Result<f64> {
+    let found = clip_of(seq, clip);
+    let number = |key: &str| {
+        found
+            .and_then(|c| param_of(c, key))
+            .and_then(|p| p.value_at(Time::ZERO).as_number())
+    };
+    let height = number("height").ok_or_else(|| {
+        EngineError::msg(format!(
+            "`{clip}` is said to stand but has no `height` to keep its bottom by"
+        ))
+    })?;
+    Ok(height * (0.5 - number("anchor_y").unwrap_or(0.0)))
 }
 
 /// The sequence `seq_id` of `project` with each of `numbers` moved by its `deltas`, and each of
-/// `standing` (clip, height) whose scale moved moved up or down so its bottom stays.
+/// `standing` (clip, [`bottom_of`]) whose scale moved moved up or down so its bottom stays.
 fn moved(
     project: &Project,
     seq_id: &str,
@@ -765,7 +743,7 @@ fn moved(
                 clip: clip.clone(),
                 param: "y".to_owned(),
             };
-            shift(&mut project, seq_id, &y, -height * grew / 2.0)?;
+            shift(&mut project, seq_id, &y, -height * grew)?;
         }
     }
     Ok(project)
@@ -1037,7 +1015,7 @@ pub fn fit_scene(
     check_numbers(numbers, seq).map_err(EngineError::msg)?;
     let standing: Vec<(String, f64)> = standing
         .iter()
-        .map(|clip| Ok((clip.clone(), height_of(seq, clip)?)))
+        .map(|clip| Ok((clip.clone(), bottom_of(seq, clip)?)))
         .collect::<Result<_>>()?;
     let times: Vec<Time> = reference.frames.iter().map(|f| f.at).collect();
     let evaluations = std::cell::Cell::new(0usize);
@@ -1071,7 +1049,7 @@ pub fn fit_scene(
         &evaluations,
         max_evals,
     )?;
-    let start = if coarse != still && measure(&coarse)?.1 < measure(&still)?.1 {
+    let start = if coarse != still && measure(&coarse)?.1 < measure(&still)?.1 - EDGE_MARGIN {
         coarse
     } else {
         still
@@ -1188,7 +1166,8 @@ mod tests {
     }
 
     /// A region that keeps to pixels of one colour costs fewer bits than one that straddles two:
-    /// the loss prefers the partition that follows the picture, from either side.
+    /// the loss prefers the partition that follows the picture, from either side, beyond the
+    /// pixel either side of a boundary that is shared between its two regions.
     #[test]
     fn a_partition_along_the_colours_costs_less_than_one_across_them() {
         let (w, h) = (16, 8);
@@ -1201,7 +1180,7 @@ mod tests {
             vec![(0..w * h).map(|i| u8::from(i % w >= at)).collect()]
         };
         let along = code_bits(&reference, 2, &split(8));
-        for across in [4, 6, 7, 9, 10, 12] {
+        for across in [3, 4, 6, 10, 12, 13] {
             assert!(along < code_bits(&reference, 2, &split(across)), "{across}");
         }
     }
