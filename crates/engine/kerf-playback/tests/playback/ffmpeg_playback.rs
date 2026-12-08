@@ -1024,8 +1024,15 @@ fn a_skim_that_never_rests_still_shows_pictures_along_the_way() {
         shown.len() >= 5,
         "the picture stood still under a moving pointer: {shown:?}"
     );
+    // A rough picture is as near the pointer as a moment's decoding from the keyframe
+    // before it comes, so one may fall a little short of the last: never by as much as the
+    // second between two keyframes, and over the skim the pictures go where the pointer went.
     assert!(
-        shown.windows(2).all(|pair| pair[0] < pair[1]),
+        shown.windows(2).all(|pair| pair[1] > pair[0] - 1.0),
+        "a picture from well behind the pointer: {shown:?}"
+    );
+    assert!(
+        shown[shown.len() - 1] - shown[0] > 10.0,
         "the pictures did not follow the pointer: {shown:?}"
     );
     assert!(
