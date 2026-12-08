@@ -360,7 +360,10 @@ impl VideoDecoder {
             let started = Instant::now();
             while pts < target && started.elapsed() < ROUGH_DECODE {
                 match self.read()? {
-                    Some((next, later)) if next <= target => (pts, frame) = (next, later),
+                    // A file with no timestamps says the same one again: it is not read on.
+                    Some((next, later)) if next > pts && next <= target => {
+                        (pts, frame) = (next, later);
+                    }
                     _ => break,
                 }
             }

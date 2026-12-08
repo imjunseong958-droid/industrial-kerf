@@ -218,6 +218,9 @@ struct ControlState {
     epoch: Arc<AtomicU64>,
     /// The last seek asked for was a scrub.
     scrubbing: bool,
+    /// The worker is playing, as it last said: a scrub then is a seek like
+    /// any other, and starts no run.
+    playing: bool,
     /// Set once the session is closed. The worker stops on it even when
     /// its command queue was too full to take the Shutdown.
     shutdown: bool,
@@ -233,6 +236,7 @@ impl ControlState {
             latest_seek: None,
             epoch: Arc::new(AtomicU64::new(0)),
             scrubbing: false,
+            playing: false,
             shutdown: false,
         }
     }
@@ -317,7 +321,7 @@ impl PlaybackHandle {
         let mut control = self.lock_control();
         // A scrub after a scrub joins the run: the rough picture in flight
         // is finished and stays visible, and this position is served next.
-        let joins = !exact && control.scrubbing;
+        let joins = !exact && control.scrubbing && !control.playing;
         let (request_id, serve_epoch) = if joins {
             let request_id = control.next_request_id;
             control.next_request_id = request_id.wrapping_add(1);
@@ -475,6 +479,7 @@ impl PlaybackSession {
             drawn,
             drawn_ready: BTreeMap::new(),
             drawn_shown: None,
+            rough_shown: None,
             dropped: 0,
             gap_shown: None,
             blank: Arc::from([]),
@@ -720,6 +725,9 @@ struct Worker {
     drawn: Option<Drawn>,
     drawn_ready: BTreeMap<i64, (PlaybackFrame, f64)>,
     drawn_shown: Option<i64>,
+    /// The frame a scrub's rough picture last showed, drawn for the pointer's position or
+    /// one near it.
+    rough_shown: Option<i64>,
     /// Frames skipped as late since the last open or seek.
     dropped: u64,
     /// The program's frame whose empty canvas, where no clip shows, was the last picture
@@ -974,6 +982,9 @@ impl Worker {
         let picture = self.picture_time();
         let scrub = !exact && !was_playing;
         self.preview_rough = scrub;
+        if !scrub {
+            self.rough_shown = None;
+        }
         if scrub {
             self.decode_queue.clear();
             self.decode_cursor = picture;
@@ -1207,8 +1218,11 @@ impl Worker {
     fn tick_preview(&mut self) {
         // A rough picture is drawn through even with the pointer's next
         // position waiting: dropped for it, a moving pointer would show none.
-        if !self.preview_rough && self.seek_waiting() {
+        // Not once an exact seek or an open has cancelled it, though.
+        let cancelled = self.epoch.load(Ordering::Acquire) != self.serve_epoch;
+        if self.seek_waiting() && (!self.preview_rough || cancelled) {
             self.preview_requested = false;
+            self.preview_rough = false;
             return;
         }
         if self.drawn.is_some() {
@@ -1478,6 +1492,7 @@ impl Worker {
         };
         if let Some((frame, scale)) = self.drawn_ready.remove(&index) {
             self.drawn_shown = Some(index);
+            self.rough_shown = Some(index);
             self.drawn_ready.clear();
             self.emit(PlaybackEvent::Frame(frame));
             if scale >= wanted {
@@ -1491,8 +1506,13 @@ impl Worker {
                 .keys()
                 .copied()
                 .min_by_key(|ready| (ready - index).abs())
+            // Never one farther from the pointer than the last shown.
+            && self
+                .rough_shown
+                .is_none_or(|shown| (near - index).abs() < (shown - index).abs())
             && let Some((frame, _)) = self.drawn_ready.remove(&near)
         {
+            self.rough_shown = Some(near);
             // Drawn for where the pointer was a moment ago in this run of
             // scrubs: shown meanwhile, so the picture follows the pointer.
             self.drawn_ready.clear();
@@ -1577,6 +1597,16 @@ impl Worker {
     fn set_state(&mut self, state: PlaybackState) {
         if self.state != state {
             self.state = state;
+            {
+                // A run of scrubs is of one paused stretch: what is drawn for it would
+                // pass for the frames of the playing before or after.
+                let mut control = self
+                    .control
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                control.playing = state == PlaybackState::Playing;
+                control.scrubbing = false;
+            }
             self.emit(PlaybackEvent::StateChanged(state));
         }
     }
@@ -1743,6 +1773,7 @@ mod tests {
             drawn: None,
             drawn_ready: BTreeMap::new(),
             drawn_shown: None,
+            rough_shown: None,
             dropped: 0,
             gap_shown: None,
             blank: Arc::from([]),
