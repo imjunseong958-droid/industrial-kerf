@@ -16,7 +16,7 @@ import tempfile
 import urllib.error
 import urllib.request
 
-from . import Stopped
+from . import BG, BUNDLE, MASK, TRUST, Stopped
 
 NAME = "solar-renderer"
 WIDTH, HEIGHT = 1344, 768
@@ -30,14 +30,14 @@ SPEC = {
     "seconds": SECONDS,
     "reads": [
         "guide",
-        "guide_bundle",
-        "guide_bg",
-        "guide_mask",
+        f"guide_{BUNDLE}",
+        f"guide_{BG}",
+        f"guide_{MASK}",
         "guide_depth",
         "guide_normals",
         "guide_motion",
         "guide_ids",
-        "guide_trust",
+        f"guide_{TRUST}",
         "first",
         "ref",
     ],
@@ -81,14 +81,14 @@ def build_payload(request, out):
     guides = dict(request.get("guides") or {})
     return {
         "guide_clay": request.get("guide"),
-        "guide_bundle": guides.get("bundle"),
-        "guide_bg": guides.get("bg"),
-        "guide_mask": guides.get("mask"),
+        "guide_bundle": guides.get(BUNDLE),
+        "guide_bg": guides.get(BG),
+        "guide_mask": guides.get(MASK),
         "guide_depth": guides.get("depth"),
         "guide_normals": guides.get("normals"),
         "guide_motion": guides.get("motion"),
         "guide_ids": guides.get("ids"),
-        "guide_trust": guides.get("trust"),
+        "guide_trust": guides.get(TRUST),
         "guides": guides,
         "first_frame": request.get("first"),
         "reference_frames": list(request.get("references") or []),

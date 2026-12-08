@@ -11,7 +11,7 @@ use kerf_engine::render::still::{
     write_png, KpbReport, MultipassBundleSpec,
 };
 use kerf_engine::CancellationToken;
-use kerf_generate::api::{GenerateRequest, REQUEST_FILE, REQUEST_VERSION};
+use kerf_generate::api::{reads, GenerateRequest, REQUEST_FILE, REQUEST_VERSION};
 use kerf_model::making::{Source, Step};
 use kerf_model::{Catalog, Content, Media, Project, Sequence, Time, TrackKind};
 use sha2::{Digest, Sha256};
@@ -178,9 +178,7 @@ fn side_passes<'a>(
     Pass::ALL.into_iter().filter(move |&pass| {
         pass != primary
             && (!still || pass.in_a_still())
-            && model_reads
-                .iter()
-                .any(|read| read.strip_prefix("guide_") == Some(pass.name()))
+            && reads::has_guide(model_reads, pass.name())
             && !existing_guides
                 .iter()
                 .any(|(existing, _)| existing == pass.name())
@@ -255,8 +253,8 @@ pub fn prepare_preview_request(
     }
     let seq_id = args.seq.id.as_str();
     let still_at = args.still.then(|| args.still_at.unwrap_or(Time::ZERO));
-    let use_bundle = args.model_reads.iter().any(|r| r == "guide_bundle");
-    let include_clean_bg = args.bg_preserve && args.model_reads.iter().any(|r| r == "guide_bg");
+    let use_bundle = reads::has_guide(args.model_reads, reads::BUNDLE);
+    let include_clean_bg = args.bg_preserve && reads::has_guide(args.model_reads, reads::BG);
     let clean_plate_active = args.clean_plate && !args.still && args.frames >= 3 && use_bundle;
 
     let mut guides: Vec<(String, String)> = args
@@ -291,7 +289,7 @@ pub fn prepare_preview_request(
         )?;
         bundle_report = Some(rep);
         guides.push((
-            "bundle".to_owned(),
+            reads::BUNDLE.to_owned(),
             bundle_path.to_string_lossy().into_owned(),
         ));
         (bundle_path, (!args.still).then_some(args.seconds))

@@ -11,6 +11,9 @@ import unittest
 
 from kerf_gen import keys, models, server
 
+with open(os.path.join(os.path.dirname(__file__), "contract.json"), encoding="utf-8") as file:
+    CONTRACT = json.load(file)
+
 
 class ServerTest(unittest.TestCase):
     def setUp(self):
@@ -67,6 +70,19 @@ class ServerTest(unittest.TestCase):
         # One made while it runs is taken at once.
         later = keys.add(self.data, "later")
         self.assertEqual(self.ask("GET", "/v1/models", key=later)[0], 200)
+
+    def test_every_path_kerf_asks_is_one_it_answers(self):
+        # A path it does not have answers 404, which at `/v1` Kerf reads as an older server.
+        status, said = self.ask("GET", "/v1/nothing")
+        self.assertEqual(status, 404)
+        no_such_path = said["error"]
+        for asked in CONTRACT["paths"]:
+            status, said = self.ask(asked["method"], asked["path"], body={})
+            self.assertNotEqual(status, 404, asked)
+        # One that names what is not here may answer 404, of that and not of the path.
+        for asked in CONTRACT["paths_named"]:
+            status, said = self.ask(asked["method"], asked["path"], body={})
+            self.assertNotEqual((said or {}).get("error"), no_such_path, asked)
 
     def test_a_file_is_kept_only_as_the_sha256_it_was_sent_to(self):
         data = b"a guide"

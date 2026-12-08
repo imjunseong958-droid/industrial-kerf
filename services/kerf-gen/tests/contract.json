@@ -36,6 +36,62 @@
       }
     ]
   },
+  "paths": [
+    {
+      "method": "GET",
+      "path": "/v1"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/models"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/generations"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/preview"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/checkpoints"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/memory"
+    }
+  ],
+  "paths_named": [
+    {
+      "method": "GET",
+      "path": "/v1/files/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/generations/0123abcd"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/generations/0123abcd/cancel"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/checkpoints/main"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/memory/cast"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/memory/cast"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/memory/cast"
+    }
+  ],
   "preview": {
     "elapsed_ms": 42.5,
     "out": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
@@ -51,10 +107,25 @@
       "ref"
     ],
     "guide": "^guide_[a-z0-9]+$",
+    "guides": [
+      "bundle",
+      "bg",
+      "mask",
+      "trust"
+    ],
     "others": [
       "signal",
       "moves",
       "regions"
+    ],
+    "passes": [
+      "picture",
+      "ids",
+      "depth",
+      "relative",
+      "normals",
+      "motion",
+      "clay"
     ]
   },
   "request": {

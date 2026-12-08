@@ -969,6 +969,9 @@ pub struct NeuralPreview {
     pub elapsed_ms: Option<f64>,
     #[serde(default)]
     pub warm_started: bool,
+    /// While off, rendering or failed, the decode that is chosen. Once ready, how the preview
+    /// decoded, as the server says, else as it was asked: none where the model takes no
+    /// `decode`, so was never asked one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decode_mode: Option<String>,
     /// True when previewing a single playhead still frame (`Still`), false for clip mode (`Clip`).

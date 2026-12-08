@@ -4,15 +4,21 @@
 //! `KERF_BLESS=1 cargo test -p kerf-generate-api --test contract`, and review the diff.
 
 use kerf_generate_api::{
-    serves, ApiError, ApiInfo, Created, GenerateRequest, GenerationState, ModelList, ModelSpec,
+    path, reads, serves, ApiError, ApiInfo, Created, GenerateRequest, GenerationState, ModelList, ModelSpec,
     Moves, NamedModel, PreviewResponse, Region, Sha256, Signal,
 };
+use kerf_model::making::Pass;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 fn sha(digit: char) -> Sha256 {
     Sha256::parse(&digit.to_string().repeat(64)).unwrap()
+}
+
+/// A path of the API, with the method it is asked by.
+fn asked(method: &str, path: &str) -> Value {
+    json!({"method": method, "path": path})
 }
 
 /// One of everything a server is sent and answers.
@@ -91,12 +97,37 @@ fn samples() -> Value {
         "states": states,
         "models": ModelList { models: vec![NamedModel { name: "fake".into(), spec }] },
         "error": ApiError { error: "no such request".into() },
-        // What a model can say it reads, in the words a `generate` line hands it by.
+        // What a model can say it reads, in the words a `generate` line hands it by: a guide
+        // beside the first is `guide_` and a pass Kerf draws or one of `guides`, which are none.
         "reads": {
-            "files": kerf_generate_api::reads::FILES,
-            "others": kerf_generate_api::reads::OTHERS,
-            "guide": "^guide_[a-z0-9]+$",
+            "files": reads::FILES,
+            "others": reads::OTHERS,
+            "guide": format!("^{}[a-z0-9]+$", reads::GUIDE_PREFIX),
+            "passes": Pass::ALL.map(Pass::name),
+            "guides": reads::GUIDES,
         },
+        // Every path a server answers, and how it is asked: one that answers 404 at `/v1`
+        // reads as a server from before the version was asked, so a path it mistypes is no
+        // louder than that.
+        "paths": [
+            asked("GET", path::INFO),
+            asked("GET", path::MODELS),
+            asked("POST", path::GENERATIONS),
+            asked("POST", path::PREVIEW),
+            asked("GET", path::CHECKPOINTS),
+            asked("GET", path::MEMORY),
+        ],
+        // The paths that name something, each with a name no server has: it answers that it
+        // has no such thing, which is not that it has no such path.
+        "paths_named": [
+            asked("GET", &path::file(&sha('a'))),
+            asked("GET", &path::generation("0123abcd")),
+            asked("POST", &path::cancel("0123abcd")),
+            asked("GET", &path::checkpoint("main")),
+            asked("GET", &path::memory_bank("cast")),
+            asked("POST", &path::memory_bank("cast")),
+            asked("DELETE", &path::memory_bank("cast")),
+        ],
     })
 }
 

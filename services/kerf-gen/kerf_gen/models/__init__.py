@@ -5,6 +5,17 @@ else."""
 import importlib
 
 
+# The guides a request can hand a model that are no pass Kerf draws, by the name each is under
+# in `guides` (a model reads one as `guide_<name>`), as the Kerf generation API names them
+# (`kerf_generate_api::reads`): every pass in one `.kpb` file, the picture behind what is in
+# depth, a matte, and how far the guide is to be believed.
+BUNDLE = "bundle"
+BG = "bg"
+MASK = "mask"
+TRUST = "trust"
+GUIDES = [BUNDLE, BG, MASK, TRUST]
+
+
 class Stopped(Exception):
     """A model stopped because it was asked to."""
 
