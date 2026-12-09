@@ -8,7 +8,8 @@
 //! Kerf says or writes holds it.
 //!
 //! A session's frames go one `POST /v2/sessions/{id}/stream` a chunk, on a connection the
-//! client keeps alive, and come back in its answer. The frames are the same container a
+//! client keeps alive, and come back in its answer, each handed on as it is read rather than
+//! when the answer ends ([`Session::stream`]). The frames are the same container a
 //! WebSocket or an HTTP/2 stream would carry, one message each ([`kerf_generate_api::kpb2`]),
 //! so another transport changes this file alone.
 
@@ -339,8 +340,12 @@ impl Session<'_> {
         self.chunk_frames
     }
 
-    /// The model's frames for `frames`, in order: at most [`Session::chunk_frames`] at once.
-    pub fn step(&mut self, frames: &[FrameRequest]) -> Result<Vec<FrameResponse>, String> {
+    /// Send `frames` (at most [`Session::chunk_frames`]), and the server's answer once it took
+    /// them.
+    fn send(
+        &mut self,
+        frames: &[FrameRequest],
+    ) -> Result<ureq::http::Response<ureq::Body>, String> {
         if frames.is_empty() || frames.len() > self.chunk_frames as usize {
             return Err(format!(
                 "a session's step carries 1 to {} frames, not {}",
@@ -364,7 +369,43 @@ impl Session<'_> {
             return Err(client.refused(&mut answer));
         }
         self.encoder = encoder;
-        let made = answer
+        Ok(answer)
+    }
+
+    /// The model's frames for `frames`, each handed to `made` as soon as it is whole, in the
+    /// order the server sends them, before the frames after it arrive. An error is a chunk the
+    /// server did not take. Once it took it, an answer that breaks off or that Kerf does not
+    /// read ends the reading, and is said: none where the answer came whole.
+    pub fn stream(
+        &mut self,
+        frames: &[FrameRequest],
+        made: &mut dyn FnMut(FrameResponse),
+    ) -> Result<Option<String>, String> {
+        let mut answer = self.send(frames)?;
+        let url = &self.client.url;
+        let mut reader = answer.body_mut().with_config().limit(MOST_ANSWER).reader();
+        loop {
+            let frame = match kpb2::read_next(&mut reader, MOST_ANSWER) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return Ok(None),
+                Err(error) => return Ok(Some(format!("{url} broke off its answer: {error}"))),
+            };
+            match decode_responses(&frame) {
+                Ok(answered) => answered.into_iter().for_each(&mut *made),
+                Err(error) => {
+                    return Ok(Some(format!(
+                        "{url} answered a frame Kerf does not read: {error}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// The model's frames for `frames`, in order: at most [`Session::chunk_frames`] at once.
+    pub fn step(&mut self, frames: &[FrameRequest]) -> Result<Vec<FrameResponse>, String> {
+        let client = self.client;
+        let made = self
+            .send(frames)?
             .body_mut()
             .with_config()
             .limit(MOST_ANSWER)
@@ -472,6 +513,18 @@ impl PosteriorSession for Session<'_> {
             return Err(OracleError::Cancelled);
         }
         Session::step(self, frames).map_err(oracle_error)
+    }
+
+    fn stream(
+        &mut self,
+        frames: &[FrameRequest],
+        ctx: &OracleContext,
+        made: &mut dyn FnMut(FrameResponse),
+    ) -> OracleResult<Option<String>> {
+        if ctx.is_cancelled() {
+            return Err(OracleError::Cancelled);
+        }
+        Session::stream(self, frames, made).map_err(oracle_error)
     }
 
     fn close(self: Box<Self>, ctx: &OracleContext) -> OracleResult<SessionClosed> {
