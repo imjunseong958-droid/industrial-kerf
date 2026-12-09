@@ -1391,7 +1391,8 @@ class WithKerf(WorldCase):
         """A mesh with a parent is where the world puts it, `parent_world * child_local`: the
         engine draws it on the very pixels it draws an object with no parent on, set at those
         world poses in a world of its own, on its keys and between them, on wide, tall and
-        square frames, whether its parent moves, turning every way, or holds still."""
+        square frames, whether its parent moves, turning every way, or holds still, and when
+        that parent, tilted and panned, has a parent of its own that rolls."""
         self.need_kerf()
 
         def model(kind: str) -> Scene3D:
@@ -1408,17 +1409,25 @@ class WithKerf(WorldCase):
         ]
         still = [(0.0, (0.1, -0.05, 0.1), (25.0, 30.0, 50.0))]
         local = SE3.from_kerf_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05))
+        between = SE3.from_kerf_euler_deg(60.0, 25.0, -10.0, (-0.1, 0.12, 0.08))
         for size in ((320, 180), (180, 320), (240, 240)):
-            for name, parent_keys in (("moving", moving), ("still", still)):
+            for name, parent_keys in (("moving", moving), ("still", still), ("nested", moving)):
                 with self.subTest(size=size, parent=name):
                     folder = self.tmp / f"{name}_{size[0]}x{size[1]}"
                     held = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
                     free = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "free")
-                    parent = held.add_scene3d("rig", model("rig"), height=0.2)
+                    outer = held.add_scene3d("rig", model("rig"), height=0.2)
+                    inner = held.add_scene3d("arm", model("arm"), height=0.1, parent=outer)
+                    parent = inner if name == "nested" else outer
                     child = held.add_scene3d("thing", model("thing"), height=0.15, parent=parent)
                     alone = free.add_scene3d("thing", model("thing"), height=0.15)
+                    # Its parents carry it but draw nothing, so that they hide none of it.
+                    outer.opacity = inner.opacity = 0.0
                     for t, pos, rot in parent_keys:
-                        parent.set_pose(*pos, rx=rot[0], ry=rot[1], rz=rot[2], at=t)
+                        outer.set_pose(*pos, rx=rot[0], ry=rot[1], rz=rot[2], at=t)
+                        arm = outer.effective_pose_at(t) @ between
+                        arm_turn = arm.to_kerf_euler_deg()
+                        inner.set_pose(*arm.t, rx=arm_turn[0], ry=arm_turn[1], rz=arm_turn[2], at=t)
                         there = parent.effective_pose_at(t) @ local
                         rx, ry, rz = there.to_kerf_euler_deg()
                         for obj in (child, alone):

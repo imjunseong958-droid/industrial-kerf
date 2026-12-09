@@ -10,7 +10,7 @@ use editor_state::model::{
     Clip, EditKey, EditParam, Interp, Timeline, TimelineShow, TrackKind, ViewParam,
 };
 use kerf_bridge::event::{Finding, ViewMask};
-use kerf_geom::place::{lifted, Camera, Geometry, Lens, Parent, Rigged, Taken};
+use kerf_geom::place::{lifted, Camera, Geometry, Lens, Parent, Rigid, Taken};
 use kerf_geom::{Affine3, Mat3, Vec2};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -299,15 +299,14 @@ fn depth_at(props: &Props, clip_time: f64) -> [f64; 3] {
 /// them to each of the canvas's, across and down.
 const PER_PIXEL: Pt = (1.0, 1.0);
 
-/// How the parents of `clip` take it at `position` seconds into the
-/// program, the one it names first (kerf-geom's `Taken`): across the
-/// canvas, and those of them in depth then in depth. Each is read here,
-/// and the walk ends at one that is not there or draws no picture, and
-/// at one met before.
-fn taken_by_parents(timeline: &Timeline, clip: &Clip, canvas: Pt, position: f64) -> Taken {
+/// The parents of `clip` at `position` seconds into the program, the one
+/// it names first, as kerf-geom works out from them how they move it. Each
+/// is read here, and the walk ends at one that is not there or draws no
+/// picture, and at one met before.
+fn parents_at(timeline: &Timeline, clip: &Clip, canvas: Pt, position: f64) -> Vec<Parent> {
     let mut met: Vec<&str> = Vec::new();
     let mut parent = clip.parent.as_deref();
-    let parents = std::iter::from_fn(|| {
+    std::iter::from_fn(|| {
         let id = parent.filter(|id| !id.is_empty() && !met.contains(id))?;
         let (rig, track) = clip_in(timeline, id)?;
         let (size, fit) = picture_of(timeline, rig, track, canvas)?;
@@ -316,14 +315,24 @@ fn taken_by_parents(timeline: &Timeline, clip: &Clip, canvas: Pt, position: f64)
         let clip_time = position - rig.timeline_start;
         let mut geometry = moved_geometry_at(&rig.props, canvas, clip_time);
         let mut depth = depth_at(&rig.props, clip_time);
-        // Between its keys a mesh that holds a rigid pose is where that pose is, and it takes
-        // what moves with it there (kerf-compose's `Rig::at`).
-        if let Some((pose, true)) = mesh_pose(rig, canvas, clip_time) {
-            let (tilt, pan, roll) = pose.rot.to_euler_yxz_deg();
-            let [x, y, z] = pose.trans;
-            geometry.at = Vec2::new(x / canvas.0, y / canvas.1);
-            geometry.rotation = roll;
-            depth = [z / canvas.1, tilt, pan];
+        // A mesh that holds a rigid pose is where that pose is, between its keys and off them,
+        // and it takes what moves with it there (kerf-compose's `Rig::at`).
+        match mesh_pose(rig, canvas, clip_time) {
+            Some((pose, true)) => {
+                let (tilt, pan, roll) = pose.rot.to_euler_yxz_deg();
+                let [x, y, z] = pose.trans;
+                geometry.at = Vec2::new(x / canvas.0, y / canvas.1);
+                geometry.anchor = Vec2::ZERO;
+                geometry.rotation = roll;
+                depth = [z / canvas.1, tilt, pan];
+            }
+            Some((_, false)) => {
+                let own = |name: &str| property_at(&rig.props, name, clip_time, 0.0);
+                geometry.at = Vec2::new(own("x"), own("y"));
+                geometry.anchor = Vec2::ZERO;
+                geometry.rotation = own("rotation");
+            }
+            None => {}
         }
         Some(Parent {
             geometry,
@@ -331,8 +340,15 @@ fn taken_by_parents(timeline: &Timeline, clip: &Clip, canvas: Pt, position: f64)
             fit,
             depth: leads_in_depth(rig).then_some(depth),
         })
-    });
-    Taken::by(parents, canvas)
+    })
+    .collect()
+}
+
+/// How the parents of `clip` take it at `position` seconds into the
+/// program, the one it names first (kerf-geom's `Taken`): across the
+/// canvas, and those of them in depth then in depth.
+fn taken_by_parents(timeline: &Timeline, clip: &Clip, canvas: Pt, position: f64) -> Taken {
+    Taken::by(parents_at(timeline, clip, canvas, position), canvas)
 }
 
 /// Where a picture clip is on the canvas at a moment.
@@ -375,7 +391,7 @@ impl Placement {
 /// it is fitted to the canvas, the canvas, seconds into it, how its
 /// parents have moved it on the canvas and how those of them in depth
 /// carry it there, and where it starts.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Scene {
     picture: Pt,
     fit: bool,
@@ -383,9 +399,9 @@ struct Scene {
     clip_time: f64,
     parents: Affine,
     carried: Option<Affine3>,
-    /// How its parents move it as one rigid thing, as they move a camera or a light: what a
-    /// mesh that holds a rigid pose of its own takes of them. None for a clip with no parent.
-    rigged: Option<Rigged>,
+    /// How its parents move it if it holds a rigid pose of its own, each in turn as one rigid
+    /// thing (kerf-geom's `Rigid`). None for a clip with no parent.
+    rigged: Option<Rigid>,
     start: f64,
 }
 
@@ -414,19 +430,24 @@ fn scene_of<'a>(timeline: &'a Timeline, id: &str, position: f64) -> Option<(&'a 
             clip_time,
             parents: taken.moved,
             carried: taken.carried(canvas, PER_PIXEL, canvas.1),
-            rigged: rigged_of(clip, &taken, canvas),
+            rigged: rigid_of(timeline, clip, canvas, start + clip_time),
             start,
         },
     ))
 }
 
-/// How the parents of `clip` move it as one rigid thing ([`Taken::rigged`]); none for a clip with
-/// no parent.
-fn rigged_of(clip: &Clip, taken: &Taken, canvas: Pt) -> Option<Rigged> {
-    clip.parent
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .map(|_| taken.rigged(canvas, PER_PIXEL, canvas.1))
+/// How the parents of `clip` move it at `position` seconds into the program if it holds a rigid
+/// pose of its own, each in turn as one rigid thing (kerf-geom's `Rigid`); none for a clip with no
+/// parent.
+fn rigid_of(timeline: &Timeline, clip: &Clip, canvas: Pt, position: f64) -> Option<Rigid> {
+    clip.parent.as_deref().filter(|id| !id.is_empty()).map(|_| {
+        Rigid::by(
+            parents_at(timeline, clip, canvas, position),
+            canvas,
+            PER_PIXEL,
+            canvas.1,
+        )
+    })
 }
 
 /// Active 3D world-space transform, world center (`[0.5, 0.5, 0.0]` on the lifted plane, matching
@@ -457,7 +478,7 @@ pub(super) fn world_frame_of(
         clip_time,
         parents: taken.moved,
         carried: taken.carried(canvas, PER_PIXEL, canvas.1),
-        rigged: rigged_of(clip, &taken, canvas),
+        rigged: rigid_of(timeline, clip, canvas, start + clip_time),
         start,
     };
     let flat = flat_placement(clip, &scene);
@@ -507,7 +528,8 @@ fn flat_placement(clip: &Clip, scene: &Scene) -> Affine {
 }
 
 /// Transform a clip-local world-space displacement vector `delta` by how `clip`'s parents carry
-/// it as one rigid thing (`Taken::rigged`), matching `kerf-compose`'s `geodesic_mesh_plane`.
+/// it, each in turn as one rigid thing (kerf-geom's `Rigid`), matching `kerf-compose`'s
+/// `geodesic_mesh_plane`.
 pub(super) fn carried_vec_of(
     timeline: &Timeline,
     clip: &Clip,
@@ -517,8 +539,7 @@ pub(super) fn carried_vec_of(
     let canvas = canvas_of(timeline);
     let start = clip.timeline_start;
     let clip_time = (position - start).clamp(0.0, clip.duration.max(0.0));
-    let taken = taken_by_parents(timeline, clip, canvas, start + clip_time);
-    match rigged_of(clip, &taken, canvas) {
+    match rigid_of(timeline, clip, canvas, start + clip_time) {
         Some(rig) => vec_minus(rig.point(delta), rig.point([0.0; 3])),
         None => delta,
     }
@@ -635,7 +656,7 @@ fn in_the_world(
     scene: &Scene,
     flat: &Affine,
     carried: Option<&Affine3>,
-    rigged: Option<&Rigged>,
+    rigged: Option<&Rigid>,
 ) -> Affine3 {
     let canvas = scene.canvas;
     let center = (canvas.0 / 2.0, canvas.1 / 2.0);

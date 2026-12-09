@@ -27,7 +27,7 @@ use kerf_draw::effect::Files;
 use kerf_draw::source::{premultiplied, PictureSource, SourceRun};
 use kerf_draw::text::{self, Justify, Text};
 use kerf_draw::{mask, Affine, Affine3, Blend, Image, Rect, Vec2};
-use kerf_geom::place::{fitted, Camera, Geometry, Lens, Parent, Rigged, Taken};
+use kerf_geom::place::{fitted, Camera, Geometry, Lens, Parent, Rigid, Taken};
 use kerf_model::{
     Catalog, Clip, Content, Domain, Effect, FxDef, Id, Media, MotionPath, Param, ParamType, Params,
     PastEnd, Project, Rate, Rgba, Sequence, Time, TimeMap, Track, TrackKind, Value,

@@ -387,12 +387,12 @@ fn geodesic_mesh_plane(
     let mut across = times(rx, len_x * sx_sign);
     let mut down = times(ry, len_y * sy_sign);
     let mut middle = pose.trans;
-    // Its parents take it as one rigid thing, as they take a camera or a light: its middle
-    // where they move a point, and its sides turned as they turn. Across the frame they move it
-    // as they move any clip, not only in depth, so a parent's `x`, `y` and `rotation` move it as
-    // much as its `z`, `rotate_x` and `rotate_y` do; for a parent at its own size that is
-    // `parent · pose` in SE(3). Its sides are already as long as a parent's `scale` makes them
-    // (`to_output` holds it), so they are only turned here.
+    // Its parents take it as one rigid thing, each in turn as it takes a camera or a light: its
+    // middle where they move a point, and its sides turned as they turn. Across the frame they
+    // move it as they move any clip, not only in depth, so a parent's `x`, `y` and `rotation`
+    // move it as much as its `z`, `rotate_x` and `rotate_y` do; for parents at their own size
+    // that is `outermost · … · parent · pose` in SE(3). Its sides are already as long as a
+    // parent's `scale` makes them (`to_output` holds it), so they are only turned here.
     if let Some(rig) = scene.rigged.get(&clip.id) {
         across = rig.way(across);
         down = rig.way(down);
@@ -730,10 +730,9 @@ pub(super) struct Scene {
     /// one thing with them, turned about places in the world and moved back, which keeps every
     /// length and every angle of it.
     carried: HashMap<Id, Affine3>,
-    /// How its parents have moved each parented clip in depth, by the clip, as they move a camera or
-    /// a light ([`Taken::rigged`]): across the frame and then in depth. A mesh that holds a rigid
-    /// pose of its own (`geodesic=true`) is moved so, as one thing with them.
-    rigged: HashMap<Id, Rigged>,
+    /// How its parents move each parented clip in depth, by the clip, if it holds a rigid pose of
+    /// its own (`geodesic=true` on a mesh): each in turn takes it as one rigid thing ([`Rigid`]).
+    rigged: HashMap<Id, Rigid>,
     /// Deterministic `kerf-sim` poses and twists (in frame heights) for `physics=dynamic` clips.
     pub(super) simulated: HashMap<Id, (kerf_geom::lie::Se3, kerf_geom::lie::Twist)>,
     /// Deterministic `kerf-sim` DEC deformed vertex buffers for `physics=cloth` clips.
@@ -1068,7 +1067,7 @@ impl Scene {
         let (eye, forward) = (seen_by.eye, seen_by.forward);
         // Every clip in depth that shows, on a track that shows or not: an effect may read a
         // hidden one. What is on one parent goes where it takes all of it, worked out once.
-        let mut taken: HashMap<&Id, (Option<Affine3>, Rigged)> = HashMap::new();
+        let mut taken: HashMap<&Id, (Option<Affine3>, Rigid)> = HashMap::new();
         let mut carried = HashMap::new();
         let mut rigged = HashMap::new();
         let mut materials = HashMap::new();
@@ -1096,10 +1095,14 @@ impl Scene {
             if simulated.contains_key(&clip.id) {
                 continue;
             }
-            let (by, rig) = *taken.entry(parent).or_insert_with(|| {
-                let taken = sequence.taken_by_parents(clip, at);
-                (carried_by(&taken), taken.rigged(canvas, per, height))
-            });
+            let (by, rig) = taken
+                .entry(parent)
+                .or_insert_with(|| {
+                    let taken = sequence.taken_by_parents(clip, at);
+                    let rigid = sequence.rigid_by_parents(clip, at, per, height);
+                    (carried_by(&taken), rigid)
+                })
+                .clone();
             if let Some(by) = by {
                 carried.insert(clip.id.clone(), by);
             }
