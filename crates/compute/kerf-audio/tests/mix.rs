@@ -160,6 +160,41 @@ fn a_mix_is_the_same_every_time() {
     assert!(first == again);
 }
 
+/// Where nothing holds what it heard (placing, trimming, gain and pan however they move,
+/// crossfades, playing backward, buses' levels, nested sequences), a mix started anywhere, as
+/// playback starts one where it seeks, is the rest of one started earlier, sample for sample.
+#[test]
+fn a_mix_started_anywhere_is_the_rest_of_one_started_before() {
+    let project = project(
+        "\
+sequence s1 rate=24 size=64x36 audio=48000
+  bus b gain=-3 pan=0.2
+  track A1 audio bus=b
+    clip a1 media=a src=0s at=0s dur=2s
+      set gain={0f:-12 12f:0:ease 40f:-6} pan={0f:-1 48f:1:ease-in}
+    clip a2 media=b src=1s at=2s dur=2s
+    transition x1 from=a1 to=a2 fx=crossfade@1 dur=12f curve=equal-power
+  track A2 audio
+    clip r1 media=c src=1s at=0.5s dur=1.5s speed=-1
+    clip n1 seq=inner src=0.5s at=2s dur=2s
+      set gain=-2
+sequence inner rate=24 size=64x36 audio=48000
+  bus ib gain=-4
+  track B1 audio bus=ib
+    clip i1 media=c src=0s at=0s dur=3s
+  track B2 audio
+    clip i2 media=a src=0s at=1s dur=2s
+",
+    );
+    let program = program(&project);
+    let frames = 4 * RATE as usize;
+    let whole = program.render(sources(), 0, frames);
+    for at in [1usize, 4_801, 47_999, 96_000, 100_003, 150_000] {
+        let rest = program.render(sources(), at as i64, frames - at);
+        assert!(rest == whole[at * 2..], "started at {at}");
+    }
+}
+
 #[test]
 fn silence_in_is_silence_out() {
     let project = project(EVERYTHING);
