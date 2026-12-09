@@ -1156,34 +1156,8 @@ impl Scene {
             "extensionsUsed",
             self.extensions.iter().map(|e| Json::text(e)).collect(),
         );
-        encode_glb(&gltf, &self.bin.buf)
+        kerf_geom::glb::write(gltf.to_text().as_bytes(), &self.bin.buf)
     }
-}
-
-/// The container of a glTF JSON object and its buffer, each padded to a multiple of four.
-fn encode_glb(gltf: &Json, bin: &[u8]) -> Vec<u8> {
-    const MAGIC: u32 = 0x4654_6C67;
-    const JSON: u32 = 0x4E4F_534A;
-    const BIN: u32 = 0x004E_4942;
-    let mut json = gltf.to_text().into_bytes();
-    while !json.len().is_multiple_of(4) {
-        json.push(b' ');
-    }
-    let padded = bin.len().next_multiple_of(4);
-    let total = 12 + 8 + json.len() + if bin.is_empty() { 0 } else { 8 + padded };
-    let mut out = Vec::with_capacity(total);
-    for word in [MAGIC, 2, total as u32, json.len() as u32, JSON] {
-        out.extend_from_slice(&word.to_le_bytes());
-    }
-    out.extend_from_slice(&json);
-    if !bin.is_empty() {
-        for word in [padded as u32, BIN] {
-            out.extend_from_slice(&word.to_le_bytes());
-        }
-        out.extend_from_slice(bin);
-        out.resize(total, 0);
-    }
-    out
 }
 
 /// The `.glb` of a scene whose spec's paths are from `base_dir`.

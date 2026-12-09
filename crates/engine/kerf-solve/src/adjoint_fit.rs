@@ -31,6 +31,7 @@ use crate::interior_flow::{
 use crate::proxy::{
     euclidean_dt, follow_with_recovery, rasterize_outline_mask, score_masks, BinaryMask, MaskScore,
 };
+use kerf_geom::glb::{self, json::Named};
 use kerf_media::error::{EngineError, Result};
 use serde_json::Value;
 
@@ -1649,134 +1650,58 @@ const NO_CAGE_ASKED: &str = "no cage was asked for";
 /// is told as no cage, and its mesh is fitted rigidly.
 fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
     let bytes = std::fs::read(path)?;
-    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
-        return Err(EngineError::msg(format!(
+    let file = glb::Glb::parse(&bytes).map_err(|error| match error {
+        glb::Error::TooShort { .. } | glb::Error::NotGlb => EngineError::msg(format!(
             "`{}` is not a binary glTF 2.0 (.glb) file",
             path.display()
-        )));
-    }
-    let read_u32 = |at: usize| -> Result<usize> {
-        let slice = bytes
-            .get(at..at + 4)
-            .ok_or_else(|| EngineError::msg("truncated GLB header"))?;
-        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize)
-    };
-    let json_len = read_u32(12)?;
-    let json_end = 20 + json_len;
-    let json_bytes = bytes
-        .get(20..json_end)
-        .ok_or_else(|| EngineError::msg("truncated GLB JSON chunk"))?;
-    let root: Value = serde_json::from_slice(json_bytes)
+        )),
+        error => EngineError::msg(format!("GLB `{}`: {error}", path.display())),
+    })?;
+    let root: Value = serde_json::from_slice(file.json)
         .map_err(|e| EngineError::msg(format!("invalid GLB JSON: {e}")))?;
-    let bin_start = json_end + 8;
-    let bin_len = if bytes.len() >= bin_start {
-        read_u32(json_end)?
-    } else {
-        0
-    };
-    let bin = bytes.get(bin_start..bin_start + bin_len).unwrap_or(&[]);
-
-    let accessors = root["accessors"]
-        .as_array()
-        .ok_or_else(|| EngineError::msg("GLB missing accessors"))?;
-    let views = root["bufferViews"]
-        .as_array()
-        .ok_or_else(|| EngineError::msg("GLB missing bufferViews"))?;
-    let meshes = root["meshes"]
-        .as_array()
-        .ok_or_else(|| EngineError::msg("GLB missing meshes"))?;
-
-    let slice_of = |acc_idx: usize| -> Result<(&[u8], usize, u64, usize)> {
-        let acc = accessors
-            .get(acc_idx)
-            .ok_or_else(|| EngineError::msg("GLB accessor index out of bounds"))?;
-        let bv_idx = acc["bufferView"]
-            .as_u64()
-            .ok_or_else(|| EngineError::msg("GLB accessor missing bufferView"))?
-            as usize;
-        let bv = views
-            .get(bv_idx)
-            .ok_or_else(|| EngineError::msg("GLB bufferView index out of bounds"))?;
-        let bv_off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
-        let bv_len = bv["byteLength"].as_u64().unwrap_or(0) as usize;
-        let acc_off = acc["byteOffset"].as_u64().unwrap_or(0) as usize;
-        let start = bv_off
-            .checked_add(acc_off)
-            .ok_or_else(|| EngineError::msg("GLB accessor offset overflow"))?;
-        let bv_end = bv_off
-            .checked_add(bv_len)
-            .ok_or_else(|| EngineError::msg("GLB bufferView length overflow"))?;
-        if start > bv_end {
-            return Err(EngineError::msg("GLB accessor offset past bufferView end"));
+    for (list, missing) in [
+        ("accessors", "GLB missing accessors"),
+        ("bufferViews", "GLB missing bufferViews"),
+        ("meshes", "GLB missing meshes"),
+    ] {
+        if !root[list].is_array() {
+            return Err(EngineError::msg(missing));
         }
-        let count = acc["count"].as_u64().unwrap_or(0) as usize;
-        let comp = acc["componentType"].as_u64().unwrap_or(0);
-        let stride = bv["byteStride"].as_u64().unwrap_or(0) as usize;
-        let data = bin
-            .get(start..bv_end)
-            .ok_or_else(|| EngineError::msg("GLB bufferView out of bounds"))?;
-        Ok((data, count, comp, stride))
+    }
+    let doc = glb::json::Document::of(&root);
+    // A `.glb`'s one buffer is its binary chunk.
+    let buffers = [file.bin.unwrap_or_default()];
+    let elements = |accessor: Named| {
+        doc.elements(accessor, &buffers)
+            .map_err(|error| EngineError::msg(format!("GLB: {error}")))
     };
 
-    let nodes = root["nodes"].as_array();
+    let nodes = &doc.nodes;
     let mut node_worlds: Vec<[f64; 16]> = Vec::new();
     let mut node_parents: Vec<Option<usize>> = Vec::new();
     // Each mesh a node holds: the mesh, where the node puts it, and the skin the node gives it.
-    let mut mesh_instances: Vec<(usize, [f64; 16], Option<u64>)> = Vec::new();
+    let mut mesh_instances: Vec<(usize, [f64; 16], Option<usize>)> = Vec::new();
     let mul_mat4 = |a: [f64; 16], b: [f64; 16]| -> [f64; 16] {
         (kerf_geom::Mat4::from_col_major_f64(a) * kerf_geom::Mat4::from_col_major_f64(b))
             .to_col_major_f64()
     };
     let ident4 = kerf_geom::Mat4::IDENTITY.to_col_major_f64();
-    let local_mat4 = |node: &Value| -> [f64; 16] {
-        if let Some(m) = node["matrix"].as_array()
-            && m.len() == 16
-        {
-            let mut out = ident4;
-            for (i, v) in m.iter().enumerate() {
-                out[i] = v.as_f64().unwrap_or(ident4[i]);
-            }
-            return out;
+    let local_mat4 = |node: &glb::json::Node| -> [f64; 16] {
+        if let Some(m) = node.matrix {
+            return m;
         }
-        let t = node["translation"].as_array().map_or([0.0; 3], |a| {
-            [
-                a.first().and_then(Value::as_f64).unwrap_or(0.0),
-                a.get(1).and_then(Value::as_f64).unwrap_or(0.0),
-                a.get(2).and_then(Value::as_f64).unwrap_or(0.0),
-            ]
-        });
-        let r = node["rotation"]
-            .as_array()
-            .map_or([0.0, 0.0, 0.0, 1.0], |a| {
-                [
-                    a.first().and_then(Value::as_f64).unwrap_or(0.0),
-                    a.get(1).and_then(Value::as_f64).unwrap_or(0.0),
-                    a.get(2).and_then(Value::as_f64).unwrap_or(0.0),
-                    a.get(3).and_then(Value::as_f64).unwrap_or(1.0),
-                ]
-            });
-        let s = node["scale"].as_array().map_or([1.0; 3], |a| {
-            [
-                a.first().and_then(Value::as_f64).unwrap_or(1.0),
-                a.get(1).and_then(Value::as_f64).unwrap_or(1.0),
-                a.get(2).and_then(Value::as_f64).unwrap_or(1.0),
-            ]
-        });
+        let t = node.translation.unwrap_or([0.0; 3]);
+        let r = node.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let s = node.scale.unwrap_or([1.0; 3]);
         let rot = kerf_geom::lie::Quat::new(r[3], r[0], r[1], r[2]).normalized();
         kerf_geom::Mat4::from_trs(t, rot, s).to_col_major_f64()
     };
-    if let Some(nodes) = nodes
-        && !nodes.is_empty()
-    {
+    if !nodes.is_empty() {
         let mut parent_of = vec![None::<usize>; nodes.len()];
         for (pi, node) in nodes.iter().enumerate() {
-            if let Some(children) = node["children"].as_array() {
-                for ch in children {
-                    if let Some(ci) = ch.as_u64().map(|v| v as usize)
-                        && ci < nodes.len()
-                    {
-                        parent_of[ci] = Some(pi);
-                    }
+            for &ci in node.children.iter().flatten() {
+                if ci < nodes.len() {
+                    parent_of[ci] = Some(pi);
                 }
             }
         }
@@ -1802,23 +1727,23 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
                 };
                 computed[k] = true;
             }
-            if let Some(mi) = nodes[ni]["mesh"].as_u64().map(|v| v as usize)
-                && mi < meshes.len()
+            if let Some(mi) = nodes[ni].mesh
+                && mi < doc.meshes.len()
             {
-                mesh_instances.push((mi, node_worlds[ni], nodes[ni]["skin"].as_u64()));
+                mesh_instances.push((mi, node_worlds[ni], nodes[ni].skin));
             }
         }
         node_parents = parent_of;
     }
     if mesh_instances.is_empty() {
-        for mi in 0..meshes.len() {
+        for mi in 0..doc.meshes.len() {
             mesh_instances.push((mi, ident4, None));
         }
     }
 
     // The cage, gathered beside the corners it moves: the one skin every primitive hangs on,
     // and each corner's joints and weights in the order the corners are read.
-    let mut cage_skin: Option<u64> = None;
+    let mut cage_skin: Option<usize> = None;
     let mut cage_joints: Vec<[u16; 4]> = Vec::new();
     let mut cage_weights: Vec<[f32; 4]> = Vec::new();
     let mut no_cage: Option<&'static str> = (!want_cage).then_some(NO_CAGE_ASKED);
@@ -1826,18 +1751,22 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
     let mut positions: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<[u32; 3]> = Vec::new();
     for (mesh_idx, world_m, node_skin) in mesh_instances {
-        let Some(prims) = meshes[mesh_idx]["primitives"].as_array() else {
-            continue;
-        };
-        for prim in prims {
-            let Some(pos_idx) = prim["attributes"]["POSITION"].as_u64() else {
+        for prim in &doc.meshes[mesh_idx].primitives {
+            let Some(pos_idx) = prim.attributes.position.filter(|named| named.0.is_some()) else {
                 continue;
             };
-            let (pdata, pcount, pcomp, pstride_raw) = slice_of(pos_idx as usize)?;
-            let pstride = pstride_raw.max(12);
-            if pcomp != 5126 || (pcount > 0 && (pcount - 1) * pstride + 12 > pdata.len()) {
-                continue;
-            }
+            // Corners that are not three floats each, or that run past their view, are passed
+            // over with their primitive.
+            let corners = match doc.elements(pos_idx, &buffers) {
+                Ok(corners)
+                    if corners.component() == glb::Component::F32 && corners.across() == 3 =>
+                {
+                    corners
+                }
+                Ok(_) | Err(glb::Error::PastView | glb::Error::NoComponentType) => continue,
+                Err(error) => return Err(EngineError::msg(format!("GLB: {error}"))),
+            };
+            let pcount = corners.len();
             if no_cage.is_none() {
                 let bound = match (node_skin, cage_skin) {
                     (None, _) => Err("its mesh has no skin"),
@@ -1851,7 +1780,7 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
                     }
                     (Some(skin), _) => {
                         cage_skin = Some(skin);
-                        read_vertex_bones(&slice_of, prim, pcount)
+                        read_vertex_bones(&doc, &buffers, prim, pcount)
                     }
                 };
                 match bound {
@@ -1863,68 +1792,21 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
                 }
             }
             let base = positions.len() as u32;
-            for i in 0..pcount {
-                let o = i * pstride;
-                let x = f64::from(f32::from_le_bytes([
-                    pdata[o],
-                    pdata[o + 1],
-                    pdata[o + 2],
-                    pdata[o + 3],
-                ]));
-                let y = f64::from(f32::from_le_bytes([
-                    pdata[o + 4],
-                    pdata[o + 5],
-                    pdata[o + 6],
-                    pdata[o + 7],
-                ]));
-                let z = f64::from(f32::from_le_bytes([
-                    pdata[o + 8],
-                    pdata[o + 9],
-                    pdata[o + 10],
-                    pdata[o + 11],
-                ]));
+            for &[x, y, z] in corners.numbers(false).as_chunks::<3>().0 {
                 let wx = world_m[0] * x + world_m[4] * y + world_m[8] * z + world_m[12];
                 let wy = world_m[1] * x + world_m[5] * y + world_m[9] * z + world_m[13];
                 let wz = world_m[2] * x + world_m[6] * y + world_m[10] * z + world_m[14];
                 positions.push([wx as f32, wy as f32, wz as f32]);
             }
-            if let Some(ind_idx) = prim["indices"].as_u64() {
-                let (idata, icount, icomp, istride_raw) = slice_of(ind_idx as usize)?;
-                let mut flat: Vec<u32> = Vec::with_capacity(icount);
-                match icomp {
-                    5125 => {
-                        let s = istride_raw.max(4);
-                        for i in 0..icount {
-                            let o = i * s;
-                            if o + 4 <= idata.len() {
-                                flat.push(u32::from_le_bytes([
-                                    idata[o],
-                                    idata[o + 1],
-                                    idata[o + 2],
-                                    idata[o + 3],
-                                ]));
-                            }
-                        }
-                    }
-                    5123 => {
-                        let s = istride_raw.max(2);
-                        for i in 0..icount {
-                            let o = i * s;
-                            if o + 2 <= idata.len() {
-                                flat.push(u32::from(u16::from_le_bytes([idata[o], idata[o + 1]])));
-                            }
-                        }
-                    }
-                    5121 => {
-                        let s = istride_raw.max(1);
-                        for i in 0..icount {
-                            let o = i * s;
-                            if o < idata.len() {
-                                flat.push(u32::from(idata[o]));
-                            }
-                        }
-                    }
-                    _ => {}
+            if let Some(ind_idx) = prim.indices.filter(|named| named.0.is_some()) {
+                let told = elements(ind_idx)?;
+                let component = told.component();
+                let flat: Vec<u32> = told
+                    .iter()
+                    .filter_map(|element| component.index(element))
+                    .collect();
+                if flat.iter().any(|&index| index as usize >= pcount) {
+                    return Err(EngineError::msg("GLB: an index is past its points"));
                 }
                 for tri in flat.as_chunks::<3>().0 {
                     indices.push([base + tri[0], base + tri[1], base + tri[2]]);
@@ -1947,27 +1829,21 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
         (Some(why), _) => Err(why),
         (None, None) => Err("its mesh has no skin"),
         (None, Some(skin)) => (|| {
-            let skin = &root["skins"][skin as usize];
-            let joint_nodes: Vec<usize> = skin["joints"]
-                .as_array()
-                .map(|joints| {
-                    joints
-                        .iter()
-                        .filter_map(|joint| joint.as_u64().map(|node| node as usize))
-                        .collect()
-                })
+            let skin = doc.skins.get(skin);
+            let joint_nodes: Vec<usize> = skin
+                .and_then(|skin| skin.joints.clone())
                 .unwrap_or_default();
-            let all_nodes = nodes.map_or(&[][..], Vec::as_slice);
             if joint_nodes.len() < 2 {
                 return Err("its skin has fewer than two handles");
             }
-            if joint_nodes.iter().any(|&node| node >= all_nodes.len()) {
+            if joint_nodes.iter().any(|&node| node >= nodes.len()) {
                 return Err("its skin names a joint the file does not have");
             }
-            let binds = match skin["inverseBindMatrices"].as_u64() {
-                Some(accessor) => read_mat4s(&slice_of, accessor as usize)
-                    .ok_or("its skin's binds do not read")?,
-                None => vec![ident4; joint_nodes.len()],
+            let binds = match skin.and_then(|skin| skin.inverse_bind_matrices) {
+                Some(accessor) if accessor.0.is_some() => {
+                    read_mat4s(&doc, &buffers, accessor).ok_or("its skin's binds do not read")?
+                }
+                _ => vec![ident4; joint_nodes.len()],
             };
             if binds.len() < joint_nodes.len() {
                 return Err("its skin has fewer binds than joints");
@@ -1992,14 +1868,14 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
                 let off = 1e-5 * (1.0 + anchor.iter().fold(0.0f64, |most, a| most.max(a.abs())));
                 let bound_there = (0..3).all(|axis| (bind[12 + axis] + anchor[axis]).abs() <= off);
                 if !near_identity3(&world)
-                    || !near_identity3(&local_mat4(&all_nodes[node]))
+                    || !near_identity3(&local_mat4(&nodes[node]))
                     || !near_identity3(bind)
                     || !bound_there
                 {
                     return Err("its skin is not a cage of handles bound where they rest");
                 }
                 anchors.push(anchor);
-                names.push(all_nodes[node]["name"].as_str().unwrap_or("").to_owned());
+                names.push(nodes[node].name.clone().unwrap_or_default());
             }
             if cage_joints.len() != positions.len() {
                 return Err("its skin does not cover every corner");
@@ -2047,102 +1923,60 @@ fn near_identity4(m: &[f64; 16]) -> bool {
     near_identity3(m) && [12usize, 13, 14].iter().all(|&at| m[at].abs() <= 1e-6)
 }
 
-/// What one accessor holds, as the reader's `slice_of` gives it: bytes, count, component type,
-/// and stride.
-type GlbSlice<'a> = (&'a [u8], usize, u64, usize);
-
-/// One component of an accessor's element as a number: a float, or an unsigned byte or short.
-fn glb_component(data: &[u8], at: usize, component: u64) -> Option<f64> {
-    match component {
-        5126 => {
-            let b = data.get(at..at + 4)?;
-            Some(f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
-        }
-        5123 => {
-            let b = data.get(at..at + 2)?;
-            Some(f64::from(u16::from_le_bytes([b[0], b[1]])))
-        }
-        5121 => data.get(at).map(|b| f64::from(*b)),
-        _ => None,
-    }
-}
-
-/// How many bytes one component of `component` type takes.
-fn glb_component_width(component: u64) -> usize {
-    match component {
-        5126 | 5125 => 4,
-        5123 | 5122 => 2,
-        _ => 1,
-    }
-}
-
 /// Each corner's joints and how much of it each holds.
 type VertexBones = (Vec<[u16; 4]>, Vec<[f32; 4]>);
 
 /// `JOINTS_0` and `WEIGHTS_0` of one primitive of `count` corners. Weights written as bytes or
 /// shorts are shares of the largest the type holds, as glTF says.
-fn read_vertex_bones<'a>(
-    slice_of: &impl Fn(usize) -> Result<GlbSlice<'a>>,
-    prim: &Value,
+fn read_vertex_bones(
+    doc: &glb::json::Document,
+    buffers: &[&[u8]],
+    prim: &glb::json::Primitive,
     count: usize,
 ) -> std::result::Result<VertexBones, &'static str> {
     const UNREAD: &str = "its skin's joints and weights do not read";
-    let attribute = |name: &str| {
-        let accessor = prim["attributes"][name].as_u64().ok_or(UNREAD)?;
-        let (data, n, component, stride) = slice_of(accessor as usize).map_err(|_| UNREAD)?;
-        if n != count {
+    let attribute = |told: Option<Named>| {
+        let told = told.filter(|named| named.0.is_some()).ok_or(UNREAD)?;
+        let elements = doc.elements(told, buffers).map_err(|_| UNREAD)?;
+        if elements.len() != count || elements.across() != 4 {
             return Err(UNREAD);
         }
-        let width = glb_component_width(component);
-        Ok((data, component, width, stride.max(4 * width)))
+        Ok(elements)
     };
-    let (jdata, jcomp, jwidth, jstride) = attribute("JOINTS_0")?;
-    let (wdata, wcomp, wwidth, wstride) = attribute("WEIGHTS_0")?;
-    if !matches!(jcomp, 5121 | 5123) || !matches!(wcomp, 5126 | 5121 | 5123) {
+    let joints = attribute(prim.attributes.joints)?;
+    let weights = attribute(prim.attributes.weights)?;
+    use glb::Component::{F32, U16, U8};
+    if !matches!(joints.component(), U8 | U16) || !matches!(weights.component(), F32 | U8 | U16) {
         return Err(UNREAD);
     }
-    let whole = match wcomp {
-        5121 => 255.0,
-        5123 => 65_535.0,
-        _ => 1.0,
-    };
-    let mut joints = Vec::with_capacity(count);
-    let mut weights = Vec::with_capacity(count);
-    for corner in 0..count {
-        let (mut js, mut ws) = ([0u16; 4], [0.0f32; 4]);
-        for slot in 0..4 {
-            let joint =
-                glb_component(jdata, corner * jstride + slot * jwidth, jcomp).ok_or(UNREAD)?;
-            let weight =
-                glb_component(wdata, corner * wstride + slot * wwidth, wcomp).ok_or(UNREAD)?;
-            js[slot] = joint as u16;
-            ws[slot] = (weight / whole) as f32;
-        }
-        joints.push(js);
-        weights.push(ws);
-    }
+    let joints = joints
+        .numbers(false)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|four| four.map(|joint| joint as u16))
+        .collect();
+    let weights = weights
+        .numbers(true)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|four| four.map(|weight| weight as f32))
+        .collect();
     Ok((joints, weights))
 }
 
 /// An accessor of 4x4 float matrices, column-major as glTF writes them.
-fn read_mat4s<'a>(
-    slice_of: &impl Fn(usize) -> Result<GlbSlice<'a>>,
-    accessor: usize,
+fn read_mat4s(
+    doc: &glb::json::Document,
+    buffers: &[&[u8]],
+    accessor: Named,
 ) -> Option<Vec<[f64; 16]>> {
-    let (data, count, component, stride) = slice_of(accessor).ok()?;
-    if component != 5126 {
+    let elements = doc.elements(accessor, buffers).ok()?;
+    if elements.component() != glb::Component::F32 || elements.across() != 16 {
         return None;
     }
-    let stride = stride.max(64);
-    (0..count)
-        .map(|index| {
-            let mut m = [0.0f64; 16];
-            for (at, value) in m.iter_mut().enumerate() {
-                *value = glb_component(data, index * stride + at * 4, 5126)?;
-            }
-            Some(m)
-        })
-        .collect()
+    Some(elements.numbers(false).as_chunks::<16>().0.to_vec())
 }
 
 fn push_proxy_box(
