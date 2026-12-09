@@ -245,6 +245,7 @@ impl Runtime {
                 self.state.past.push(HistoryEntry {
                     script: edited.script,
                     project: Arc::new(before),
+                    files: change.files_before.clone(),
                 });
                 bound_history(&mut self.state.past);
                 self.state.future.clear();
@@ -267,7 +268,8 @@ impl Runtime {
                     .change
                     .as_ref()
                     .ok_or_else(|| missing(direction.name()))?;
-                let (project, past, future, _) = self.stepped(direction);
+                let (project, past, future, _) =
+                    self.stepped(direction, Some(change.files_before.clone()))?;
                 verify_change(change, &project, &catalog, record.sequence)?;
                 self.state.project = project;
                 self.state.past = past;

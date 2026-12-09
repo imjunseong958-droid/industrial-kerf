@@ -7,8 +7,8 @@ use crate::author::timestamp;
 use crate::kernel::{self, Edit, Edited};
 use crate::store::{JournalAction, ProposalMeta, ProposalReceipt, ProposalRecord};
 use crate::{
-    unique_id, Author, ErrorCode, PendingProposal, ProposalEntry, ProposalFreshness,
-    ProposalStatus, ProposalVersion, RuntimeError, StateSnapshot, MAX_PROPOSALS,
+    cas, unique_id, Author, ErrorCode, FileChange, PendingProposal, ProposalEntry,
+    ProposalFreshness, ProposalStatus, ProposalVersion, RuntimeError, StateSnapshot, MAX_PROPOSALS,
 };
 use kerf_lang::NoFacts;
 use kerf_model::Project;
@@ -49,12 +49,14 @@ impl Runtime {
             source,
             &Author::kerf(),
             None,
+            &[],
         )
     }
 
-    /// Stage `script` as a proposal by `author`, beside any already open.
-    /// With `revises`, it replaces that open proposal as its next version,
-    /// which keeps the versions before it.
+    /// Stage `script` as a proposal by `author`, beside any already open, that writes
+    /// `files` besides the document when it is accepted. With `revises`, it replaces that
+    /// open proposal as its next version, which keeps the versions before it.
+    #[allow(clippy::too_many_arguments)]
     pub fn stage_script_proposal_by(
         &mut self,
         request_key: &str,
@@ -63,6 +65,7 @@ impl Runtime {
         source: Option<&str>,
         author: &Author,
         revises: Option<&str>,
+        files: &[FileChange],
     ) -> Result<StateSnapshot, RuntimeError> {
         if request_key.trim().is_empty() {
             return Err(RuntimeError::new(
@@ -81,6 +84,14 @@ impl Runtime {
                 .map(|id| format!(":revises:{id}"))
                 .unwrap_or_default()
         );
+        let fingerprint = if files.is_empty() {
+            fingerprint
+        } else {
+            format!(
+                "{fingerprint}:files:{}",
+                serde_json::to_string(files).unwrap_or_default()
+            )
+        };
 
         if let Some(existing) = self
             .state
@@ -131,6 +142,7 @@ impl Runtime {
             }
         };
 
+        cas::check_changes(self.directory(), files)?;
         let catalog = self.catalog();
         let edited = edit.run(&self.state.project, &catalog, &self.facts())?;
         self.stage_edited(
@@ -140,12 +152,14 @@ impl Runtime {
             source.unwrap_or(script),
             author,
             revised,
+            files.to_vec(),
         )
     }
 
-    /// Keep `edited`, an edit of the project as it is, as an open proposal
-    /// by `author`: the next version of the open proposal at `revised`, or
-    /// a new one.
+    /// Keep `edited`, an edit of the project as it is that writes `files` besides the
+    /// document, as an open proposal by `author`: the next version of the open proposal at
+    /// `revised`, or a new one.
+    #[allow(clippy::too_many_arguments)]
     fn stage_edited(
         &mut self,
         request_key: &str,
@@ -154,6 +168,7 @@ impl Runtime {
         source: &str,
         author: &Author,
         revised: Option<usize>,
+        files: Vec<FileChange>,
     ) -> Result<StateSnapshot, RuntimeError> {
         let base_revision = self.state.revision;
         let catalog = self.catalog();
@@ -176,6 +191,7 @@ impl Runtime {
             script: edited.script.clone(),
             source: source.clone(),
             document_diff: document_diff.clone(),
+            files,
         });
         let supersedes = revised.and_then(|index| {
             let PendingProposal::Pending { proposal_id, .. } =
@@ -295,6 +311,9 @@ impl Runtime {
         let catalog = self.catalog();
         let edited = kernel::forward(base, &self.state.project, &catalog, script)?;
         let author = proposal_meta(record).author;
+        let files = proposal_version(record, proposal_id)
+            .map(|version| version.files)
+            .unwrap_or_default();
         let source = edited.script.clone();
         self.stage_edited(
             request_key,
@@ -303,6 +322,7 @@ impl Runtime {
             &source,
             &author,
             Some(index),
+            files,
         )
     }
 
@@ -377,6 +397,7 @@ impl Runtime {
                     base_revision,
                     proposals,
                     Some(index),
+                    version.files,
                 )
             }
             PendingProposal::Accepted {
@@ -650,6 +671,7 @@ fn proposal_meta(record: &ProposalRecord) -> ProposalMeta {
             script: script.clone(),
             source: source.clone(),
             document_diff: document_diff.clone(),
+            files: Vec::new(),
         });
     }
     meta
@@ -767,6 +789,9 @@ pub(super) fn proposal_entry(record: &ProposalRecord, revision: u64) -> Proposal
         author: meta.author.clone(),
         version: shown.map_or(meta.version, |version| version.version),
         supersedes: meta.supersedes.clone(),
+        files: shown
+            .map(|version| version.files.clone())
+            .unwrap_or_default(),
         versions: meta.versions.clone(),
         staged: meta.staged.clone(),
     }

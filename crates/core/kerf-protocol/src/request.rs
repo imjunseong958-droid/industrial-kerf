@@ -1,8 +1,8 @@
 //! What a client asks of kerfd and what kerfd answers, one JSON object a line.
 
 use crate::{
-    Author, EditOp, ErrorCode, RenderCodec, RenderJob, RenderQuality, RenderStatus, RuntimeError,
-    StateSnapshot,
+    Author, EditOp, ErrorCode, FileChange, RenderCodec, RenderJob, RenderQuality, RenderStatus,
+    RuntimeError, StateSnapshot,
 };
 use serde::de::{self, value::MapDeserializer};
 use serde::{Deserialize, Serialize};
@@ -67,6 +67,10 @@ pub enum RuntimeRequest {
         /// The open proposal this one replaces as its next version.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revises: Option<String>,
+        /// The project files besides the document it writes when accepted, each blob already
+        /// in the project's content store.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<FileChange>,
     },
     /// Bring a stale open proposal onto the project as it is, at
     /// `baseRevision`: its operations run again there, each place they name

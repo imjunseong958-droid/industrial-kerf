@@ -8,7 +8,7 @@ use crate::store::{
     Change, HistoryEntry, ImportRecord, JournalAction, JournalImport, ProposalReceipt,
     ProposalRecord,
 };
-use crate::{EditOp, ErrorCode, RuntimeError, StateSnapshot};
+use crate::{cas, EditOp, ErrorCode, FileChange, RuntimeError, StateSnapshot};
 use kerf_model::Project;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -32,6 +32,7 @@ impl Runtime {
             base_revision,
             self.state.proposals.clone(),
             None,
+            Vec::new(),
         )
     }
 
@@ -50,11 +51,14 @@ impl Runtime {
             base_revision,
             self.state.proposals.clone(),
             None,
+            Vec::new(),
         )
     }
 
-    /// Apply `edit`, leaving `proposals`. `accepted` is the index of the
-    /// proposal the edit accepts, whose receipt keeps the state it leaves.
+    /// Apply `edit`, which writes `files` besides the document, leaving `proposals`.
+    /// `accepted` is the index of the proposal the edit accepts, whose receipt keeps the
+    /// state it leaves.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_edit_request(
         &mut self,
         actor: &str,
@@ -63,6 +67,7 @@ impl Runtime {
         base_revision: u64,
         proposals: Vec<ProposalRecord>,
         accepted: Option<usize>,
+        files: Vec<FileChange>,
     ) -> Result<StateSnapshot, RuntimeError> {
         let operation = format!("{actor}:{key}");
         let fingerprint = format!("{actor}:{base_revision}:{}", edit.fingerprint());
@@ -70,9 +75,14 @@ impl Runtime {
             return replayed;
         }
         self.check_revision(Some(base_revision))?;
+        cas::check_changes(self.directory(), &files)?;
         let catalog = self.catalog();
-        let (mut candidate, change) =
-            self.edit_candidate(edit.run(&self.state.project, &catalog, &self.facts())?);
+        let edited = edit.run(&self.state.project, &catalog, &self.facts())?;
+        let files_before = cas::snapshot(
+            self.directory(),
+            files.iter().map(|change| change.path.as_str()),
+        )?;
+        let (mut candidate, change) = self.edit_candidate(edited, files, files_before);
         candidate.proposals = proposals;
         candidate.revision_time = Some(timestamp());
         if let Some(index) = accepted {
@@ -147,7 +157,7 @@ impl Runtime {
         let (mut candidate, action, change) = if self.history(direction).is_empty() {
             (self.state.clone(), JournalAction::Noop, None)
         } else {
-            let (project, past, future, change) = self.stepped(direction);
+            let (project, past, future, change) = self.stepped(direction, None)?;
             let candidate = self.candidate_state(project, self.state.revision + 1, past, future);
             (candidate, direction.action(), Some(change))
         };
@@ -173,12 +183,15 @@ impl Runtime {
         }
     }
 
-    /// The project, past, and future after one undo or redo. The caller has
-    /// checked that the stack to take from is not empty.
+    /// The project, past, and future after one undo or redo, and how to journal it. The
+    /// files the entry puts back are read as they are now, to be put back in turn, unless
+    /// `left` says what they were, as a journal replayed does. The caller has checked that
+    /// the stack to take from is not empty.
     pub(super) fn stepped(
         &self,
         direction: Direction,
-    ) -> (Project, Vec<HistoryEntry>, Vec<HistoryEntry>, Change) {
+        left: Option<Vec<FileChange>>,
+    ) -> Result<(Project, Vec<HistoryEntry>, Vec<HistoryEntry>, Change), RuntimeError> {
         let (mut from, mut to) = match direction {
             Direction::Undo => (self.state.past.clone(), self.state.future.clone()),
             Direction::Redo => (self.state.future.clone(), self.state.past.clone()),
@@ -187,9 +200,17 @@ impl Runtime {
             .pop()
             .expect("history_step and replay check that the stack is not empty");
         let project = kernel::restore(&entry.project, &self.state.project);
+        let left = match left {
+            Some(left) => left,
+            None => cas::snapshot(
+                self.directory(),
+                entry.files.iter().map(|change| change.path.as_str()),
+            )?,
+        };
         to.push(HistoryEntry {
             script: entry.script,
             project: Arc::new(self.state.project.clone()),
+            files: left.clone(),
         });
         bound_history(&mut to);
         let catalog = self.catalog();
@@ -197,11 +218,13 @@ impl Runtime {
             script: None,
             document: None,
             digest: digest(&project, &catalog),
+            files: entry.files,
+            files_before: left,
         };
-        match direction {
+        Ok(match direction {
             Direction::Undo => (project, from, to, change),
             Direction::Redo => (project, to, from, change),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -254,8 +277,11 @@ impl Runtime {
             (ops, media_id, Some(clip_id))
         };
         let catalog = self.catalog();
-        let (mut candidate, change) =
-            self.edit_candidate(kernel::apply_ops(&self.state.project, &catalog, &ops)?);
+        let (mut candidate, change) = self.edit_candidate(
+            kernel::apply_ops(&self.state.project, &catalog, &ops)?,
+            Vec::new(),
+            Vec::new(),
+        );
         let media_id = media_id.to_string();
         let clip_id = clip_id.map(|clip| clip.to_string()).unwrap_or_default();
         let record = ImportRecord::new(
@@ -328,11 +354,11 @@ impl Runtime {
         replacement.reel.clone_from(&existing.reel);
         replacement.recipe.clone_from(&existing.recipe);
         let catalog = self.catalog();
-        let (mut candidate, change) = self.edit_candidate(kernel::replace_media(
-            &self.state.project,
-            &catalog,
-            replacement,
-        )?);
+        let (mut candidate, change) = self.edit_candidate(
+            kernel::replace_media(&self.state.project, &catalog, replacement)?,
+            Vec::new(),
+            Vec::new(),
+        );
         let operation = candidate.record_operation(operation, fingerprint);
         let proposals = candidate.proposals.clone();
         let snapshot = self.commit_candidate(

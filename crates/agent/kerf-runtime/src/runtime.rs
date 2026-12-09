@@ -11,9 +11,9 @@ use crate::store::{
 };
 use crate::timeline;
 use crate::{
-    validate_actor, Author, ErrorCode, MailboxMessage, PendingProposal, ProjectionStatus,
-    RenderJob, RenderRange, RuntimeError, RuntimeRequest, RuntimeResponse, StartRenderOptions,
-    StateSnapshot,
+    cas, validate_actor, Author, ErrorCode, FileChange, MailboxMessage, PendingProposal,
+    ProjectionStatus, RenderJob, RenderRange, RuntimeError, RuntimeRequest, RuntimeResponse,
+    StartRenderOptions, StateSnapshot,
 };
 use kerf_model::{Catalog, Project};
 use kerf_protocol::SOURCE_VERSION;
@@ -357,6 +357,14 @@ impl Runtime {
             }
         }
 
+        let written = match &event {
+            JournalEvent::Mutation {
+                change: Some(change),
+                ..
+            } => change.files.clone(),
+            _ => Vec::new(),
+        };
+        let held_before = held_blobs(&self.state);
         let sequence = self.journal_sequence + 1;
         let mut record = JournalRecord::from_event(sequence, candidate.revision, event);
         if revised {
@@ -372,6 +380,17 @@ impl Runtime {
         self.state = candidate;
         self.journal_sequence = sequence;
         self.journal_records_since_checkpoint += 1;
+        // As the document is, the files an edit writes are published once the journal has
+        // them. A start replays the history they are in, but never writes them over what a
+        // person may have changed in the folder since.
+        if let Err(error) = cas::materialize(self.directory(), &written) {
+            log::warn!(
+                "the files of revision {} were not all written: {}",
+                self.state.revision,
+                error.message
+            );
+        }
+        cas::release(self.directory(), &held_before, &held_blobs(&self.state));
         if project_changed {
             if self.materialize_project().is_ok() {
                 self.projection_status = ProjectionStatus::Current;
@@ -418,20 +437,28 @@ impl Runtime {
         })
     }
 
-    /// The state after an edit, with a history entry, and how to journal
-    /// it.
-    fn edit_candidate(&self, edited: Edited) -> (DurableState, Change) {
+    /// The state after an edit that writes `files` besides the document, which held
+    /// `files_before`, with a history entry, and how to journal it.
+    fn edit_candidate(
+        &self,
+        edited: Edited,
+        files: Vec<FileChange>,
+        files_before: Vec<FileChange>,
+    ) -> (DurableState, Change) {
         let catalog = self.catalog();
         let Edited { project, script } = edited;
         let change = Change {
             script: Some(script.clone()),
             document: None,
             digest: digest(&project, &catalog),
+            files,
+            files_before: files_before.clone(),
         };
         let mut past = self.state.past.clone();
         past.push(HistoryEntry {
             script,
             project: Arc::new(self.state.project.clone()),
+            files: files_before,
         });
         bound_history(&mut past);
         (
@@ -510,6 +537,7 @@ impl Runtime {
                 source,
                 author,
                 revises,
+                files,
             } => Ok(RuntimeResponse::State(self.stage_script_proposal_by(
                 &request_key,
                 base_revision,
@@ -517,6 +545,7 @@ impl Runtime {
                 source.as_deref(),
                 &author.unwrap_or_else(Author::kerf),
                 revises.as_deref(),
+                &files,
             )?)),
             RuntimeRequest::ForwardProposal {
                 proposal_id,
@@ -737,6 +766,22 @@ impl Runtime {
 }
 
 /// The digest a journaled change records of the project it produced.
+/// Every blob of the content store `state` names: what its history puts back and what its
+/// proposals write.
+fn held_blobs(state: &DurableState) -> std::collections::BTreeSet<String> {
+    let history = state.past.iter().chain(&state.future);
+    let proposed = state
+        .proposals
+        .iter()
+        .filter_map(|record| record.meta.as_ref())
+        .flat_map(|meta| &meta.versions);
+    cas::names(
+        history
+            .flat_map(|entry| &entry.files)
+            .chain(proposed.flat_map(|version| &version.files)),
+    )
+}
+
 fn digest(project: &Project, catalog: &Catalog) -> String {
     sha256_hex(kernel::print(project, catalog).as_bytes())
 }

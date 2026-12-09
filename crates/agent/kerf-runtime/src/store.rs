@@ -3,8 +3,8 @@
 
 use crate::kernel;
 use crate::{
-    io_error, Author, ErrorCode, PendingProposal, ProjectionStatus, ProposalVersion, RenderJob,
-    RuntimeError, StateSnapshot,
+    io_error, Author, ErrorCode, FileChange, PendingProposal, ProjectionStatus, ProposalVersion,
+    RenderJob, RuntimeError, StateSnapshot,
 };
 use fs2::FileExt;
 use kerf_model::{Catalog, Project};
@@ -85,6 +85,10 @@ impl Drop for RuntimeLock {
 pub(crate) struct HistoryEntry<P = Arc<Project>> {
     pub(crate) script: String,
     pub(crate) project: P,
+    /// The project files besides the document the edit wrote, as they are on the same side
+    /// as `project`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) files: Vec<FileChange>,
 }
 
 /// The project as it was at `revision`, kept from when the project moved on
@@ -106,6 +110,12 @@ pub(crate) struct Change {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) document: Option<String>,
     pub(crate) digest: String,
+    /// The project files besides the document as the change leaves them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) files: Vec<FileChange>,
+    /// Those files as they were before it: what undo, or redo after an undo, puts back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) files_before: Vec<FileChange>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +226,7 @@ impl PersistedCheckpoint {
                 .map(|entry| HistoryEntry {
                     script: entry.script.clone(),
                     project: kernel::print(&entry.project, catalog),
+                    files: entry.files.clone(),
                 })
                 .collect(),
             future: self
@@ -224,6 +235,7 @@ impl PersistedCheckpoint {
                 .map(|entry| HistoryEntry {
                     script: entry.script.clone(),
                     project: kernel::print(&entry.project, catalog),
+                    files: entry.files.clone(),
                 })
                 .collect(),
             journal_sequence: self.journal_sequence,
@@ -269,6 +281,7 @@ impl PersistedCheckpoint<String> {
                     Ok(HistoryEntry {
                         script: entry.script,
                         project: parse(entry.project)?,
+                        files: entry.files,
                     })
                 })
                 .collect::<Result<Vec<_>, RuntimeError>>()?,
@@ -279,6 +292,7 @@ impl PersistedCheckpoint<String> {
                     Ok(HistoryEntry {
                         script: entry.script,
                         project: parse(entry.project)?,
+                        files: entry.files,
                     })
                 })
                 .collect::<Result<Vec<_>, RuntimeError>>()?,

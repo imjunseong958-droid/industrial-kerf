@@ -449,6 +449,7 @@ impl RuntimeClient {
             source: source.map(str::to_owned),
             author: None,
             revises: None,
+            files: Vec::new(),
         })?)
     }
 
@@ -463,6 +464,31 @@ impl RuntimeClient {
         author: &Author,
         revises: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
+        self.stage_proposal_writing(
+            request_key,
+            base_revision,
+            script,
+            source,
+            author,
+            revises,
+            &[],
+        )
+    }
+
+    /// [`stage_script_proposal_by`](Self::stage_script_proposal_by), for a proposal that also
+    /// writes `files` besides the document when it is accepted, each blob already in the
+    /// project's content store ([`crate::cas`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_proposal_writing(
+        &self,
+        request_key: &str,
+        base_revision: u64,
+        script: &str,
+        source: Option<&str>,
+        author: &Author,
+        revises: Option<&str>,
+        files: &[crate::FileChange],
+    ) -> Result<StateSnapshot, RuntimeError> {
         expect_state(self.request(RuntimeRequest::StageScriptProposal {
             request_key: request_key.to_owned(),
             base_revision,
@@ -470,6 +496,7 @@ impl RuntimeClient {
             source: source.map(str::to_owned),
             author: Some(author.clone()),
             revises: revises.map(str::to_owned),
+            files: files.to_vec(),
         })?)
     }
 

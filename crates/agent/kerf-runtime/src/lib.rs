@@ -17,6 +17,7 @@
 //! kerf-protocol's, given out again from here; this crate is what carries it out.
 
 pub mod author;
+pub mod cas;
 pub mod crash;
 mod ipc;
 mod kernel;
@@ -36,17 +37,17 @@ pub use ipc::{
 /// For a client's own names to read as kerfd's do: one this build does not know is kept.
 pub use kerf_protocol::named;
 pub use kerf_protocol::{
-    validate_actor, Author, AuthorKind, EditKey, EditOp, EditParam, ErrorCode, GeneratorSpec,
-    Interp, MaskOutline, PendingProposal, ProjectionStatus, ProposalEntry, ProposalFreshness,
-    ProposalStatus, ProposalVersion, RateSpec, RenderCodec, RenderJob, RenderQuality, RenderRange,
-    RenderStatus, RequestEnvelope, RuntimeError, RuntimeRequest, RuntimeResponse, SpeedKeySpec,
-    StartRenderOptions, StateSnapshot, TimelineView, TrimSide, ViewClip, ViewEffect, ViewFxDef,
-    ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey, ViewParam, ViewParamDef,
-    ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack, ViewTrackKind, ViewTransition,
-    MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
+    validate_actor, Author, AuthorKind, EditKey, EditOp, EditParam, ErrorCode, FileChange,
+    GeneratorSpec, Interp, MaskOutline, PendingProposal, ProjectionStatus, ProposalEntry,
+    ProposalFreshness, ProposalStatus, ProposalVersion, RateSpec, RenderCodec, RenderJob,
+    RenderQuality, RenderRange, RenderStatus, RequestEnvelope, RuntimeError, RuntimeRequest,
+    RuntimeResponse, SpeedKeySpec, StartRenderOptions, StateSnapshot, TimelineView, TrimSide,
+    ViewClip, ViewEffect, ViewFxDef, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey,
+    ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack,
+    ViewTrackKind, ViewTransition, MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
 };
 pub use kernel::{
-    resolve_media_paths, resolve_media_paths_with_catalog, use_proxies, CachedFacts,
+    lower_ops, resolve_media_paths, resolve_media_paths_with_catalog, use_proxies, CachedFacts,
     RATE_NEEDS_EMPTY,
 };
 pub use projection::{

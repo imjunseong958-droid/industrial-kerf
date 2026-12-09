@@ -3,6 +3,7 @@
 
 use super::*;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 struct Project(PathBuf);
 
@@ -64,6 +65,7 @@ fn two_proposals_wait_together_and_accepting_one_stales_the_other() {
             None,
             &cursor(),
             None,
+            &[],
         )
         .unwrap();
     let cursor_id = staged_id(&both);
@@ -185,4 +187,122 @@ fn state_from_the_one_proposal_slot_still_loads() {
         Some(PendingProposal::Rejected { .. })
     ));
     assert_eq!(reopened.proposals[0].status.as_str(), "rejected");
+}
+
+/// Every file of the project folder but kerfd's own and the content store, by its bytes: what
+/// an edit and its undo must leave as they found it. The document's `retired=` is left out:
+/// an id an undo takes away stays retired, so that it never names another thing.
+fn folder(directory: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, at: &Path, into: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if name.starts_with(".kerf-runtime") || name.starts_with(crate::cas::CAS_FOLDER) {
+                continue;
+            }
+            if path.is_dir() {
+                walk(root, &path, into);
+            } else {
+                into.insert(name, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    walk(directory, directory, &mut files);
+    if let Some(document) = files.get_mut(crate::store::PROJECT_FILE) {
+        let text = String::from_utf8(document.clone()).unwrap();
+        let unretired: Vec<String> = text
+            .lines()
+            .map(|line| {
+                line.split(' ')
+                    .filter(|word| !word.starts_with("retired="))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        *document = unretired.join("\n").into_bytes();
+    }
+    files
+}
+
+#[test]
+fn a_proposals_files_are_written_with_it_and_undo_and_redo_put_them_back() {
+    let project = Project::new("files");
+    let mut runtime = project.open();
+    let dir = project.0.clone();
+    fs::write(dir.join("cast.kerfcast"), "kerf-cast 1\n").unwrap();
+    let before = folder(&dir);
+    let cast = crate::cas::put(&dir, b"kerf-cast 1\ncast Ada \"a keeper\"\n").unwrap();
+    let asset = crate::cas::put(&dir, b"glTF").unwrap();
+    let files = vec![
+        FileChange {
+            path: "cast.kerfcast".into(),
+            sha256: Some(cast),
+        },
+        FileChange {
+            path: "assets/prop.glb".into(),
+            sha256: Some(asset),
+        },
+    ];
+    let staged = runtime
+        .stage_script_proposal_by(
+            "files-1",
+            0,
+            "marker add at=0f as=m1",
+            None,
+            &cursor(),
+            None,
+            &files,
+        )
+        .unwrap();
+    let id = staged_id(&staged);
+    assert_eq!(entry(&staged, &id).files, files);
+    // Staged, nothing is written: the proposal waits for review.
+    assert_eq!(folder(&dir), before);
+    // One that names a blob the store has not is refused, and leaves nothing.
+    let missing = [FileChange {
+        path: "x.bin".into(),
+        sha256: Some("0".repeat(64)),
+    }];
+    let refused = runtime.stage_script_proposal_by(
+        "files-2",
+        0,
+        "marker add at=1f as=m2",
+        None,
+        &cursor(),
+        None,
+        &missing,
+    );
+    assert!(refused.is_err());
+    assert_eq!(runtime.snapshot().proposals.len(), 1);
+
+    let accepted = runtime
+        .accept_proposal(&id, "agent", "accept-1", 0)
+        .unwrap();
+    assert_eq!(accepted.revision, 1);
+    let after = folder(&dir);
+    assert_eq!(
+        after["cast.kerfcast"],
+        b"kerf-cast 1\ncast Ada \"a keeper\"\n"
+    );
+    assert_eq!(after["assets/prop.glb"], b"glTF");
+
+    runtime.undo_request("agent", "undo-1", 1).unwrap();
+    assert_eq!(folder(&dir), before);
+    runtime.redo_request("agent", "redo-1", 2).unwrap();
+    assert_eq!(folder(&dir), after);
+    runtime.undo_request("agent", "undo-2", 3).unwrap();
+    assert_eq!(folder(&dir), before);
+
+    // A start replays the journal to the same history, files and all.
+    drop(runtime);
+    let mut reopened = project.open();
+    assert_eq!(reopened.snapshot().revision, 4);
+    assert_eq!(folder(&dir), before);
+    reopened.redo_request("agent", "redo-2", 4).unwrap();
+    assert_eq!(folder(&dir), after);
 }

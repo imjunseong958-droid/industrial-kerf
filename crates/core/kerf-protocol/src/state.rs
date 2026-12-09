@@ -74,6 +74,22 @@ pub struct ProposalVersion {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
     pub document_diff: String,
+    /// The project files besides the document this version writes when it is accepted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileChange>,
+}
+
+/// A file of the project folder besides `project.kerf` that an edit writes, by what it holds
+/// after: the SHA-256 of a blob kept in the project's content store (`.kerf/cas/<sha256>`),
+/// or none where the edit removes the file. kerfd journals the files an accepted edit writes
+/// with it, and undo and redo put them back as they were, as they do the document.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChange {
+    /// Relative to the project folder, with `/` between its parts.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// A proposal as clients list it: its lifecycle, who made it, and its
@@ -105,6 +121,9 @@ pub struct ProposalEntry {
     /// When the current version was staged, RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged: Option<String>,
+    /// The project files besides the document the current version writes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileChange>,
 }
 
 impl ProposalEntry {

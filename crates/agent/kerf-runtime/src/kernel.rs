@@ -1068,7 +1068,7 @@ fn edit_ids(texts: &[String]) -> Result<Vec<Id>, RuntimeError> {
 /// Lower typed operations to kernel operations. Each one is read against the
 /// project as the earlier ones leave it, so later operations may name clips
 /// that earlier ones created.
-pub(crate) fn lower_ops(
+pub fn lower_ops(
     project: &Project,
     catalog: &Catalog,
     ops: &[EditOp],

@@ -39,7 +39,7 @@ pub use named::Unnamed;
 pub use render::{RenderJob, RenderRange, StartRenderOptions, MAX_RENDER_RANGE_SECONDS};
 pub use request::{validate_actor, RequestEnvelope, RuntimeRequest, RuntimeResponse};
 pub use state::{
-    PendingProposal, ProposalEntry, ProposalFreshness, ProposalVersion, StateSnapshot,
+    FileChange, PendingProposal, ProposalEntry, ProposalFreshness, ProposalVersion, StateSnapshot,
     MAX_PROPOSALS, SOURCE_VERSION,
 };
 pub use status::{ProjectionStatus, ProposalStatus, RenderCodec, RenderQuality, RenderStatus};
