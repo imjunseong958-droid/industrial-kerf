@@ -1,18 +1,21 @@
 //! A render's sound as `kerf_audio` mixes it: the same mix playback plays and audio-reactive
 //! pictures read, written as stereo floats for FFmpeg to encode.
 //!
-//! The mixer reads media through a [`Library`]. Here FFmpeg decodes each file [`BLOCK`] frames
-//! at a time, as stereo floats at the mix's rate, and each block is kept beside the render's
-//! stretches, named by the FFmpeg that decoded it, the file as it is now, and where the block is.
-//! A block is the samples decoding the whole file has there ([`Way`]). FFmpeg's own seek
-//! lands near a block, not on it: into AAC it starts up to a frame (about 1024 samples) off, by
-//! an amount that changes along the file. So where a file's times are exact, a block is decoded
-//! from [`BEFORE`] it, with the file's own times kept, and cut where its times say (see
-//! [`block_filters`]); where they are not, the file is decoded from its start, on as the mix
-//! reads on, and what it passes on the way that the program reads too is kept, so that nothing
-//! is decoded from the start twice ([`Program::reads`]). What the mixer reads is decoded when it
-//! is first read, so nothing the mix needs (a grain reaching back, a nested sequence mixed from
-//! before where it is heard) can be missed.
+//! The mixer reads media through a [`Library`]. Here FFmpeg decodes each file's first sound
+//! [`BLOCK`] frames at a time, as stereo floats at the mix's rate, and each block is kept beside
+//! the render's stretches, named by the FFmpeg that decoded it, the file as it is now, and where
+//! the block is. A block is the samples decoding the whole file has there ([`Decoding`]).
+//! FFmpeg's own seek lands near a block, not on it: into AAC it starts up to a frame (about 1024
+//! samples) off, by an amount that changes along the file. So where a file's times are exact, a
+//! block is decoded from [`BEFORE`] it, with the file's own times kept, and cut where its times
+//! say (see [`block_filters`]); where they are not, the file is decoded from its start, on as the
+//! mix reads on, and what it passes on the way that the program reads too is kept, so that
+//! nothing is decoded from the start twice ([`Program::reads`]). What the mixer reads is decoded
+//! when it is first read, so nothing the mix needs (a grain reaching back, a nested sequence
+//! mixed from before where it is heard) can be missed.
+//!
+//! The sound is the file's first sound stream, as it was when FFmpeg's graph mixed a render's
+//! sound (it binds `[N:a]` to the first) and as playback plays it.
 
 use crate::sections::{self, Kept};
 use kerf_audio::{Library, Mixer, Program, Reader, CHANNELS, RATE};
@@ -21,15 +24,16 @@ use kerf_media::error::{EngineError, Result};
 use kerf_media::ffmpeg_encode::{ffmpeg_version, finished_well};
 use kerf_media::process::ffmpeg::{
     hidden_command, probe_timeout, resolve_ffmpeg_bin, resolve_ffprobe_bin,
+    run_allow_failure_timeout,
 };
 use kerf_media::process::sidecar::{self, CancellationToken, Sidecar};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::io::Write;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Frames of a file decoded at once: ten seconds.
@@ -44,14 +48,19 @@ const GRID: i64 = 1_920;
 /// are held; those a decode from a file's start passes are kept on disk, so that one file read
 /// on does not put out another's.
 const HELD: usize = 32;
-/// Decodes from a file's start running at once, at most: starting another stops the one read
-/// least lately, whose blocks the program reads are kept already.
+/// Decodes from a file's start running at once that no clip reads now: starting another stops
+/// one of them ([`Decodes::make_room`]). Decodes clips read are never stopped for another.
 const STREAMS: usize = 8;
 /// How far around what the program reads of a file a decode from its start keeps the blocks it
 /// passes: a second, more than an effect looks ahead or a grain reaches back.
 const MARGIN: i64 = 48_000;
 /// How often what stops a decode looks for a cancel.
 const WATCH: Duration = Duration::from_millis(20);
+/// How long FFprobe is given to say what a media file holds, unless `KERF_MEDIA_PROBE_TIMEOUT_MS`
+/// says: ten minutes. Not the seconds a capability probe gets ([`probe_timeout`]): a disk that
+/// spins up, a network share or a file a cloud folder fetches first is slow to open, and FFmpeg's
+/// graph, which mixed a render's sound before, waited for it. A cancel stops it sooner.
+const MEDIA_PROBE: Duration = Duration::from_secs(600);
 /// Frames mixed at a time.
 const CHUNK: usize = 1 << 16;
 /// What changes whenever the mixer would mix the same program otherwise; part of the name the
@@ -59,23 +68,15 @@ const CHUNK: usize = 1 << 16;
 pub(crate) const MIXER: &str = "kerf-audio 1";
 /// What changes whenever a file would be decoded into other samples; part of the names blocks
 /// and a render's sound are kept by.
-pub(crate) const DECODE: &str = "decode 3";
+pub(crate) const DECODE: &str = "decode 4";
 /// The filters every decode ends with: stereo floats at the mix's rate.
 const MIX_FORMAT: &str = "aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo";
-
-/// Which of a file's streams is its sound, and how it is decoded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Decoding {
-    /// The stream FFmpeg decodes when none is named, by its index in the file.
-    stream: usize,
-    way: Way,
-}
 
 /// How a file's sound is decoded into blocks. Either way a block is the samples a decode of
 /// the whole file from its start has there, after as much silence as the file's sound starts
 /// after the file does: when it is heard, as playback times it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Way {
+enum Decoding {
     /// Each block on its own, sought ([`block_filters`]): where that lands on the same samples
     /// (measured to the bit on MP4 and MOV), which is where the sound starts with the file, each
     /// of its timestamps is a whole sample, and its rate meets the mix's on [`GRID`].
@@ -89,6 +90,8 @@ enum Way {
 
 /// A file being decoded from its start, as far as `next`, the block it reads next.
 struct Stream {
+    path: String,
+    decoding: Decoding,
     sidecar: Sidecar,
     out: std::io::BufReader<std::process::ChildStdout>,
     stderr: Option<std::thread::JoinHandle<String>>,
@@ -101,17 +104,25 @@ struct Stream {
     gone: Arc<AtomicBool>,
 }
 
+/// A file's blocks where nothing is kept: one file of its own, each block at its place in it,
+/// opened only to write or read one.
+struct Scratch {
+    path: tempfile::TempPath,
+    /// The blocks in it, and how many samples each is.
+    blocks: HashMap<i64, usize>,
+}
+
 /// Media files' sound for the mixer, decoded by FFmpeg a block at a time.
 pub(crate) struct Decodes {
     kept: Option<Kept>,
-    /// Where blocks go that cost a decode from a file's start, when they are not kept: files
-    /// that go with this.
+    /// The folder for [`Scratch`] files, which go with this (the system's temporary folder
+    /// when `None`).
     scratch: Option<PathBuf>,
     cancellation: CancellationToken,
     /// Blocks read lately, by name, the latest last.
     held: Mutex<VecDeque<(String, Arc<Vec<f32>>)>>,
-    /// Blocks decoded from a file's start, by name, where nothing is kept.
-    passed: Mutex<HashMap<String, tempfile::NamedTempFile>>,
+    /// The blocks of each file kept where nothing is kept, by identity.
+    scratches: Mutex<HashMap<String, Scratch>>,
     /// The kept files read, which a render marks as used.
     used: Mutex<BTreeSet<PathBuf>>,
     /// What went wrong first, which the mix reads as silence and the render fails with.
@@ -119,8 +130,9 @@ pub(crate) struct Decodes {
     /// How each file is decoded, by its identity; `None` for one that could not be, which is
     /// not tried again.
     decodings: Mutex<HashMap<String, Option<Decoding>>>,
-    /// The blocks the programs mixed read of each file, by path.
-    needs: Mutex<HashMap<String, BTreeSet<i64>>>,
+    /// The blocks the programs mixed read of each file, by path, and how many of the clips'
+    /// reads each is in.
+    needs: Mutex<HashMap<String, BTreeMap<i64, u32>>>,
     /// The first block past each file's end, by identity, where it is known; `None` where it
     /// was looked for among what is kept and not found.
     ends: Mutex<HashMap<String, Option<i64>>>,
@@ -142,7 +154,8 @@ impl std::fmt::Debug for Decodes {
 
 impl Decodes {
     /// Blocks kept in `kept`, or where there is none, those that cost a decode from a file's
-    /// start in `scratch` (the system's temporary folder when `None`) for as long as this is.
+    /// start in files in `scratch` (the system's temporary folder when `None`) for as long as
+    /// this is.
     pub(crate) fn new(
         kept: Option<Kept>,
         scratch: Option<PathBuf>,
@@ -153,7 +166,7 @@ impl Decodes {
             scratch,
             cancellation: cancellation.clone(),
             held: Mutex::new(VecDeque::new()),
-            passed: Mutex::new(HashMap::new()),
+            scratches: Mutex::new(HashMap::new()),
             used: Mutex::new(BTreeSet::new()),
             failed: Mutex::new(None),
             decodings: Mutex::new(HashMap::new()),
@@ -185,18 +198,42 @@ impl Decodes {
         lock(&self.failed).get_or_insert(what);
     }
 
-    /// Note the blocks of each file that mixing `frames` of `program` from sample `from` reads:
-    /// those a decode from a file's start passes on the way to another are kept for it.
+    /// Note the blocks of each file that mixing `frames` of `program` from sample `from` reads,
+    /// and how many clips' reads cross each: what a decode from a file's start passes on the
+    /// way to another is kept for them, and what a reader asks for is kept where it is read
+    /// again.
     fn need(&self, program: &Program, from: i64, frames: u64) {
         let to = from.saturating_add(i64::try_from(frames).unwrap_or(i64::MAX));
         let mut needs = lock(&self.needs);
         for (path, first, last) in program.reads(from, to, MARGIN) {
             let (first, last) = (first.max(0) / BLOCK, (last - 1).max(0) / BLOCK);
-            needs
-                .entry(path.to_owned())
-                .or_default()
-                .extend(first..=last);
+            let blocks = needs.entry(path.to_owned()).or_default();
+            for block in first..=last {
+                *blocks.entry(block).or_default() += 1;
+            }
         }
+    }
+
+    /// The blocks the programs read of the file at `path`, and how many reads cross each.
+    fn reads_of(&self, path: &str) -> BTreeMap<i64, u32> {
+        lock(&self.needs).get(path).cloned().unwrap_or_default()
+    }
+
+    /// Whether any block from `from` on that `reads` names is neither kept nor past the end of
+    /// the file `identity` names: what a decode of it from its start still has to give.
+    fn missing(
+        &self,
+        identity: &str,
+        decoding: Decoding,
+        reads: &BTreeMap<i64, u32>,
+        from: i64,
+    ) -> bool {
+        let end = self.end(identity, decoding);
+        reads
+            .range(from..)
+            .map(|(block, _)| *block)
+            .take_while(|block| end.is_none_or(|end| *block < end))
+            .any(|block| !self.stored(identity, block, decoding))
     }
 
     /// A reader of the file `identity` names opens.
@@ -205,7 +242,7 @@ impl Decodes {
     }
 
     /// A reader of the file `identity` names, at `path`, is done. Once it has none, its decode
-    /// from its start stops, unless the program reads on further into it.
+    /// from its start stops, unless it has more to give that the program reads.
     fn closed(&self, path: &str, identity: &str) {
         {
             let mut readers = lock(&self.readers);
@@ -216,13 +253,13 @@ impl Decodes {
             }
         }
         let mut streams = lock(&self.streams);
-        let Some(next) = streams.get(identity).map(|stream| stream.next) else {
+        let Some((decoding, next)) = streams
+            .get(identity)
+            .map(|stream| (stream.decoding, stream.next))
+        else {
             return;
         };
-        let ahead = lock(&self.needs)
-            .get(path)
-            .is_some_and(|blocks| blocks.range(next..).next().is_some());
-        if !ahead {
+        if !self.missing(identity, decoding, &self.reads_of(path), next) {
             // Dropped, it is stopped.
             streams.remove(identity);
         }
@@ -252,16 +289,20 @@ impl Decodes {
                 sections::count_sound_clips(kept, decoded);
             }
         };
-        if let Some(block) = self.read_kept(&name) {
+        if let Some(block) = self.read_stored(identity, index, decoding) {
             counted(1, 0);
             return Some(self.hold(name, block));
         }
-        let decoded = match decoding.way {
-            Way::Sought => self.decode(path, decoding.stream, index).map(|block| {
+        let decoded = match decoding {
+            Decoding::Sought => self.decode(path, index).map(|block| {
                 self.ends_in(identity, decoding, index, &block);
-                self.keep(name, block, false)
+                // Where nothing is kept, a block sought again costs only itself.
+                if self.kept.is_some() {
+                    self.store(identity, index, decoding, &block);
+                }
+                self.hold(name, block)
             }),
-            Way::Streamed { .. } => self.stream(path, identity, index, decoding),
+            Decoding::Streamed { .. } => self.stream(path, identity, index, decoding),
         };
         counted(0, 1);
         match decoded {
@@ -350,59 +391,99 @@ impl Decodes {
         block
     }
 
-    /// `block`, stored as `name` and held.
-    fn keep(&self, name: String, block: Vec<f32>, costly: bool) -> Arc<Vec<f32>> {
-        self.store(&name, &block, costly);
-        self.hold(name, block)
+    /// Whether block `index` of the file `identity` names is kept, or in its scratch file.
+    fn stored(&self, identity: &str, index: i64, decoding: Decoding) -> bool {
+        match &self.kept {
+            Some(kept) => kept.has(&block_name(identity, index, decoding), "f32"),
+            None => lock(&self.scratches)
+                .get(identity)
+                .is_some_and(|scratch| scratch.blocks.contains_key(&index)),
+        }
     }
 
-    /// `block` kept as `name` where blocks are kept; where they are not, one that would cost a
-    /// decode from the file's start again (`costly`) is kept for as long as this is.
-    fn store(&self, name: &str, block: &[f32], costly: bool) {
+    /// Block `index` of the file `identity` names, `block`, kept where blocks are kept, and in
+    /// its scratch file where they are not; unless it is already. Not kept, it is decoded again
+    /// if it is read again.
+    fn store(&self, identity: &str, index: i64, decoding: Decoding, block: &[f32]) {
         if let Some(kept) = &self.kept {
+            let name = block_name(identity, index, decoding);
+            if kept.has(&name, "f32") {
+                return;
+            }
             let making = kept.making("f32");
             let written = std::fs::write(&making, bytes(block))
-                .and_then(|()| kept.keep(&making, name, "f32"));
+                .and_then(|()| kept.keep(&making, &name, "f32"));
             match written {
                 Ok(file) => {
                     lock(&self.used).insert(file);
                 }
-                // Not kept, it is decoded again next time.
                 Err(_) => {
                     let _ = std::fs::remove_file(&making);
                 }
             }
-        } else if costly {
+            return;
+        }
+        let mut scratches = lock(&self.scratches);
+        if !scratches.contains_key(identity) {
             let mut file = tempfile::Builder::new();
-            file.prefix("kerf-block-").suffix(".f32");
-            let file = match &self.scratch {
+            file.prefix("kerf-blocks-").suffix(".f32");
+            let made = match &self.scratch {
                 Some(folder) => file.tempfile_in(folder),
                 None => file.tempfile(),
             };
-            // Not kept, it is decoded again if it is read again.
-            if let Ok(mut file) = file
-                && file.write_all(&bytes(block)).is_ok()
-            {
-                lock(&self.passed).insert(name.to_owned(), file);
-            }
+            let Ok(made) = made else {
+                return;
+            };
+            sections::count_scratch(1, 0);
+            // Closed: it is opened for each block written or read.
+            let scratch = Scratch {
+                path: made.into_temp_path(),
+                blocks: HashMap::new(),
+            };
+            scratches.insert(identity.to_owned(), scratch);
+        }
+        let Some(scratch) = scratches.get_mut(identity) else {
+            return;
+        };
+        if scratch.blocks.contains_key(&index) {
+            return;
+        }
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&scratch.path)
+            .and_then(|mut file| {
+                file.seek(SeekFrom::Start(offset(index)))?;
+                file.write_all(&bytes(block))
+            });
+        if written.is_ok() {
+            scratch.blocks.insert(index, block.len());
+            sections::count_scratch(0, block.len() as u64 * 4);
         }
     }
 
-    fn read_kept(&self, name: &str) -> Option<Vec<f32>> {
+    /// Block `index` of the file `identity` names, where it is kept or in its scratch file.
+    fn read_stored(&self, identity: &str, index: i64, decoding: Decoding) -> Option<Vec<f32>> {
         if let Some(kept) = &self.kept {
-            let file = kept.find(name, "f32")?;
+            let file = kept.find(&block_name(identity, index, decoding), "f32")?;
             let bytes = std::fs::read(&file).ok()?;
             lock(&self.used).insert(file);
             return Some(floats(&bytes));
         }
-        let passed = lock(&self.passed);
-        Some(floats(&std::fs::read(passed.get(name)?.path()).ok()?))
+        let scratches = lock(&self.scratches);
+        let scratch = scratches.get(identity)?;
+        let mut bytes = vec![0u8; *scratch.blocks.get(&index)? * 4];
+        let mut file = std::fs::File::open(&scratch.path).ok()?;
+        file.seek(SeekFrom::Start(offset(index))).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        Some(floats(&bytes))
     }
 
     /// Block `index` of `path` as one decode from its start has it. The decode goes on from
     /// where it was for a block at or after the next it reads, and starts again for one before.
     /// Of the blocks it passes on the way, those the program reads are kept, so a reader that
-    /// reads them later, or backward, does not start it again.
+    /// reads them later, or backward, does not start it again; the block asked for is kept
+    /// where blocks are kept, and otherwise only where another of the clips' reads crosses it.
+    /// Once all it could still give is kept, it stops.
     fn stream(
         &self,
         path: &str,
@@ -410,7 +491,7 @@ impl Decodes {
         index: i64,
         decoding: Decoding,
     ) -> Result<Arc<Vec<f32>>> {
-        let needed = lock(&self.needs).get(path).cloned().unwrap_or_default();
+        let reads = self.reads_of(path);
         let mut streams = lock(&self.streams);
         if streams
             .get(identity)
@@ -418,14 +499,7 @@ impl Decodes {
         {
             // Dropped, an earlier decode is stopped.
             streams.remove(identity);
-            if streams.len() >= STREAMS
-                && let Some(least) = streams
-                    .iter()
-                    .min_by_key(|(_, stream)| stream.last)
-                    .map(|(least, _)| least.clone())
-            {
-                streams.remove(&least);
-            }
+            self.make_room(&mut streams)?;
             let stream = Stream::start(path, decoding, &self.cancellation)?;
             streams.insert(identity.to_owned(), stream);
         }
@@ -433,23 +507,13 @@ impl Decodes {
             let stream = streams
                 .get_mut(identity)
                 .ok_or_else(|| EngineError::msg("the decode stopped"))?;
-            stream.last = self.reads.fetch_add(1, Ordering::Relaxed);
-            let at = stream.next;
-            let read = stream.read();
-            // A decode stopped by a cancel reads as one that ended.
-            if self.cancellation.is_cancelled() {
-                streams.remove(identity);
-                return Err(EngineError::Cancelled);
-            }
-            let (block, ended) = match read {
-                Ok(read) => read,
+            let (at, block, ended) = match self.pass(stream) {
+                Ok(passed) => passed,
                 Err(error) => {
                     streams.remove(identity);
                     return Err(error);
                 }
             };
-            stream.next += 1;
-            sections::count_streamed();
             if ended {
                 let stream = streams
                     .remove(identity)
@@ -457,12 +521,20 @@ impl Decodes {
                 stream.finish()?;
                 self.ends_in(identity, decoding, at, &block);
             }
-            let name = block_name(identity, at, decoding);
             if at == index {
-                return Ok(self.keep(name, block, true));
+                if self.kept.is_some() || reads.get(&at).is_some_and(|crossed| *crossed > 1) {
+                    self.store(identity, at, decoding, &block);
+                }
+                let block = self.hold(block_name(identity, at, decoding), block);
+                if !ended && !reads.is_empty() && !self.missing(identity, decoding, &reads, at + 1)
+                {
+                    // Nothing it could still give is missing.
+                    streams.remove(identity);
+                }
+                return Ok(block);
             }
-            if needed.contains(&at) {
-                self.store(&name, &block, true);
+            if reads.contains_key(&at) {
+                self.store(identity, at, decoding, &block);
             }
             if ended {
                 // The file ends before the block: there is nothing there.
@@ -471,9 +543,77 @@ impl Decodes {
         }
     }
 
-    /// Decode block `index` of stream `stream` of `path` (shorter at the end of the file) on
-    /// its own.
-    fn decode(&self, path: &str, stream: usize, index: i64) -> Result<Vec<f32>> {
+    /// Stop decodes until another can start with no more than [`STREAMS`] running: of those no
+    /// clip reads now, one with nothing left to give that is not kept first, and then the one
+    /// read least lately, which first reads on to keep what the program will read of it, so
+    /// that it is not started again. A decode a clip reads now is not stopped, which would
+    /// start it again from the file's start each time another file is read: past [`STREAMS`]
+    /// such, as many run as clips read files decoded from their start at once.
+    fn make_room(&self, streams: &mut HashMap<String, Stream>) -> Result<()> {
+        while streams.len() >= STREAMS {
+            let readers = lock(&self.readers).clone();
+            let idle = streams
+                .iter()
+                .filter(|(identity, _)| readers.get(*identity).is_none_or(|count| *count == 0))
+                .map(|(identity, stream)| {
+                    let reads = self.reads_of(&stream.path);
+                    let missing = self.missing(identity, stream.decoding, &reads, stream.next);
+                    (missing, stream.last, identity.clone())
+                })
+                .min();
+            let Some((missing, _, identity)) = idle else {
+                break;
+            };
+            let Some(stream) = streams.remove(&identity) else {
+                break;
+            };
+            if missing {
+                self.drain(&identity, stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read `stream`, of the file `identity` names, on to the end of what the program reads of
+    /// it, keeping those blocks. What goes wrong here is found again by whatever reads them.
+    fn drain(&self, identity: &str, mut stream: Stream) -> Result<()> {
+        let (reads, decoding) = (self.reads_of(&stream.path), stream.decoding);
+        while self.missing(identity, decoding, &reads, stream.next) {
+            let (at, block, ended) = match self.pass(&mut stream) {
+                Ok(passed) => passed,
+                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
+                Err(_) => return Ok(()),
+            };
+            if reads.contains_key(&at) {
+                self.store(identity, at, decoding, &block);
+            }
+            if ended {
+                if stream.finish().is_ok() {
+                    self.ends_in(identity, decoding, at, &block);
+                }
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The next block of `stream`, which it is then past, and whether the file ends with it.
+    fn pass(&self, stream: &mut Stream) -> Result<(i64, Vec<f32>, bool)> {
+        stream.last = self.reads.fetch_add(1, Ordering::Relaxed);
+        let read = stream.read();
+        // A decode stopped by a cancel reads as one that ended.
+        if self.cancellation.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let (block, ended) = read?;
+        let at = stream.next;
+        stream.next += 1;
+        sections::count_streamed();
+        Ok((at, block, ended))
+    }
+
+    /// Decode block `index` of `path` (shorter at the end of the file) on its own.
+    fn decode(&self, path: &str, index: i64) -> Result<Vec<f32>> {
         let start = index * BLOCK;
         let seek = (start - BEFORE).max(0);
         let scratch = tempfile::Builder::new()
@@ -486,8 +626,7 @@ impl Decodes {
             command.args(["-ss", &secs(kerf_audio::time_of(seek))]);
         }
         command
-            .args(["-copyts", "-start_at_zero", "-i", path, "-map"])
-            .arg(format!("0:{stream}"))
+            .args(["-copyts", "-start_at_zero", "-i", path, "-map", "0:a:0"])
             .arg("-af")
             .arg(block_filters(start))
             .args(["-f", "f32le"])
@@ -502,13 +641,16 @@ impl Decodes {
 
 impl Stream {
     /// A decode of `path` from its start, after the silence before its sound. A cancel stops
-    /// it wherever it is, its pipe read or not.
+    /// it wherever it is, its pipe read or not; after one, none starts.
     fn start(path: &str, decoding: Decoding, cancellation: &CancellationToken) -> Result<Self> {
-        let Way::Streamed { lead } = decoding.way else {
+        let Decoding::Streamed { lead } = decoding else {
             return Err(EngineError::msg(
                 "a sound sought is not decoded from its start",
             ));
         };
+        if cancellation.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
         let mut command = hidden_command(resolve_ffmpeg_bin());
         command
             .args([
@@ -519,8 +661,8 @@ impl Stream {
                 "-i",
                 path,
                 "-map",
+                "0:a:0",
             ])
-            .arg(format!("0:{}", decoding.stream))
             .args(["-af", MIX_FORMAT, "-f", "f32le", "-"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -545,6 +687,8 @@ impl Stream {
         });
         sections::count_stream_opened();
         Ok(Self {
+            path: path.to_owned(),
+            decoding,
             sidecar,
             out: std::io::BufReader::with_capacity(1 << 20, out),
             stderr,
@@ -557,7 +701,6 @@ impl Stream {
 
     /// The next block, and whether the file ends with it.
     fn read(&mut self) -> Result<(Vec<f32>, bool)> {
-        use std::io::Read;
         let mut block = vec![0.0f32; BLOCK as usize * CHANNELS];
         let silent = self.lead.min(BLOCK);
         self.lead -= silent;
@@ -605,21 +748,29 @@ impl Drop for Stream {
     }
 }
 
-/// Which of `path`'s sounds FFmpeg decodes, and how, from what FFprobe says of them. It fails
-/// where FFprobe cannot say, or has not within [`probe_timeout`], and for a file with no sound.
+/// Where block `index` starts in a [`Scratch`] file.
+fn offset(index: i64) -> u64 {
+    index.max(0) as u64 * BLOCK as u64 * CHANNELS as u64 * 4
+}
+
+/// How `path`'s first sound is decoded, from what FFprobe says of it. It fails where FFprobe
+/// cannot say, or has not within [`MEDIA_PROBE`], and for a file with no sound.
 fn probe(path: &str, cancellation: &CancellationToken) -> Result<Decoding> {
     let mut command = hidden_command(resolve_ffprobe_bin());
     command.args([
         "-v",
         "error",
         "-select_streams",
-        "a",
+        "a:0",
         "-show_entries",
-        "stream=index,channels,start_time,time_base,sample_rate:stream_disposition=default:\
-         format=start_time",
+        "stream=start_time,time_base,sample_rate:format=start_time",
         path,
     ]);
-    let output = output_within(&mut command, cancellation, probe_timeout())?;
+    let timeout = std::env::var("KERF_MEDIA_PROBE_TIMEOUT_MS")
+        .ok()
+        .and_then(|ms| ms.trim().parse().ok())
+        .map_or(MEDIA_PROBE, Duration::from_millis);
+    let output = output_within(&mut command, cancellation, timeout)?;
     if !output.status.success() {
         let said = String::from_utf8_lossy(&output.stderr);
         return Err(EngineError::msg(format!(
@@ -638,9 +789,7 @@ fn output_within(
     cancellation: &CancellationToken,
     timeout: Duration,
 ) -> Result<std::process::Output> {
-    fn reading<R: std::io::Read + Send + 'static>(
-        pipe: Option<R>,
-    ) -> std::thread::JoinHandle<Vec<u8>> {
+    fn reading<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut pipe) = pipe {
@@ -678,7 +827,7 @@ fn output_within(
         if started.elapsed() > timeout {
             sidecar.kill();
             return Err(EngineError::msg(format!(
-                "FFprobe did not say what it holds within {} ms (KERF_PROBE_TIMEOUT_MS)",
+                "FFprobe did not say what it holds within {} ms (KERF_MEDIA_PROBE_TIMEOUT_MS)",
                 timeout.as_millis()
             )));
         }
@@ -686,34 +835,24 @@ fn output_within(
     }
 }
 
-/// [`probe`], from what FFprobe printed: a `[STREAM]` section of `key=value` for each sound and
-/// a `[FORMAT]` one; what a `[PROGRAM]` repeats of the streams is passed over. `None` where
+/// [`probe`], from what FFprobe printed: a `[STREAM]` section of `key=value` for the first sound
+/// and a `[FORMAT]` one; what a `[PROGRAM]` repeats of the streams is passed over. `None` where
 /// there is no sound.
-///
-/// The sound is the one FFmpeg decodes when no stream is named, chosen as it chooses: the
-/// default one before others, then the one with the most channels, then the first. FFmpeg
-/// also puts a stream it read no packets of while probing behind the rest, which FFprobe does
-/// not say; such a stream has nothing to decode.
 fn decoding_of(said: &str) -> Option<Decoding> {
-    let (mut streams, mut format) = (Vec::<HashMap<&str, &str>>::new(), HashMap::new());
+    let (mut stream, mut format) = (None::<HashMap<&str, &str>>, HashMap::new());
     let (mut section, mut program) = ("", false);
     for line in said.lines().map(str::trim) {
         match line {
             "[PROGRAM]" => program = true,
             "[/PROGRAM]" => program = false,
             _ if program => {}
-            "[STREAM]" => {
-                section = "stream";
-                streams.push(HashMap::new());
-            }
+            "[STREAM]" => section = "stream",
             "[FORMAT]" => section = "format",
             _ => {
                 if let Some((key, value)) = line.split_once('=') {
                     match section {
                         "stream" => {
-                            if let Some(stream) = streams.last_mut() {
-                                stream.insert(key, value);
-                            }
+                            stream.get_or_insert_default().insert(key, value);
                         }
                         "format" => {
                             format.insert(key, value);
@@ -724,23 +863,12 @@ fn decoding_of(said: &str) -> Option<Decoding> {
             }
         }
     }
+    let stream = stream?;
     let number = |fields: &HashMap<&str, &str>, key: &str| -> Option<f64> {
         fields.get(key).and_then(|value| value.parse().ok())
     };
-    let score = |stream: &HashMap<&str, &str>| {
-        let default = stream.get("DISPOSITION:default") == Some(&"1");
-        number(stream, "channels").unwrap_or(0.0) + if default { 5e6 } else { 0.0 }
-    };
-    let mut chosen: Option<&HashMap<&str, &str>> = None;
-    for stream in &streams {
-        if chosen.is_none_or(|best| score(stream) > score(best)) {
-            chosen = Some(stream);
-        }
-    }
-    let stream = chosen?;
-    let index = stream.get("index")?.parse().ok()?;
     let late =
-        number(stream, "start_time").unwrap_or(0.0) - number(&format, "start_time").unwrap_or(0.0);
+        number(&stream, "start_time").unwrap_or(0.0) - number(&format, "start_time").unwrap_or(0.0);
     let lead = (late * f64::from(RATE)).round().max(0.0) as i64;
     let rate: u32 = stream
         .get("sample_rate")
@@ -755,28 +883,22 @@ fn decoding_of(said: &str) -> Option<Decoding> {
                     .parse::<u32>()
                     .is_ok_and(|den| rate > 0 && den.is_multiple_of(rate))
         });
-    let way = if rate > 0
-        && late.abs() < 0.5 / f64::from(RATE)
-        && on_samples
-        && rate.is_multiple_of(25)
-    {
-        Way::Sought
+    if rate > 0 && late.abs() < 0.5 / f64::from(RATE) && on_samples && rate.is_multiple_of(25) {
+        Some(Decoding::Sought)
     } else {
-        Way::Streamed { lead }
-    };
-    Some(Decoding { stream: index, way })
+        Some(Decoding::Streamed { lead })
+    }
 }
 
 /// The name block `index` of the file `identity` names is kept by, decoded as `decoding` says.
 fn block_name(identity: &str, index: i64, decoding: Decoding) -> String {
-    let how = match decoding.way {
-        Way::Sought => format!("sought {BEFORE}\n{}", block_filters(index * BLOCK)),
-        Way::Streamed { lead } => format!("streamed {lead}\n{MIX_FORMAT}"),
+    let how = match decoding {
+        Decoding::Sought => format!("sought {BEFORE}\n{}", block_filters(index * BLOCK)),
+        Decoding::Streamed { lead } => format!("streamed {lead}\n{MIX_FORMAT}"),
     };
     let mut hash = Sha256::new();
     hash.update(format!(
-        "block\n{DECODE}\n{identity}\n{} {index} {BLOCK}\n{how}",
-        decoding.stream
+        "block\n{DECODE}\n{identity}\n{index} {BLOCK}\n{how}"
     ));
     hex::encode(&hash.finalize()[..16])
 }
@@ -826,9 +948,25 @@ fn bytes(samples: &[f32]) -> Vec<u8> {
         .collect()
 }
 
+/// The first line of what FFprobe says of its version, asked once, as [`ffmpeg_version`] is.
+fn ffprobe_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        run_allow_failure_timeout(
+            resolve_ffprobe_bin(),
+            &["-version".to_owned()],
+            probe_timeout(),
+        )
+        .ok()
+        .flatten()
+        .map(|output| output.stdout.lines().next().unwrap_or_default().to_owned())
+        .unwrap_or_default()
+    })
+}
+
 /// The name a file's decoded sound is kept by, for as long as it is the same file decoded by the
-/// same FFmpeg and probed by the same FFprobe, which choose its sound and how it is decoded:
-/// `None` for one that cannot be read.
+/// same FFmpeg and probed by the same FFprobe, which says how it is decoded: `None` for one that
+/// cannot be read.
 fn identity(path: &str) -> Option<String> {
     let file = std::fs::metadata(path).ok()?;
     let changed = file
@@ -837,10 +975,11 @@ fn identity(path: &str) -> Option<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
     Some(format!(
-        "{}\n{}\n{}\n{path}\n{} {}",
+        "{}\n{}\n{}\n{}\n{path}\n{} {}",
         resolve_ffmpeg_bin(),
         ffmpeg_version(),
         resolve_ffprobe_bin(),
+        ffprobe_version(),
         file.len(),
         changed.as_nanos()
     ))
@@ -1012,7 +1151,7 @@ mod tests {
         let decodes = Decodes::new(None, None, &CancellationToken::new());
         let identity = identity(path).expect("the file");
         let decoding = decodes.decoding(path, &identity).expect("probed");
-        assert_eq!(decoding.way, Way::Streamed { lead: 0 });
+        assert_eq!(decoding, Decoding::Streamed { lead: 0 });
         // Nothing says what is read, so the decode keeps nothing it passes: block 0, read after
         // block 2, is decoded again from the start.
         let block = |index: i64| decodes.block(path, &identity, index).expect("decoded");
@@ -1026,32 +1165,5 @@ mod tests {
         // Past the file's end there is nothing.
         assert!(block(3).is_empty());
         decodes.check().expect("no failure");
-    }
-
-    #[test]
-    fn the_sound_is_the_stream_ffmpeg_chooses() {
-        let said = "[PROGRAM]\n[STREAM]\nindex=1\nchannels=2\n[/STREAM]\n[/PROGRAM]\n\
-                    [STREAM]\nindex=1\nsample_rate=48000\nchannels=2\ntime_base=1/48000\n\
-                    start_time=0.000000\nDISPOSITION:default=0\n[/STREAM]\n\
-                    [STREAM]\nindex=2\nsample_rate=48000\nchannels=6\ntime_base=1/48000\n\
-                    start_time=0.040000\nDISPOSITION:default=0\n[/STREAM]\n\
-                    [FORMAT]\nstart_time=0.000000\n[/FORMAT]\n";
-        assert_eq!(
-            decoding_of(said),
-            Some(Decoding {
-                stream: 2,
-                way: Way::Streamed { lead: 1_920 }
-            })
-        );
-        // A default stream comes before one with more channels.
-        let defaulted = said.replacen("DISPOSITION:default=0", "DISPOSITION:default=1", 1);
-        assert_eq!(
-            decoding_of(&defaulted),
-            Some(Decoding {
-                stream: 1,
-                way: Way::Sought
-            })
-        );
-        assert_eq!(decoding_of("[FORMAT]\nstart_time=0\n[/FORMAT]\n"), None);
     }
 }

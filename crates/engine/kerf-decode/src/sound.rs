@@ -131,7 +131,8 @@ impl Shared {
     }
 }
 
-/// Every sample of `path`'s best sound stream, from its start.
+/// Every sample of `path`'s first sound stream, from its start: the one a render mixes and
+/// playback plays.
 fn decode(path: &str) -> Result<Vec<f32>, String> {
     init()?;
     let failed = |error: ffmpeg::Error| format!("{path}: {error}");
@@ -139,7 +140,7 @@ fn decode(path: &str) -> Result<Vec<f32>, String> {
     let (index, parameters) = {
         let stream = input
             .streams()
-            .best(media::Type::Audio)
+            .find(|stream| stream.parameters().medium() == media::Type::Audio)
             .ok_or_else(|| format!("{path}: no sound"))?;
         (stream.index(), stream.parameters())
     };

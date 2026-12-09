@@ -565,10 +565,9 @@ fn run(program: &str, args: &[&str]) -> Option<Vec<u8>> {
     output.status.success().then_some(output.stdout)
 }
 
-/// `path` decoded whole by FFmpeg as it chooses its sound, as stereo floats at the mix's rate,
-/// after as much silence as that sound, `sound` (`a:0` for the first), starts after the file
-/// does: when each sample is heard.
-fn decoded_whole(path: &str, sound: &str) -> Vec<f32> {
+/// `path`'s first sound decoded whole by FFmpeg, as stereo floats at the mix's rate, after as
+/// much silence as it starts after the file does: when each sample is heard.
+fn decoded_whole(path: &str) -> Vec<f32> {
     let ffprobe = kerf_media::process::ffmpeg::resolve_ffprobe_bin();
     let said = run(
         ffprobe,
@@ -576,7 +575,7 @@ fn decoded_whole(path: &str, sound: &str) -> Vec<f32> {
             "-v",
             "error",
             "-select_streams",
-            sound,
+            "a:0",
             "-show_entries",
             "stream=start_time:format=start_time",
             "-of",
@@ -602,7 +601,8 @@ fn decoded_whole(path: &str, sound: &str) -> Vec<f32> {
             "error",
             "-i",
             path,
-            "-vn",
+            "-map",
+            "0:a:0",
             "-af",
             "aformat=sample_fmts=flt:sample_rates=48000:channel_layouts=stereo",
             "-f",
@@ -624,9 +624,10 @@ fn decoded_whole(path: &str, sound: &str) -> Vec<f32> {
 /// A render reads a file's sound ten seconds at a time, and each piece is the samples a decode
 /// of the whole file has there, whatever holds the sound: MP4, whose times are its samples;
 /// Matroska and WebM, whose times are milliseconds; MPEG-TS; a sound that starts after the
-/// picture; a rate that is no multiple of 25 Hz; and a file with two sounds, stereo from the
-/// start and 5.1 from 40 ms on, of which FFmpeg decodes the one with more channels. Two clips
-/// read across the joins at 10 and 20 seconds, one of them from inside the other's reach.
+/// picture; a rate that is no multiple of 25 Hz; and a file with two sounds, of which the render
+/// hears the first, stereo from 40 ms on, though the second, 5.1 from the start, is the default.
+/// Two clips read across the joins at 10 and 20 seconds, one of them from inside the other's
+/// reach.
 #[test]
 fn a_render_hears_each_file_as_it_decodes_whole() {
     let ffmpeg = resolve_ffmpeg_bin();
@@ -661,17 +662,19 @@ fn a_render_hears_each_file_as_it_decodes_whole() {
             args.extend(["-f", "lavfi", "-i", picture, "-itsoffset", "0.04"]);
         }
         if name.starts_with("two") {
-            args.extend(["-f", "lavfi", "-i", picture, "-f", "lavfi", "-i", &other]);
-            args.extend(["-itsoffset", "0.04"]);
+            args.extend(["-f", "lavfi", "-i", picture, "-itsoffset", "0.04"]);
         }
         args.extend(["-f", "lavfi", "-i", &tone]);
         if name.starts_with("late") {
             args.extend(["-c:v", "mpeg2video"]);
         }
         if name.starts_with("two") {
+            args.extend(["-f", "lavfi", "-i", &other]);
             args.extend(["-map", "0", "-map", "1", "-map", "2", "-c:v", "mpeg2video"]);
-            // Neither the default, which FFmpeg would choose before the one with more channels.
-            args.extend(["-ac:a:0", "2", "-ac:a:1", "6", "-disposition:a", "0"]);
+            // The second is the default and has more channels: what FFmpeg, unasked, and
+            // libav's best stream would both choose.
+            args.extend(["-ac:a:0", "2", "-ac:a:1", "6"]);
+            args.extend(["-disposition:a:0", "0", "-disposition:a:1", "default"]);
         }
         args.extend(["-c:a", codec, &path]);
         if run(ffmpeg, &args).is_none() {
@@ -706,7 +709,7 @@ fn a_render_hears_each_file_as_it_decodes_whole() {
             .iter()
             .map(|bytes| f32::from_le_bytes(*bytes))
             .collect();
-        let whole = decoded_whole(&path, if name == "two.mkv" { "a:1" } else { "a:0" });
+        let whole = decoded_whole(&path);
         let at = |seconds: usize| seconds * RATE as usize * 2;
         let mut heard = whole[at(1)..at(23)].to_vec();
         for (into, sample) in heard[at(2)..at(5)].iter_mut().zip(&whole[at(12)..]) {
