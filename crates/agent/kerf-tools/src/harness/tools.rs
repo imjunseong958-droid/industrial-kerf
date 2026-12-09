@@ -79,7 +79,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
             },
         ),
         "tx" => (
-            "The one way to change the project: one atomic transaction on `baseRevision` (from `observe` `state`). `mode` `stage` (default) stages `ops` and `attachments` as one reviewable proposal; `revise`/`extend`/`forward`/`accept`/`reject` act on `proposal`; `undo`/`redo` step history. One op refused, nothing changes. Returns `{proposal, status, revision, targets, detail}`; `detail` has the diff, check findings, `snapped` and previews (`help: \"tx\"`).",
+            "Change the project: one atomic transaction on `baseRevision`, staged as one proposal for review (`apply`: also accepted where the person allows). Other modes act on this agent's own proposal or last step. Returns `{proposal, status, revision, targets, detail}` (diff, checks, `snapped`, previews; `help: \"tx\"`).",
             input_schema::<super::tx::TransactionEnvelope>(),
             ToolAnnotations {
                 read_only_hint: Some(false),
@@ -862,6 +862,9 @@ pub(super) struct EditInput {
     /// person's permissions let an agent's edit be.
     #[serde(skip)]
     pub(super) stage_only: bool,
+    /// The revision a transaction was written on: refused where the project is at another.
+    #[serde(skip)]
+    pub(super) base_revision: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]

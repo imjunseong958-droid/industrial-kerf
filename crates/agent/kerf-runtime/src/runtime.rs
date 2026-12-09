@@ -371,21 +371,27 @@ impl Runtime {
             record.time = candidate.revision_time.clone();
         }
         let record = seal_journal_record(record)?;
+        // The files an edit writes are written beside where they go first: one that cannot be
+        // refuses the edit, with nothing journaled. They are put in place once the record is.
+        let staged = cas::stage(self.directory(), &written)?;
         // The journal is the authoritative durable commit. Publish the
         // document only after the record is safely appended; startup can then
         // replay a committed record and repair a stale document without
         // mistaking it for an external edit.
-        append_journal_record(&self.journal_path, &record)?;
+        if let Err(error) = append_journal_record(&self.journal_path, &record) {
+            staged.discard();
+            return Err(error);
+        }
 
         self.state = candidate;
         self.journal_sequence = sequence;
         self.journal_records_since_checkpoint += 1;
         // As the document is, the files an edit writes are published once the journal has
-        // them. A start replays the history they are in, but never writes them over what a
-        // person may have changed in the folder since.
-        if let Err(error) = cas::materialize(self.directory(), &written) {
+        // them. A start finishes those of the newest record that a stop left half written,
+        // but never writes them over what a person may have changed in the folder since.
+        if let Err(error) = staged.publish() {
             log::warn!(
-                "the files of revision {} were not all written: {}",
+                "the files of revision {} were not all put in place: {}",
                 self.state.revision,
                 error.message
             );

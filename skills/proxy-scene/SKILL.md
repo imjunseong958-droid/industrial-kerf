@@ -19,7 +19,7 @@ One loop: measure the reference, author a 3D scene, render its passes, compare t
 ## 2. Author the scene
 
 - Built-in `gen=mesh@1` proxies (`kind=room|car|human|box|ball|cylinder`, `animation="walk"|"run"` on `human`) or any `.glb`, with `gen=camera@1` and `gen=light@1`.
-- **One-shot `autoBlock`**: `solve` with `proxy: {"autoBlock": {"kind": "car"|"human"|"box"|"room", "clip": "<id>", "box": [x0,y0,x1,y1], "matteOut": "guides/matte.mp4", "trustOut": "guides/trust.mp4", "addRoom": true}}` (optional `inside`/`outside`) places that proxy and fits it (horizon, silhouette track, ground lift, fit) as a `patch`. Its `matteOut`/`trustOut` wait in the cache (`cas_artifacts`): stage the `patch` with `tx` `attachments: [{path, from}]` of them.
+- **One-shot `autoBlock`**: `solve` with `proxy: {"autoBlock": {"kind": "car"|"human"|"box"|"room", "clip": "<id>", "box": [x0,y0,x1,y1], "matteOut": "guides/matte.mp4", "trustOut": "guides/trust.mp4", "addRoom": true}}` (optional `inside`/`outside`) places that proxy and fits it (horizon, silhouette track, ground lift, fit) as a `patch`. Its `matteOut`/`trustOut` are kept in the content store (`casArtifacts`): stage the `patch` with `tx` `attachments: [{path, sha256}]` of them.
 - By hand: `proxy: {"lift": {"clip": "<id>", "points": [...], "groundY": 0.55}}`.
 - Models of your own: `Scene3D`/`Material` via `script`, in a `World` with lights and the tracked camera (`WorldCamera.from_track_camera`), staged with `stage_proposal()` (`help: "python"`).
 

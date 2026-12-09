@@ -94,6 +94,9 @@ pub(crate) const OWN_OPS: &[&str] = &[
     "set-cast",
     "apply-preset",
     "restore-take",
+    "world-set",
+    "world-remove",
+    "set-role",
 ];
 
 /// The [`TxOp`] by whose `op` a transaction writes each of the model's operations. It has
@@ -112,6 +115,8 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
         Op::AddSequence(_) => "add-sequence",
         Op::SetSequence { .. } => "set-sequence",
         Op::RemoveSequence { .. } => "remove-sequence",
+        Op::SetWorld { world: Some(_), .. } => "world-set",
+        Op::SetWorld { world: None, .. } => "world-remove",
         Op::AddBus { .. } => "bus-add",
         Op::SetBus { .. } => "bus-set",
         Op::RemoveBus { .. } => "bus-remove",
@@ -136,6 +141,13 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
         Op::Split { .. } => "split",
         Op::Blade { .. } => "blade",
         Op::Move { .. } => "move",
+        Op::Set { changes, .. }
+            if changes
+                .iter()
+                .any(|change| matches!(change, kerf_model::ClipChange::Role(_))) =>
+        {
+            "set-role"
+        }
         Op::Set { .. } => "set",
         Op::Speed { .. } => "speed",
         Op::FxAdd { .. } => "fx-add",
@@ -160,26 +172,28 @@ pub(crate) fn tx_op_for(op: &Op) -> &'static str {
 
 // On the types below that derive `JsonSchema`, a doc comment is what an agent is shown.
 
-/// `stage` (default) the ops as a new proposal, or act on `proposal`; `accept`, `undo` and `redo` need the person's leave.
+/// `stage` (default), `apply` (stage, then accept), or act on this agent's own `proposal`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TxMode {
     /// Stage `ops` as a new proposal for review.
     #[default]
     Stage,
+    /// Stage `ops`, then accept where the person allows; else it waits, staged.
+    Apply,
     /// Replace open `proposal` with `ops`, written on the project, as its next version.
     Revise,
     /// Add `ops` after what open `proposal` does, as its next version.
     Extend,
     /// Bring stale `proposal` onto the project as it is now (no `ops`).
     Forward,
-    /// Accept `proposal` (where the person lets an agent's edits be accepted).
+    /// Accept this agent's own `proposal`, not forwarded (where the person allows).
     Accept,
-    /// Reject `proposal`.
+    /// Reject this agent's own `proposal`.
     Reject,
-    /// Undo the last accepted change (where the person lets an agent's edits be accepted).
+    /// Undo this agent's own last accept.
     Undo,
-    /// Redo the change last undone (likewise).
+    /// Redo this agent's own last undo.
     Redo,
 }
 
@@ -187,13 +201,14 @@ pub(crate) enum TxMode {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct TransactionEnvelope {
-    /// The project revision this was written against, as `observe` said it: refused with `REVISION_CONFLICT` when the project has moved since.
+    /// The revision `observe` `state` said; `REVISION_CONFLICT` once the project has moved.
+    #[serde(alias = "base_revision")]
     pub(crate) base_revision: u64,
     #[serde(default)]
     pub(crate) mode: TxMode,
     /// The proposal `revise`, `extend`, `forward`, `accept` and `reject` act on.
     pub(crate) proposal: Option<String>,
-    /// Files the transaction writes into the project folder when accepted, each from a `solve` artifact or inline bytes; undo takes them back.
+    /// Files written on accept (the cast file, or under `assets/`, `media/`, `guides/`, `.kerf/fields/`; ≤256 MiB), shown in the diff.
     #[serde(default)]
     pub(crate) attachments: Vec<CasAttachment>,
     /// The operations, applied in order as one atomic change: one refused, nothing is staged.
@@ -203,15 +218,15 @@ pub(crate) struct TransactionEnvelope {
     pub(crate) verify: Option<VerifySpec>,
 }
 
-/// A file a transaction writes, from exactly one of `sha256`, `from` or `base64`.
+/// One of `sha256`, `from`, `base64`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CasAttachment {
-    /// Where it goes, relative to the project folder.
+    /// Project-relative place to write.
     pub(crate) path: String,
-    /// A blob already in the content store, as a `solve` result's `casArtifacts` names it.
+    /// A blob in `solve`'s `casArtifacts`.
     pub(crate) sha256: Option<String>,
-    /// A file to take the bytes of: project-relative (`.kerf/cache/...` included).
+    /// A project file to copy (`.kerf/cache/...` too).
     pub(crate) from: Option<String>,
     /// The bytes themselves, base64.
     pub(crate) base64: Option<String>,
@@ -245,6 +260,8 @@ pub(crate) enum TxOp {
     SetCast(SetCast),
     ApplyPreset(ApplyPreset),
     RestoreTake(RestoreTake),
+    World(String, WorldOp),
+    SetRole(SetRole),
 }
 
 impl TxOp {
@@ -267,6 +284,8 @@ impl TxOp {
             Self::SetCast(_) => "set-cast".into(),
             Self::ApplyPreset(_) => "apply-preset".into(),
             Self::RestoreTake(_) => "restore-take".into(),
+            Self::World(name, _) => name.clone(),
+            Self::SetRole(_) => "set-role".into(),
         }
     }
 }
@@ -279,7 +298,7 @@ pub(crate) struct ScriptOp {
     pub(crate) script: String,
 }
 
-/// A media of the project: `media-add`/`media-replace` (`id`, `path`, `rate`, `dur`, `tc`, `video`, `alpha`, `audio`, `reel`), `media-relink` (`id`, `path`), `media-remove` (`id`), `media-sync` (`id`, `with` as `m1@1.5s`, or empty for none).
+/// Media: `media-add`/`media-replace` (`id`, `path`, `rate`, `dur`, `tc`, `video`, `alpha`, `audio`, `reel`), `media-relink` (`id`, `path`), `media-remove` (`id`), `media-sync` (`id`, `with`: `m1@1.5s` or empty).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MediaOp {
@@ -296,7 +315,7 @@ pub(crate) struct MediaOp {
     pub(crate) with: Option<String>,
 }
 
-/// A step of how a media is made: `step-add` (`media`, `step`, `index`?), `step-set` (`media`, `index`, `step`), `step-remove` (`media`, `index`); `index` from 1, `step` as the language writes one (`render s1 {out} size=160x90`).
+/// A media's making step: `step-add` (`media`, `step`, `index`?), `step-set` (`media`, `index`, `step`), `step-remove` (`media`, `index`); `index` from 1, `step` as written (`render s1 {out} size=160x90`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StepOp {
@@ -319,7 +338,7 @@ pub(crate) struct PoseKey {
     pub(crate) interp: Option<String>,
 }
 
-/// A clip's 3D pose, as the document says it: `position` `[x, y, z]` (`x` in frame widths, `y` and `z` in frame heights), `rotation` `[rotate_x, rotate_y, rotation]` in degrees, `scale`; static, or keyed with `keys` (which replace the keys of each property they set). `geodesic` (default true) moves a mesh or camera between keys along SE(3) geodesics.
+/// A clip's 3D pose: `position` `[x, y, z]` (`x` in frame widths, `y`, `z` in heights), `rotation` `[rotate_x, rotate_y, rotation]` degrees, `scale`; static, or keyed by `keys`. `geodesic`: SE(3) between keys.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetPose {
@@ -332,7 +351,7 @@ pub(crate) struct SetPose {
     pub(crate) geodesic: Option<bool>,
 }
 
-/// A `gen=camera@1` clip: `position`, `pan`, `tilt`, `roll`, `fov` (degrees), `focus`, `aperture`, `lookAt` (a clip id), `geodesic` (default true).
+/// A `gen=camera@1` clip: `position`, `pan`, `tilt`, `roll`, `fov` (degrees), `focus`, `aperture`, `lookAt` (a clip id), `geodesic` (kept unless given).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct SetCamera {
@@ -387,7 +406,7 @@ pub(crate) struct UpsertLight {
     pub(crate) image: Option<String>,
 }
 
-/// A `kernel.fx@1` effect on `clip`, the one at `index` (from 0) set where given, else added; or the parameters of `kernel.transition@1` transition `transition`. `params`: `op`, `stdlib`, `code`, `p0`..`p7`, `c0`, `c1`, `mix` (see `observe` `catalog` `kernels`).
+/// A `kernel.fx@1` effect on `clip` (the one at `index` set, else one added), or `kernel.transition@1` `transition`'s parameters. `params`: `op`, `stdlib`, `code`, `p0`..`p7`, `c0`, `c1`, `mix`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpsertKernel {
@@ -405,6 +424,33 @@ pub(crate) struct BindField {
     pub(crate) clip: String,
     pub(crate) param: String,
     pub(crate) path: String,
+}
+
+/// A sequence's 4D `world` block: `world-set` (`fields` of its line, `lines` under it, as written); `world-remove`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorldOp {
+    pub(crate) sequence: Option<String>,
+    pub(crate) fields: Option<String>,
+    #[serde(default)]
+    pub(crate) lines: Vec<String>,
+}
+
+/// `clip`'s part in its 4D world.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SetRole {
+    pub(crate) clip: String,
+    pub(crate) role: RoleName,
+}
+
+/// `shell`: environment geometry; `plate`: flat backdrop.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RoleName {
+    Foreground,
+    Shell,
+    Plate,
 }
 
 /// Lines to add to the project's cast file (`cast <name> "…"`, `style <name> "…"`), written with the transaction.
@@ -452,6 +498,11 @@ impl<'de> Deserialize<'de> for TxOp {
             "set-cast" => Self::SetCast(read(&name, fields)?),
             "apply-preset" => Self::ApplyPreset(read(&name, fields)?),
             "restore-take" => Self::RestoreTake(read(&name, fields)?),
+            "world-set" | "world-remove" => {
+                let world = read(&name, fields)?;
+                Self::World(name, world)
+            }
+            "set-role" => Self::SetRole(read(&name, fields)?),
             known if EDIT_OPS.contains(&known) => Self::Edit(read(&name, value)?),
             other => {
                 return Err(D::Error::custom(format!(
@@ -526,9 +577,11 @@ impl JsonSchema for TxOp {
                 ],
             ),
             tagged::<StepOp>(generator, &["step-add", "step-set", "step-remove"]),
+            tagged::<WorldOp>(generator, &["world-set", "world-remove"]),
+            tagged::<SetRole>(generator, &["set-role"]),
             json!({
                 "type": "object",
-                "description": "One of the editor's typed edits, positions in frames from the sequence's start, amounts in frames, ids explicit: the fields of each are in `observe` `catalog` `topic: \"tx\"`.",
+                "description": "An editor typed edit (frames from the sequence start, ids explicit); fields in `catalog` `help: \"tx\"`.",
                 "properties": {"op": {"enum": EDIT_OPS}},
                 "required": ["op"],
             }),
@@ -537,7 +590,7 @@ impl JsonSchema for TxOp {
     }
 }
 
-/// Apply a `.kerfpreset` file (inspect it with `observe` `catalog` `preset` first): every slot bound in `bindings` (`{slot: {media, from}}`), text slots in `texts`; `sequence` to replace (default: a new one). Says the ids it gave in `detail.ids`.
+/// Apply a `.kerfpreset` (`observe` `catalog` `preset` first): slots bound in `bindings` (`{slot: {media, from}}`), text in `texts`; `sequence` to replace (default: new). Ids given: `detail.ids`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ApplyPreset {
@@ -570,17 +623,11 @@ pub(crate) struct Lowered {
 impl KerfMcpRouter {
     /// `tx`: one transaction, as [`TransactionEnvelope`] says it.
     pub(crate) fn tx(&self, arguments: Value) -> Result<Value, McpError> {
-        let envelope: TransactionEnvelope = super::input(arguments)?;
+        let envelope: TransactionEnvelope =
+            super::input(super::tools::strip_top_level_nulls(arguments))?;
         let (revision, _) = self.runtime.get_document(false)?;
         if envelope.base_revision != revision {
-            return Err(McpError::new(
-                McpCode::RevisionConflict,
-                format!(
-                    "the transaction was written on revision {} and the project is at revision {revision}: read it again (`observe` `state`) and write it there",
-                    envelope.base_revision
-                ),
-            )
-            .with_details(json!({"expectedRevision": envelope.base_revision, "actualRevision": revision})));
+            return Err(super::revision_conflict(envelope.base_revision, revision));
         }
         let proposal = || {
             envelope.proposal.clone().ok_or_else(|| {
@@ -600,23 +647,30 @@ impl KerfMcpRouter {
                 ))
             }
         };
+        // Everything below acts on the project at the revision the transaction was written on,
+        // which kerfd checks again under its own lock.
+        let revision = envelope.base_revision;
         let answer = match envelope.mode {
-            TxMode::Stage | TxMode::Revise | TxMode::Extend => {
-                if envelope.mode == TxMode::Stage && envelope.proposal.is_some() {
+            TxMode::Stage | TxMode::Apply | TxMode::Revise | TxMode::Extend => {
+                if matches!(envelope.mode, TxMode::Stage | TxMode::Apply)
+                    && envelope.proposal.is_some()
+                {
                     return Err(McpError::new(
                         McpCode::InvalidArguments,
-                        "`stage` makes a new proposal: pass `revise` or `extend` to act on one",
+                        "`stage` and `apply` make a new proposal: pass `revise` or `extend` to act on one",
                     ));
                 }
                 let target = match envelope.mode {
-                    TxMode::Stage => None,
-                    _ => Some(proposal()?),
+                    TxMode::Stage | TxMode::Apply => None,
+                    TxMode::Revise => Some(self.own_proposal(&proposal()?, "revising")?),
+                    _ => Some(self.own_proposal(&proposal()?, "extending")?),
                 };
                 return self.tx_stage(&envelope, target.as_deref());
             }
             TxMode::Forward => {
                 alone("forward")?;
-                self.edit(json!({"forward": proposal()?}))?
+                let id = self.own_proposal(&proposal()?, "bringing forward")?;
+                self.forward_at(&id, Some(revision))?
             }
             TxMode::Accept => {
                 alone("accept")?;
@@ -624,7 +678,7 @@ impl KerfMcpRouter {
             }
             TxMode::Reject => {
                 alone("reject")?;
-                let id = proposal()?;
+                let id = self.own_proposal(&proposal()?, "rejecting")?;
                 let state = self.runtime.reject_proposal_request(
                     &id,
                     self.actor(),
@@ -643,6 +697,50 @@ impl KerfMcpRouter {
             }
         };
         Ok(envelope_of(answer, None))
+    }
+
+    /// The proposal `id` names, where it is one this router's own author staged: what an
+    /// agent does to a proposal (`what`) it does only to its own. Another's, the person's or
+    /// another agent's, is the person's to decide.
+    fn own_proposal(&self, id: &str, what: &str) -> Result<String, McpError> {
+        let entry = self.proposal_entry(id)?;
+        let author = self.author();
+        if entry.author != author {
+            return Err(McpError::new(
+                McpCode::Permissions,
+                format!(
+                    "{what} proposal {id} is the person's to decide: it is {}'s, not this agent's ({})",
+                    entry.author.name, author.name
+                ),
+            ));
+        }
+        Ok(id.to_owned())
+    }
+
+    /// The proposal `id` is a version of, as kerfd lists it.
+    fn proposal_entry(&self, id: &str) -> Result<kerf_runtime::ProposalEntry, McpError> {
+        self.runtime
+            .get_state()?
+            .proposals
+            .into_iter()
+            .find(|entry| {
+                entry.proposal_id == id
+                    || entry
+                        .versions
+                        .iter()
+                        .any(|version| version.proposal_id == id)
+            })
+            .ok_or_else(|| super::not_pending(id))
+    }
+
+    /// Note in `steps` the revision one of this router's own accepts left.
+    pub(crate) fn accepted_own(&self, revision: u64) {
+        let mut steps = self
+            .own_steps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        steps.accepted.push(revision);
+        steps.undone.clear();
     }
 
     /// Who kerfd records an agent's accept, undo or redo as.
@@ -666,19 +764,64 @@ impl KerfMcpRouter {
         }
     }
 
+    /// Refuse to accept a proposal this agent may not: another's, or one brought forward onto
+    /// a later project, which makes there what no one looked at.
+    fn may_accept(&self, id: &str) -> Result<(), McpError> {
+        self.own_proposal(id, "accepting")?;
+        if self
+            .proposal_entry(id)?
+            .versions
+            .iter()
+            .any(|version| version.forwarded)
+        {
+            return Err(McpError::new(
+                McpCode::Permissions,
+                format!(
+                    "accepting proposal {id} is the person's to decide: it was brought forward onto a later project, so what it makes there is not what was looked at"
+                ),
+            ));
+        }
+        self.edits_accepted("accepting a proposal")
+    }
+
     fn tx_accept(&self, id: &str, revision: u64) -> Result<Value, McpError> {
-        self.edits_accepted("accepting a proposal")?;
+        self.may_accept(id)?;
         let state = self.runtime.accept_proposal(
             id,
             self.actor(),
             &super::operation_key("agent-accept"),
             revision,
         )?;
+        self.accepted_own(state.revision);
         Ok(json!({"proposal": id, "status": "accepted", "revision": state.revision}))
     }
 
+    /// Undo this agent's own accept, or redo its own undo, where it is the last thing that
+    /// happened to the project; any other step of the history is the person's.
     fn tx_history(&self, undo: bool, revision: u64) -> Result<Value, McpError> {
         self.edits_accepted(if undo { "undoing" } else { "redoing" })?;
+        let own = {
+            let steps = self
+                .own_steps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let last = if undo {
+                steps.accepted.last()
+            } else {
+                steps.undone.last()
+            };
+            last == Some(&revision)
+        };
+        if !own {
+            return Err(McpError::new(
+                McpCode::Permissions,
+                if undo {
+                    "undoing the project's last change is the person's to decide: it is not an accept of this agent's own with nothing after it"
+                } else {
+                    "redoing is the person's to decide: what would come back is not what this agent's own undo just took back"
+                },
+            ));
+        }
         let key = super::operation_key(if undo { "agent-undo" } else { "agent-redo" });
         let state = if undo {
             self.runtime.undo_request(self.actor(), &key, revision)?
@@ -687,10 +830,20 @@ impl KerfMcpRouter {
         };
         let status = if state.revision == revision {
             "unchanged"
-        } else if undo {
-            "undone"
         } else {
-            "redone"
+            let mut steps = self
+                .own_steps
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if undo {
+                steps.accepted.pop();
+                steps.undone.push(state.revision);
+                "undone"
+            } else {
+                steps.undone.pop();
+                steps.accepted.push(state.revision);
+                "redone"
+            }
         };
         Ok(json!({"proposal": null, "status": status, "revision": state.revision}))
     }
@@ -710,7 +863,10 @@ impl KerfMcpRouter {
         let extend = (envelope.mode == TxMode::Extend)
             .then_some(target)
             .flatten();
-        let (_, before) = self.project_at(extend)?;
+        let (revision, before) = self.project_at(extend)?;
+        if revision != envelope.base_revision {
+            return Err(super::revision_conflict(envelope.base_revision, revision));
+        }
         let lowered = self.lower_tx(&before, &envelope.ops, &envelope.attachments)?;
         let input = EditInput {
             script: (!lowered.script.trim().is_empty()).then(|| lowered.script.clone()),
@@ -724,12 +880,24 @@ impl KerfMcpRouter {
                 .map(|verify| verify.scopes.clone())
                 .unwrap_or_default(),
             files: lowered.files,
-            stage_only: true,
+            stage_only: envelope.mode != TxMode::Apply,
+            base_revision: Some(envelope.base_revision),
             ..EditInput::default()
         };
         let mut answer = self.run_edit(input, false)?;
         if let Some(object) = answer.as_object_mut() {
             object.extend(lowered.said);
+            // What `apply` left waiting, it says why.
+            if envelope.mode == TxMode::Apply
+                && object.get("status") != Some(&json!("accepted"))
+                && !object.contains_key("notAccepted")
+                && !object.contains_key("permissionsError")
+            {
+                object.insert(
+                    "notAccepted".into(),
+                    json!("the person's permissions keep an agent's edits for their review: it waits, staged"),
+                );
+            }
         }
         Ok(envelope_of(answer, Some((&before, &lowered.after))))
     }
@@ -782,7 +950,15 @@ impl KerfMcpRouter {
                         .0;
                     model_ops.extend(lowered);
                 }
-                One::File(file) => files.push(file),
+                One::File(file) => match files.iter().position(|had| had.path == file.path) {
+                    // Two ops that add to the cast add both.
+                    Some(at) if !file.lines.is_empty() && !files[at].lines.is_empty() => {
+                        let mut lines = files[at].lines.clone();
+                        lines.extend(file.lines);
+                        files[at] = cast_change(&self.dir, &lines)?;
+                    }
+                    _ => files.push(file),
+                },
             }
         }
         cas::check_changes(&self.dir, &files)
@@ -818,7 +994,9 @@ impl KerfMcpRouter {
     /// The file `attachment` writes, its bytes kept in the content store.
     fn attached(&self, attachment: &CasAttachment) -> Result<FileChange, McpError> {
         let invalid = |message: String| McpError::new(McpCode::InvalidArguments, message);
-        cas::check_path(&attachment.path).map_err(|error| invalid(error.message))?;
+        cas::check_path(&attachment.path)
+            .and_then(|()| cas::check_on_disk(&self.dir, &attachment.path))
+            .map_err(|error| invalid(error.message))?;
         let sha256 = match (&attachment.sha256, &attachment.from, &attachment.base64) {
             (Some(name), None, None) => {
                 if !cas::has(&self.dir, name) {
@@ -828,11 +1006,18 @@ impl KerfMcpRouter {
             }
             (None, Some(from), None) => {
                 let path = crate::script::inside(&self.dir, from).map_err(invalid)?;
-                let bytes = std::fs::read(&path)
-                    .map_err(|error| invalid(format!("`{from}` cannot be read: {error}")))?;
-                cas::put(&self.dir, &bytes).map_err(|error| invalid(error.message))?
+                cas::put_file(&self.dir, &path)
+                    .map_err(|error| invalid(format!("`{from}`: {}", error.message)))?
+                    .0
             }
             (None, None, Some(text)) => {
+                if text.len() as u64 / 4 * 3 > cas::MAX_FILE_BYTES {
+                    return Err(invalid(format!(
+                        "`{}` holds more than {} MiB, the most an edit writes",
+                        attachment.path,
+                        cas::MAX_FILE_BYTES / (1024 * 1024)
+                    )));
+                }
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(text.trim())
                     .map_err(|error| {
@@ -850,6 +1035,7 @@ impl KerfMcpRouter {
         Ok(FileChange {
             path: attachment.path.clone(),
             sha256: Some(sha256),
+            ..FileChange::default()
         })
     }
 
@@ -949,11 +1135,10 @@ impl KerfMcpRouter {
                 if let Some(target) = &camera.look_at {
                     props.insert("look_at".into(), EditParam::Value(json!(target)));
                 }
-                if has_param(state, catalog, &camera.clip, "geodesic") {
-                    props.insert(
-                        "geodesic".into(),
-                        EditParam::Value(json!(camera.geodesic.unwrap_or(true))),
-                    );
+                if let Some(geodesic) = camera.geodesic
+                    && has_param(state, catalog, &camera.clip, "geodesic")
+                {
+                    props.insert("geodesic".into(), EditParam::Value(json!(geodesic)));
                 }
                 edits(vec![set(&camera.clip, props)])
             }
@@ -1094,20 +1279,54 @@ impl KerfMcpRouter {
                 };
                 lines(self.shot_changes(state, &input)?.join("\n"))
             }
+            TxOp::World(name, world) => {
+                let mut script = String::new();
+                if let Some(sequence) = &world.sequence {
+                    script.push_str(&format!("use {sequence}\n"));
+                }
+                match (name.as_str(), &world.fields, world.lines.is_empty()) {
+                    ("world-remove", None, true) => script.push_str("world remove"),
+                    ("world-set", fields, _) => {
+                        script.push_str("world set");
+                        if let Some(fields) = fields.as_deref().filter(|f| !f.trim().is_empty()) {
+                            script.push(' ');
+                            script.push_str(fields.trim());
+                        }
+                        for line in &world.lines {
+                            if line.contains('\n') {
+                                return Err(invalid(
+                                    "each of `lines` is one line: give the lines under `world` one by one".into(),
+                                ));
+                            }
+                            script.push_str("\n  ");
+                            script.push_str(line.trim_end());
+                        }
+                    }
+                    _ => return Err(invalid("`world-remove` takes only `sequence`".into())),
+                }
+                lines(script)
+            }
+            TxOp::SetRole(role) => {
+                let word = match role.role {
+                    RoleName::Foreground => kerf_model::EntityRole::Foreground,
+                    RoleName::Shell => kerf_model::EntityRole::EnvironmentShell,
+                    RoleName::Plate => kerf_model::EntityRole::BackdropPlate,
+                }
+                .id();
+                if state.clip(&role.clip).is_none() {
+                    return Err(invalid(format!("no clip `{}` in the project", role.clip)));
+                }
+                lines(format!("set {} role={word}", role.clip))
+            }
             TxOp::SetCast(cast) => {
-                let (text, added) =
+                let (_, added) =
                     kerf_engine::recipe::cast::Cast::with_added(&self.dir, &cast.lines)
                         .map_err(|error| McpError::new(McpCode::InvalidCast, error.to_string()))?;
-                let sha256 = cas::put(&self.dir, text.as_bytes())
-                    .map_err(|error| McpError::new(McpCode::HandlerFailed, error.message))?;
                 let names = said.entry("cast").or_insert_with(|| json!([]));
                 if let Some(names) = names.as_array_mut() {
                     names.extend(added.into_iter().map(Value::String));
                 }
-                Ok(One::File(FileChange {
-                    path: kerf_engine::recipe::cast::FILE.into(),
-                    sha256: Some(sha256),
-                }))
+                Ok(One::File(cast_change(&self.dir, &cast.lines)?))
             }
         }
     }
@@ -1128,14 +1347,32 @@ impl KerfMcpRouter {
                 McpError::new(McpCode::InvalidArguments, format!("no track `{track}`"))
             })?;
         let start = program_position(state, sequence, at)?;
-        let length = program_position(state, sequence, dur)?;
+        let length = Clock::of_sequence(sequence)
+            .duration(dur)
+            .map_err(|error| McpError::new(McpCode::InvalidArguments, error))?;
         Ok((
-            sequence
-                .rate
-                .frames_round(start - sequence.start.min(start)),
+            sequence.rate.frames_round(start),
             sequence.rate.frames_round(length),
         ))
     }
+}
+
+/// The change to the cast file that adds `lines` to it: the file as it would be with them now,
+/// and the lines, which kerfd merges with the file as it is when the change is accepted.
+pub(crate) fn cast_change(
+    directory: &std::path::Path,
+    lines: &[String],
+) -> Result<FileChange, McpError> {
+    let (text, _) = kerf_engine::recipe::cast::Cast::with_added(directory, lines)
+        .map_err(|error| McpError::new(McpCode::InvalidCast, error.to_string()))?;
+    let sha256 = cas::put(directory, text.as_bytes())
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.message))?;
+    Ok(FileChange {
+        path: kerf_engine::recipe::cast::FILE.into(),
+        sha256: Some(sha256),
+        lines: lines.to_vec(),
+        ..FileChange::default()
+    })
 }
 
 /// What one op lowers to: the model's operations, or a file.
@@ -1250,11 +1487,10 @@ fn set_pose(project: &Project, catalog: &Catalog, pose: &SetPose) -> Result<Edit
             .entry("three_d".into())
             .or_insert(EditParam::Value(json!(true)));
     }
-    if has_param(project, catalog, &pose.clip, "geodesic") {
-        props.insert(
-            "geodesic".into(),
-            EditParam::Value(json!(pose.geodesic.unwrap_or(true))),
-        );
+    if let Some(geodesic) = pose.geodesic
+        && has_param(project, catalog, &pose.clip, "geodesic")
+    {
+        props.insert("geodesic".into(), EditParam::Value(json!(geodesic)));
     }
     Ok(set(&pose.clip, props))
 }
@@ -1359,7 +1595,7 @@ fn targets(before: &Project, after: &Project) -> Value {
                 if before.clip(clip.id.as_str()) != Some(clip) && clips.len() < MAX_TARGETS {
                     clips.push(clip.id.to_string());
                     tracks.insert(track.id.to_string());
-                    let time = clock.print_position(clip.start - sequence.start);
+                    let time = clock.print_position(clip.start);
                     if !times.contains(&time) && times.len() < MAX_TARGETS {
                         times.push(time);
                     }

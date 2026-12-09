@@ -5,10 +5,10 @@
 //!
 //! `observe` and `solve` change nothing in the project folder but its cache
 //! (`.kerf/cache/`): `solve` never stages, and a file a solver would write anywhere else is
-//! written to the cache instead and named in `cas_artifacts`, for a `tx` to attach. What they
-//! compute changes the project only as a `tx`.
+//! written to the cache instead, kept in the content store, and named in `casArtifacts`, for
+//! a `tx` to attach by its `sha256`. What they compute changes the project only as a `tx`.
 
-use super::tools::{input, input_schema, LookInput, RenderInput};
+use super::tools::{input, input_schema, strip_top_level_nulls, LookInput, RenderInput};
 use super::{program, program_position, MAX_LOOK_FRAMES};
 use crate::{KerfMcpRouter, McpCode, McpError, ToolAnnotations};
 use kerf_lang::{print_document, Clock, PrintOptions};
@@ -16,7 +16,6 @@ use kerf_model::{Project, TrackKind};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 /// The most bytes `observe` `state` answers with, but the `document` it is asked to include.
@@ -218,7 +217,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
                 .map(|solver| json!({"required": [solver]}))
                 .collect::<Vec<_>>());
             (
-                "Run one solver (one field below) and say what edit it finds, without staging or writing it. Returns `{metrics, gauge_identifiability, diagnostics, preview_images?, cas_artifacts, patch}`: apply `patch` (tx ops) with `tx`; a file a solver writes goes to the cache, named in `cas_artifacts`, for `tx` `attachments` `{path, from}`.",
+                "Run one solver (one field below) and say what edit it finds, without staging it. Returns `{metrics, gaugeIdentifiability, diagnostics, previewImages?, casArtifacts, patch}`: apply `patch` (tx ops) with `tx`; files it writes are in `casArtifacts`, for `tx` `attachments` `{path, sha256}`.",
                 schema,
                 reads,
             )
@@ -294,11 +293,7 @@ fn disclose(schema: &mut Value, depth: usize) {
     if let Some(Value::Object(properties)) = fields.get_mut("properties") {
         for field in properties.values_mut() {
             if depth + 1 > DESCRIBED_DEPTH {
-                let kept: Map<String, Value> = ["type", "enum"]
-                    .into_iter()
-                    .filter_map(|key| Some((key.to_owned(), field.get(key)?.clone())))
-                    .collect();
-                *field = Value::Object(kept);
+                *field = typed(field);
             } else {
                 disclose(field, depth + 1);
             }
@@ -316,6 +311,27 @@ fn disclose(schema: &mut Value, depth: usize) {
                 .for_each(|variant| disclose(variant, depth));
         }
     }
+}
+
+/// Of `field`, its type and the words an `enum` takes; and of an array, what its items are
+/// likewise, which a schema of an array always says.
+fn typed(field: &Value) -> Value {
+    let mut kept: Map<String, Value> = ["type", "enum"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), field.get(key)?.clone())))
+        .collect();
+    let array = match field.get("type") {
+        Some(Value::String(kind)) => kind == "array",
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "array"),
+        _ => false,
+    };
+    if array {
+        kept.insert(
+            "items".into(),
+            field.get("items").map_or_else(|| json!({}), typed),
+        );
+    }
+    Value::Object(kept)
 }
 
 /// The whole schema of the field `path` names (`solve.proxy.fitScene`), as [`disclosed`]
@@ -466,7 +482,7 @@ fn only(op: &str, given: &Map<String, Value>, fields: &[&str]) -> Result<(), Mcp
 impl KerfMcpRouter {
     /// `observe`: a reading, which changes nothing.
     pub(crate) fn observe(&self, arguments: Value) -> Result<Value, McpError> {
-        let (op, given) = op_of(arguments)?;
+        let (op, given) = op_of(strip_top_level_nulls(arguments))?;
         let fields = match op.as_str() {
             "state" => return self.state(input(Value::Object(given))?),
             "frame" => FRAME_FIELDS,
@@ -634,7 +650,7 @@ impl KerfMcpRouter {
 
     /// `solve`: what one solver finds, as the edit it would be.
     pub(crate) fn solve(&self, arguments: Value) -> Result<Value, McpError> {
-        let Value::Object(mut given) = arguments else {
+        let Value::Object(mut given) = strip_top_level_nulls(arguments) else {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
                 "the arguments are an object",
@@ -673,24 +689,32 @@ impl KerfMcpRouter {
         // attaches it puts it.
         as_asked(&mut answer, &written);
         let (_, project) = self.project_at(None)?;
-        let artifacts = written
-            .into_iter()
-            .map(|(asked, cached)| {
-                let bytes = std::fs::read(self.dir.join(&cached)).ok();
-                json!({
-                    "path": asked,
-                    "from": cached,
-                    "sha256": bytes.as_ref().map(|bytes| hex::encode(Sha256::digest(bytes))),
-                    "bytes": bytes.map(|bytes| bytes.len()),
-                })
-            })
-            .collect();
+        // Each file a solver wrote is kept in the content store, for a `tx` to attach by its
+        // `sha256`; one no edit ever names is not kept beyond it.
+        let mut artifacts = Vec::new();
+        for (asked, cached) in written {
+            let source = self.dir.join(&cached);
+            let kept = if source.is_file() {
+                Some(
+                    kerf_runtime::cas::put_file(&self.dir, &source)
+                        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.message))?,
+                )
+            } else {
+                None
+            };
+            artifacts.push(json!({
+                "path": asked,
+                "from": cached,
+                "sha256": kept.as_ref().map(|(name, _)| name),
+                "bytes": kept.map(|(_, length)| length),
+            }));
+        }
         Ok(solved(answer, artifacts, &project))
     }
 
     /// `produce`: a deliverable or a making, by the tool that makes it.
     pub(crate) fn produce(&self, arguments: Value) -> Result<Value, McpError> {
-        let (op, given) = op_of(arguments)?;
+        let (op, given) = op_of(strip_top_level_nulls(arguments))?;
         let Some((_, tool, fields, _)) = PRODUCE.iter().find(|(name, ..)| *name == op) else {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
@@ -749,7 +773,7 @@ fn sequences_of(project: &Project) -> Value {
                 .flat_map(|track| &track.clips)
                 .map(|clip| clip.start + clip.duration)
                 .max()
-                .unwrap_or(sequence.start);
+                .unwrap_or(kerf_model::Time::ZERO);
             json!({
                 "id": sequence.id.to_string(),
                 "rate": sequence.rate.to_string(),
@@ -836,15 +860,18 @@ fn bounded(
     if left > 0 {
         omitted.insert("clips".into(), json!(left));
     }
-    while size(&ir) + OMITTED > MAX_STATE_BYTES {
-        let Some(Value::Array(frames)) = ir.get_mut("frames") else {
-            break;
-        };
-        if frames.pop().is_none() {
-            break;
+    // Then the last of each list, frames before proposals before sequences, each counted.
+    for list in ["frames", "proposals", "sequences"] {
+        while size(&ir) + OMITTED > MAX_STATE_BYTES {
+            let Some(Value::Array(items)) = ir.get_mut(list) else {
+                break;
+            };
+            if items.pop().is_none() {
+                break;
+            }
+            *omitted.entry(list).or_insert(json!(0)) =
+                json!(omitted.get(list).and_then(Value::as_u64).unwrap_or(0) + 1);
         }
-        *omitted.entry("frames").or_insert(json!(0)) =
-            json!(omitted.get("frames").and_then(Value::as_u64).unwrap_or(0) + 1);
     }
     if !omitted.is_empty() {
         ir.insert("omitted".into(), Value::Object(omitted));
@@ -931,9 +958,9 @@ fn solved(answer: Value, artifacts: Vec<Value>, project: &Project) -> Value {
     let Value::Object(mut metrics) = answer else {
         return json!({
             "metrics": answer,
-            "gauge_identifiability": {},
+            "gaugeIdentifiability": {},
             "diagnostics": [],
-            "cas_artifacts": artifacts,
+            "casArtifacts": artifacts,
             "patch": [],
         });
     };
@@ -983,13 +1010,13 @@ fn solved(answer: Value, artifacts: Vec<Value>, project: &Project) -> Value {
         .collect();
     let mut solved = json!({
         "metrics": metrics,
-        "gauge_identifiability": gauge,
+        "gaugeIdentifiability": gauge,
         "diagnostics": diagnostics,
-        "cas_artifacts": artifacts,
+        "casArtifacts": artifacts,
         "patch": patch,
     });
     if !images.is_empty() {
-        solved["preview_images"] = json!(images);
+        solved["previewImages"] = json!(images);
     }
     solved
 }

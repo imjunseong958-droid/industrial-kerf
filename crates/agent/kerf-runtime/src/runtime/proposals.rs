@@ -146,8 +146,17 @@ impl Runtime {
         };
 
         cas::check_changes(self.directory(), files)?;
+        cas::check_not_media(self.directory(), &self.state.project, files)?;
         let catalog = self.catalog();
         let edited = edit.run(&self.state.project, &catalog, &self.facts())?;
+        // What each file holds now is kerfd's to record, not the asker's.
+        let files = files
+            .iter()
+            .map(|change| FileChange {
+                before: None,
+                ..change.clone()
+            })
+            .collect();
         self.stage_edited(
             request_key,
             fingerprint,
@@ -155,13 +164,17 @@ impl Runtime {
             source.unwrap_or(script),
             author,
             revised,
-            files.to_vec(),
+            files,
+            false,
         )
     }
 
     /// Keep `edited`, an edit of the project as it is that writes `files` besides the
     /// document, as an open proposal by `author`: the next version of the open proposal at
-    /// `revised`, or a new one.
+    /// `revised`, or a new one; `forwarded` where it is an earlier version brought onto the
+    /// project as it is. Each file it writes is recorded with what it holds now, unless it is
+    /// already (a version brought forward keeps what its files held when it was made), and
+    /// said in its diff, which is what a person reviews.
     #[expect(
         clippy::too_many_arguments,
         reason = "the fields of one staging request"
@@ -175,13 +188,21 @@ impl Runtime {
         author: &Author,
         revised: Option<usize>,
         files: Vec<FileChange>,
+        forwarded: bool,
     ) -> Result<StateSnapshot, RuntimeError> {
         let base_revision = self.state.revision;
         let catalog = self.catalog();
-        let document_diff = kerf_lang::diff_text(
+        let mut files = files;
+        for change in &mut files {
+            if change.before.is_none() && change.lines.is_empty() {
+                change.before = Some(cas::preimage(self.directory(), &change.path)?);
+            }
+        }
+        let mut document_diff = kerf_lang::diff_text(
             &kernel::print(&self.state.project, &catalog),
             &kernel::print(&edited.project, &catalog),
         );
+        document_diff.push_str(&files_said(self.directory(), &files));
         let proposal_id = format!("proposal-{}", unique_id());
         let source = source.to_owned();
         let previous = revised.map(|index| proposal_meta(&self.state.proposals[index]));
@@ -198,6 +219,7 @@ impl Runtime {
             source: source.clone(),
             document_diff: document_diff.clone(),
             files,
+            forwarded,
         });
         let supersedes = revised.and_then(|index| {
             let PendingProposal::Pending { proposal_id, .. } =
@@ -329,6 +351,7 @@ impl Runtime {
             &author,
             Some(index),
             files,
+            true,
         )
     }
 
@@ -382,6 +405,7 @@ impl Runtime {
                     }
                     return Err(error);
                 }
+                let files = self.files_now(proposal_id, version.files)?;
                 let mut proposals = self.state.proposals.clone();
                 proposals[index] = ProposalRecord {
                     lifecycle: PendingProposal::Accepted {
@@ -403,7 +427,7 @@ impl Runtime {
                     base_revision,
                     proposals,
                     Some(index),
-                    version.files,
+                    files,
                 )
             }
             PendingProposal::Accepted {
@@ -441,6 +465,54 @@ impl Runtime {
                 "proposal has already been rejected",
             )),
         }
+    }
+
+    /// The files the proposal `proposal_id` writes, as accepting it now writes them: refused as
+    /// stale where a file holds other than it did when the proposal was staged, and the cast
+    /// file as the lines it adds merged with the file as it is.
+    fn files_now(
+        &self,
+        proposal_id: &str,
+        files: Vec<FileChange>,
+    ) -> Result<Vec<FileChange>, RuntimeError> {
+        files
+            .into_iter()
+            .map(|change| {
+                if !change.lines.is_empty() {
+                    let (text, _) = kerf_engine::recipe::cast::Cast::with_added(
+                        self.directory(),
+                        &change.lines,
+                    )
+                    .map_err(|error| {
+                        RuntimeError::new(
+                            ErrorCode::ProposalStale,
+                            format!(
+                                "proposal {proposal_id} adds to `{}`, which cannot take it now: {error}; revise it",
+                                change.path
+                            ),
+                        )
+                    })?;
+                    let sha256 = cas::put(self.directory(), text.as_bytes())?;
+                    return Ok(FileChange {
+                        path: change.path,
+                        sha256: Some(sha256),
+                        ..FileChange::default()
+                    });
+                }
+                if let Some(before) = &change.before
+                    && cas::preimage(self.directory(), &change.path)? != *before
+                {
+                    return Err(RuntimeError::new(
+                        ErrorCode::ProposalStale,
+                        format!(
+                            "`{}` has changed since proposal {proposal_id} was staged, and accepting it would write over that; revise the proposal",
+                            change.path
+                        ),
+                    ));
+                }
+                Ok(change)
+            })
+            .collect()
     }
 
     /// Reject a proposal, every version of it, without changing canonical
@@ -678,6 +750,7 @@ fn proposal_meta(record: &ProposalRecord) -> ProposalMeta {
             source: source.clone(),
             document_diff: document_diff.clone(),
             files: Vec::new(),
+            forwarded: false,
         });
     }
     meta
@@ -808,4 +881,37 @@ fn proposal_not_found(proposal_id: &str) -> RuntimeError {
         ErrorCode::ProposalNotFound,
         format!("proposal not found: {proposal_id}"),
     )
+}
+
+/// The files `files` writes, as the rows a person reviews under a proposal's diff: each its
+/// path, whether it is new, written over, or removed, its size, and the start of its SHA-256.
+/// Each row starts with `+` or `-`, as a diff's changed lines do.
+fn files_said(directory: &std::path::Path, files: &[FileChange]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("--- files\n");
+    for change in files {
+        let there = match &change.before {
+            Some(before) => before.sha256.is_some(),
+            None => directory.join(&change.path).is_file(),
+        };
+        match &change.sha256 {
+            Some(_) if !change.lines.is_empty() => out.push_str(&format!(
+                "+file {} {} (adds: {})\n",
+                change.path,
+                if there { "overwrite" } else { "new" },
+                change.lines.join("; ")
+            )),
+            Some(name) => out.push_str(&format!(
+                "+file {} {} {} bytes sha256 {}\n",
+                change.path,
+                if there { "overwrite" } else { "new" },
+                cas::blob_len(directory, name).unwrap_or_default(),
+                &name[..name.len().min(12)]
+            )),
+            None => out.push_str(&format!("-file {} delete\n", change.path)),
+        }
+    }
+    out
 }

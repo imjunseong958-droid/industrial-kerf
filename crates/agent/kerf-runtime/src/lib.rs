@@ -38,7 +38,7 @@ pub use ipc::{
 pub use kerf_protocol::named;
 pub use kerf_protocol::{
     validate_actor, Author, AuthorKind, EditKey, EditOp, EditParam, ErrorCode, FileChange,
-    GeneratorSpec, Interp, MaskOutline, PendingProposal, ProjectionStatus, ProposalEntry,
+    GeneratorSpec, Interp, MaskOutline, PendingProposal, Preimage, ProjectionStatus, ProposalEntry,
     ProposalFreshness, ProposalStatus, ProposalVersion, RateSpec, RenderCodec, RenderJob,
     RenderQuality, RenderRange, RenderStatus, RequestEnvelope, RuntimeError, RuntimeRequest,
     RuntimeResponse, SpeedKeySpec, StartRenderOptions, StateSnapshot, TimelineView, TrimSide,

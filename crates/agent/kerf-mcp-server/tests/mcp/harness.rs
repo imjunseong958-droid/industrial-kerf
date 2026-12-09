@@ -303,9 +303,14 @@ fn lists_the_tools_and_the_reference() {
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
     assert_eq!(names, ["observe", "solve", "tx", "produce", "script"]);
+    // The built-in agent is shown the five; it answers to their former names unlisted.
     let agent = router.agent_tools();
     assert_eq!(
-        agent.keys().collect::<Vec<_>>(),
+        agent
+            .iter()
+            .filter(|(_, tool)| !tool.unlisted)
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
         ["observe", "produce", "script", "solve", "tx"]
     );
     let unknown = error(&router, "synth", json!({}));
@@ -6750,7 +6755,7 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
                         ab["patch"][0]["script"].as_str().is_some(),
                         "autoBlock returned a patch: {ab}"
                     );
-                    let attachments: Vec<Value> = ab["cas_artifacts"]
+                    let attachments: Vec<Value> = ab["casArtifacts"]
                         .as_array()
                         .expect("autoBlock named the files it wrote")
                         .iter()
@@ -8288,6 +8293,15 @@ fn tool_schemas_are_openai_compatible_and_advertise_3d_4d_features() {
                         "OpenAI rejects non-object JSON Schema `items` at {path}.items: {items}"
                     );
                 }
+                let array = match map.get("type") {
+                    Some(Value::String(kind)) => kind == "array",
+                    Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind == "array"),
+                    _ => false,
+                };
+                assert!(
+                    !array || map.contains_key("items"),
+                    "OpenAI rejects an array schema without `items` at {path}: {value}"
+                );
                 for (k, v) in map {
                     assert_no_boolean_items(v, &format!("{path}.{k}"));
                 }
@@ -10723,7 +10737,10 @@ fn observing_and_solving_leave_the_project_folder_as_it_was() {
     let revision = ok(&router, "observe", json!({"op": "state"}))["revision"]
         .as_u64()
         .unwrap();
-    let before = folder_files(dir.path(), &[".kerf/cache/"]);
+    // A solver's files are kept in the cache and the content store, which are no file of the
+    // project's.
+    let apart = [".kerf/cache/", ".kerf/cas/"];
+    let before = folder_files(dir.path(), &apart);
     let reads = [
         (
             "observe",
@@ -10776,7 +10793,7 @@ fn observing_and_solving_leave_the_project_folder_as_it_was() {
     for (tool, arguments) in reads {
         let read = ok(&router, tool, arguments.clone());
         assert_eq!(
-            folder_files(dir.path(), &[".kerf/cache/"]),
+            folder_files(dir.path(), &apart),
             before,
             "{tool} {arguments} changed the project folder"
         );
@@ -10798,23 +10815,36 @@ fn observing_and_solving_leave_the_project_folder_as_it_was() {
             .is_some_and(|script| script.starts_with("set crate x=")),
         "{fitted}"
     );
-    let artifact = &fitted["cas_artifacts"][0];
+    let artifact = &fitted["casArtifacts"][0];
     assert_eq!(artifact["path"], "fit.png", "{fitted}");
     assert!(dir
         .path()
         .join(artifact["from"].as_str().unwrap())
         .is_file());
+    let sha256 = artifact["sha256"].as_str().unwrap();
+    assert!(
+        dir.path().join(".kerf/cas").join(sha256).is_file(),
+        "{fitted}"
+    );
     let staged = ok(
         &router,
         "tx",
         json!({
             "baseRevision": revision,
             "ops": fitted["patch"],
-            "attachments": [{"path": "looks/fit.png", "from": artifact["from"]}],
+            "attachments": [{"path": "assets/fit.png", "sha256": sha256}],
         }),
     );
     assert_eq!(staged["status"], "awaiting_review", "{staged}");
     assert_eq!(staged["targets"]["clips"], json!(["crate"]), "{staged}");
+    // The person reviews the file the proposal writes in its diff.
+    assert!(
+        staged["detail"]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+file assets/fit.png new "),
+        "{staged}"
+    );
 }
 
 /// `observe` `state` says the project in at most 4 KiB however much of it there is, and says
@@ -10844,6 +10874,43 @@ fn the_state_of_a_large_project_stays_within_four_kib() {
     assert!(bytes <= 4096, "{bytes} bytes");
     assert!(state["omitted"]["clips"].as_u64().unwrap() > 300, "{state}");
     assert_eq!(state["frames"][1]["clips"], json!(["c50"]), "{state}");
+
+    // Thirty sequences of six tracks each, and many proposals waiting.
+    let dir = TempDir::new().unwrap();
+    let mut document = String::from("kerf 1\nproject name=\"wide\"\n");
+    for sequence in 0..30 {
+        document.push_str(&format!(
+            "sequence sequence_number_{sequence} rate=24 size=320x180\n"
+        ));
+        for track in 0..6 {
+            document.push_str(&format!(
+                "  track V{sequence}x{track} video\n    clip c{sequence}x{track} gen=solid@1 at=0f dur=10f\n"
+            ));
+        }
+    }
+    std::fs::write(dir.path().join("project.kerf"), document).unwrap();
+    let router = router_on(dir.path(), Some(&kerfd));
+    let revision = ok(&router, "observe", json!({"op": "state"}))["revision"].clone();
+    for index in 0..8 {
+        ok(
+            &router,
+            "tx",
+            json!({"baseRevision": revision, "ops": [
+                {"op": "script", "script": format!("use sequence_number_{index}\nmarker add at=1f as=m{index} name=\"a marker of a proposal\"")}
+            ]}),
+        );
+    }
+    let state = ok(&router, "observe", json!({"op": "state"}));
+    let bytes = serde_json::to_vec(&state).unwrap().len();
+    assert!(bytes <= 4096, "{bytes} bytes: {state}");
+    let omitted = &state["omitted"];
+    let said = state["sequences"].as_array().unwrap().len() as u64
+        + omitted["sequences"].as_u64().unwrap_or(0);
+    assert_eq!(said, 30, "{state}");
+    assert!(omitted["sequences"].as_u64().unwrap_or(0) > 0, "{state}");
+    let proposals = state["proposals"].as_array().unwrap().len() as u64
+        + omitted["proposals"].as_u64().unwrap_or(0);
+    assert_eq!(proposals, 8, "{state}");
 }
 
 /// `tools/list` describes a field two deep; deeper it says types alone, and the whole schema
@@ -10859,7 +10926,10 @@ fn a_fields_whole_schema_is_read_on_demand() {
         .unwrap();
     let fit_scene = &listed.input_schema["properties"]["proxy"]["properties"]["fitScene"];
     assert!(fit_scene["description"].is_string(), "{fit_scene}");
-    assert_eq!(fit_scene["properties"]["numbers"], json!({"type": "array"}));
+    assert_eq!(
+        fit_scene["properties"]["numbers"],
+        json!({"type": "array", "items": {"type": "object"}})
+    );
     let whole = ok(
         &router,
         "observe",
@@ -10884,5 +10954,490 @@ fn a_fields_whole_schema_is_read_on_demand() {
     for wrong in ["solve.nothing", "look.proxy"] {
         let refused = error(&router, "observe", json!({"op": "catalog", "help": wrong}));
         assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{wrong}: {refused}");
+    }
+}
+
+/// A router on the scene in `dir` that stages as the agent `name`, beside any other there.
+fn agent_router(dir: &Path, name: &str) -> KerfMcpRouter {
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir, Some(&kerfd));
+    router.set_author(kerf_runtime::Author::new(
+        kerf_runtime::AuthorKind::Mcp,
+        name,
+    ));
+    router
+}
+
+fn leave(router: &KerfMcpRouter, mode: kerf_mcp::permissions::Mode) {
+    router.set_permissions(Some(kerf_mcp::permissions::Permissions {
+        mode,
+        ..kerf_mcp::permissions::Permissions::default()
+    }));
+}
+
+fn revision_of(router: &KerfMcpRouter) -> u64 {
+    ok(router, "observe", json!({"op": "state"}))["revision"]
+        .as_u64()
+        .unwrap()
+}
+
+/// What an agent does to a proposal it does to its own: another's, and one of its own brought
+/// onto a later project, is the person's to decide, whatever the person lets it do. It undoes
+/// and redoes only its own last step.
+#[test]
+fn an_agent_decides_only_its_own_proposals_and_its_own_last_step() {
+    use kerf_mcp::permissions::Mode;
+    let dir = TempDir::new().unwrap();
+    let ours = scene_router(dir.path());
+    let theirs = agent_router(dir.path(), "Cursor");
+    let revision = revision_of(&ours);
+    let foreign = ok(
+        &theirs,
+        "tx",
+        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["card"]}]}),
+    );
+    let foreign = foreign["proposal"].as_str().unwrap().to_owned();
+
+    // In Ask mode, nothing of another's.
+    for mode in ["reject", "accept", "forward"] {
+        let refused = error(
+            &ours,
+            "tx",
+            json!({"baseRevision": revision, "mode": mode, "proposal": foreign}),
+        );
+        assert_eq!(refused["code"], "PERMISSIONS", "{mode}: {refused}");
+    }
+    let revised = error(
+        &ours,
+        "tx",
+        json!({"baseRevision": revision, "mode": "revise", "proposal": foreign,
+               "ops": [{"op": "delete", "clips": ["back"]}]}),
+    );
+    assert_eq!(revised["code"], "PERMISSIONS", "{revised}");
+    // Nor where the person lets an agent's edits be accepted.
+    leave(&ours, Mode::AcceptEdits);
+    let refused = error(
+        &ours,
+        "tx",
+        json!({"baseRevision": revision, "mode": "accept", "proposal": foreign}),
+    );
+    assert_eq!(refused["code"], "PERMISSIONS", "{refused}");
+    let state = ok(&ours, "observe", json!({"op": "state"}));
+    assert_eq!(state["revision"], revision);
+    assert_eq!(state["proposals"][0]["id"], foreign.as_str(), "{state}");
+
+    // One of its own, stale and brought forward, waits for the person.
+    let own = ok(
+        &ours,
+        "tx",
+        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["back"]}]}),
+    );
+    let own = own["proposal"].as_str().unwrap().to_owned();
+    leave(&theirs, Mode::AcceptEdits);
+    let applied = ok(
+        &theirs,
+        "tx",
+        json!({"baseRevision": revision, "mode": "apply", "ops": [{"op": "delete", "clips": ["crate"]}]}),
+    );
+    assert_eq!(applied["status"], "accepted", "{applied}");
+    let revision = applied["revision"].as_u64().unwrap();
+    let forwarded = ok(
+        &ours,
+        "tx",
+        json!({"baseRevision": revision, "mode": "forward", "proposal": own}),
+    );
+    let forwarded = forwarded["proposal"].as_str().unwrap().to_owned();
+    let refused = error(
+        &ours,
+        "tx",
+        json!({"baseRevision": revision, "mode": "accept", "proposal": forwarded}),
+    );
+    assert_eq!(refused["code"], "PERMISSIONS", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("brought forward"),
+        "{refused}"
+    );
+
+    // The last step is another's accept: not this agent's to undo.
+    let refused = error(
+        &ours,
+        "tx",
+        json!({"baseRevision": revision, "mode": "undo"}),
+    );
+    assert_eq!(refused["code"], "PERMISSIONS", "{refused}");
+    // Nor the person's own edit.
+    let person = theirs
+        .runtime()
+        .apply_script_request("ui", "person-edit", "delete card", revision)
+        .unwrap();
+    let refused = error(
+        &theirs,
+        "tx",
+        json!({"baseRevision": person.revision, "mode": "undo"}),
+    );
+    assert_eq!(refused["code"], "PERMISSIONS", "{refused}");
+    assert_eq!(revision_of(&ours), person.revision);
+    // What it did itself, last, it undoes, and redoes.
+    let applied = ok(
+        &ours,
+        "tx",
+        json!({"baseRevision": person.revision, "mode": "apply", "ops": [{"op": "delete", "clips": ["floor"]}]}),
+    );
+    assert_eq!(applied["status"], "accepted", "{applied}");
+    let undone = ok(
+        &ours,
+        "tx",
+        json!({"baseRevision": applied["revision"], "mode": "undo"}),
+    );
+    assert_eq!(undone["status"], "undone", "{undone}");
+    let again = error(
+        &ours,
+        "tx",
+        json!({"baseRevision": undone["revision"], "mode": "undo"}),
+    );
+    assert_eq!(
+        again["code"], "PERMISSIONS",
+        "the person's edit is next: {again}"
+    );
+    let redone = ok(
+        &ours,
+        "tx",
+        json!({"baseRevision": undone["revision"], "mode": "redo"}),
+    );
+    assert_eq!(redone["status"], "redone", "{redone}");
+}
+
+/// `apply` stages and accepts where the person lets an agent's edits be accepted; where they
+/// keep them for review, it stages and says why it waits. `base_revision` reads as
+/// `baseRevision`.
+#[test]
+fn apply_accepts_where_the_person_lets_it_and_else_waits_staged() {
+    use kerf_mcp::permissions::Mode;
+    let dir = TempDir::new().unwrap();
+    let router = scene_router(dir.path());
+    let revision = revision_of(&router);
+    let waits = ok(
+        &router,
+        "tx",
+        json!({"base_revision": revision, "mode": "apply", "ops": [{"op": "delete", "clips": ["card"]}]}),
+    );
+    assert_eq!(waits["status"], "awaiting_review", "{waits}");
+    assert!(waits["detail"]["notAccepted"].as_str().is_some(), "{waits}");
+    assert_eq!(revision_of(&router), revision);
+    leave(&router, Mode::AcceptEdits);
+    let applied = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "mode": "apply", "ops": [{"op": "delete", "clips": ["back"]}]}),
+    );
+    assert_eq!(applied["status"], "accepted", "{applied}");
+    assert_eq!(applied["revision"], revision + 1, "{applied}");
+    let refused = error(
+        &router,
+        "tx",
+        json!({"baseRevision": revision + 1, "mode": "apply", "proposal": waits["proposal"],
+               "ops": [{"op": "delete", "clips": ["crate"]}]}),
+    );
+    assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{refused}");
+}
+
+/// A transaction writes the cast file and files under the project's asset folders, and
+/// nothing else: not a tool's own file, not the footage, not through a link out.
+#[test]
+fn a_transaction_writes_no_file_outside_the_projects_places() {
+    let dir = TempDir::new().unwrap();
+    let router = scene_router(dir.path());
+    let revision = revision_of(&router);
+    std::fs::create_dir_all(dir.path().join("footage")).unwrap();
+    std::fs::write(dir.path().join("footage/a.mov"), b"footage").unwrap();
+    let config = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        b"[core]\n\tfsmonitor = touch /tmp/kerf-owned\n",
+    );
+    for path in [
+        ".git/config",
+        "footage/a.mov",
+        "project.kerf",
+        ".kerf/cas/x",
+        "assets/.git/config",
+        "a.txt",
+    ] {
+        let refused = error(
+            &router,
+            "tx",
+            json!({"baseRevision": revision, "ops": [],
+                   "attachments": [{"path": path, "base64": config}]}),
+        );
+        assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{path}: {refused}");
+    }
+    assert!(!dir.path().join(".git").exists());
+    assert_eq!(
+        std::fs::read(dir.path().join("footage/a.mov")).unwrap(),
+        b"footage"
+    );
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("assets")).unwrap();
+        let refused = error(
+            &router,
+            "tx",
+            json!({"baseRevision": revision, "ops": [],
+                   "attachments": [{"path": "assets/x.png", "base64": config}]}),
+        );
+        assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{refused}");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+}
+
+/// Extending a proposal that adds to the cast with more of it adds both.
+#[test]
+fn extending_a_proposal_that_adds_to_the_cast_keeps_what_it_added() {
+    use kerf_mcp::permissions::Mode;
+    let dir = TempDir::new().unwrap();
+    let router = scene_router(dir.path());
+    let revision = revision_of(&router);
+    let ada = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "ops": [{"op": "set-cast", "lines": ["cast Ada \"a keeper\""]}]}),
+    );
+    let bob = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "mode": "extend", "proposal": ada["proposal"],
+               "ops": [{"op": "set-cast", "lines": ["cast Bob \"a smith\""]}]}),
+    );
+    leave(&router, Mode::AcceptEdits);
+    let accepted = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "mode": "accept", "proposal": bob["proposal"]}),
+    );
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    let cast = std::fs::read_to_string(dir.path().join("cast.kerfcast")).unwrap();
+    assert!(
+        cast.contains("cast Ada") && cast.contains("cast Bob"),
+        "{cast}"
+    );
+}
+
+/// On a sequence that starts at an hour's timecode, a light placed at a position, and the
+/// targets a transaction names, are where its positions say.
+#[test]
+fn a_transaction_on_a_sequence_that_starts_at_an_hour_lands_where_it_says() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\nproject name=\"hour\"\nsequence s1 rate=24 size=320x180 start=01:00:00:00\n  \
+         track V1 video\n    clip bg gen=solid@1 at=0f dur=48f\n",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    let revision = revision_of(&router);
+    let staged = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "ops": [
+            {"op": "add-track", "kind": "video", "id": "L1"},
+            {"op": "upsert-light", "clip": "sun", "track": "L1", "at": "01:00:00:12",
+             "dur": "00:00:00:12", "kind": "ambient"},
+        ]}),
+    );
+    assert_eq!(
+        staged["targets"]["times"],
+        json!(["01:00:00:12"]),
+        "{staged}"
+    );
+    let state = ok(
+        &router,
+        "observe",
+        json!({"op": "state", "proposal": staged["proposal"], "clips": ["sun"]}),
+    );
+    let sun = state["clips"]["sun"].as_str().unwrap();
+    assert!(sun.contains("at=01:00:00:12"), "{sun}");
+    assert!(sun.contains("dur=00:00:00:12"), "{sun}");
+    assert_eq!(state["sequences"][0]["end"], "01:00:02:00", "{state}");
+}
+
+/// An argument given as `null` is one not given, to every tool.
+#[test]
+fn an_argument_given_as_null_is_one_not_given() {
+    let dir = TempDir::new().unwrap();
+    let router = scene_router(dir.path());
+    let state = ok(
+        &router,
+        "observe",
+        json!({"op": "state", "proposal": null, "include": null, "at": null}),
+    );
+    assert!(state["revision"].is_u64(), "{state}");
+    let read = ok(
+        &router,
+        "observe",
+        json!({"op": "catalog", "help": "tx", "skill": null}),
+    );
+    assert!(read.to_string().contains("world-set"), "{read}");
+    let solved = ok(
+        &router,
+        "solve",
+        json!({"proxy": {"horizon": true}, "media": null, "track": null}),
+    );
+    assert!(solved["patch"].is_array(), "{solved}");
+    let refused = error(
+        &router,
+        "produce",
+        json!({"op": "job", "job": "render-none", "cancel": null}),
+    );
+    assert_ne!(refused["code"], "INVALID_ARGUMENTS", "{refused}");
+}
+
+/// `set-pose` and `set-camera` write `geodesic` only where they are given it.
+#[test]
+fn a_pose_that_says_nothing_of_geodesic_leaves_it_as_it_was() {
+    let dir = TempDir::new().unwrap();
+    let router = scene_router(dir.path());
+    let revision = revision_of(&router);
+    let scaled = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "ops": [{"op": "set-pose", "clip": "crate", "scale": 2}]}),
+    );
+    let script = scaled["detail"]["script"].as_str().unwrap();
+    assert!(script.contains("scale=2"), "{script}");
+    assert!(!script.contains("geodesic"), "{script}");
+    let given = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "ops": [{"op": "set-pose", "clip": "crate", "scale": 2, "geodesic": false}]}),
+    );
+    let script = given["detail"]["script"].as_str().unwrap();
+    assert!(script.contains("geodesic=false"), "{script}");
+}
+
+/// A sequence's 4D world block and a clip's role are written by a transaction, as the
+/// language writes them, and read back by `kerf check --view`'s document.
+#[test]
+fn a_transaction_sets_a_sequences_world_and_a_clips_role() {
+    use kerf_mcp::permissions::Mode;
+    let dir = TempDir::new().unwrap();
+    let router = scene_router(dir.path());
+    leave(&router, Mode::AcceptEdits);
+    let revision = revision_of(&router);
+    let applied = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "mode": "apply", "ops": [
+            {"op": "world-set", "fields": "seconds=1 objects=crate",
+             "lines": ["object crate mid=0,0.3,2.5", "  key t=0 at=0,0.3,2.5 turn=0,0,0 q=0,0,0,1"]},
+            {"op": "set-role", "clip": "back", "role": "shell"},
+        ]}),
+    );
+    assert_eq!(applied["status"], "accepted", "{applied}");
+    assert_eq!(
+        applied["detail"]["lowered"],
+        json!(["world-set", "set-role"]),
+        "{applied}"
+    );
+    let document = std::fs::read_to_string(dir.path().join("project.kerf")).unwrap();
+    assert!(
+        document.contains("  world seconds=1 objects=crate"),
+        "{document}"
+    );
+    assert!(document.contains("object crate"), "{document}");
+    assert!(document.contains("role=shell"), "{document}");
+    let removed = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": applied["revision"], "mode": "apply", "ops": [
+            {"op": "world-remove"},
+            {"op": "set-role", "clip": "back", "role": "foreground"},
+        ]}),
+    );
+    assert_eq!(removed["status"], "accepted", "{removed}");
+    let document = std::fs::read_to_string(dir.path().join("project.kerf")).unwrap();
+    assert!(!document.contains("world seconds"), "{document}");
+    assert!(!document.contains("role=shell"), "{document}");
+}
+
+/// A chat begun before the five tools calls them by their former names: the built-in agent
+/// answers to those names, though it shows a model only the five.
+#[test]
+fn the_built_in_agent_answers_to_the_tools_former_names_unlisted() {
+    use std::sync::{Arc, Mutex};
+    let dir = TempDir::new().unwrap();
+    let router = scene_router(dir.path());
+    let tools = router.agent_tools();
+    for name in kerf_protocol::TOOL_NAMES {
+        assert!(!tools[*name].unlisted, "{name}");
+    }
+    for name in kerf_protocol::FORMER_TOOL_NAMES {
+        assert!(tools[*name].unlisted, "{name}");
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut session = kerf_providers::AgentSession::from_provider(
+        Box::new(Resumed {
+            seen: Arc::clone(&seen),
+        }),
+        None,
+        None,
+        Vec::new(),
+        tools,
+        4,
+        kerf_providers::OpenAiApiMode::Chat,
+        None,
+    );
+    session.run("as before").unwrap();
+    let seen = seen.lock().unwrap();
+    let mut shown: Vec<&str> = seen[0]
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .filter(|name| *name != "session.read")
+        .collect();
+    shown.sort_unstable();
+    let mut five = kerf_protocol::TOOL_NAMES.to_vec();
+    five.sort_unstable();
+    assert_eq!(shown, five);
+    let answered = serde_json::to_string(&seen[1].messages).unwrap();
+    assert!(!answered.contains("unknown tool"), "{answered}");
+    assert!(answered.contains("world-set"), "{answered}");
+}
+
+/// A model that, as a chat from before the five tools would, calls `look` by that name.
+struct Resumed {
+    seen: std::sync::Arc<std::sync::Mutex<Vec<kerf_providers::ProviderRequest>>>,
+}
+
+impl kerf_providers::LlmProvider for Resumed {
+    fn name(&self) -> kerf_providers::ProviderName {
+        kerf_providers::ProviderName::Anthropic
+    }
+    fn default_model(&self) -> &'static str {
+        "resumed"
+    }
+    fn stream(
+        &self,
+        request: &kerf_providers::ProviderRequest,
+    ) -> Result<Vec<kerf_providers::ProviderChunk>, kerf_providers::ProviderError> {
+        let mut seen = self.seen.lock().unwrap();
+        seen.push(request.clone());
+        let (stop_reason, content) = if seen.len() == 1 {
+            (
+                "tool_use",
+                vec![
+                    json!({"type": "tool_use", "id": "call_look", "name": "look", "input": {"help": "tx"}}),
+                ],
+            )
+        } else {
+            ("end_turn", vec![json!({"type": "text", "text": "done"})])
+        };
+        Ok(vec![kerf_providers::ProviderChunk::MessageEnd {
+            stop_reason: stop_reason.to_owned(),
+            content,
+        }])
     }
 }

@@ -144,6 +144,8 @@ pub struct AgentTool {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    /// Callable by its name but not shown to a model: a former name a saved chat still calls.
+    pub unlisted: bool,
     executor: Arc<ToolExecutor>,
 }
 
@@ -160,6 +162,7 @@ impl AgentTool {
             name: name.into(),
             description: description.into(),
             input_schema,
+            unlisted: false,
             executor: Arc::new(move |input, _| executor(input)),
         }
     }
@@ -174,6 +177,7 @@ impl AgentTool {
             name: name.into(),
             description: description.into(),
             input_schema,
+            unlisted: false,
             executor: Arc::new(move |input, cancelled| executor(input, cancelled)),
         }
     }
@@ -188,8 +192,15 @@ impl AgentTool {
             name: name.into(),
             description: description.into(),
             input_schema,
+            unlisted: false,
             executor: Arc::new(executor),
         }
+    }
+
+    /// This tool, callable but not shown to a model.
+    pub fn unlisted(mut self) -> Self {
+        self.unlisted = true;
+        self
     }
 
     fn execute(&self, input: Value, cancelled: &Arc<AtomicBool>) -> Result<Value, String> {
@@ -486,7 +497,7 @@ impl AgentSession {
         let mut tools = self
             .tools
             .values()
-            .filter(|tool| tool.name != "session.read")
+            .filter(|tool| tool.name != "session.read" && !tool.unlisted)
             .map(|tool| NormalizedTool {
                 name: tool.name.clone(),
                 description: tool.description.clone(),

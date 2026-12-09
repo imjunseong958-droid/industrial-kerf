@@ -262,6 +262,9 @@ pub struct KerfMcpRouter {
     /// Who is asked before anything here begins, shared by every copy; see
     /// [`KerfMcpRouter::draw_through`].
     drawing: Arc<Mutex<Option<DrawingGate>>>,
+    /// The revisions this router's own accepts and undos left, shared by every copy: what
+    /// an agent may undo or redo is only what it did itself, while nothing came after.
+    own_steps: Arc<Mutex<harness::OwnSteps>>,
     /// Cooperative cancellation token for synchronous tool calls (scripts, neural previews,
     /// indexing, transcription, loudness).
     cancel: kerf_engine::CancellationToken,
@@ -326,6 +329,7 @@ impl KerfMcpRouter {
             permissions: Arc::default(),
             author: Arc::new(Mutex::new(Author::kerf())),
             drawing: Arc::default(),
+            own_steps: Arc::default(),
             cancel: kerf_engine::CancellationToken::new(),
         })
     }
@@ -528,9 +532,37 @@ impl KerfMcpRouter {
         std::sync::Arc::new(move || harness::context(&runtime))
     }
 
-    /// The tools for the built-in agent, named without the MCP namespace.
+    /// The tools for the built-in agent, named without the MCP namespace: the five it is
+    /// shown, and the names they had before, which a chat begun then still calls, unlisted.
     pub fn agent_tools(&self) -> ToolMap {
         let mut tools = ToolMap::new();
+        for name in harness::FORMER_TOOL_NAMES {
+            let router = self.clone();
+            tools.insert(
+                (*name).to_owned(),
+                AgentTool::cancellable_flag(
+                    *name,
+                    format!(
+                        "Former name of a tool; see `{}`.",
+                        harness::TOOL_NAMES.join("`, `")
+                    ),
+                    json!({"type": "object"}),
+                    move |input, cancelled| {
+                        let token =
+                            kerf_engine::CancellationToken::from_flag(Arc::clone(cancelled));
+                        if token.is_cancelled() {
+                            return Err(McpError::new(McpCode::Cancelled, "operation cancelled")
+                                .to_string());
+                        }
+                        let scoped = router.with_cancellation(token);
+                        scoped
+                            .call_base(name, input)
+                            .map_err(|error| error.to_string())
+                    },
+                )
+                .unlisted(),
+            );
+        }
         for name in harness::TOOL_NAMES {
             let definition = self.definition(name);
             let router = self.clone();

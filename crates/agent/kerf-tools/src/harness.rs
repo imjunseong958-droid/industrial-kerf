@@ -57,8 +57,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 const MAX_INLINE_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 
-/// The tools every agent and MCP client uses.
-pub use kerf_protocol::TOOL_NAMES;
+/// The tools every agent and MCP client uses, and the names they had before.
+pub use kerf_protocol::{FORMER_TOOL_NAMES, TOOL_NAMES};
+
+/// What an agent did itself to the history, through one router and its copies: the revision
+/// each of its accepts left, and each of its undos. It undoes only an accept of its own that
+/// nothing came after, and redoes only an undo of its own likewise.
+#[derive(Debug, Default)]
+pub(crate) struct OwnSteps {
+    /// Each revision one of its accepts left, newest last.
+    pub(crate) accepted: Vec<u64>,
+    /// Each revision one of its undos left, newest last.
+    pub(crate) undone: Vec<u64>,
+}
 
 /// As many frames as one tool result carries to a model.
 const MAX_LOOK_FRAMES: usize = kerf_providers::MAX_TOOL_RESULT_IMAGES;
@@ -398,6 +409,17 @@ fn inline_image(object: &mut Value) -> Result<(), McpError> {
 
 fn io_error(error: io::Error) -> McpError {
     McpError::new(McpCode::HandlerFailed, error.to_string())
+}
+
+/// A transaction written on `expected` refused on the project at `actual`.
+fn revision_conflict(expected: u64, actual: u64) -> McpError {
+    McpError::new(
+        McpCode::RevisionConflict,
+        format!(
+            "the transaction was written on revision {expected} and the project is at revision {actual}: read it again (`observe` `state`) and write it there"
+        ),
+    )
+    .with_details(json!({"expectedRevision": expected, "actualRevision": actual}))
 }
 
 fn not_pending(id: &str) -> McpError {

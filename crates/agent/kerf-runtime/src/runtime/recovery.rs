@@ -143,7 +143,13 @@ impl Runtime {
         let mut recognized_projection = checkpoint_project
             .as_ref()
             .is_some_and(|project| projection_matches(&runtime.project_path, project, catalog));
+        // The files of the newest change, which a stop may have left between its record and
+        // its files.
+        let mut newest_files = None;
         for record in records {
+            if let Some(change) = &record.change {
+                newest_files = Some((change.files.clone(), change.files_before.clone()));
+            }
             runtime.replay_journal_record(record)?;
             if !recognized_projection
                 && checkpoint_project.is_some()
@@ -151,6 +157,10 @@ impl Runtime {
             {
                 recognized_projection = true;
             }
+        }
+
+        if let Some((files, files_before)) = newest_files {
+            crate::cas::finish(runtime.directory(), &files, &files_before);
         }
 
         if recognized_projection {

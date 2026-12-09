@@ -351,14 +351,17 @@ Measures temporal instability over `from`–`to` (default full sequence, up to `
         body: "\
 # `tx({baseRevision, mode?, proposal?, ops?, attachments?, verify?})`
 
-The one way to change the project. `baseRevision` is the revision `observe` `state` said; a transaction on another is refused (`REVISION_CONFLICT`): read again and write it there.
+The one way to change the project. `baseRevision` (or `base_revision`) is the revision `observe` `state` said; a transaction on another is refused (`REVISION_CONFLICT`): read again and write it there.
 
 ## Modes
 - `stage` (default): `ops` and `attachments` become one proposal for review. The ops run in order, each on what the ones before it made; one refused (`ops[i]` names it), nothing is staged or written.
-- `revise` / `extend` (`proposal`): its next version, `ops` written on the project (`revise`) or after what it does (`extend`, which keeps the files it writes).
-- `forward` (`proposal`): a stale proposal brought onto the project as it is now.
-- `accept` / `undo` / `redo`: where the person lets an agent's edits be accepted (else `PERMISSIONS`). One accepted transaction is one journal record and one undo, its files included.
+- `apply`: `stage`, then `accept` under the same leave; where it is not given, the proposal waits, staged, and `detail.notAccepted` says why.
+- `revise` / `extend` (`proposal`): its next version, `ops` written on the project (`revise`) or after what it does (`extend`, which keeps the files it writes, and adds the cast lines of both).
+- `forward` (`proposal`): a stale proposal brought onto the project as it is now. It then waits for the person: an agent does not accept it.
+- `accept` (`proposal`): where the person lets an agent's edits be accepted (else `PERMISSIONS`). One accepted transaction is one journal record and one undo, its files included. Refused (`PROPOSAL_STALE`) where a file it writes changed since it was staged.
+- `undo` / `redo`: likewise, and only of this agent's own: `undo` its last accept while nothing came after, `redo` what its own undo just took back.
 - `reject` (`proposal`).
+- `revise`, `extend`, `forward`, `accept` and `reject` act only on this agent's own proposals; another's, the person's or another agent's, is the person's to decide (`PERMISSIONS`).
 
 ## Answer
 `{proposal, status, revision, targets: {clips, tracks, times}, detail}`; `detail` has the `script` it is kept as, `diff`, `check`, `preview`, `files`, and `lowered` (the model operations, by op).
@@ -376,13 +379,15 @@ Positions and amounts in timeline ops are frames from the sequence start (`at`) 
 - `set-cast`: `lines` (`cast <name> \"…\"`, `style <name> \"…\"`), written to the cast file with the transaction.
 - `media-add` / `media-replace`: `id`, `path`, `rate`, `dur`, `tc?`, `video?`, `alpha?`, `audio?`, `reel?`; `media-relink`: `id`, `path`; `media-remove`: `id`; `media-sync`: `id`, `with?` (`m1@1.5s`, empty for none).
 - `step-add`: `media`, `step`, `index?`; `step-set`: `media`, `index`, `step`; `step-remove`: `media`, `index`.
+- `world-set`: `sequence?`, `fields?` (the `world` line's: `fps=`, `seconds=`, `lights=a,b`, `objects=c,d`), `lines?` (those under it, as a document writes them: `camera t= x= y= z= pan= tilt= roll= fov=`, `light <id> kind= at= color= intensity= shadow=`, `object <id> …` with its `key`/`has`/`said` lines two spaces deeper); `world-remove`: `sequence?`. See `help: \"reference\"`.
+- `set-role`: `clip`, `role` (`foreground`, `shell`: the environment as geometry, `plate`: a flat backdrop).
 - Timeline: `trim` clip edge(`in`|`out`) frames ripple?; `roll` clip frames alone?; `slip` clip frames; `slide` clip frames; `move` clip frames? track?; `split` clip at tail?; `blade` at tracks? sequence?; `delete`/`ripple-delete`/`extract` clips; `lift` from to tracks? sequence?; `set` clip props? name? enabled? parent? retime? angle? caption?; `speed` clip speed? ramp?; `insert`/`overwrite` media?|generator? sourceIn? frames at tracks ids? sequence? mode?; `add-marker` at frames? id? name? color? note? sequence?; `set-marker` marker at? frames? name? note? color?; `remove-marker` id; `link`/`unlink`/`detach` clips; `attach` clips to.
 - Effects, masks, transitions, buses: `fx-add` clip fx params? index?; `fx-set` clip index enabled? params?; `fx-remove` clip index; `fx-move` clip index to; `mask-add` clip name? outline mode? inverted? params? index?; `mask-set` clip name outline mode? inverted? params?; `mask-remove` clip name; `transition-add` id? from to fx frames align? params?; `transition-set` id frames? align? params?; `transition-remove` id; `bus-add` id name? to? sequence?; `bus-set` bus sequence? name? to? params?; `bus-remove` bus sequence?; `bus-fx-add` bus fx params? index? sequence?; `bus-fx-set` bus index enabled? params? sequence?; `bus-fx-remove` bus index sequence?.
 - Tracks and sequences: `add-track` kind id? name? sequence?; `set-track` track sequence? name? bus? enabled? locked? muted? role? syncLocked?; `remove-track` track sequence?; `add-sequence` id? name width height rate sampleRate? color? start?; `set-sequence` width? height? name? rate? sampleRate? color? start? sequence?; `remove-sequence` sequence.
 - A parameter in `props`/`params` is a value, or keys `[{at, value, interp?}]` (`at` in frames from the clip start).
 
 ## Attachments
-`[{path, sha256 | from | base64}]`: a file written into the project folder when the transaction is accepted, and taken back by its undo. `from` takes a file of the project (a `solve` result's `cas_artifacts` `from`, in `.kerf/cache/`); `sha256` a blob of the content store.",
+`[{path, sha256 | from | base64}]`: a file written into the project folder when the transaction is accepted, and taken back by its undo. `path` is the cast file or one under `assets/`, `media/`, `guides/` or `.kerf/fields/` (no hidden file, no link out of the project, not a file a media names), at most 256 MiB. `sha256` is a blob of the content store (a `solve` result's `casArtifacts` `sha256`); `from` a file of the project (`casArtifacts` `from`, in `.kerf/cache/`). The person reviews each in the proposal's diff (`+file <path> new|overwrite <bytes> bytes sha256 <prefix>`, `-file <path> delete`).",
     },
 ];
 

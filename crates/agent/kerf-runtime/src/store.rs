@@ -786,12 +786,12 @@ fn atomic_temp_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn replace_file(temporary_path: &Path, destination: &Path) -> Result<(), RuntimeError> {
+pub(crate) fn replace_file(temporary_path: &Path, destination: &Path) -> Result<(), RuntimeError> {
     fs::rename(temporary_path, destination).map_err(io_error)
 }
 
 #[cfg(windows)]
-fn replace_file(temporary_path: &Path, destination: &Path) -> Result<(), RuntimeError> {
+pub(crate) fn replace_file(temporary_path: &Path, destination: &Path) -> Result<(), RuntimeError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -825,7 +825,7 @@ fn replace_file(temporary_path: &Path, destination: &Path) -> Result<(), Runtime
     Ok(())
 }
 
-fn sync_parent_dir(directory: &Path) {
+pub(crate) fn sync_parent_dir(directory: &Path) {
     // Directory fsync is available on Unix and harmlessly unsupported on a
     // few platforms.  The file itself is always synced before its rename.
     if let Ok(file) = File::open(directory) {

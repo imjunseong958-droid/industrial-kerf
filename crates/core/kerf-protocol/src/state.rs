@@ -77,17 +77,43 @@ pub struct ProposalVersion {
     /// The project files besides the document this version writes when it is accepted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<FileChange>,
+    /// Whether this version is an earlier one brought onto a later project (`forward`):
+    /// what it makes there is not what its author looked at, so it waits for the person.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub forwarded: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A file of the project folder besides `project.kerf` that an edit writes, by what it holds
 /// after: the SHA-256 of a blob kept in the project's content store (`.kerf/cas/<sha256>`),
 /// or none where the edit removes the file. kerfd journals the files an accepted edit writes
 /// with it, and undo and redo put them back as they were, as they do the document.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChange {
     /// Relative to the project folder, with `/` between its parts.
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// What the file held when the change was staged, which kerfd records itself: an accept
+    /// that would find the file holding anything else is refused as stale, so that it never
+    /// writes over a change made since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Preimage>,
+    /// For the cast file only: the lines the change adds to it. They are merged with the file
+    /// as it is when the change is accepted (and when it is extended or brought forward), so
+    /// that two proposals that each add to the cast keep both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<String>,
+}
+
+/// What a file held: the SHA-256 of its bytes, or none where there was no file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preimage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
 }

@@ -49,7 +49,7 @@ impl KerfMcpRouter {
                     "`forward` is passed alone: it runs the proposal's own operations again, with no script of this edit's",
                 ));
             }
-            return self.forward(id);
+            return self.forward_at(id, None);
         }
         one_kind_asked(&input)?;
         if let Some(file) = &input.save_preset {
@@ -61,6 +61,11 @@ impl KerfMcpRouter {
         // `extend` runs the script on what the proposal makes; `revise` on
         // the project.
         let (revision, before) = self.project_at(input.extend.as_deref())?;
+        if let Some(expected) = input.base_revision
+            && expected != revision
+        {
+            return Err(super::revision_conflict(expected, revision));
+        }
         // A preset's clips, markers and transitions are given ids of the
         // project's own: the answer says which, by the ids its pattern has.
         let mut preset_ids = None;
@@ -104,15 +109,10 @@ impl KerfMcpRouter {
         let cast_added = if input.cast.is_empty() {
             Vec::new()
         } else {
-            let (text, added) = kerf_engine::recipe::cast::Cast::with_added(&self.dir, &input.cast)
+            let (_, added) = kerf_engine::recipe::cast::Cast::with_added(&self.dir, &input.cast)
                 .map_err(|error| McpError::new(McpCode::InvalidCast, error.to_string()))?;
-            let sha256 = kerf_runtime::cas::put(&self.dir, text.as_bytes())
-                .map_err(|error| McpError::new(McpCode::HandlerFailed, error.message))?;
             files.retain(|file| file.path != kerf_engine::recipe::cast::FILE);
-            files.push(FileChange {
-                path: kerf_engine::recipe::cast::FILE.into(),
-                sha256: Some(sha256),
-            });
+            files.push(super::tx::cast_change(&self.dir, &input.cast)?);
             added
         };
         if files.is_empty()
@@ -126,7 +126,7 @@ impl KerfMcpRouter {
         }
         // An extension writes the files of the proposal it extends too, but where it writes one again.
         if let Some(id) = input.extend.as_deref() {
-            files = with_files_of(self.proposal_files(id)?, files);
+            files = with_files_of(&self.dir, self.proposal_files(id)?, files)?;
         }
         // An extension runs the operations of the proposal it extends, which
         // read nothing that could have changed since, and then this script;
@@ -181,6 +181,11 @@ impl KerfMcpRouter {
         // What the person lets an agent's edit be without their review.
         if !input.stage_only {
             self.accept_if_permitted(&proposal_id, &author, revision, &mut result);
+        }
+        if result["status"] == "accepted"
+            && let Some(accepted) = result["revision"].as_u64()
+        {
+            self.accepted_own(accepted);
         }
         // What a person would be asked to make, with what would refuse it: a recipe the edit
         // names is mended here, not after someone has tried to run it. A making is asked of
@@ -430,11 +435,17 @@ impl KerfMcpRouter {
     }
 
     /// Bring the stale pending proposal `id` onto the project as it is, as
-    /// its next version. It waits for review whatever the person lets an
+    /// its next version: the project at `expected`, where a transaction was written on it.
+    /// It waits for review whatever the person lets an
     /// agent's own edits be: it may be another's, and its frames are not the
     /// ones that were looked at.
-    fn forward(&self, id: &str) -> Result<Value, McpError> {
+    pub(super) fn forward_at(&self, id: &str, expected: Option<u64>) -> Result<Value, McpError> {
         let (revision, before) = self.project_at(None)?;
+        if let Some(expected) = expected
+            && expected != revision
+        {
+            return Err(super::revision_conflict(expected, revision));
+        }
         let snapshot = self
             .runtime
             .forward_proposal(&operation_key("agent-forward"), revision, id)
@@ -619,14 +630,30 @@ fn after(mut errors: Vec<kerf_model::Diagnostic>, lines: usize) -> Vec<kerf_mode
     errors
 }
 
-/// The files of `earlier` that `later` does not write again, then `later`'s.
-fn with_files_of(earlier: Vec<FileChange>, later: Vec<FileChange>) -> Vec<FileChange> {
+/// The files of `earlier` that `later` does not write again, then `later`'s; where both add
+/// lines to the cast file, it adds all of them.
+fn with_files_of(
+    directory: &std::path::Path,
+    earlier: Vec<FileChange>,
+    later: Vec<FileChange>,
+) -> Result<Vec<FileChange>, McpError> {
+    let mut later = later;
+    for file in &mut later {
+        if let Some(had) = earlier.iter().find(|had| had.path == file.path)
+            && !had.lines.is_empty()
+            && !file.lines.is_empty()
+        {
+            let mut lines = had.lines.clone();
+            lines.extend(file.lines.iter().cloned());
+            *file = super::tx::cast_change(directory, &lines)?;
+        }
+    }
     let written: BTreeSet<String> = later.iter().map(|file| file.path.clone()).collect();
-    earlier
+    Ok(earlier
         .into_iter()
         .filter(|file| !written.contains(&file.path))
         .chain(later)
-        .collect()
+        .collect())
 }
 
 /// `text` ending with a line break, unless it is empty.
