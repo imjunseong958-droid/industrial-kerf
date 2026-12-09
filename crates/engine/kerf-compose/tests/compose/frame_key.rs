@@ -106,6 +106,40 @@ fn what_changes_the_picture_changes_the_number() {
     assert_ne!(compositor.frame_key(at, 1.0), compositor.frame_key(at, 0.5));
 }
 
+/// A `gen=sound` clip draws its track as it is mixed, so what changes that mix changes the
+/// number of its frames, and what changes another track does not.
+#[test]
+fn a_drawn_sound_is_kept_by_the_track_it_draws() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let tone = crate::expressions::tone(dir.path());
+    let key = |a1: &str, a2: &str| {
+        let text = format!(
+            "kerf 1\nproject name=\"t\"\n\
+             media a path=\"{}\" rate=24 dur=24f audio=2ch@48000\n\
+             sequence s1 rate=24 size=64x64 audio=48000\n\
+             \x20 track V1 video\n\
+             \x20   clip v1 gen=sound@1 at=0f dur=24f\n\
+             \x20     set track=A1\n\
+             \x20 track A1 audio\n\
+             \x20   clip a1 media=a src=0f at=0f dur=24f\n{a1}\
+             \x20 track A2 audio\n\
+             \x20   clip a2 media=a src=0f at=0f dur=24f\n{a2}",
+            tone.display()
+        );
+        let project = parse_document(&text, Catalog::builtin())
+            .unwrap_or_else(|errors| panic!("{errors:?}"))
+            .project;
+        Compositor::new(&project, Catalog::builtin(), &ComposeOptions::default())
+            .expect("composes")
+            .frame_key(Rate::FPS_24.time_of(12), 1.0)
+    };
+    let base = key("", "");
+    assert!(base.is_some());
+    let quieter = "      set gain=-12\n";
+    assert_ne!(base, key(quieter, ""), "the track drawn is quieter");
+    assert_eq!(base, key("", quieter), "another track is quieter");
+}
+
 #[test]
 fn what_the_document_does_not_hold_is_never_kept() {
     let media = Media::new();

@@ -16,6 +16,7 @@ native-audio = ["dep:cpal", "dep:windows-sys"]
 
 [dependencies]
 cpal = { version = "0.15.3", optional = true }
+kerf-audio = { path = "../../compute/kerf-audio" }
 kerf-compose = { path = "../kerf-compose" }
 kerf-core = { path = "../../core/kerf-core" }
 kerf-draw = { path = "../../compute/kerf-draw" }
@@ -35,7 +36,9 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_System_Com
 
 [dev-dependencies]
 kerf-lang = { path = "../../core/kerf-lang" }
+kerf-media = { path = "../kerf-media" }
 kerf-model = { path = "../../core/kerf-model" }
+kerf-render = { path = "../kerf-render" }
 tempfile.workspace = true
 
 [lints]

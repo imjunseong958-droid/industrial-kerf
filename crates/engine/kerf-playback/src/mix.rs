@@ -1,9 +1,5 @@
-//! The program's sound, mixed live as a render mixes it.
-//!
-//! Every clip heard runs the filters a render chains for it
-//! ([`ProgramSound::cut`]) in a libavfilter graph of its own, and their
-//! samples are summed, as the render's `amix` sums its chains with
-//! `normalize=0`.
+//! The program's sound, mixed live by the mixer a render and the compositor hear it through
+//! (`kerf_audio`), with each media file's sound decoded by libav as it plays.
 
 use crate::libav;
 use crate::PlaybackError;
@@ -11,190 +7,68 @@ use ffmpeg_next as ffmpeg;
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::util::format::Sample;
 use ffmpeg_next::{decoder, filter, media, ChannelLayout, Rescale};
-use kerf_core::program::{program_sound, LiveBus, ProgramSound, SoundCut, SAMPLE_RATE};
-use kerf_model::time::FLICKS_PER_SECOND;
+use kerf_audio::Program;
+use kerf_core::program::SAMPLE_RATE;
 use kerf_model::{Catalog, Id, Project, Time, TrackKind};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 
 /// The mix is stereo, as a render's is.
 pub(crate) const CHANNELS: usize = 2;
-const FLICKS_PER_SAMPLE: i64 = FLICKS_PER_SECOND / SAMPLE_RATE as i64;
-/// How much of a backward clip is decoded at once. A render decodes it
-/// whole before playing any of it.
-const BACKWARD_CHUNK: Time = Time::from_flicks(4 * FLICKS_PER_SECOND);
-/// How far before a clip's source decoding starts, as FFmpeg's command line
-/// seeks an input with reordered pictures (`3 * AV_TIME_BASE / 23`): the
-/// first samples heard come out of a decoder that has warmed up.
+/// How far before where it is read a file's decoding starts after a seek, as FFmpeg's command
+/// line seeks an input with reordered pictures (`3 * AV_TIME_BASE / 23`): the first samples heard
+/// come out of a decoder that has warmed up.
 const PREROLL_MICROS: i64 = 3_000_000 / 23;
-
-/// The program sample at `time`, rounded as a render places sound.
-fn sample_of(time: Time) -> i64 {
-    kerf_core::program::samples(time)
-}
-
-fn time_of(sample: i64) -> Time {
-    Time::from_flicks(sample * FLICKS_PER_SAMPLE)
-}
+/// How much of a file is decoded at once for a read before what is decoded: a clip played
+/// backward reads its media backward.
+const BACKWARD: i64 = 4 * SAMPLE_RATE as i64;
+/// How far past what is decoded a read decodes on to, rather than seeking.
+const AHEAD: i64 = 2 * SAMPLE_RATE as i64;
 
 /// The program's sound from some time on, stereo at [`SAMPLE_RATE`].
 pub(crate) struct Mixer {
-    sounds: Arc<[ProgramSound]>,
-    /// The sounds still to start, by start, from `waiting[next]`.
-    waiting: Vec<usize>,
-    next: usize,
-    voices: Vec<Voice>,
-    /// The program's buses, each before the one it feeds.
-    buses: Vec<BusStream>,
+    /// `None` for a program that cannot be mixed, which plays silence.
+    mixer: Option<kerf_audio::Mixer>,
     /// The program sample the next frame mixed plays at.
     cursor: i64,
 }
 
-/// A bus of the program: what feeds it, summed, through its filters.
-struct BusStream {
-    /// `None` when its filters change nothing.
-    graph: Option<filter::Graph>,
-    to: Option<usize>,
-    /// What has come out and not yet been mixed.
-    pending: Vec<f32>,
-}
-
-impl BusStream {
-    fn open(bus: &LiveBus) -> Self {
-        let args = format!(
-            "time_base=1/{SAMPLE_RATE}:sample_rate={SAMPLE_RATE}:sample_fmt=flt:channel_layout=0x{:x}",
-            ChannelLayout::STEREO.bits()
-        );
-        // A bus that cannot play passes its sound on, rather than losing it.
-        let graph = (!bus.filters.is_empty())
-            .then(|| graph(&args, &bus.filters, SAMPLE_RATE, ChannelLayout::STEREO).ok())
-            .flatten();
-        Self {
-            graph,
-            to: bus.to,
-            pending: Vec::new(),
-        }
-    }
-
-    /// `input` through the filters, the same length: a filter that holds sound back has silence
-    /// before it, as it has in a render.
-    fn run(&mut self, input: &[f32], at: i64) -> Vec<f32> {
-        let Some(graph) = &mut self.graph else {
-            return input.to_vec();
-        };
-        let frames = input.len() / CHANNELS;
-        let mut frame = ffmpeg::frame::Audio::new(
-            Sample::F32(ffmpeg::format::sample::Type::Packed),
-            frames,
-            ChannelLayout::STEREO,
-        );
-        frame.set_rate(SAMPLE_RATE);
-        frame.set_pts(Some(at));
-        for (out, sample) in frame
-            .data_mut(0)
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(input)
-        {
-            out.copy_from_slice(&sample.to_ne_bytes());
-        }
-        let added = graph
-            .get("in")
-            .map(|mut source| source.source().add(&frame));
-        if !matches!(added, Some(Ok(()))) {
-            return input.to_vec();
-        }
-        if let Some(mut sink) = graph.get("out") {
-            let mut out = ffmpeg::frame::Audio::empty();
-            while sink.sink().frame(&mut out).is_ok() {
-                if let Ok(samples) = libav::packed_f32(&out) {
-                    self.pending.extend(samples);
-                }
-            }
-        }
-        let mut output = vec![0.0; input.len()];
-        let have = self.pending.len().min(input.len());
-        let at = input.len() - have;
-        output[at..].copy_from_slice(&self.pending[..have]);
-        self.pending.drain(..have);
-        output
-    }
-}
-
 impl Mixer {
-    /// Mix from `at` seconds of the program on.
-    pub fn new(sounds: Arc<[ProgramSound]>, at: f64) -> Self {
-        let cursor = Time::from_seconds(at.max(0.0)).map_or(0, sample_of);
-        let from = time_of(cursor);
-        let mut waiting: Vec<usize> = (0..sounds.len())
-            .filter(|index| sounds[*index].end > from)
-            .collect();
-        waiting.sort_by_key(|index| sounds[*index].start);
-        let buses = sounds
-            .first()
-            .map(|sound| sound.buses.iter().map(BusStream::open).collect())
-            .unwrap_or_default();
+    /// Mix `program` from `at` seconds of it on.
+    pub fn new(program: Option<&Program>, at: f64) -> Self {
+        let cursor = Time::from_seconds(at.max(0.0)).map_or(0, kerf_audio::sample_of);
         Self {
-            buses,
-            sounds,
-            waiting,
-            next: 0,
-            voices: Vec::new(),
+            mixer: program.map(|program| kerf_audio::Mixer::new(program, media(), cursor)),
             cursor,
         }
     }
 
     /// The next `frames` frames of the mix, interleaved.
     pub fn mix(&mut self, frames: usize) -> Vec<f32> {
-        let end = self.cursor + frames as i64;
-        while let Some(&index) = self.waiting.get(self.next) {
-            let sound = &self.sounds[index];
-            if sample_of(sound.start) >= end {
-                break;
-            }
-            self.next += 1;
-            let from = sound.start.max(time_of(self.cursor));
-            if let Some(voice) = Voice::open(sound, index, from) {
-                self.voices.push(voice);
-            }
+        let mut mixed = vec![0.0; frames * CHANNELS];
+        if let Some(mixer) = &mut self.mixer {
+            mixer.pull(&mut mixed);
         }
-        // One for each bus, then the mix.
-        let mut mixes = vec![vec![0.0; frames * CHANNELS]; self.buses.len() + 1];
-        let master = self.buses.len();
-        let mut index = 0;
-        while index < self.voices.len() {
-            let target = self.sounds[self.voices[index].sound].bus.unwrap_or(master);
-            let into = mixes.get_mut(target).expect(
-                "kerf-core places a sound's bus in the buses all its program's sounds share",
-            );
-            if !self.voices[index].add(into, self.cursor) {
-                index += 1;
-                continue;
-            }
-            // A backward clip plays on in its next part.
-            let voice = self.voices.swap_remove(index);
-            let sound = &self.sounds[voice.sound];
-            if voice.until < sound.end
-                && let Some(next) = Voice::open(sound, voice.sound, voice.until)
-            {
-                self.voices.push(next);
-            }
-        }
-        for (place, bus) in self.buses.iter_mut().enumerate() {
-            let out = bus.run(&mixes[place], self.cursor);
-            let target = bus.to.unwrap_or(master);
-            for (into, sample) in mixes[target].iter_mut().zip(&out) {
-                *into += *sample;
-            }
-        }
-        self.cursor = end;
-        mixes.pop().unwrap_or_default()
+        self.cursor += frames as i64;
+        mixed
     }
 
     /// The program time, in seconds, the next frame mixed plays at.
     pub fn position(&self) -> f64 {
         self.cursor as f64 / f64::from(SAMPLE_RATE)
     }
+}
+
+/// The sound of `project`'s program, as the mixer plans it: `None` for a program it cannot mix,
+/// which plays silence, as a render of it fails.
+pub(crate) fn program_sound(
+    project: &Project,
+    catalog: &Catalog,
+    sequence_id: Option<&str>,
+) -> Option<Program> {
+    Program::new(project, catalog, sequence_id)
+        .inspect_err(|error| log::warn!("the program plays no sound: {error}"))
+        .ok()
 }
 
 /// The sound of `project`'s program with only the audio tracks `solo` of
@@ -207,7 +81,7 @@ pub(crate) fn soloed_sounds(
     project: &Project,
     sequence_id: Option<&str>,
     solo: &[Id],
-) -> Option<Vec<ProgramSound>> {
+) -> Option<Option<Program>> {
     let seq_idx = match sequence_id {
         Some(id) => project.sequences.iter().position(|s| s.id == id)?,
         None => {
@@ -232,103 +106,59 @@ pub(crate) fn soloed_sounds(
             track.muted = true;
         }
     }
-    // A program a render cannot mix plays no sound, as it does unsoloed.
-    Some(program_sound(&soloed, Catalog::builtin(), sequence_id).unwrap_or_default())
+    Some(program_sound(&soloed, Catalog::builtin(), sequence_id))
 }
 
-/// One clip's sound, decoded and run through its filters.
-struct Voice {
-    sound: usize,
-    /// The program time this part of the sound ends at.
-    until: Time,
-    source: Source,
-    /// Samples out of the filters, mixed up to `taken`.
-    pending: Vec<f32>,
-    taken: usize,
-    /// The program sample `pending[taken..]` starts at.
-    next: i64,
+/// Media files' sound, as the mixer reads it while it plays: each read as it is needed.
+fn media() -> Arc<dyn kerf_audio::Library> {
+    static MEDIA: OnceLock<Arc<dyn kerf_audio::Library>> = OnceLock::new();
+    MEDIA.get_or_init(|| Arc::new(Media)).clone()
 }
 
-impl Voice {
-    /// The sound of `sound` from program time `from` on. A clip that cannot
-    /// play stays silent, as it does when its media is missing.
-    fn open(sound: &ProgramSound, index: usize, from: Time) -> Option<Self> {
-        let until = if sound.reverse() {
-            (from + BACKWARD_CHUNK).min(sound.end)
-        } else {
-            sound.end
-        };
-        let cut = sound.cut(Catalog::builtin(), from, until).ok()??;
-        let source = Source::open(&sound.path, &cut).ok()?;
-        Some(Self {
-            sound: index,
-            until,
-            source,
-            pending: Vec::new(),
-            taken: 0,
-            next: sample_of(cut.start),
-        })
-    }
+struct Media;
 
-    /// Add this voice's samples to `mixed`, whose first frame plays at
-    /// program sample `cursor`; whether the voice has ended.
-    fn add(&mut self, mixed: &mut [f32], cursor: i64) -> bool {
-        let end = cursor + (mixed.len() / CHANNELS) as i64;
-        while self.next < end {
-            if self.taken == self.pending.len() {
-                match self.source.next_samples() {
-                    Ok(Some(samples)) => {
-                        self.pending = samples;
-                        self.taken = 0;
-                    }
-                    Ok(None) | Err(_) => return true,
-                }
-                continue;
-            }
-            let available = (self.pending.len() - self.taken) / CHANNELS;
-            let count = if self.next < cursor {
-                available.min((cursor - self.next) as usize)
-            } else {
-                let at = (self.next - cursor) as usize * CHANNELS;
-                let count = available.min((end - self.next) as usize);
-                let samples = &self.pending[self.taken..self.taken + count * CHANNELS];
-                for (out, sample) in mixed[at..at + count * CHANNELS].iter_mut().zip(samples) {
-                    *out += *sample;
-                }
-                count
-            };
-            self.taken += count * CHANNELS;
-            self.next += count as i64;
-        }
-        false
+impl kerf_audio::Library for Media {
+    fn open(&self, path: &str) -> Option<Box<dyn kerf_audio::Reader>> {
+        // A file that cannot be read is silent, as a clip whose media is missing is.
+        Streamed::open(path)
+            .inspect_err(|error| log::warn!("{path} plays no sound: {error}"))
+            .ok()
+            .map(|streamed| Box::new(streamed) as Box<dyn kerf_audio::Reader>)
     }
 }
 
-/// A media file's sound, decoded from a cut's source and run through its
-/// filters.
-struct Source {
+/// A media file's sound, decoded by libav into stereo floats at [`SAMPLE_RATE`] around where it
+/// is read: on from there as it plays, a few seconds at a time behind it as it is read
+/// backward, and from anywhere after a seek. Its samples are timed from the file's start as
+/// FFmpeg's command line times them, past the samples a codec primes with.
+struct Streamed {
     input: Input,
     decoder: decoder::Audio,
     graph: filter::Graph,
     stream: usize,
     time_base: ffmpeg::Rational,
     rate: i32,
-    /// Where the filters' time starts, in the stream's time base.
-    zero: i64,
-    /// The samples from `zero` the filters can use.
-    span: i64,
-    /// Where the next frame starts, in samples from `zero`, for a frame
+    /// The file's own start, in microseconds.
+    first: i64,
+    /// Where the next frame starts, in samples at `rate` from the file's start, for a frame
     /// without a timestamp.
     expected: Option<i64>,
     /// No more packets are read; `flushed` once the filters know it.
     eof: bool,
     flushed: bool,
+    /// The samples decoded, interleaved, from file sample `base` on; `None` until the first
+    /// frame since the file was opened or sought in says where they start.
+    decoded: VecDeque<f32>,
+    base: Option<i64>,
+    /// The file sample decoding was last started for: nothing before `base` from here on is
+    /// in the file.
+    from: i64,
 }
 
-impl Source {
-    fn open(path: &str, cut: &SoundCut) -> Result<Self, PlaybackError> {
+impl Streamed {
+    fn open(path: &str) -> Result<Self, PlaybackError> {
         libav::ensure_init().map_err(audio_error)?;
-        let mut input = ffmpeg::format::input(&path).map_err(ffmpeg_error)?;
+        let input = ffmpeg::format::input(&path).map_err(ffmpeg_error)?;
         let (stream, time_base, parameters) = {
             let stream = input
                 .streams()
@@ -336,8 +166,6 @@ impl Source {
                 .ok_or_else(|| PlaybackError::Audio(format!("{path}: no audio stream")))?;
             (stream.index(), stream.time_base(), stream.parameters())
         };
-        // Timed as FFmpeg's command line times it, which also moves the
-        // timestamps past the samples a codec primes with.
         let decoder = ffmpeg::codec::context::Context::from_parameters(parameters)
             .and_then(|context| {
                 let mut decoder = context.decoder();
@@ -346,28 +174,18 @@ impl Source {
             })
             .map_err(ffmpeg_error)?;
         let rate = decoder.rate().max(1) as i32;
-        // As FFmpeg's `-ss` reads it: the source time past the file's own
-        // start, in microseconds.
         // SAFETY: `input` owns a valid, opened format context.
         #[expect(
             unsafe_code,
             reason = "ffmpeg-next has no accessor for the format context's start_time"
         )]
         let first = unsafe { (*input.as_ptr()).start_time };
-        let start = micros(cut.source.0)
-            + if first == ffmpeg::ffi::AV_NOPTS_VALUE {
-                0
-            } else {
-                first
-            };
-        if cut.source.0.is_positive() {
-            // A seek that fails reads from the file's start, which the
-            // filters trim just the same.
-            let at = start - PREROLL_MICROS;
-            let _ = input.seek(at, ..at);
-        }
-        let span = ((cut.source.1 - cut.source.0).seconds() * f64::from(rate)).ceil() as i64;
-        let graph = clip_graph(&decoder, rate, &cut.filters)?;
+        let first = if first == ffmpeg::ffi::AV_NOPTS_VALUE {
+            0
+        } else {
+            first
+        };
+        let graph = clip_graph(&decoder, rate, "anull")?;
         Ok(Self {
             input,
             decoder,
@@ -375,17 +193,40 @@ impl Source {
             stream,
             time_base,
             rate,
-            zero: start.rescale(ffmpeg::rescale::TIME_BASE, time_base),
-            span,
+            first,
             expected: None,
             eof: false,
             flushed: false,
+            decoded: VecDeque::new(),
+            base: None,
+            from: 0,
         })
     }
 
-    /// The next samples out of the filters, stereo and interleaved; `None`
-    /// once they end.
-    fn next_samples(&mut self) -> Result<Option<Vec<f32>>, PlaybackError> {
+    /// Decode again from a little before file sample `at`.
+    fn seek(&mut self, at: i64) -> Result<(), PlaybackError> {
+        let micros = at * 1_000_000 / i64::from(SAMPLE_RATE) + self.first - PREROLL_MICROS;
+        // A seek that fails reads from where the file is, which is timed just the same.
+        let _ = self.input.seek(micros, ..micros);
+        self.decoder.flush();
+        self.graph = clip_graph(&self.decoder, self.rate, "anull")?;
+        self.expected = None;
+        self.eof = false;
+        self.flushed = false;
+        self.decoded.clear();
+        self.base = None;
+        self.from = at;
+        Ok(())
+    }
+
+    /// The file sample after the last decoded.
+    fn end(&self) -> Option<i64> {
+        self.base
+            .map(|base| base + (self.decoded.len() / CHANNELS) as i64)
+    }
+
+    /// Decode some more; false once the file has no more.
+    fn more(&mut self) -> Result<bool, PlaybackError> {
         loop {
             let mut filtered = ffmpeg::frame::Audio::empty();
             let pulled = self
@@ -398,13 +239,14 @@ impl Source {
                 Ok(()) => {
                     let samples = libav::packed_f32(&filtered).map_err(audio_error)?;
                     if !samples.is_empty() {
-                        return Ok(Some(samples));
+                        self.decoded.extend(samples);
+                        return Ok(true);
                     }
                 }
-                Err(error) if libav::is_eof(&error) => return Ok(None),
+                Err(error) if libav::is_eof(&error) => return Ok(false),
                 Err(error) if libav::is_again(&error) => {
                     if self.flushed {
-                        return Ok(None);
+                        return Ok(false);
                     }
                     self.pump()?;
                 }
@@ -420,8 +262,8 @@ impl Source {
                 && let Err(error) = source.source().flush()
             {
                 log::warn!(
-                        "the filters were not told the sound ended, so they may hold back its last: {error}"
-                    );
+                    "the filters were not told the sound ended, so they may hold back its last: {error}"
+                );
             }
             return Ok(());
         }
@@ -458,9 +300,12 @@ impl Source {
         }
     }
 
-    /// Hand the decoded frames to the filters, timed from the source's
-    /// start in samples, as FFmpeg's command line times them.
+    /// Hand the decoded frames to the filters, timed from the file's start in samples, as
+    /// FFmpeg's command line times them.
     fn drain(&mut self) -> Result<(), PlaybackError> {
+        let zero = self
+            .first
+            .rescale(ffmpeg::rescale::TIME_BASE, self.time_base);
         let mut decoded = ffmpeg::frame::Audio::empty();
         loop {
             match self.decoder.receive_frame(&mut decoded) {
@@ -470,16 +315,16 @@ impl Source {
             }
             let Some(at) = decoded
                 .timestamp()
-                .map(|at| (at - self.zero).rescale(self.time_base, (1, self.rate)))
+                .map(|at| (at - zero).rescale(self.time_base, (1, self.rate)))
                 .or(self.expected)
             else {
                 continue;
             };
             self.expected = Some(at + decoded.samples() as i64);
-            if at >= self.span {
-                // Past what the filters keep.
-                self.eof = true;
-                continue;
+            if self.base.is_none() {
+                // What comes out of the filters starts where this does.
+                self.base =
+                    Some((i128::from(at) * i128::from(SAMPLE_RATE) / i128::from(self.rate)) as i64);
             }
             decoded.set_pts(Some(at));
             self.graph
@@ -488,6 +333,49 @@ impl Source {
                 .source()
                 .add(&decoded)
                 .map_err(ffmpeg_error)?;
+        }
+    }
+}
+
+impl kerf_audio::Reader for Streamed {
+    fn read(&mut self, first: i64, out: &mut [f32]) {
+        out.fill(0.0);
+        let end = first + (out.len() / CHANNELS) as i64;
+        let back = (end - BACKWARD).max(0);
+        let behind = back < self.from && self.base.is_some_and(|base| first < base);
+        let far = self.end().is_some_and(|decoded| first > decoded + AHEAD);
+        let sought = if behind {
+            self.seek(back)
+        } else if far {
+            self.seek(first)
+        } else {
+            Ok(())
+        };
+        if sought.is_err() {
+            return;
+        }
+        while self.end().is_none_or(|decoded| decoded < end) {
+            match self.more() {
+                Ok(true) => {}
+                Ok(false) | Err(_) => break,
+            }
+        }
+        let Some(base) = self.base else {
+            return;
+        };
+        // What a backward read reaches back to is kept; what is further behind is let go.
+        let keep = (first - BACKWARD - base).clamp(0, (self.decoded.len() / CHANNELS) as i64);
+        self.decoded.drain(..keep as usize * CHANNELS);
+        let base = base + keep;
+        self.base = Some(base);
+        let (from, to) = (first.max(base), end.min(self.end().unwrap_or(base)));
+        for at in from..to {
+            let (into, held) = (
+                (at - first) as usize * CHANNELS,
+                (at - base) as usize * CHANNELS,
+            );
+            out[into] = self.decoded[held];
+            out[into + 1] = self.decoded[held + 1];
         }
     }
 }
@@ -611,15 +499,6 @@ impl Resampler {
     }
 }
 
-/// Microseconds in `time`, as FFmpeg reads a time printed with nine
-/// decimals.
-fn micros(time: Time) -> i64 {
-    let flicks = i128::from(time.flicks());
-    let per = i128::from(FLICKS_PER_SECOND);
-    let nanos = (flicks.abs() * 1_000_000_000 + per / 2) / per;
-    (nanos / 1000 * flicks.signum()) as i64
-}
-
 fn ffmpeg_error(error: ffmpeg::Error) -> PlaybackError {
     audio_error(libav::map_error(error))
 }
@@ -635,7 +514,6 @@ fn audio_error(error: PlaybackError) -> PlaybackError {
 mod tests {
     use super::{Mixer, CHANNELS};
     use crate::timeline::PlaybackTimeline;
-    use kerf_core::program::{compile_program, ProgramOptions};
     use kerf_model::{Catalog, Project, Time};
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -667,23 +545,17 @@ mod tests {
         );
     }
 
-    /// The sound a render of `range` mixes.
-    fn rendered(
-        ffmpeg: &Path,
-        project: &Project,
-        range: Option<(Time, Time)>,
-        out: &Path,
-    ) -> Vec<f32> {
-        let options = ProgramOptions {
+    /// The sound a render of `range` mixes, before it is encoded.
+    fn rendered(project: &Project, range: Option<(Time, Time)>) -> Vec<f32> {
+        let (mixed, _) = kerf_render::mix_sound(
+            project,
+            Catalog::builtin(),
+            None,
             range,
-            ..ProgramOptions::default()
-        };
-        let compiled = compile_program(project, Catalog::builtin(), &options).expect("compiles");
-        let mut args: Vec<&str> = compiled.argv[1..].iter().map(String::as_str).collect();
-        let out = out.to_str().expect("UTF-8 path");
-        args.extend(["-c:a", "pcm_f32le", "-f", "f32le", out]);
-        run(ffmpeg, &args);
-        std::fs::read(out)
+            &kerf_media::process::sidecar::CancellationToken::new(),
+        )
+        .expect("the render mixes its sound");
+        std::fs::read(mixed.path())
             .expect("rendered sound")
             .as_chunks::<4>()
             .0
@@ -695,7 +567,7 @@ mod tests {
     /// The sound playback mixes from `at` seconds on.
     fn live(project: &Project, at: f64, samples: usize) -> Vec<f32> {
         let timeline = PlaybackTimeline::from_project(project).expect("timeline");
-        let mut mixer = Mixer::new(timeline.sounds(), at);
+        let mut mixer = Mixer::new(timeline.sounds().as_ref(), at);
         let mut mixed = Vec::new();
         while mixed.len() < samples {
             mixed.extend(mixer.mix(1024));
@@ -782,25 +654,21 @@ mod tests {
         let project = kerf_lang::parse_document(&text, Catalog::builtin())
             .unwrap_or_else(|errors| panic!("{errors:?}"))
             .project;
-        let out = directory.path().join("render.f32");
-        let whole = rendered(&ffmpeg, &project, None, &out);
+        let whole = rendered(&project, None);
         assert_eq!(whole.len(), 168_000 * CHANNELS);
         let played = live(&project, 0.0, whole.len());
         let from_start = difference(&whole, &played);
         // From inside the crossfade, against a render of the rest.
         let at = Time::from_seconds(1.1).unwrap();
-        let rest = rendered(
-            &ffmpeg,
-            &project,
-            Some((at, Time::from_seconds(3.5).unwrap())),
-            &out,
-        );
+        let rest = rendered(&project, Some((at, Time::from_seconds(3.5).unwrap())));
         let resumed = live(&project, 1.1, rest.len());
         let from_seek = difference(&rest, &resumed);
         eprintln!(
             "live mix against a render: {from_start:e} from the start, {from_seek:e} from a seek"
         );
-        assert!(from_start < 1e-3, "{from_start}");
-        assert!(from_seek < 1e-3, "{from_seek}");
+        // Both are the one mixer over the same samples, the same here to the bit; what is
+        // allowed is for the libav playback links and the FFmpeg a render runs to differ.
+        assert!(from_start < 1e-6, "{from_start}");
+        assert!(from_seek < 1e-6, "{from_seek}");
     }
 }

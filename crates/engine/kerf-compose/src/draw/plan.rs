@@ -27,16 +27,12 @@ pub(super) struct SequencePlan {
     pub(super) audio_table: Option<Arc<kerf_model::AudioTable>>,
 }
 
+/// A sound track, for the effects that draw it.
 pub(super) struct SoundPlan {
     pub(super) id: String,
-    pub(super) clips: Vec<SoundClip>,
-}
-
-/// A media clip's sound on a sound track.
-pub(super) struct SoundClip {
-    pub(super) path: String,
-    /// How its sequence's time maps onto the media's.
-    pub(super) map: TimeMap<'static>,
+    /// The track as it feeds its bus, with all its clips do to their sound (`kerf_audio`, the
+    /// mixer playback and a render hear): `None` for a track that is not heard, which is silent.
+    pub(super) stem: Option<kerf_audio::Program>,
 }
 
 pub(super) struct CaptionPlan {
