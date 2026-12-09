@@ -664,13 +664,15 @@ fn identities(path: &Path) -> BTreeSet<String> {
                 .to_owned()
         })
         .collect();
-    let mut identities = BTreeSet::from([format!("name:{}", parts.join("/"))]);
+    let name = format!("name:{}", parts.join("/"));
     #[cfg(unix)]
-    if let Ok(meta) = fs::metadata(path) {
+    let inode = fs::metadata(path).ok().map(|meta| {
         use std::os::unix::fs::MetadataExt;
-        identities.insert(format!("inode:{}:{}", meta.dev(), meta.ino()));
-    }
-    identities
+        format!("inode:{}:{}", meta.dev(), meta.ino())
+    });
+    #[cfg(not(unix))]
+    let inode: Option<String> = None;
+    std::iter::once(name).chain(inode).collect()
 }
 
 /// Refuses a change of `files` that writes over a file a media of `project` is: the footage

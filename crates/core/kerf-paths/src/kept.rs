@@ -42,11 +42,10 @@ pub fn is_own_folder(folder: &Path) -> bool {
     std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.file_type().is_dir())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn a_link_at_the_name_is_replaced_never_written_through() {
         let folder = std::env::temp_dir().join(format!("kerf-kept-{}", std::process::id()));
