@@ -514,7 +514,6 @@ fn audio_error(error: PlaybackError) -> PlaybackError {
 mod tests {
     use super::{Mixer, CHANNELS};
     use crate::timeline::PlaybackTimeline;
-    use kerf_core::program::{compile_program, ProgramOptions};
     use kerf_model::{Catalog, Project, Time};
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -546,23 +545,17 @@ mod tests {
         );
     }
 
-    /// The sound a render of `range` mixes.
-    fn rendered(
-        ffmpeg: &Path,
-        project: &Project,
-        range: Option<(Time, Time)>,
-        out: &Path,
-    ) -> Vec<f32> {
-        let options = ProgramOptions {
+    /// The sound a render of `range` mixes, before it is encoded.
+    fn rendered(project: &Project, range: Option<(Time, Time)>) -> Vec<f32> {
+        let (mixed, _) = kerf_render::mix_sound(
+            project,
+            Catalog::builtin(),
+            None,
             range,
-            ..ProgramOptions::default()
-        };
-        let compiled = compile_program(project, Catalog::builtin(), &options).expect("compiles");
-        let mut args: Vec<&str> = compiled.argv[1..].iter().map(String::as_str).collect();
-        let out = out.to_str().expect("UTF-8 path");
-        args.extend(["-c:a", "pcm_f32le", "-f", "f32le", out]);
-        run(ffmpeg, &args);
-        std::fs::read(out)
+            &kerf_media::process::sidecar::CancellationToken::new(),
+        )
+        .expect("the render mixes its sound");
+        std::fs::read(mixed.path())
             .expect("rendered sound")
             .as_chunks::<4>()
             .0
@@ -661,25 +654,21 @@ mod tests {
         let project = kerf_lang::parse_document(&text, Catalog::builtin())
             .unwrap_or_else(|errors| panic!("{errors:?}"))
             .project;
-        let out = directory.path().join("render.f32");
-        let whole = rendered(&ffmpeg, &project, None, &out);
+        let whole = rendered(&project, None);
         assert_eq!(whole.len(), 168_000 * CHANNELS);
         let played = live(&project, 0.0, whole.len());
         let from_start = difference(&whole, &played);
         // From inside the crossfade, against a render of the rest.
         let at = Time::from_seconds(1.1).unwrap();
-        let rest = rendered(
-            &ffmpeg,
-            &project,
-            Some((at, Time::from_seconds(3.5).unwrap())),
-            &out,
-        );
+        let rest = rendered(&project, Some((at, Time::from_seconds(3.5).unwrap())));
         let resumed = live(&project, 1.1, rest.len());
         let from_seek = difference(&rest, &resumed);
         eprintln!(
             "live mix against a render: {from_start:e} from the start, {from_seek:e} from a seek"
         );
-        assert!(from_start < 1e-3, "{from_start}");
-        assert!(from_seek < 1e-3, "{from_seek}");
+        // Both are the one mixer over the same samples, the same here to the bit; what is
+        // allowed is for the libav playback links and the FFmpeg a render runs to differ.
+        assert!(from_start < 1e-6, "{from_start}");
+        assert!(from_seek < 1e-6, "{from_seek}");
     }
 }
