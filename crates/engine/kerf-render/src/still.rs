@@ -739,6 +739,25 @@ pub struct KpbReport {
     pub clean_plate_inpainted_fraction: Option<f64>,
 }
 
+/// Caller-supplied additional pass (such as `"projected"` RGB8 or `"trust"` L8 from
+/// `kerf-world::projection`) packed alongside compositor-rendered passes into a lossless `KPB1`
+/// bundle.
+#[derive(Clone, Copy, Debug)]
+pub struct KpbExtraPass<'a> {
+    pub name: &'a str,
+    pub width: u32,
+    pub height: u32,
+    pub frames: u32,
+    /// Source channel count: `1` (greyscale `L8`), `3` (`RGB8`), or `4` (`RGBA8`, alpha dropped to
+    /// `RGB8` on pack).
+    pub channels: u8,
+    /// Contiguous row-major frame data (`frames * height * width * channels` bytes).
+    pub data: &'a [u8],
+    /// Use nearest-neighbor sampling when resizing (`true` for discrete masks, `false` for
+    /// continuous radiance/trust fields).
+    pub nearest: bool,
+}
+
 /// Specification for single-batch multi-pass G-buffer rendering to a lossless `.kpb` bundle.
 pub struct MultipassBundleSpec<'a> {
     pub sequence: Option<&'a str>,
@@ -758,6 +777,100 @@ pub struct MultipassBundleSpec<'a> {
     /// rendered `ids` pass if present), packing the ghost-free clean plate as `"bg"` and the
     /// per-frame original-subject erasure mask (`0`/`255`) as `"mask"`.
     pub clean_plate: bool,
+    /// Optional caller-supplied extra passes (e.g. `"projected"` RGB8 and `"trust"` L8) resampled
+    /// via aspect-preserving cover-crop and appended to the `KPB1` bundle.
+    pub extra_passes: &'a [KpbExtraPass<'a>],
+}
+
+fn resample_cover_u8_planes(
+    src: &[u8],
+    (sw, sh, src_ch): (usize, usize, usize),
+    (dw, dh, dst_ch): (usize, usize, usize),
+    nearest: bool,
+    out: &mut Vec<u8>,
+) {
+    use rayon::prelude::*;
+
+    let dst_len = dw * dh * dst_ch;
+    let base_off = out.len();
+    out.resize(base_off + dst_len, 0);
+    let dst = &mut out[base_off..base_off + dst_len];
+
+    if sw == dw && sh == dh && src.len() >= sw * sh * src_ch {
+        if src_ch == dst_ch {
+            dst.copy_from_slice(&src[..dst_len]);
+            return;
+        }
+        dst.par_chunks_mut(dw * dst_ch)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let srow = &src[y * sw * src_ch..(y + 1) * sw * src_ch];
+                for x in 0..dw {
+                    let s = x * src_ch;
+                    let d = x * dst_ch;
+                    for c in 0..dst_ch {
+                        row[d + c] = srow[s + c.min(src_ch - 1)];
+                    }
+                }
+            });
+        return;
+    }
+
+    let scale = (dw as f64 / sw.max(1) as f64).max(dh as f64 / sh.max(1) as f64);
+    let scaled_w = sw as f64 * scale;
+    let scaled_h = sh as f64 * scale;
+    let ox = (scaled_w - dw as f64) * 0.5;
+    let oy = (scaled_h - dh as f64) * 0.5;
+    let inv = 1.0 / scale.max(1e-9);
+    let max_x = sw.saturating_sub(1);
+    let max_y = sh.saturating_sub(1);
+
+    dst.par_chunks_mut(dw * dst_ch)
+        .enumerate()
+        .for_each(|(dy, row)| {
+            let sy = ((dy as f64 + 0.5 + oy) * inv - 0.5).clamp(0.0, max_y as f64);
+            if nearest {
+                let iy = sy.round() as usize;
+                for dx in 0..dw {
+                    let sx = ((dx as f64 + 0.5 + ox) * inv - 0.5).clamp(0.0, max_x as f64);
+                    let ix = sx.round() as usize;
+                    let base = (iy * sw + ix) * src_ch;
+                    let d = dx * dst_ch;
+                    if base + src_ch <= src.len() {
+                        for c in 0..dst_ch {
+                            row[d + c] = src[base + c.min(src_ch - 1)];
+                        }
+                    }
+                }
+            } else {
+                let y0 = (sy.floor() as usize).min(max_y);
+                let y1 = (y0 + 1).min(max_y);
+                let fy = sy - y0 as f64;
+                for dx in 0..dw {
+                    let sx = ((dx as f64 + 0.5 + ox) * inv - 0.5).clamp(0.0, max_x as f64);
+                    let x0 = (sx.floor() as usize).min(max_x);
+                    let x1 = (x0 + 1).min(max_x);
+                    let fx = sx - x0 as f64;
+                    let w00 = (1.0 - fx) * (1.0 - fy);
+                    let w10 = fx * (1.0 - fy);
+                    let w01 = (1.0 - fx) * fy;
+                    let w11 = fx * fy;
+                    let i00 = (y0 * sw + x0) * src_ch;
+                    let i10 = (y0 * sw + x1) * src_ch;
+                    let i01 = (y1 * sw + x0) * src_ch;
+                    let i11 = (y1 * sw + x1) * src_ch;
+                    let d = dx * dst_ch;
+                    for c in 0..dst_ch {
+                        let sc = c.min(src_ch - 1);
+                        let v = w00 * f64::from(src[i00 + sc])
+                            + w10 * f64::from(src[i10 + sc])
+                            + w01 * f64::from(src[i01 + sc])
+                            + w11 * f64::from(src[i11 + sc]);
+                        row[d + c] = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        });
 }
 
 fn resample_cover_rgb8(
@@ -1010,10 +1123,89 @@ pub fn write_multipass_bundle_from_with_catalog(
     use std::io::BufWriter;
     use std::time::Instant;
 
+    const MAX_BUNDLE_SIDE: u32 = 8192;
+    const MAX_BUNDLE_FRAMES: usize = 4096;
+    const MAX_BUNDLE_PASSES: usize = 256;
+    const MAX_BUNDLE_TOTAL_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
     if spec.passes.is_empty() {
         return Err(EngineError::msg(
             "write_multipass_bundle requires at least one pass",
         ));
+    }
+    if spec.size.0 == 0
+        || spec.size.1 == 0
+        || spec.size.0 > MAX_BUNDLE_SIDE
+        || spec.size.1 > MAX_BUNDLE_SIDE
+    {
+        return Err(EngineError::msg(format!(
+            "KPB1 size {}x{} must be within 1..={MAX_BUNDLE_SIDE}",
+            spec.size.0, spec.size.1
+        )));
+    }
+    if spec.still_at.is_none() && (spec.frame_count == 0 || spec.frame_count > MAX_BUNDLE_FRAMES) {
+        return Err(EngineError::msg(format!(
+            "KPB1 frame_count {} must be within 1..={MAX_BUNDLE_FRAMES}",
+            spec.frame_count
+        )));
+    }
+    if spec.passes.len().saturating_add(spec.extra_passes.len()) > MAX_BUNDLE_PASSES {
+        return Err(EngineError::msg(format!(
+            "KPB1 pass count exceeds limit of {MAX_BUNDLE_PASSES}"
+        )));
+    }
+    {
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for &(name, _) in spec.passes {
+            if name.is_empty() || name.len() > 255 {
+                return Err(EngineError::msg(format!(
+                    "invalid KPB1 pass name `{name}` (must be 1..=255 bytes)"
+                )));
+            }
+            if !seen.insert(name) {
+                return Err(EngineError::msg(format!(
+                    "duplicate KPB1 pass name `{name}`"
+                )));
+            }
+        }
+        for extra in spec.extra_passes {
+            if extra.name.is_empty() || extra.name.len() > 255 {
+                return Err(EngineError::msg(format!(
+                    "invalid KPB1 extra pass name `{}` (must be 1..=255 bytes)",
+                    extra.name
+                )));
+            }
+            if !seen.insert(extra.name) {
+                return Err(EngineError::msg(format!(
+                    "duplicate KPB1 pass name `{}`",
+                    extra.name
+                )));
+            }
+            if extra.width == 0 || extra.height == 0 || extra.frames == 0 {
+                return Err(EngineError::msg(format!(
+                    "KPB1 extra pass `{}` must have non-zero dimensions ({}x{}x{})",
+                    extra.name, extra.width, extra.height, extra.frames
+                )));
+            }
+            if !matches!(extra.channels, 1 | 3 | 4) {
+                return Err(EngineError::msg(format!(
+                    "KPB1 extra pass `{}` has unsupported channel count {} (expected 1, 3, or 4)",
+                    extra.name, extra.channels
+                )));
+            }
+            let expected = (extra.frames as usize)
+                .checked_mul(extra.height as usize)
+                .and_then(|v| v.checked_mul(extra.width as usize))
+                .and_then(|v| v.checked_mul(extra.channels as usize));
+            if expected != Some(extra.data.len()) {
+                return Err(EngineError::msg(format!(
+                    "KPB1 extra pass `{}` buffer length {} != expected {:?}",
+                    extra.name,
+                    extra.data.len(),
+                    expected
+                )));
+            }
+        }
     }
     let started = Instant::now();
     let seq = kerf_core::program::program_sequence(project, spec.sequence)?;
@@ -1026,6 +1218,40 @@ pub fn write_multipass_bundle_from_with_catalog(
     } else {
         spec.frame_count.max(1)
     };
+    let dw = target_w as usize;
+    let dh = target_h as usize;
+    let frame_pixels = dw
+        .checked_mul(dh)
+        .ok_or_else(|| EngineError::msg("KPB1 frame dimensions overflow"))?;
+    let total_pixels = frame_pixels
+        .checked_mul(count)
+        .ok_or_else(|| EngineError::msg("KPB1 total pixel count overflow"))?;
+    let total_bpp: usize = spec
+        .passes
+        .iter()
+        .map(|&(_, pass)| match pass {
+            Pass::Depth | Pass::Relative => 2usize,
+            _ => 3usize,
+        })
+        .sum::<usize>()
+        .saturating_add(
+            spec.extra_passes
+                .iter()
+                .map(|e| if e.channels == 1 { 1usize } else { 3usize })
+                .sum::<usize>(),
+        )
+        .saturating_add(if spec.include_clean_bg || spec.clean_plate {
+            4
+        } else {
+            0
+        });
+    let est_bytes = total_pixels.saturating_mul(total_bpp);
+    if est_bytes > MAX_BUNDLE_TOTAL_BYTES {
+        return Err(EngineError::msg(format!(
+            "KPB1 bundle size ({est_bytes} bytes) exceeds {} MiB limit",
+            MAX_BUNDLE_TOTAL_BYTES / (1024 * 1024)
+        )));
+    }
     let scale = (f64::from(target_w) / f64::from(seq.width.max(1)))
         .max(f64::from(target_h) / f64::from(seq.height.max(1)))
         .min(1.0);
@@ -1056,8 +1282,6 @@ pub fn write_multipass_bundle_from_with_catalog(
     let compositors = Compositor::passes(render_proj, catalog, &options)?;
     let comp_refs: Vec<&Compositor> = compositors.iter().collect();
 
-    let dw = target_w as usize;
-    let dh = target_h as usize;
     let mut buffers: Vec<Vec<u8>> = spec
         .passes
         .iter()
@@ -1067,13 +1291,15 @@ pub fn write_multipass_bundle_from_with_catalog(
                 PassOutput::Grey16 => 2usize,
                 _ => 3usize,
             };
-            Vec::with_capacity(count * dw * dh * bpp)
+            Vec::with_capacity(total_pixels * bpp)
         })
         .collect();
 
     let want_bg = spec.include_clean_bg || spec.clean_plate;
+    let has_explicit_bg = spec.passes.iter().any(|&(name, _)| name == "bg")
+        || spec.extra_passes.iter().any(|e| e.name == "bg");
     let bg_comp = if want_bg
-        && !spec.passes.iter().any(|&(name, _)| name == "bg")
+        && !has_explicit_bg
         && let Some(bg_proj) = project_clean_bg_without_3d(project, seq_id)
     {
         Compositor::new(
@@ -1263,7 +1489,7 @@ pub fn write_multipass_bundle_from_with_catalog(
     }
 
     let mut final_entries: Vec<(String, u8, u8, Vec<u8>)> =
-        Vec::with_capacity(spec.passes.len() + 2);
+        Vec::with_capacity(spec.passes.len() + spec.extra_passes.len() + 2);
     for ((&(name, _), out_fmt), buf) in spec.passes.iter().zip(&outputs).zip(buffers) {
         let (channels, bpc): (u8, u8) = match out_fmt {
             PassOutput::Grey16 => (1, 2),
@@ -1276,8 +1502,44 @@ pub fn write_multipass_bundle_from_with_catalog(
     }
     if let Some(mask) = mask_buf
         && !final_entries.iter().any(|(n, _, _, _)| n == "mask")
+        && !spec.extra_passes.iter().any(|e| e.name == "mask")
     {
         final_entries.push(("mask".to_owned(), 1, 1, mask));
+    }
+    for extra in spec.extra_passes {
+        let dst_ch: usize = if extra.channels == 1 { 1 } else { 3 };
+        let sw = extra.width as usize;
+        let sh = extra.height as usize;
+        let src_ch = extra.channels as usize;
+        let frame_stride = sw * sh * src_ch;
+        let mut buf = Vec::with_capacity(total_pixels * dst_ch);
+        if extra.frames == 1 {
+            let slice = &extra.data[..frame_stride];
+            resample_cover_u8_planes(
+                slice,
+                (sw, sh, src_ch),
+                (dw, dh, dst_ch),
+                extra.nearest,
+                &mut buf,
+            );
+            let single_len = buf.len();
+            for _ in 1..count {
+                buf.extend_from_within(..single_len);
+            }
+        } else {
+            for idx in 0..count {
+                let src_idx = idx.min(extra.frames as usize - 1);
+                let slice = &extra.data[src_idx * frame_stride..(src_idx + 1) * frame_stride];
+                resample_cover_u8_planes(
+                    slice,
+                    (sw, sh, src_ch),
+                    (dw, dh, dst_ch),
+                    extra.nearest,
+                    &mut buf,
+                );
+            }
+        }
+        final_entries.push((extra.name.to_owned(), dst_ch as u8, 1, buf));
     }
 
     if let Some(parent) = out_path.parent()
@@ -1338,6 +1600,11 @@ pub fn read_multipass_bundle(path: &Path) -> Result<KpbBundle> {
     let frames = u32_at(12)?;
     let fps = u32_at(16)?;
     let num_passes = u32_at(20)? as usize;
+    if num_passes > 256 {
+        return Err(EngineError::msg(format!(
+            "KPB1 pass count {num_passes} exceeds safe limit of 256"
+        )));
+    }
 
     let mut pos = 24usize;
     let mut meta: Vec<(String, u8, u8, usize)> = Vec::with_capacity(num_passes);
@@ -1346,11 +1613,14 @@ pub fn read_multipass_bundle(path: &Path) -> Result<KpbBundle> {
             *raw.get(pos)
                 .ok_or_else(|| EngineError::msg("truncated KPB1 pass entry"))? as usize;
         pos += 1;
+        let name_end = pos
+            .checked_add(nlen)
+            .ok_or_else(|| EngineError::msg("KPB1 pass name offset overflow"))?;
         let name_bytes = raw
-            .get(pos..pos + nlen)
+            .get(pos..name_end)
             .ok_or_else(|| EngineError::msg("truncated KPB1 pass name"))?;
         let name = String::from_utf8_lossy(name_bytes).into_owned();
-        pos += nlen;
+        pos = name_end;
         let channels = *raw
             .get(pos)
             .ok_or_else(|| EngineError::msg("truncated KPB1 channels"))?;
@@ -1358,18 +1628,23 @@ pub fn read_multipass_bundle(path: &Path) -> Result<KpbBundle> {
             .get(pos + 1)
             .ok_or_else(|| EngineError::msg("truncated KPB1 bpc"))?;
         pos += 2;
+        let len_end = pos
+            .checked_add(8)
+            .ok_or_else(|| EngineError::msg("KPB1 byte_len offset overflow"))?;
         let len_bytes: [u8; 8] = raw
-            .get(pos..pos + 8)
+            .get(pos..len_end)
             .ok_or_else(|| EngineError::msg("truncated KPB1 byte_len"))?
             .try_into()
             .map_err(|_| EngineError::msg("truncated KPB1 u64"))?;
-        let byte_len = u64::from_le_bytes(len_bytes) as usize;
-        pos += 8;
+        let byte_len = usize::try_from(u64::from_le_bytes(len_bytes))
+            .map_err(|_| EngineError::msg("KPB1 byte_len exceeds usize"))?;
+        pos = len_end;
         let expected = (frames as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(width as usize)
-            .saturating_mul(channels as usize)
-            .saturating_mul(bpc as usize);
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(width as usize))
+            .and_then(|v| v.checked_mul(channels as usize))
+            .and_then(|v| v.checked_mul(bpc as usize))
+            .ok_or_else(|| EngineError::msg(format!("KPB1 pass `{name}` size overflow")))?;
         if byte_len != expected {
             return Err(EngineError::msg(format!(
                 "KPB1 pass `{name}` byte_len {byte_len} != expected {expected}"
@@ -1380,10 +1655,13 @@ pub fn read_multipass_bundle(path: &Path) -> Result<KpbBundle> {
 
     let mut passes = Vec::with_capacity(num_passes);
     for (name, channels, bpc, byte_len) in meta {
+        let end = pos.checked_add(byte_len).ok_or_else(|| {
+            EngineError::msg(format!("KPB1 payload offset overflow for `{name}`"))
+        })?;
         let slice = raw
-            .get(pos..pos + byte_len)
+            .get(pos..end)
             .ok_or_else(|| EngineError::msg(format!("truncated KPB1 payload for `{name}`")))?;
-        pos += byte_len;
+        pos = end;
         passes.push(KpbPass {
             name,
             channels,
@@ -1487,6 +1765,7 @@ mod tests {
                 still_at: None,
                 include_clean_bg: false,
                 clean_plate: false,
+                extra_passes: &[],
             },
             &out_kpb,
         )
@@ -1555,6 +1834,146 @@ mod tests {
         );
         // Synthetic mesh-only project without media yields None for clean BG projection.
         assert!(project_clean_bg_without_3d(&project, "s1").is_none());
+    }
+
+    #[test]
+    fn multipass_bundle_kpb1_packs_projected_and_trust_extra_passes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let doc = concat!(
+            "kerf 1\n",
+            "project name=\"kpb_extra\"\n",
+            "sequence s1 rate=16 size=160x96\n",
+            "  track V1 video\n",
+            "    clip c1 gen=mesh@1 at=0f dur=4f\n",
+            "      set kind=box height=0.6 z=2.0\n",
+        );
+        let project = kerf_lang::parse_document(doc, Catalog::builtin())
+            .expect("valid doc")
+            .project;
+        // 1-frame 40x24 RGB projected plate (broadcast to 3 frames + resized 4x to 160x96).
+        let mut projected_rgb = Vec::with_capacity(40 * 24 * 3);
+        for _ in 0..(40 * 24) {
+            projected_rgb.extend_from_slice(&[210, 70, 35]);
+        }
+        // 3-frame 160x96 L8 epistemic trust pass with distinct per-frame values.
+        let mut trust_l8 = Vec::with_capacity(3 * 160 * 96);
+        trust_l8.extend(std::iter::repeat_n(40u8, 160 * 96));
+        trust_l8.extend(std::iter::repeat_n(128u8, 160 * 96));
+        trust_l8.extend(std::iter::repeat_n(240u8, 160 * 96));
+
+        let out_kpb = dir.path().join("with_projected.kpb");
+        let rep = write_multipass_bundle(
+            &project,
+            &MultipassBundleSpec {
+                sequence: Some("s1"),
+                passes: &[
+                    ("clay", kerf_compose::Pass::Clay),
+                    ("depth", kerf_compose::Pass::Depth),
+                ],
+                size: (160, 96),
+                fps: 16,
+                frame_count: 3,
+                still_at: None,
+                include_clean_bg: false,
+                clean_plate: false,
+                extra_passes: &[
+                    KpbExtraPass {
+                        name: "projected",
+                        width: 40,
+                        height: 24,
+                        frames: 1,
+                        channels: 3,
+                        data: &projected_rgb,
+                        nearest: false,
+                    },
+                    KpbExtraPass {
+                        name: "trust",
+                        width: 160,
+                        height: 96,
+                        frames: 3,
+                        channels: 1,
+                        data: &trust_l8,
+                        nearest: false,
+                    },
+                ],
+            },
+            &out_kpb,
+        )
+        .expect("bundle with projected + trust succeeds");
+        assert_eq!(rep.passes, vec!["clay", "depth", "projected", "trust"]);
+
+        let decoded = read_multipass_bundle(&out_kpb).expect("bundle round-trips");
+        let proj = decoded
+            .passes
+            .iter()
+            .find(|p| p.name == "projected")
+            .unwrap();
+        assert_eq!((proj.channels, proj.bytes_per_channel), (3, 1));
+        assert_eq!(proj.data.len(), 3 * 160 * 96 * 3);
+        assert_eq!(&proj.data[..3], &[210, 70, 35]);
+        assert_eq!(
+            &proj.data[2 * 160 * 96 * 3..2 * 160 * 96 * 3 + 3],
+            &[210, 70, 35]
+        );
+
+        let trust = decoded.passes.iter().find(|p| p.name == "trust").unwrap();
+        assert_eq!((trust.channels, trust.bytes_per_channel), (1, 1));
+        assert_eq!(trust.data.len(), 3 * 160 * 96);
+        assert_eq!(trust.data[0], 40);
+        assert_eq!(trust.data[160 * 96], 128);
+        assert_eq!(trust.data[2 * 160 * 96], 240);
+
+        // Validation guards: duplicate pass name, invalid channel count, and bad byte length.
+        for bad in [
+            KpbExtraPass {
+                name: "clay",
+                width: 40,
+                height: 24,
+                frames: 1,
+                channels: 3,
+                data: &projected_rgb,
+                nearest: false,
+            },
+            KpbExtraPass {
+                name: "projected",
+                width: 40,
+                height: 24,
+                frames: 1,
+                channels: 2,
+                data: &projected_rgb[..40 * 24 * 2],
+                nearest: false,
+            },
+            KpbExtraPass {
+                name: "projected",
+                width: 40,
+                height: 24,
+                frames: 1,
+                channels: 3,
+                data: &projected_rgb[..12],
+                nearest: false,
+            },
+        ] {
+            let err = write_multipass_bundle(
+                &project,
+                &MultipassBundleSpec {
+                    sequence: Some("s1"),
+                    passes: &[("clay", kerf_compose::Pass::Clay)],
+                    size: (160, 96),
+                    fps: 16,
+                    frame_count: 1,
+                    still_at: Some(Time::ZERO),
+                    include_clean_bg: false,
+                    clean_plate: false,
+                    extra_passes: &[bad],
+                },
+                &dir.path().join("bad.kpb"),
+            );
+            assert!(
+                err.is_err(),
+                "invalid extra pass `{}` must be rejected",
+                bad.name
+            );
+        }
     }
 
     #[test]

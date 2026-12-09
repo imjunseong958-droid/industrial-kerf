@@ -167,10 +167,12 @@ impl KerfMcpRouter {
             && req.auto_block.is_none()
             && req.refs.is_none()
             && req.trust_out.is_none()
+            && req.project.is_none()
+            && req.vdtm.is_none()
         {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "`proxy` needs at least one of `compare`, `fitScene`, `autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`, `fitTrack`, `refs`, or `trustOut`",
+                "`proxy` needs at least one of `compare`, `fitScene`, `autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`, `fitTrack`, `refs`, `trustOut`, `project`, or `vdtm`",
             ));
         }
 
@@ -491,6 +493,12 @@ impl KerfMcpRouter {
         }
         if let Some(fit) = &req.fit_scene {
             out["fitScene"] = self.fit_scene(project, &resolved, seq, fit)?;
+        }
+        if let Some(proj_req) = &req.project {
+            out["project"] = super::projection::run_mcp_project(&self.dir, proj_req)?;
+        }
+        if let Some(vdtm_req) = &req.vdtm {
+            out["vdtm"] = super::projection::run_mcp_vdtm(&self.dir, vdtm_req)?;
         }
 
         Ok(out)

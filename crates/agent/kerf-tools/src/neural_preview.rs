@@ -46,6 +46,9 @@ pub struct PreviewShotSpec {
     pub guides: Vec<(String, Source)>,
     pub seed: Option<u64>,
     pub trust_mode: Option<String>,
+    pub trust_floor: Option<String>,
+    pub projected_weight: Option<String>,
+    pub projected_trust_threshold: Option<String>,
 }
 
 impl Default for PreviewShotSpec {
@@ -60,6 +63,9 @@ impl Default for PreviewShotSpec {
             guides: Vec::new(),
             seed: None,
             trust_mode: None,
+            trust_floor: None,
+            projected_weight: None,
+            projected_trust_threshold: None,
         }
     }
 }
@@ -91,6 +97,9 @@ fn extract_shot_spec(media: &Media) -> Option<PreviewShotSpec> {
                 guides: ask.guides.clone(),
                 seed: ask.seed,
                 trust_mode: ask.more.get("trust_mode").cloned(),
+                trust_floor: ask.more.get("trust_floor").cloned(),
+                projected_weight: ask.more.get("projected_weight").cloned(),
+                projected_trust_threshold: ask.more.get("projected_trust_threshold").cloned(),
             });
         }
     }
@@ -267,32 +276,41 @@ pub fn prepare_preview_request(
             Some((name.clone(), path))
         })
         .collect();
+    let authored_bundle = guides
+        .iter()
+        .find(|(name, _)| name == reads::BUNDLE)
+        .map(|(_, path)| PathBuf::from(path));
     let mut bundle_report = None;
 
     let (guide_path, req_seconds) = if use_bundle {
-        let bundle_path = args.work_dir.join("passes.kpb");
-        let pass_list = bundle_pass_list(args.spec.pass, args.model_reads, &guides, args.still);
-        let rep = write_multipass_bundle_with_catalog(
-            args.project,
-            args.catalog,
-            &MultipassBundleSpec {
-                sequence: Some(seq_id),
-                passes: &pass_list,
-                size: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
-                fps: PREVIEW_FPS,
-                frame_count: args.frames,
-                still_at,
-                include_clean_bg,
-                clean_plate: clean_plate_active,
-            },
-            &bundle_path,
-        )?;
-        bundle_report = Some(rep);
-        guides.push((
-            reads::BUNDLE.to_owned(),
-            bundle_path.to_string_lossy().into_owned(),
-        ));
-        (bundle_path, (!args.still).then_some(args.seconds))
+        if let Some(existing_bundle) = authored_bundle {
+            (existing_bundle, (!args.still).then_some(args.seconds))
+        } else {
+            let bundle_path = args.work_dir.join("passes.kpb");
+            let pass_list = bundle_pass_list(args.spec.pass, args.model_reads, &guides, args.still);
+            let rep = write_multipass_bundle_with_catalog(
+                args.project,
+                args.catalog,
+                &MultipassBundleSpec {
+                    sequence: Some(seq_id),
+                    passes: &pass_list,
+                    size: (PREVIEW_WIDTH, PREVIEW_HEIGHT),
+                    fps: PREVIEW_FPS,
+                    frame_count: args.frames,
+                    still_at,
+                    include_clean_bg,
+                    clean_plate: clean_plate_active,
+                    extra_passes: &[],
+                },
+                &bundle_path,
+            )?;
+            bundle_report = Some(rep);
+            guides.push((
+                reads::BUNDLE.to_owned(),
+                bundle_path.to_string_lossy().into_owned(),
+            ));
+            (bundle_path, (!args.still).then_some(args.seconds))
+        }
     } else if args.still {
         let guide_png = args.work_dir.join("guide.png");
         let comp = Compositor::new(
@@ -467,8 +485,20 @@ pub fn prepare_preview_request(
             more.insert(name.to_owned(), value);
         }
     }
-    if let Some(ref tm) = args.spec.trust_mode {
-        more.insert("trust_mode".to_owned(), tm.clone());
+    for (name, opt) in [
+        ("trust_mode", &args.spec.trust_mode),
+        ("trust_floor", &args.spec.trust_floor),
+        ("projected_weight", &args.spec.projected_weight),
+        (
+            "projected_trust_threshold",
+            &args.spec.projected_trust_threshold,
+        ),
+    ] {
+        if let Some(val) = opt
+            && args.model_more.iter().any(|said| said == name)
+        {
+            more.insert(name.to_owned(), val.clone());
+        }
     }
     for (k, v) in args.extra_more {
         more.insert(k, v);

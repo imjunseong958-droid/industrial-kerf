@@ -1328,6 +1328,7 @@ impl Making<'_> {
                             still_at: None,
                             include_clean_bg: true,
                             clean_plate: true,
+                            extra_passes: &[],
                         };
                         on_line(&format!("rendering {sequence}: 0%"));
                         let report = if start_at == kerf_model::Time::ZERO {

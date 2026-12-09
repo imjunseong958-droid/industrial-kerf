@@ -1,13 +1,14 @@
 """SolarRenderer-compatible proxy-to-video renderer adapter.
 
 Consumes a 3D proxy clay guide (`guide`), the optional auxiliary passes `SPEC["reads"]` names
-(`guide_depth`, `guide_normals`, `guide_trust`, ...), Frame-0 appearance anchor (`first`), and
-submodularly selected multi-view references (`ref`), plus text prompt, and forwards the request
-to either:
+(`guide_depth`, `guide_normals`, `guide_trust`, `guide_projected`, ...), Frame-0 appearance
+anchor (`first`), and submodularly selected multi-view references (`ref`), plus text prompt, and
+forwards the request to either:
 - `KERF_GEN_SOLAR_ENDPOINT`: HTTP JSON endpoint returning raw MP4 bytes (or `{"output_path": ...}`),
 - `KERF_GEN_SOLAR_CMD`: local executable invoked as `<cmd> <request.json> <out.mp4>`.
 """
 import json
+import math
 import os
 import shlex
 import shutil
@@ -46,6 +47,8 @@ SPEC = {
         "steps": 30,
         "guidance": 5.0,
         "strength": 1.0,
+        "projected_weight": 1.0,
+        "projected_trust_threshold": 0.15,
         "session": "",
         "streaming": False,
         "edit_lambda": 0.0,
@@ -75,14 +78,47 @@ def _bool_opt(more, key, default=False):
     return str(val or "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _number(more, key, default, lo=None, hi=None):
+    raw = more.get(key, default)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        raise RuntimeError(f"`{key}={raw}` is not a number")
+    if not math.isfinite(val):
+        raise RuntimeError(f"`{key}={raw}` must be finite")
+    if lo is not None:
+        val = max(float(lo), val)
+    if hi is not None:
+        val = min(float(hi), val)
+    return val
+
+
+def _is_kpb_bundle(path):
+    if not path:
+        return False
+    if str(path).lower().endswith(".kpb"):
+        return True
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"KPB1"
+    except OSError:
+        return False
+
+
 def build_payload(request, out):
     """Build the canonical SolarRenderer conditioning payload from a Kerf generation request."""
     more = request.get("more") or {}
     size = request.get("size") or [WIDTH, HEIGHT]
     guides = dict(request.get("guides") or {})
+    guide = request.get("guide")
+    guide_is_kpb = bool(guide) and _is_kpb_bundle(guide)
+    guide_bundle = guides.get(BUNDLE) or (guide if guide_is_kpb else None)
+    guide_clay = None if guide_is_kpb else guide
+    seconds_raw = request.get("seconds")
+    seconds = _number({"seconds": seconds_raw if seconds_raw is not None else SECONDS}, "seconds", SECONDS, lo=0.0)
     return {
-        "guide_clay": request.get("guide"),
-        "guide_bundle": guides.get(BUNDLE),
+        "guide_clay": guide_clay,
+        "guide_bundle": guide_bundle,
         "guide_bg": guides.get(BG),
         "guide_mask": guides.get(MASK),
         "guide_depth": guides.get("depth"),
@@ -98,28 +134,30 @@ def build_payload(request, out):
         "negative_prompt": str(more.get("negative") or ""),
         "size": [int(size[0]), int(size[1])],
         "rate": RATE,
-        "seconds": float(request.get("seconds") or SECONDS),
+        "seconds": seconds,
         "seed": request.get("seed"),
-        "steps": int(float(more.get("steps", 30))),
-        "guidance": float(more.get("guidance", 5.0)),
-        "strength": float(more.get("strength", 1.0)),
+        "steps": int(_number(more, "steps", 30, lo=1)),
+        "guidance": _number(more, "guidance", 5.0, lo=0.0),
+        "strength": _number(more, "strength", 1.0, lo=0.0),
+        "projected_weight": _number(more, "projected_weight", 1.0, lo=0.0, hi=1.0),
+        "projected_trust_threshold": _number(more, "projected_trust_threshold", 0.15, lo=0.0, hi=1.0),
         "session": str(more.get("session") or ""),
         "streaming": _bool_opt(more, "streaming", False),
-        "edit_lambda": float(more.get("edit_lambda", 0.0)),
+        "edit_lambda": _number(more, "edit_lambda", 0.0, lo=0.0),
         "region_lambdas": str(more.get("region_lambdas") or ""),
         "checkpoint_steps": str(more.get("checkpoint_steps") or ""),
         "fork_branch": str(more.get("fork_branch") or ""),
-        "reentry_step": int(float(more.get("reentry_step", 0))),
+        "reentry_step": int(_number(more, "reentry_step", 0, lo=0)),
         "code_only": _bool_opt(more, "code_only", False),
         "bg_preserve": _bool_opt(more, "bg_preserve", False),
         "auto_lighting": _bool_opt(more, "auto_lighting", True),
-        "window_frames": int(float(more.get("window_frames", 21))),
-        "window_overlap": int(float(more.get("window_overlap", 5))),
+        "window_frames": int(_number(more, "window_frames", 21, lo=1)),
+        "window_overlap": int(_number(more, "window_overlap", 5, lo=0)),
         "color_lock": _bool_opt(more, "color_lock", True),
-        "color_lock_strength": float(more.get("color_lock_strength", 0.60)),
+        "color_lock_strength": _number(more, "color_lock_strength", 0.60, lo=0.0, hi=1.0),
         "memory_bank": str(more.get("memory_bank") or ""),
         "memory_write": _bool_opt(more, "memory_write", True),
-        "memory_strength": float(more.get("memory_strength", 0.35)),
+        "memory_strength": _number(more, "memory_strength", 0.35, lo=0.0, hi=1.0),
         "out": out,
     }
 
@@ -139,7 +177,7 @@ def generate(request, out, report, stopped):
     if cmd_env:
         report(0.1, "invoking solar-renderer command")
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
-            json.dump(payload, tmp, indent=2)
+            json.dump(payload, tmp, indent=2, allow_nan=False)
             req_path = tmp.name
         try:
             argv = shlex.split(cmd_env) + [req_path, out]
@@ -156,7 +194,7 @@ def generate(request, out, report, stopped):
         return
 
     report(0.1, f"calling {endpoint}")
-    body = json.dumps(payload).encode("utf-8")
+    body = json.dumps(payload, allow_nan=False).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     token = os.environ.get("KERF_GEN_SOLAR_KEY", "").strip()
     if token:

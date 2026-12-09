@@ -141,7 +141,7 @@ Aligns recordings of the same event by audio against the first media:
     },
     Topic {
         name: "proxy",
-        summary: "Fitting an authored 3D proxy to a reference video: compare/fitScene with no matte, autoBlock, horizon, matte IoU/Chamfer, lift, fit/fitTrack, adjoint `fit`, coverage, refs, trustOut, and `.kpb` `bundle`.",
+        summary: "Fitting an authored 3D proxy to a reference video: compare/fitScene with no matte, autoBlock, horizon, matte IoU/Chamfer, lift, fit/fitTrack, adjoint `fit`, coverage, refs, trustOut, camera projection (`project`/`vdtm`), and `.kpb` `bundle`.",
         body: "\
 # `look(proxy={...})`, `look(fit={...})`, & `render(bundle={...})`
 
@@ -159,7 +159,9 @@ Fit an authored 3D proxy to measurements of the reference video, and check it. A
 - `look(fit={...})`: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit (`clip`, `matte` or `box`+`inside`/`outside`, `at` or `from`/`to`/`keyframes:1..16`, `allowTiltRoll`, `iterations:5..160`, `cage:true` to fit a skinned clip's `handles` too).
 - `proxy.refs` (`1..16`, optional `media`, `clips`): submodular K-frame selection anchored at Frame 0 maximizing 3D surface coverage; with `media`, `recipeArgs` names it (`first=`, `ref=`).
 - `proxy.trustOut` + `matte`: writes epistemic conditioning trust video (`guide_trust`).
-- `render(bundle={...})`: single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `width`, `height`, `fps`, `frames`/`at`, `includeBg`, `cleanPlate`) — zero FFmpeg, 16-bit depth.",
+- `proxy.project` (`spec` or `specPath`): multi-frame calibrated camera projection onto an authored mesh's UV atlas (`op: \"project\"`), writing observed RGB, continuous epistemic trust, residual, and optional specular/SH/shadow-albedo/displacement diagnostics inside the project folder.
+- `proxy.vdtm` (`spec` or `specPath`): UV-free render-time novel-view camera projection (`op: \"vdtm\"`) via BVH + Unstructured Lumigraph Rendering + depth-gated EWA, writing projected novel-view RGB (`out`) and epistemic trust (`trustOut`) maps inside the project folder.
+- `render(bundle={...})`: single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `width`, `height`, `fps`, `frames`/`at`, `includeBg`, `cleanPlate`, `projected`, `trust`) — zero FFmpeg, 16-bit depth, plus optional `\"projected\"` (RGB8) and `\"trust\"` (L8) passes for epistemic appearance gating.",
     },
     Topic {
         name: "direct",
