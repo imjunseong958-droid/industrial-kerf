@@ -265,8 +265,7 @@ pub(crate) fn run_answer(
                      onto a later project, so what it makes there is not what was looked at"
                 )));
             }
-            let permissions =
-                kerf_tools::permissions::Permissions::load().map_err(not_yours)?;
+            let permissions = kerf_tools::permissions::Permissions::load().map_err(not_yours)?;
             if !permissions.accepts_edits() {
                 return Err(not_yours(format!(
                     "accepting proposal {id} is the person's to do: their permissions keep \
