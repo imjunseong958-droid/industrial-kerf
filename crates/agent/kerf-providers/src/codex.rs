@@ -54,7 +54,7 @@ through the kerf MCP tools ({}). {EDITOR_GUIDE}",
 const EDITOR_GUIDE: &str = "Edits you stage are proposals: \
 the timeline shows them as they grow and the person accepts or rejects them in Kerf. Change \
 the project only through the kerf tools, never by writing project.kerf yourself. Author 3D \
-and 4D worlds as Python with the kerf `run` tool. Your own tools are held to what the \
+and 4D worlds as Python with the kerf `script` tool. Your own tools are held to what the \
 chat's mode allows: you read the project and the web always and write files in the project \
 once edits are accepted. Keep replies short: say what you changed and where.";
 

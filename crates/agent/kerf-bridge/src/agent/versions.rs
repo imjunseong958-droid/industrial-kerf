@@ -23,7 +23,7 @@ const VERSION_ANGLES: [&str; MAX_VERSIONS] = [
 fn version_prompt(text: &str, index: usize, count: usize) -> String {
     format!(
         "{text}\n\nMake version {key} of {count}; other agents are making the others at the same \
-         time, to compare. {angle} Do not ask questions. Stage it as one proposal with `edit` \
+         time, to compare. {angle} Do not ask questions. Stage it as one proposal with `tx` \
          and do not change any other proposal. End with one line saying what makes this version \
          different.",
         key = VERSION_KEYS[index],
