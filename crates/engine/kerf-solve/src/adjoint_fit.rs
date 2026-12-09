@@ -3678,4 +3678,48 @@ mod tests {
             ungated_err_k3
         );
     }
+
+    /// A `.glb` whose accessors say more than its bytes hold is refused, and nothing is set
+    /// aside or read by what they say: an index accessor of 2^40 elements (which once asked
+    /// for 4 TiB and aborted), indices past the corners they name, and a stride that
+    /// overflows (which once panicked).
+    #[test]
+    fn a_glb_whose_accessors_overrun_its_bytes_is_refused() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = |index_count: u64, stride: u64, last: u16| {
+            let mut bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            for index in [0u16, 1, last, 0] {
+                bin.extend(index.to_le_bytes());
+            }
+            let gltf = serde_json::json!({
+                "asset": {"version": "2.0"},
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1}]}],
+                "buffers": [{"byteLength": bin.len()}],
+                "bufferViews": [
+                    {"buffer": 0, "byteLength": 36, "byteStride": stride},
+                    {"buffer": 0, "byteOffset": 36, "byteLength": 6},
+                ],
+                "accessors": [
+                    {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                    {"bufferView": 1, "componentType": 5123, "count": index_count, "type": "SCALAR"},
+                ],
+            });
+            kerf_geom::glb::write(gltf.to_string().as_bytes(), &bin)
+        };
+        let path = folder.path().join("hostile.glb");
+        std::fs::write(&path, file(3, 12, 2)).unwrap();
+        assert_eq!(read_glb_geometry(&path).unwrap().1, [[0, 1, 2]]);
+        for (what, bytes) in [
+            ("an index accessor of 2^40 elements", file(1 << 40, 12, 2)),
+            ("an index past its corners", file(3, 12, 0xFFFF)),
+            ("a stride that overflows", file(3, u64::MAX, 2)),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(read_glb_geometry(&path).is_err(), "{what} was read");
+            assert!(local_mesh_from_glb(&path).is_err(), "{what} was read");
+        }
+    }
 }

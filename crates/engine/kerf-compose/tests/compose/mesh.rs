@@ -663,6 +663,33 @@ fn a_file_that_is_no_mesh_is_said_when_the_sequence_is_planned() {
     assert!(from_file(folder.path(), "broken.glb", "", Pass::Picture).is_err());
 }
 
+/// A file whose accessor starts further into its buffer than any buffer goes is refused when
+/// the sequence is planned, and says so: it is not read, and it is no panic (an offset this
+/// large overflowed where the accessor's bytes were sought).
+#[test]
+fn a_file_whose_accessor_starts_past_any_buffer_is_said_when_the_sequence_is_planned() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let mut file = Writing::default();
+    let corners = [-1.0f32, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0];
+    let bytes: Vec<u8> = corners
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let points = file.accessor(&bytes, 5126, 3, ",\"byteOffset\":18446744073709551615");
+    file.glb(
+        folder.path(),
+        "far.glb",
+        &format!("{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}}}}]}}]"),
+    );
+    let refused = from_file(folder.path(), "far.glb", "", Pass::Picture)
+        .err()
+        .expect("a file whose accessor is past its bytes");
+    assert!(
+        refused.contains("clip `thing`") && refused.contains("cannot be read"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn a_hidden_track_nesting_a_sequence_with_no_mesh_says_so_too() {
     let folder = tempfile::tempdir().expect("a folder");
