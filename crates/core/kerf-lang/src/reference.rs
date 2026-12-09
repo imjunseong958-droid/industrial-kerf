@@ -64,7 +64,7 @@ slide <clip> <amount>|to=<pos>  move a clip between its neighbors
 split <clip> at=<pos> [as=<id>]
 blade at=<pos> [tracks=…]  split every clip crossing a point
 move <clip> [on=<track>] [at=<pos>|by=<amount>]
-set <clip> <prop>=<value> … [name="…"] [enabled=false] [caption="…"] [reset=<prop>,…]
+set <clip> <prop>=<value> … [name="…"] [enabled=false] [caption="…"] [role=shell|plate] [reset=<prop>,…]
 speed <clip> <speed>  2, 0.5, -1 for reverse, or {0f:1 24f:1/4} to change over the clip, with no overshoot; keeps the source range
 fx <clip> add <effect> [at=<n>] [<param>=<value> …]
 fx <clip> set <n|effect> [enabled=…] [reset=…] [<param>=<value> …]
@@ -93,6 +93,7 @@ media replace <id> <same as media add>
 media relink <id> path="…"  ·  media remove <id>
 media sync m2 with=m1@1.5s  m2 recorded what m1 did, 1.5s into it
 sequence add <id> rate=<fps> size=WxH [name="…"] [start=<tc>] [color=rec2100-pq|rec2100-hlg]  ·  sequence set|remove <id> …
+world set|remove  a sequence's 4D world, lines under it as its document `world`; role=shell|plate: env mesh
 ```
 
 `snap=pause|cut|beat|onset [within=<amount>]` (0.5s) on trim, roll, split, blade, insert, overwrite, and
@@ -132,7 +133,7 @@ One operation per line, in order, all or none. Full grammar & docs: `kerf://refe
 - Positions: timecode (`01:00:04:12`), offset (`96f`, `4.5s`), or anchor (`end`, `c3.start`, `c3.end`, `beat1`, `c3@00:12:04:10`) + optional `±delta`.
 - Keyframes: `{0f:0 12f:1:ease}` (`linear|hold|ease-in|ease-out|ease|x1,y1,x2,y2`); expr `(t*90)` with math + `audio/bass/mid/high/onset(A1[,dt])`.
 - 3D/4D: `three_d=true z=0.5 rotate_y=30` under `gen=camera@1` and `gen=light@1`; `parent=c1`; `retime=flow|blend`; macros `let`, `for`, `grid`, `pills`.
-- Commands: `use`, `insert`/`overwrite` (`media=|seq=|gen=|caption=`), `delete`, `ripple-delete`, `lift`, `extract`, `trim`, `roll`, `slip`, `slide`, `split`, `blade`, `move`, `set`, `speed`, `fx <c> add|set|remove|move`, `mask <c> add|set|remove`, `transition add|set|remove`, `marker add|set|remove`, `captions`, `link`/`unlink`, `attach`/`detach`, `track add|set|remove`, `bus add|set|remove`, `bus fx`, `media add|replace|relink|remove|sync`, `sequence add|set|remove`, `step`.
+- Commands: `use`, `insert`/`overwrite` (`media=|seq=|gen=|caption=`), `delete`, `ripple-delete`, `lift`, `extract`, `trim`, `roll`, `slip`, `slide`, `split`, `blade`, `move`, `set`, `speed`, `fx <c> add|set|remove|move`, `mask <c> add|set|remove`, `transition add|set|remove`, `marker add|set|remove`, `captions`, `link`/`unlink`, `attach`/`detach`, `track add|set|remove`, `bus add|set|remove`, `bus fx`, `media add|replace|relink|remove|sync`, `sequence add|set|remove`, `world set|remove`, `step`.
 "#;
 
 /// Compact Turn-0 language reference for agents: keeps the edit script summary,

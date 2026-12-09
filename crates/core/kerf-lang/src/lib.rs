@@ -9,6 +9,7 @@ mod diff;
 mod doc;
 mod facts;
 mod forward;
+pub mod legacy;
 mod lex;
 mod making;
 pub mod preset;
@@ -16,6 +17,7 @@ mod reference;
 mod script;
 mod sound;
 mod text;
+mod world;
 
 pub use captions::{
     caption_characters, caption_script, is_a_sound_note, to_srt, to_vtt, Word, CAPTION_GAP_FRAMES,

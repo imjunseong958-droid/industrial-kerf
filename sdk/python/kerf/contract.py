@@ -27,7 +27,7 @@ WORLD_ANCHOR_SCHEMA = "kerf.world.v2"
 WORLD_SHEET_SCHEMA = "kerf.world.sheet.v1"
 """What a world's matrix sheet names itself by."""
 
-REQUIRES = ("errors-json", "proposals-json", "index", "picture", "scene", "worker", "view-written", "edit-view", "scene-png", "view-lines", "view-pose-keys", "look", "scene-project", "scene-vdtm")
+REQUIRES = ("errors-json", "proposals-json", "index", "picture", "scene", "worker", "view-written", "edit-view", "scene-png", "view-lines", "view-pose-keys", "look", "scene-project", "scene-vdtm", "world-block")
 """What this package relies on that a `kerf` of this contract's version may be too early to
 have, by the names `kerf contract` lists as `features`: failures as JSON (`--errors json`),
 proposals read and answered as JSON (`--json`), a media file read by the engine
@@ -39,8 +39,9 @@ a picture's pixels written as a PNG (`kerf scene`, op `png`), each line of a doc
 engine's lexer takes it apart (`lines` of `kerf check --view`), a clip's pose numbers keyed
 frame by frame, on a world's own frames where it asks (`poseKeys` of the same view,
 `--view-fps`), direct access to built-in `look` analyzers and Rust solvers (`kerf look`), and
-multi-frame camera projection onto authored meshes (`kerf scene`, op `project`), and UV-free
-render-time novel-view VDTM projection (`kerf scene`, op `vdtm`)."""
+multi-frame camera projection onto authored meshes (`kerf scene`, op `project`), UV-free
+render-time novel-view VDTM projection (`kerf scene`, op `vdtm`), and a sequence's 4D world and
+a clip's role as a document says them (`world` and `role` of the view, `world-block`)."""
 
 SCHEMAS = (WORLD_ANCHOR_SCHEMA, WORLD_SHEET_SCHEMA)
 """Every world schema this package names, which the `kerf` it runs must read."""
