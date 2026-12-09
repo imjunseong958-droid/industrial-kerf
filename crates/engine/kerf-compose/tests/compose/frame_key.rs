@@ -172,3 +172,74 @@ fn a_kept_frame_comes_back_to_a_new_compositor() {
     passing.frame(at, 1.0);
     assert!(!passing.is_kept(at, 1.0));
 }
+
+/// A program compiled once draws, from that one plan, for every compositor made of it, what a
+/// compositor of its document draws, under the same numbers: whatever another compositor of the
+/// plan drew first, and in a pass of it. A plan is of one sequence: a compositor of it for
+/// another is refused.
+#[test]
+fn compositors_of_one_plan_draw_what_the_document_draws() {
+    let media = Media::new();
+    let dir = tempfile::tempdir().expect("a folder");
+    let tone = crate::expressions::tone(dir.path());
+    let text = format!(
+        "kerf 1\nproject name=\"t\"\n\
+         media m path=\"{}\" rate=24 dur=48f video=160x90\n\
+         media a path=\"{}\" rate=24 dur=24f audio=2ch@48000\n\
+         sequence s1 rate=24 size=160x90 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip c1 media=m src=0f at=0f dur=12f\n\
+         \x20   clip n1 seq=inner src=0f at=12f dur=12f\n\
+         \x20     set scale=0.7 opacity={{0f:1 12f:0.4}}\n\
+         \x20 track V2 video\n\
+         \x20   clip v1 gen=sound@1 at=0f dur=24f\n\
+         \x20     set track=A1 opacity=0.5\n\
+         \x20 track A1 audio\n\
+         \x20   clip a1 media=a src=0f at=0f dur=24f\n\
+         sequence inner rate=24 size=160x90 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip i1 media=m src=6f at=0f dur=24f\n\
+         \x20     set x=0.2\n",
+        media.path,
+        tone.display()
+    );
+    let project = parse_document(&text, Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project;
+    let catalog = Catalog::builtin();
+    let plan = kerf_compose::CompiledWorldsheet::compile(&project, catalog, None).expect("plans");
+    let depth = ComposeOptions {
+        pass: kerf_compose::Pass::Depth,
+        ..ComposeOptions::default()
+    };
+    for options in [ComposeOptions::default(), depth] {
+        let alone = Compositor::new(&project, catalog, &options).expect("composes");
+        let first = Compositor::from_worldsheet(&plan, &options).expect("composes");
+        let times: Vec<_> = (0..24)
+            .step_by(5)
+            .map(|n| Rate::FPS_24.time_of(n))
+            .collect();
+        for &at in &times {
+            first.frame(at, 1.0);
+        }
+        let second = Compositor::from_worldsheet(&plan, &options).expect("composes");
+        let passes =
+            Compositor::passes_of(&plan, std::slice::from_ref(&options)).expect("composes");
+        for at in times {
+            let drawn = alone.frame(at, 1.0);
+            let key = alone.frame_key(at, 1.0);
+            assert!(options.pass != kerf_compose::Pass::Picture || key.is_some());
+            for of_plan in [&first, &second, &passes[0]] {
+                assert_eq!(of_plan.frame_key(at, 1.0), key, "{at:?}");
+                assert_eq!(of_plan.frame(at, 1.0), drawn, "{at:?}");
+            }
+        }
+    }
+    let other = ComposeOptions {
+        sequence: Some("inner".to_owned()),
+        ..ComposeOptions::default()
+    };
+    assert!(Compositor::from_worldsheet(&plan, &other).is_err());
+    // The document the plan was made from is kept as it was.
+    assert_eq!(**plan.project(), project);
+}

@@ -24,6 +24,10 @@ pub(super) struct Builder<'a> {
     pub(super) effects: Vec<Effect>,
     /// The program is an HDR sequence, so footage keeps what SDR could not show.
     pub(super) hdr: bool,
+    /// The sound of the next sequence planned as the mixer plans it, where it has been planned
+    /// already: the program's, which its plan holds ([`crate::CompiledWorldsheet`]). `None`
+    /// inside for a sequence whose sound cannot be planned at all.
+    pub(super) heard: Option<Option<kerf_audio::Program>>,
 }
 
 /// A clip's span on its track, from when to when it shows with its transitions' handles.
@@ -37,6 +41,20 @@ type Mix = (usize, usize, FxDef, Params, Time, Time);
 /// canvas, and whether its picture may be clear in places.
 type Sourced = (Source, (u32, u32), bool, bool);
 
+/// Say what of `sequence`'s sound the effects that draw it do not hear: what the mixer left
+/// out of its plan.
+pub(crate) fn silent_to_effects(
+    sequence: &Sequence,
+    left: std::result::Result<&[kerf_audio::PlanError], &kerf_audio::PlanError>,
+) {
+    for error in left.unwrap_or_default() {
+        log::warn!(
+            "in sequence `{}`, silent to effects that draw its sound: {error}",
+            sequence.id
+        );
+    }
+}
+
 impl<'a> Builder<'a> {
     pub(super) fn sequence(&mut self, sequence: &'a Sequence) -> Result<SequencePlan> {
         let (width, height) = canvas(sequence);
@@ -46,18 +64,18 @@ impl<'a> Builder<'a> {
         // The sequence's sound as the mixer plans it, which each sound track's stem is taken
         // from. What cannot be mixed (a clip, a track's transitions) is silent to the effects
         // that draw it, and leaves the rest heard.
-        let heard =
-            kerf_audio::Program::lenient(self.project, self.catalog, Some(sequence.id.as_str()))
-                .map(|(heard, left)| {
-                    for error in left {
-                        log::warn!(
-                            "in sequence `{}`, silent to effects that draw its sound: {error}",
-                            sequence.id
-                        );
-                    }
-                    heard
-                })
-                .ok();
+        let heard = match self.heard.take() {
+            Some(heard) => heard,
+            None => {
+                let heard = kerf_audio::Program::lenient(
+                    self.project,
+                    self.catalog,
+                    Some(sequence.id.as_str()),
+                );
+                silent_to_effects(sequence, heard.as_ref().map(|(_, left)| left.as_slice()));
+                heard.ok().map(|(heard, _)| heard)
+            }
+        };
         for track in &sequence.tracks {
             match track.kind {
                 TrackKind::Audio => sounds.push(SoundPlan {
@@ -97,7 +115,7 @@ impl<'a> Builder<'a> {
             sequence.rate,
         );
         let (physics, physics_digest) = match physics_built {
-            Some((world, digest)) => (Some(std::sync::Mutex::new(world)), Some(digest)),
+            Some((world, digest)) => (Some(Arc::new(std::sync::Mutex::new(world))), Some(digest)),
             None => (None, None),
         };
         Ok(SequencePlan {

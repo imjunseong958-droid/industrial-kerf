@@ -16,6 +16,7 @@ pub(super) enum Heard {
 }
 
 /// A `gen=sound` clip, as its parameters say; none of them animates.
+#[derive(Clone)]
 pub(super) struct SoundShow {
     pub(super) track: String,
     pub(super) heard: Heard,

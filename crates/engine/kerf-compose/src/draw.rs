@@ -21,7 +21,7 @@ use crate::footage::{frame_count, ClipSource, Pictures};
 use crate::{domains, frames};
 use crate::{Accel, ComposeError, ComposeOptions, Frame, Pass, PassOutput};
 use kerf_color::HdrOutput;
-use kerf_core::program::{canvas, program_sequence};
+use kerf_core::program::canvas;
 use kerf_draw::blend::{composite, composite_placed, composite_placed_ewa, composite_smeared};
 use kerf_draw::effect::Files;
 use kerf_draw::source::{premultiplied, PictureSource, SourceRun};
@@ -60,6 +60,7 @@ mod titles;
 
 pub use gpu::gpu_settled;
 
+pub(crate) use builder::silent_to_effects;
 use builder::*;
 use effects::*;
 use geometry::*;
@@ -83,26 +84,103 @@ pub fn sequence_world_spec(
     catalog: &Catalog,
     sequence: Option<&str>,
 ) -> Result<Option<SequenceWorldSpec>> {
-    let top = program_sequence(project, sequence)
+    let plan = crate::CompiledWorldsheet::compile(project, catalog, sequence)
         .map_err(|error| ComposeError::Invalid(error.to_string()))?;
-    let mut builder = Builder {
-        project,
-        catalog,
-        sequences: Vec::new(),
-        built: HashMap::new(),
-        clips: Vec::new(),
-        nesting: vec![top.id.clone()],
-        effects: Vec::new(),
-        hdr: HdrOutput::new(top.color).is_some(),
-    };
-    builder.sequences.push(None);
-    let plan = builder.sequence(top)?;
-    Ok(three_d::physics::build_sequence_world(
-        &plan.tracks,
-        &plan.rigs,
-        (plan.width, plan.height),
-        plan.rate,
-    ))
+    Ok(plan.pictures()?.world_spec())
+}
+
+/// A program's pictures as they are planned once ([`Builder`]), for every drawing of it: its
+/// sequence first, then the sequences nested in it, and the media clips they decode. What a
+/// drawing asks of it beyond that is its own ([`Drawing::of`]).
+pub(crate) struct Planned {
+    /// The program's sequence first, then the sequences nested in it.
+    sequences: Vec<SequencePlan>,
+    clips: Vec<ClipSource>,
+    /// What the files its effects name say against drawing it, a LUT that cannot be read: what
+    /// refuses a drawing of it, and not what is planned.
+    files: Option<ComposeError>,
+    /// The same sequences with what their effects hear of their sound bound in, made when the
+    /// first drawing of them is ([`Self::bound`]): the sound mixed and measured once for all.
+    bound: std::sync::OnceLock<Bound>,
+}
+
+/// [`Planned`]'s sequences as they are drawn, with what their effects hear.
+struct Bound {
+    sequences: Vec<SequencePlan>,
+    /// The sound of media files, decoded for the mixer that makes the tracks effects draw.
+    sounds: Arc<dyn kerf_audio::Library>,
+}
+
+impl Planned {
+    /// Plan the pictures of `top` of `project`, whose sound the mixer plans as `heard` (`None`
+    /// for one it cannot plan at all).
+    pub(crate) fn new(
+        project: &Project,
+        catalog: &Catalog,
+        top: &Sequence,
+        heard: Option<kerf_audio::Program>,
+    ) -> Result<Self> {
+        let mut builder = Builder {
+            project,
+            catalog,
+            sequences: Vec::new(),
+            built: HashMap::new(),
+            clips: Vec::new(),
+            nesting: vec![top.id.clone()],
+            effects: Vec::new(),
+            hdr: HdrOutput::new(top.color).is_some(),
+            heard: Some(heard),
+        };
+        // The program's sequence is planned first, so it is the first.
+        builder.sequences.push(None);
+        let plan = builder.sequence(top)?;
+        builder.sequences[0] = Some(plan);
+        let files = files_named(&builder.effects).err();
+        let sequences = builder
+            .sequences
+            .into_iter()
+            .map(|plan| {
+                plan.expect("a sequence that could not be planned fails the build, hidden or not")
+            })
+            .collect();
+        Ok(Self {
+            sequences,
+            clips: builder.clips,
+            files,
+            bound: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Whether a drawing of it can be made: no file its effects name refuses it.
+    pub(crate) fn drawable(&self) -> Result<()> {
+        match &self.files {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// The `kerf-sim` world of the program's sequence, from its clips that take part in one.
+    pub(crate) fn world_spec(&self) -> Option<SequenceWorldSpec> {
+        let plan = &self.sequences[0];
+        three_d::physics::build_sequence_world(
+            &plan.tracks,
+            &plan.rigs,
+            (plan.width, plan.height),
+            plan.rate,
+        )
+    }
+
+    /// The sequences as they are drawn, with their sound bound in for the effects that hear it.
+    fn bound(&self) -> &Bound {
+        self.bound.get_or_init(|| {
+            let sounds: Arc<dyn kerf_audio::Library> = Arc::new(audio_signals::Decodes::default());
+            let mut sequences = self.sequences.clone();
+            for plan in &mut sequences {
+                audio_signals::bind_sequence_audio(plan, &sounds);
+            }
+            Bound { sequences, sounds }
+        })
+    }
 }
 
 type Result<T> = std::result::Result<T, ComposeError>;
@@ -153,53 +231,44 @@ pub(crate) struct Drawing {
 
 impl Drawing {
     pub fn new(project: &Project, catalog: &Catalog, options: &ComposeOptions) -> Result<Self> {
+        let plan =
+            crate::CompiledWorldsheet::compile(project, catalog, options.sequence.as_deref())
+                .map_err(|error| ComposeError::Invalid(error.to_string()))?;
+        Self::of(&plan, options)
+    }
+
+    /// A drawing of `plan`'s program as `options` ask, from its pictures as they are planned
+    /// once. The sequence drawn is the plan's: `options` naming another is refused.
+    pub fn of(plan: &crate::CompiledWorldsheet, options: &ComposeOptions) -> Result<Self> {
+        let top = plan.sequence();
+        if let Some(asked) = options.sequence.as_deref()
+            && asked != top.id.as_str()
+        {
+            return Err(ComposeError::Invalid(format!(
+                "sequence `{asked}` is not the one planned, `{}`",
+                top.id
+            )));
+        }
         // A matte is the ids pass with one clip's color made white.
-        let (sequence, pass) = (
-            options.sequence.as_deref(),
-            match options.matte.is_empty() {
-                false => Pass::Ids,
-                true => options.pass,
-            },
-        );
-        let top = program_sequence(project, sequence)
-            .map_err(|error| ComposeError::Invalid(error.to_string()))?;
-        let mut builder = Builder {
-            project,
-            catalog,
-            sequences: Vec::new(),
-            built: HashMap::new(),
-            clips: Vec::new(),
-            nesting: vec![top.id.clone()],
-            effects: Vec::new(),
-            hdr: HdrOutput::new(top.color).is_some(),
+        let pass = match options.matte.is_empty() {
+            false => Pass::Ids,
+            true => options.pass,
         };
-        // The program's sequence is planned first, so it is the first.
-        builder.sequences.push(None);
-        let plan = builder.sequence(top)?;
-        builder.sequences[0] = Some(plan);
-        let _files = files_named(&builder.effects)?;
-        let mut sequences: Vec<SequencePlan> = builder
-            .sequences
-            .into_iter()
-            .map(|plan| {
-                plan.expect("a sequence that could not be planned fails the build, hidden or not")
-            })
-            .collect();
+        let planned = plan.pictures()?;
+        planned.drawable()?;
+        let bound = planned.bound();
+        let mut sequences = bound.sequences.clone();
         // Each clip keeps the color it has with all of them drawn, whichever are left out.
         let ids = told_ids(&sequences);
         let matte = matte_colors(&options.matte, &ids)?;
         if options.only_filmed {
             only_filmed(&mut sequences[0], &top.id)?;
         }
-        let sounds: Arc<dyn kerf_audio::Library> = Arc::new(audio_signals::Decodes::default());
-        for plan in &mut sequences {
-            audio_signals::bind_sequence_audio(plan, &sounds);
-        }
         Ok(Self {
             hdr: HdrOutput::new(top.color),
             sequences,
-            pictures: Pictures::new(builder.clips),
-            sounds,
+            pictures: Pictures::new(planned.clips.clone()),
+            sounds: bound.sounds.clone(),
             captions: options.captions,
             accel: options.accel,
             keep_frames: options.keep_frames,
