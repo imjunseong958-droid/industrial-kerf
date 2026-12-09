@@ -13,6 +13,7 @@
 //! A camera key's numbers are a lens's own (`x y z pan tilt roll fov`), as a camera clip says
 //! them, not a place.
 
+use crate::clock::ClockMorphism;
 use crate::id::Id;
 
 /// What a clip is to the world it is in.
@@ -211,6 +212,13 @@ impl Entity {
             said: Vec::new(),
         }
     }
+}
+
+/// The clock an object's `retime` ([`Entity::retime`]) gives it from its world's, in seconds:
+/// its scale, then its offset, and the world's own where it has none.
+pub fn retimed(retime: Option<[f64; 2]>) -> ClockMorphism<'static> {
+    let [scale, offset] = retime.unwrap_or([1.0, 0.0]);
+    ClockMorphism::scaled(scale).then(ClockMorphism::shifted(offset))
 }
 
 /// A pose of a track: when, in seconds of the object's own time, where, and how it is turned.

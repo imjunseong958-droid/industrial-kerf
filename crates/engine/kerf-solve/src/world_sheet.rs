@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use kerf_geom::lie::{Quat, Se3};
 use kerf_geom::place::Lens;
 use kerf_lang::legacy::{is_anchor_id, lift_world_anchor, AnchorFile, Lifted};
-use kerf_model::world::{place_in_world, LightSaid, PoseKey};
-use kerf_model::{Catalog, Clip, Content, Domain, Param, Project, Sequence, Time};
+use kerf_model::world::{place_in_world, retimed, LightSaid, PoseKey};
+use kerf_model::{Catalog, Clip, ClockMorphism, Content, Domain, Param, Project, Sequence, Time};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -619,10 +619,8 @@ impl<'a> World<'a> {
                     .collect()
             })
             .unwrap_or_default();
-        let retime = record
-            .and_then(|record| record.retime)
-            .unwrap_or([1.0, 0.0]);
-        if let Some(delta) = self.edit(clip, &base, retime) {
+        let clock = retimed(record.and_then(|record| record.retime));
+        if let Some(delta) = self.edit(clip, &base, &clock) {
             object.insert("se3_delta".into(), places(delta));
         }
         // A parent that does not show is not named by the clip, which is then where it is in
@@ -665,16 +663,15 @@ impl<'a> World<'a> {
 
     /// How far an object is from where its `base` track has it, at the first of its keys
     /// where it is not on it. None where it is on its track at each of them, or has no track.
-    /// A track is read at the object's own time, which `retime` gives from the world's as a
-    /// scale and an offset.
-    fn edit(&self, clip: &Clip, base: &Track, [scale, offset]: [f64; 2]) -> Option<Vector> {
+    /// A track is read at the object's own time, which `clock` gives from the world's.
+    fn edit(&self, clip: &Clip, base: &Track, clock: &ClockMorphism<'_>) -> Option<Vector> {
         let mut times = key_times(clip, &POSE);
         if times.is_empty() {
             times.push(clip.time_at(Time::ZERO));
         }
         times.into_iter().find_map(|time| {
             let at = clip.sequence_time(time);
-            let on_track = track_at(base, at.seconds() * scale + offset)?;
+            let on_track = track_at(base, clock.apply_seconds(at.seconds()))?;
             let pose = self.pose(clip, at);
             // About the object's own middle, as an edit turns it: the turn, and the move apart.
             let turned = pose.rot * on_track.rot.inverse();
