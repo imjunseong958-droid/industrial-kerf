@@ -821,7 +821,7 @@ impl Drawing {
             picture.mul_coverage(&covered);
         }
         // A pass says which clip a pixel is of and how near it is, which no effect changes.
-        if self.current_pass() == Pass::Picture && !plan.effects.is_empty() {
+        if self.current_pass() == Pass::Picture && kernel::has_non_surface_effects(&plan.effects) {
             let placed = Placed {
                 sequence,
                 at,

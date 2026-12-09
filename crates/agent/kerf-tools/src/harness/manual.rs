@@ -272,10 +272,10 @@ script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
         body: "\
 # Kerf Kernel DSL (`kernel.fx@1` & `kernel.transition@1`)
 
-Every video filter and transition runs through `kernel.fx@1` (6-operator basis: `op=map|blur|unsharp|bloom|bokeh|sdf_outline`) and `kernel.transition@1`. All 32 `stdlib` ids (`look(effects=\"...\")`) are pure Kernel DSL expressions compiled through the same E-Graph SSA pipeline to CPU bytecode VM, GPU WGSL compute shaders, and forward-mode AD.
+Every video filter and transition runs through `kernel.fx@1` (7-operator basis: `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface`) and `kernel.transition@1`. All 35 `stdlib` ids (`look(effects=\"...\")`) are pure Kernel DSL expressions compiled through the same E-Graph SSA pipeline to CPU bytecode VM, GPU WGSL/OpenCL compute shaders, and forward-mode AD.
 
 ## Language & return value
-- Pure functional expression returning `vec4` (premultiplied linear RGBA) or `vec3` (RGB, keeps source alpha).
+- Pure functional expression returning `vec4` or `vec3` (for `op=map` / `kernel.transition`: premultiplied linear RGBA; for `op=surface`: straight linear RGB albedo/emission — `.w` chains across `op=surface` stages and is discarded after the final stage).
 - Bindings: `let name = expr;` statements followed by a final result expression.
 - Types & constructors: `float(x)`, `vec2(...)`, `vec3(...)`, `vec4(...)`; swizzles `.x/.y/.z/.w` and `.r/.g/.b/.a` (1–4 lanes).
 - Branching: `if (lhs < rhs) { then_expr } else { else_expr }` (`<`, `<=`, `>`, `>=`, IEEE-754 NaN-safe).
@@ -283,9 +283,10 @@ Every video filter and transition runs through `kernel.fx@1` (6-operator basis: 
 - Limits: 16 KiB source, AST depth 64, 8192 IR nodes. Both `edit` (`check.findings` code `kernel.compile`) and `kerf check` / Python `proj.check()` compile-check every inline `code` immediately.
 
 ## Built-in variables & constants
-- Coordinates: `uv` (`vec2` in `[0,1]`), `px` (`vec2` pixel coords), `size` (`vec2` frame width, height).
+- Coordinates: `uv` (`vec2` in `[0,1]`), plus `px` (`vec2` pixel coords) and `size` (`vec2` frame width, height) in 2D `op=map` / `kernel.transition` only.
 - Time & transition: `t` or `time` (seconds), `u` (transition progress `0..1`).
-- Pixels: `color` or `a` (`vec4` primary input, premultiplied linear), `b` (`vec4` incoming clip in `kernel.transition@1`).
+- Pixels (`op=map`): `color` or `a` (`vec4` primary input, premultiplied linear), `b` (`vec4` incoming clip in `kernel.transition@1`).
+- 3D surface manifold (`op=surface` on `gen=mesh@1`): `base_color`/`color` (`vec4`), `world_pos`/`pos` (`vec3` in frame heights), `normal` (`vec3`), `view_dir` (`vec3`), `roughness`, `metallic`, DEC mean `curvature` (`1/R` in `1/frame_height`), `uv` (`vec2`). Attaching `op=surface` to a non-mesh clip reports `check.findings` code `kernel.no_mesh`.
 - Parameters: `p0`..`p7` (`float`, animatable via keyframes/expressions), `c0`, `c1` (`vec4` linear RGBA colors).
 - Audio reactive (reads real sequence audio envelopes): `audio` (`vec4(rms, bass, mid, high)` in `[0,1]`), `onset` (`float` in `[0,1]`).
 - Constants: `pi`/`PI`, `tau`/`TAU`, `e`/`E`.

@@ -1,4 +1,4 @@
-//! Metadata registry for the 32 standard-library programmable kernels (`kernel.fx` /
+//! Metadata registry for the 35 standard-library programmable kernels (`kernel.fx` /
 //! `kernel.transition` `stdlib="..."`).
 //!
 //! Kept in `kerf-model` with zero heavy dependencies so project validation, language reference,
@@ -16,6 +16,8 @@ pub enum KernelStdlibKind {
     Effect,
     /// Binary transition mixing outgoing `a` and incoming `b` by progress `u`.
     Transition,
+    /// 3D manifold surface shader (`kernel.fx@1 op=surface` on `gen=mesh` clips).
+    Surface,
 }
 
 impl KernelStdlibKind {
@@ -24,12 +26,13 @@ impl KernelStdlibKind {
             Self::Optics => "optics",
             Self::Effect => "effect",
             Self::Transition => "transition",
+            Self::Surface => "surface",
         }
     }
 
     pub const fn host_fx(self) -> &'static str {
         match self {
-            Self::Optics | Self::Effect => "kernel.fx@1",
+            Self::Optics | Self::Effect | Self::Surface => "kernel.fx@1",
             Self::Transition => "kernel.transition@1",
         }
     }
@@ -48,7 +51,7 @@ impl KernelStdlibEntry {
     pub fn area(&self) -> Area {
         match self.kind {
             KernelStdlibKind::Transition => Area::Edit,
-            KernelStdlibKind::Optics => Area::Vfx,
+            KernelStdlibKind::Optics | KernelStdlibKind::Surface => Area::Vfx,
             KernelStdlibKind::Effect => match self.id.split('.').next().unwrap_or_default() {
                 "grade" => Area::Color,
                 _ => Area::Vfx,
@@ -62,7 +65,7 @@ pub fn get(id: &str) -> Option<&'static KernelStdlibEntry> {
     ALL.iter().find(|entry| entry.id == id)
 }
 
-/// All 32 standard-library programmable kernels (order and defaults match `kerf_kernel::stdlib::ALL`).
+/// All 35 standard-library programmable kernels (order and defaults match `kerf_kernel::stdlib::ALL`).
 pub const ALL: &[KernelStdlibEntry] = &[
     KernelStdlibEntry {
         id: "optics.chromatic",
@@ -255,5 +258,23 @@ pub const ALL: &[KernelStdlibEntry] = &[
         kind: KernelStdlibKind::Effect,
         summary: "Luminance matte keyer modulating premultiplied RGBA by smoothstepped luma (p0=low, p1=high, p2=invert).",
         defaults: [0.05, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    KernelStdlibEntry {
+        id: "surface.curvature_cavity",
+        kind: KernelStdlibKind::Surface,
+        summary: "DEC mean-curvature ridge highlight and cavity shading on gen=mesh (p0=strength, p1=bias, c0=ridge_color, c1=cavity_color).",
+        defaults: [0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    KernelStdlibEntry {
+        id: "surface.rim_fresnel",
+        kind: KernelStdlibKind::Surface,
+        summary: "View-dependent Schlick Fresnel rim glow on gen=mesh (p0=power, p1=intensity, c0=rim_color).",
+        defaults: [3.0, 0.65, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    KernelStdlibEntry {
+        id: "surface.iridescent",
+        kind: KernelStdlibKind::Surface,
+        summary: "Thin-film interference shift driven by viewing angle, DEC curvature, and time (p0=strength, p1=frequency, p2=curvature_shift, p3=speed).",
+        defaults: [0.55, 2.5, 0.25, 0.5, 0.0, 0.0, 0.0, 0.0],
     },
 ];

@@ -773,10 +773,72 @@ impl Mesh {
 
     /// Triangle index slice, borrowing `file.triangles` without cloning when backed by a glTF.
     #[inline]
-    fn tris(&self) -> &[[u32; 3]] {
+    pub(super) fn tris(&self) -> &[[u32; 3]] {
         self.file
             .as_deref()
             .map_or(self.triangles.as_slice(), |file| file.triangles.as_slice())
+    }
+
+    /// Seed per-vertex `(base_color_rgba, roughness, metallic, uv)` attributes from each vertex's
+    /// owning [`Part`] and resolved PBR material for [`super::surface::evaluate_mesh_surface`].
+    pub(super) fn surface_vertex_seeds(
+        &self,
+        clip_mat: Material,
+    ) -> Vec<([f32; 4], f32, f32, [f32; 2])> {
+        let n = self.points.len();
+        let mut seeds = Vec::with_capacity(n);
+        for v in 0..n {
+            let uv = self
+                .file
+                .as_ref()
+                .and_then(|f| f.uvs.get(v).copied())
+                .or_else(|| self.uvs.get(v).copied())
+                .unwrap_or([0.0, 0.0]);
+            seeds.push((
+                [1.0, 1.0, 1.0, 1.0],
+                clip_mat.roughness,
+                clip_mat.metallic,
+                uv,
+            ));
+        }
+        let mut assigned = vec![false; n];
+        let tris = self.tris();
+        let mut start = 0usize;
+        for part in &self.parts {
+            let end = part.end.min(tris.len());
+            let pm = part.resolved_material(clip_mat);
+            for tri in &tris[start..end] {
+                for &vi in tri {
+                    let v = vi as usize;
+                    if v < n && !assigned[v] {
+                        assigned[v] = true;
+                        let vc = self
+                            .file
+                            .as_ref()
+                            .and_then(|f| f.colors.get(v).copied())
+                            .unwrap_or([1.0; 3]);
+                        let va = if part.has_vertex_alpha {
+                            self.file
+                                .as_ref()
+                                .and_then(|f| f.alphas.get(v).copied())
+                                .unwrap_or(1.0)
+                        } else {
+                            1.0
+                        };
+                        seeds[v].0 = [
+                            part.color[0] * vc[0],
+                            part.color[1] * vc[1],
+                            part.color[2] * vc[2],
+                            (part.alpha * va).clamp(0.0, 1.0),
+                        ];
+                        seeds[v].1 = pm.roughness;
+                        seeds[v].2 = pm.metallic;
+                    }
+                }
+            }
+            start = end;
+        }
+        seeds
     }
 
     fn part_index_of(&self, triangle: usize) -> Option<usize> {
@@ -786,6 +848,45 @@ impl Mesh {
 
     fn part_of(&self, triangle: usize) -> Option<&Part> {
         self.part_index_of(triangle).map(|i| &self.parts[i])
+    }
+
+    /// Interpolated per-vertex [`KernelDomain::Surface`] linear RGB color at barycentric `shares`
+    /// of `triangle`, multiplied by `part`'s baseColor texture when present (matching GPU
+    /// `depth.wgsl` `raster_lit` interpolation).
+    fn surface_color(
+        &self,
+        part: &Part,
+        triangle: usize,
+        shares: [f64; 3],
+        (ahead, screen, sizes): (f32, Option<&OnScreen>, &[f32]),
+        surface_colors: &[[f32; 3]],
+    ) -> [f32; 3] {
+        let corners = self.tris()[triangle];
+        let mut color = [0.0f32; 3];
+        for (corner, share) in corners.iter().zip(shares) {
+            let vc = surface_colors[*corner as usize];
+            let s = share as f32;
+            color[0] += vc[0] * s;
+            color[1] += vc[1] * s;
+            color[2] += vc[2] * s;
+        }
+        if let (Some(file), Some((texture, wrap))) = (&self.file, part.texture) {
+            let places = self.places(triangle);
+            let place = [0, 1].map(|axis| {
+                (0..3)
+                    .map(|corner| shares[corner] * places[corner][axis])
+                    .sum::<f64>()
+            });
+            let tex = &file.textures[texture];
+            let size = screen
+                .and_then(|tri| analytical_mip_lod(tri, places, place, ahead, tex.size()))
+                .unwrap_or_else(|| sizes.get(triangle).copied().unwrap_or(0.0));
+            let read = tex.at(place, size, wrap);
+            for (c, r) in color.iter_mut().zip(read) {
+                *c *= r;
+            }
+        }
+        color
     }
 
     /// The color of `part` where its `triangle` is `shares` of each of its corners: its picture
@@ -2659,6 +2760,19 @@ fn draw_inner(
             unit(add(add(along(0), along(1)), along(2)))
         })
         .collect();
+    let surface_colors = if matches!(shade, Shade::Lit(_)) {
+        super::surface::evaluate_mesh_surface(
+            scene,
+            plan,
+            &mesh,
+            &points,
+            &normals,
+            placement.time(),
+            None,
+        )
+    } else {
+        None
+    };
     let seen: Vec<Vector> = points
         .iter()
         .map(|point| {
@@ -2914,7 +3028,15 @@ fn draw_inner(
                     return [1.0; 3];
                 };
                 let clip_mat = scene.material(receiver);
-                let base_color = if part.has_albedo {
+                let base_color = if let Some(sc) = surface_colors.as_deref() {
+                    mesh.surface_color(
+                        part,
+                        triangle as usize,
+                        shares,
+                        (ahead, screen_tri, &sizes),
+                        sc,
+                    )
+                } else if part.has_albedo {
                     mesh.own_color(part, triangle as usize, shares, ahead, screen_tri, &sizes)
                 } else {
                     part.color
@@ -3049,9 +3171,12 @@ fn draw_inner(
                                     false
                                 }
                                 Shade::Flat(_) => true,
-                                Shade::Lit(_) => !mesh
-                                    .part_of(triangle as usize)
-                                    .is_some_and(Part::needs_uv_stream),
+                                Shade::Lit(_) => {
+                                    surface_colors.is_none()
+                                        && !mesh
+                                            .part_of(triangle as usize)
+                                            .is_some_and(Part::needs_uv_stream)
+                                }
                             };
                             let screen_tri = nearest
                                 .screen_tri
@@ -3139,9 +3264,12 @@ fn draw_inner(
                                     false
                                 }
                                 Shade::Flat(_) => true,
-                                Shade::Lit(_) => !mesh
-                                    .part_of(triangle as usize)
-                                    .is_some_and(Part::needs_uv_stream),
+                                Shade::Lit(_) => {
+                                    surface_colors.is_none()
+                                        && !mesh
+                                            .part_of(triangle as usize)
+                                            .is_some_and(Part::needs_uv_stream)
+                                }
                             };
                             let screen_tri = nearest
                                 .screen_tri
@@ -3254,6 +3382,15 @@ pub(in crate::draw) fn draw_gbuffer(
             unit(add(add(along(0), along(1)), along(2)))
         })
         .collect();
+    let surface_colors = super::surface::evaluate_mesh_surface(
+        scene,
+        plan,
+        &mesh,
+        &points,
+        &normals,
+        placement.time(),
+        None,
+    );
     let seen: Vec<Vector> = points
         .iter()
         .map(|point| {
@@ -3401,7 +3538,15 @@ pub(in crate::draw) fn draw_gbuffer(
                         .copied()
                         .filter(|&si| si != NONE)
                         .and_then(|si| on_screen.get(si as usize).map(|(_, s)| s));
-                    let base_color = if part.has_albedo {
+                    let base_color = if let Some(sc) = surface_colors.as_deref() {
+                        mesh.surface_color(
+                            part,
+                            triangle as usize,
+                            shares,
+                            (ahead, screen_tri, &sizes),
+                            sc,
+                        )
+                    } else if part.has_albedo {
                         mesh.own_color(part, triangle as usize, shares, ahead, screen_tri, &sizes)
                     } else {
                         part.color
@@ -3414,6 +3559,7 @@ pub(in crate::draw) fn draw_gbuffer(
                         let specular = baked.at(part, triangle as usize, shares, ahead, screen_tri);
                         with_baked(base_color, specular)
                     } else if !part.has_albedo
+                        && surface_colors.is_none()
                         && let Some((prev_tri, prev_n, prev_col)) = last_lit
                         && prev_tri == triangle
                     {
@@ -3441,7 +3587,7 @@ pub(in crate::draw) fn draw_gbuffer(
                         }
                         n_sum = add(n_sum, n);
                         lit_hits += 1;
-                        if !part.has_albedo {
+                        if !part.has_albedo && surface_colors.is_none() {
                             last_lit = Some((triangle, n, base_color));
                         }
                         base_color
@@ -3574,6 +3720,15 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                     unit(add(add(along(0), along(1)), along(2)))
                 })
                 .collect();
+            let surface_colors = super::surface::evaluate_mesh_surface(
+                scene,
+                plan,
+                &mesh,
+                &points,
+                &normals,
+                placement.time(),
+                None,
+            );
             let seen: Vec<Vector> = points
                 .iter()
                 .map(|point| {
@@ -3708,7 +3863,15 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                             .copied()
                             .filter(|&si| si != NONE)
                             .and_then(|si| on_screen.get(si as usize).map(|(_, s)| s));
-                        let base_color = if part.has_albedo {
+                        let base_color = if let Some(sc) = surface_colors.as_deref() {
+                            mesh.surface_color(
+                                part,
+                                triangle as usize,
+                                shares,
+                                (ahead, screen_tri, &sizes),
+                                sc,
+                            )
+                        } else if part.has_albedo {
                             mesh.own_color(
                                 part,
                                 triangle as usize,
@@ -3726,6 +3889,7 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                                 baked.at(part, triangle as usize, shares, ahead, screen_tri);
                             with_baked(base_color, specular)
                         } else if !part.has_albedo
+                            && surface_colors.is_none()
                             && let Some((prev_tri, prev_n, prev_col)) = last_lit
                             && prev_tri == triangle
                         {
@@ -3753,7 +3917,7 @@ pub(in crate::draw) fn draw_gbuffer_bins(
                             }
                             n_sum = add(n_sum, n);
                             lit_hits += 1;
-                            if !part.has_albedo {
+                            if !part.has_albedo && surface_colors.is_none() {
                                 last_lit = Some((triangle, n, base_color));
                             }
                             base_color
@@ -4139,6 +4303,7 @@ pub(in crate::draw) fn pack_gpu_tris(
     specs: &[(&ClipPlan, Placement, u32)],
     (w, h): (usize, usize),
     next_motion: Option<(&Scene, &[Placement])>,
+    include_surface: bool,
 ) -> PackedMeshTris {
     let has_motion = next_motion.is_some();
     if specs.is_empty() || w == 0 || h == 0 {
@@ -4157,13 +4322,62 @@ pub(in crate::draw) fn pack_gpu_tris(
         };
     }
 
-    let moments: Vec<(Mesh, Affine3, Vec<Vector>)> = specs
+    let moments: Vec<(Mesh, Affine3, Vec<Vector>, Vec<Vector>)> = specs
         .par_iter()
-        .map(|(plan, placement, _)| at_moment(scene, plan, placement))
+        .map(|(plan, placement, _)| {
+            let (mesh, space, points) = at_moment(scene, plan, placement);
+            let ways = [space.x, space.y, space.z];
+            let xform_normal = |normal: &Vector| -> Vector {
+                let along = |axis: usize| {
+                    times(
+                        ways[axis],
+                        normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
+                    )
+                };
+                unit(add(add(along(0), along(1)), along(2)))
+            };
+            let normals: Vec<Vector> = if specs.len() == 1 && mesh.normals.len() >= 1_024 {
+                mesh.normals.par_iter().map(xform_normal).collect()
+            } else {
+                mesh.normals.iter().map(xform_normal).collect()
+            };
+            (mesh, space, points, normals)
+        })
         .collect();
+    let gpu_for_surface = include_surface
+        .then(|| {
+            specs
+                .iter()
+                .any(|(plan, placement, _)| {
+                    super::surface::has_surface_effects(&plan.effects, placement.time())
+                })
+                .then(kerf_gpu::shared)
+                .flatten()
+        })
+        .flatten();
+    let surface_colors: Vec<Option<Vec<[f32; 3]>>> = if include_surface {
+        specs
+            .iter()
+            .zip(&moments)
+            .map(|((plan, placement, _), (mesh, _, points, normals))| {
+                super::surface::evaluate_mesh_surface(
+                    scene,
+                    plan,
+                    mesh,
+                    points,
+                    normals,
+                    placement.time(),
+                    gpu_for_surface,
+                )
+            })
+            .collect()
+    } else {
+        vec![None; specs.len()]
+    };
     let has_albedo = moments
         .iter()
-        .any(|(mesh, _, _)| mesh.parts.iter().any(Part::needs_uv_stream));
+        .any(|(mesh, _, _, _)| mesh.parts.iter().any(Part::needs_uv_stream))
+        || surface_colors.iter().any(Option::is_some);
     let stride = match (has_albedo, has_motion) {
         (false, false) => kerf_gpu::depth::RASTER_STRIDE,
         (false, true) => kerf_gpu::depth::RASTER_MOTION_STRIDE,
@@ -4175,7 +4389,7 @@ pub(in crate::draw) fn pack_gpu_tris(
     // `Arc<GpuTextureAtlas>` directly with zero CPU copy; multi-glTF batches merge cleanly.
     let mut unique_atlases: Vec<Arc<super::gltf::GpuTextureAtlas>> = Vec::new();
     let mut spec_atlas_idx: Vec<Option<usize>> = vec![None; moments.len()];
-    for (i, (mesh, _, _)) in moments.iter().enumerate() {
+    for (i, (mesh, _, _, _)) in moments.iter().enumerate() {
         if !mesh.parts.iter().any(Part::has_any_texture) {
             continue;
         }
@@ -4213,7 +4427,7 @@ pub(in crate::draw) fn pack_gpu_tris(
     // material with no baked specular, no extended PBR maps, and `alphaMode=OPAQUE`).
     let mut part_materials: Vec<[f32; kerf_gpu::depth::RASTER_MATERIAL_FLOATS]> = Vec::new();
     let mut spec_part_slots: Vec<Vec<(u32, bool)>> = Vec::with_capacity(moments.len());
-    for (spec_i, ((plan, _, _), (mesh, _, _))) in specs.iter().zip(&moments).enumerate() {
+    for (spec_i, ((plan, _, _), (mesh, _, _, _))) in specs.iter().zip(&moments).enumerate() {
         let clip_mat = scene.material(&plan.clip.id);
         let spec_atlas =
             spec_atlas_idx[spec_i].map(|idx| (&unique_atlases[idx], atlas_level_base[idx]));
@@ -4334,25 +4548,11 @@ pub(in crate::draw) fn pack_gpu_tris(
         .zip(moments.par_iter())
         .enumerate()
         .map(
-            |(spec_i, ((plan, _placement, clip_id), (mesh, space, points)))| {
+            |(spec_i, ((plan, _placement, clip_id), (mesh, space, points, normals)))| {
                 let mesh_tris = mesh.tris();
                 let par_inner = specs.len() == 1 && mesh_tris.len() >= 1_024;
-                let ways = [space.x, space.y, space.z];
                 let space_flipped = dot(cross(space.x, space.y), space.z) < 0.0;
-                let xform_normal = |normal: &Vector| -> Vector {
-                    let along = |axis: usize| {
-                        times(
-                            ways[axis],
-                            normal[axis] / dot(ways[axis], ways[axis]).max(1e-18),
-                        )
-                    };
-                    unit(add(add(along(0), along(1)), along(2)))
-                };
-                let normals: Vec<Vector> = if par_inner {
-                    mesh.normals.par_iter().map(xform_normal).collect()
-                } else {
-                    mesh.normals.iter().map(xform_normal).collect()
-                };
+                let spec_surface = surface_colors[spec_i].as_deref();
                 let to_seen = |point: &Vector| -> Vector {
                     let from = minus(*point, scene.camera.eye);
                     [
@@ -4410,7 +4610,8 @@ pub(in crate::draw) fn pack_gpu_tris(
                         let part_idx = mesh.part_index_of(tri_i);
                         let part = part_idx.map(|pi| &mesh.parts[pi]);
                         let color = part.map_or([1.0; 3], |p| p.color);
-                        let part_has_albedo = part.is_some_and(Part::needs_uv_stream);
+                        let part_has_albedo =
+                            part.is_some_and(Part::needs_uv_stream) || spec_surface.is_some();
                         let (mat_slot, part_unlit) = part_idx
                             .and_then(|pi| part_slots.get(pi).copied())
                             .unwrap_or((0, false));
@@ -4439,17 +4640,23 @@ pub(in crate::draw) fn pack_gpu_tris(
                         // fallback mipmap LOD, baseColor texture index, wrap bits).
                         let (base_c0, base_c1, base_c2, tri_vc, tri_uv, tri_lod) =
                             if part_has_albedo && has_albedo {
-                                let vc = [0, 1, 2].map(|corner| {
-                                    let raw = mesh
-                                        .file
-                                        .as_ref()
-                                        .map_or([1.0; 3], |file| file.colors[tri[corner] as usize]);
-                                    [
-                                        f64::from(color[0] * raw[0]),
-                                        f64::from(color[1] * raw[1]),
-                                        f64::from(color[2] * raw[2]),
-                                    ]
-                                });
+                                let vc = if let Some(sc) = spec_surface {
+                                    [0, 1, 2].map(|corner| {
+                                        let c = sc[tri[corner] as usize];
+                                        [f64::from(c[0]), f64::from(c[1]), f64::from(c[2])]
+                                    })
+                                } else {
+                                    [0, 1, 2].map(|corner| {
+                                        let raw = mesh.file.as_ref().map_or([1.0; 3], |file| {
+                                            file.colors[tri[corner] as usize]
+                                        });
+                                        [
+                                            f64::from(color[0] * raw[0]),
+                                            f64::from(color[1] * raw[1]),
+                                            f64::from(color[2] * raw[2]),
+                                        ]
+                                    })
+                                };
                                 let places = mesh.places(tri_i);
                                 let lod = part
                                     .and_then(Part::primary_texture)

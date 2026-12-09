@@ -4,7 +4,7 @@
 //! CPU compositor (`rayon` row-parallel `f32`) and GPU compositor (`wgpu` compute shaders via
 //! 4-binding [`kerf_gpu::kernel_layout`] and 8-binding [`kerf_gpu::aov_kernel_layout`]).
 //!
-//! Supports the unified 6-operator basis of `kernel.fx@1`:
+//! Supports the unified 7-operator basis of `kernel.fx@1`:
 //! - `op="map"` (default): E-Graph-fused pure Kernel DSL (`code` / `stdlib`), composing adjacent
 //!   stages as an operator monoid via [`CompiledProgram::compose`].
 //! - `op="blur"`: multiscale variance-matched Dual Kawase pyramid blur.
@@ -12,6 +12,8 @@
 //! - `op="bloom"`: multiscale HDR anamorphic optical bloom (`BloomSpec`).
 //! - `op="bokeh"`: SVD low-rank polygonal aperture bokeh convolution (`LowRankPsf`).
 //! - `op="sdf_outline"`: Jump-Flooding signed-distance alpha outline.
+//! - `op="surface"`: E-Graph-fused 3D manifold Surface shader (`KernelDomain::Surface`, with lazy
+//!   DEC cotangent mean curvature) evaluated per-vertex on `gen=mesh@1` clips.
 
 use super::*;
 use kerf_draw::effect::{EffectRun, Files, PictureEffect};
@@ -45,7 +47,7 @@ pub(super) type GpuAovs<'a> = (
     Option<&'a GpuPicture>,
 );
 
-/// The 6 operators of `kernel.fx@1`.
+/// The 7 operators of `kernel.fx@1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KernelOp {
     Map,
@@ -54,6 +56,7 @@ pub(super) enum KernelOp {
     Bloom,
     Bokeh,
     SdfOutline,
+    Surface,
 }
 
 /// Read the `op` parameter of `kernel.fx@1`, defaulting to [`KernelOp::Map`].
@@ -65,16 +68,25 @@ pub(super) fn kernel_op(params: &Params) -> KernelOp {
             "bloom" => KernelOp::Bloom,
             "bokeh" => KernelOp::Bokeh,
             "sdf_outline" => KernelOp::SdfOutline,
+            "surface" => KernelOp::Surface,
             _ => KernelOp::Map,
         },
         _ => KernelOp::Map,
     }
 }
 
+/// True when `effects` contains at least one enabled effect that runs post-raster in 2D (i.e. not
+/// a 3D manifold `kernel.fx@1 op=surface` shader).
+pub(super) fn has_non_surface_effects(effects: &[Effect]) -> bool {
+    effects.iter().any(|fx| {
+        fx.enabled && !(fx.fx.as_str() == KERNEL_FX && kernel_op(&fx.params) == KernelOp::Surface)
+    })
+}
+
 /// Whether `effect` leaves its picture untouched at clip time `at`.
 ///
-/// A `kernel.fx` effect is untouched only when `mix <= 0.0` or when it is the default no-op
-/// `op=map` with empty `code` and empty `stdlib`.
+/// A `kernel.fx` effect is untouched only when `mix <= 0.0` or when it is a default no-op
+/// `op=map` / `op=surface` with empty `code` and empty `stdlib`.
 pub(crate) fn leaves_alone(effect: &Effect, at: Time) -> bool {
     if effect.fx.as_str() != KERNEL_FX {
         return false;
@@ -82,7 +94,7 @@ pub(crate) fn leaves_alone(effect: &Effect, at: Time) -> bool {
     if eval_mix(&effect.params, at) <= 0.0 {
         return true;
     }
-    if kernel_op(&effect.params) == KernelOp::Map {
+    if matches!(kernel_op(&effect.params), KernelOp::Map | KernelOp::Surface) {
         let code = static_text(&effect.params, "code").unwrap_or("").trim();
         let stdlib = static_text(&effect.params, "stdlib").unwrap_or("").trim();
         return code.is_empty() && stdlib.is_empty();
@@ -101,9 +113,16 @@ impl PictureEffect for KernelEffect {
     }
 
     fn prepare(&self, effect: &Effect, _files: &mut Files) -> std::result::Result<(), String> {
-        if kernel_op(&effect.params) == KernelOp::Map {
-            let (src, _) = resolve_fx_source(&effect.params)?;
-            compile_cached(&[src])?;
+        match kernel_op(&effect.params) {
+            KernelOp::Map => {
+                let (src, _) = resolve_fx_source(&effect.params)?;
+                compile_cached(&[src])?;
+            }
+            KernelOp::Surface => {
+                let (src, _) = three_d::surface::resolve_surface_source(&effect.params)?;
+                three_d::surface::compile_surface_cached(&[src])?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -113,6 +132,10 @@ impl PictureEffect for KernelEffect {
             return;
         }
         let op = kernel_op(&effect.params);
+        if op == KernelOp::Surface {
+            // Surface shaders execute natively on the 3D mesh manifold in `three_d::surface`.
+            return;
+        }
         if op != KernelOp::Map {
             run_non_map_op_cpu(picture, effect, op, run.at, run.per_source);
             return;
@@ -150,6 +173,14 @@ pub(super) fn resolve_fx_source(
         let def = stdlib::get(stdlib_id).ok_or_else(|| {
             format!("unknown kernel stdlib `{stdlib_id}` (try e.g. `optics.depth_fog`, `optics.chromatic`, `grade.filmic`)")
         })?;
+        if !matches!(
+            def.kind,
+            stdlib::StdlibKind::Optics | stdlib::StdlibKind::Effect
+        ) {
+            return Err(format!(
+                "stdlib `{stdlib_id}` is not a 2D `kernel.fx op=map` kernel (use `op=surface` for `surface.*` or `kernel.transition@1` for `transition.*`)"
+            ));
+        }
         return Ok((def.code.to_owned(), Some(def)));
     }
     Ok(("color".to_owned(), None))
@@ -174,7 +205,16 @@ pub(super) fn resolve_transition_source(
     let def = stdlib::get(id).ok_or_else(|| {
         format!("unknown transition kernel stdlib `{id}` (try e.g. `transition.radial_wave`, `transition.luma_wipe`)")
     })?;
+    if def.kind != stdlib::StdlibKind::Transition {
+        return Err(format!(
+            "stdlib `{id}` is not a transition kernel (use `transition.*` with `kernel.transition@1`)"
+        ));
+    }
     Ok((def.code.to_owned(), Some(def)))
+}
+
+pub(super) fn static_text_param<'a>(params: &'a Params, name: &str) -> Option<&'a str> {
+    static_text(params, name)
 }
 
 fn static_text<'a>(params: &'a Params, name: &str) -> Option<&'a str> {
@@ -428,6 +468,10 @@ pub(super) fn run_effects_cpu(
             continue;
         }
         let op = kernel_op(&effect.params);
+        if op == KernelOp::Surface {
+            index += 1;
+            continue;
+        }
         if op == KernelOp::Map {
             let mut run = Vec::new();
             let mut end = index;
@@ -436,7 +480,12 @@ pub(super) fn run_effects_cpu(
                     end += 1;
                     continue;
                 }
-                if kernel_op(&effects[end].params) != KernelOp::Map {
+                let next_op = kernel_op(&effects[end].params);
+                if next_op == KernelOp::Surface {
+                    end += 1;
+                    continue;
+                }
+                if next_op != KernelOp::Map {
                     break;
                 }
                 run.push(effects[end].clone());
@@ -538,7 +587,7 @@ pub(super) fn run_non_map_op_cpu(
         return;
     }
     match op {
-        KernelOp::Map => {}
+        KernelOp::Map | KernelOp::Surface => {}
         KernelOp::Blur => {
             let sigma = eval_number(params, "p0", 0.0, at).max(0.0) * scale as f32;
             let repeat_edge = eval_number(params, "p1", 1.0, at) >= 0.5;
@@ -654,7 +703,7 @@ pub(super) fn run_non_map_op_gpu(
         return Some(picture);
     }
     match op {
-        KernelOp::Map => Some(picture),
+        KernelOp::Map | KernelOp::Surface => Some(picture),
         KernelOp::Blur => {
             let sigma = eval_number(params, "p0", 0.0, at).max(0.0) * scale as f32;
             let repeat_edge = eval_number(params, "p1", 1.0, at) >= 0.5;
@@ -1532,20 +1581,33 @@ pub(super) fn run_transition_gpu(
 /// True if the `kernel.fx` or `kernel.transition` parameter block compiles to a program that
 /// reads `audio` or `onset` reactive uniforms.
 pub(super) fn params_read_audio(params: &Params, is_transition: bool) -> bool {
-    if !is_transition && kernel_op(params) != KernelOp::Map {
-        return false;
+    if is_transition {
+        let Ok((src, _)) = resolve_transition_source(params) else {
+            return false;
+        };
+        return compile_cached(&[src])
+            .map(|prog| prog.inputs().contains(InputMask::AUDIO))
+            .unwrap_or(false);
     }
-    let resolved = if is_transition {
-        resolve_transition_source(params)
-    } else {
-        resolve_fx_source(params)
-    };
-    let Ok((src, _)) = resolved else {
-        return false;
-    };
-    compile_cached(&[src])
-        .map(|prog| prog.inputs().contains(InputMask::AUDIO))
-        .unwrap_or(false)
+    match kernel_op(params) {
+        KernelOp::Map => {
+            let Ok((src, _)) = resolve_fx_source(params) else {
+                return false;
+            };
+            compile_cached(&[src])
+                .map(|prog| prog.inputs().contains(InputMask::AUDIO))
+                .unwrap_or(false)
+        }
+        KernelOp::Surface => {
+            let Ok((src, _)) = three_d::surface::resolve_surface_source(params) else {
+                return false;
+            };
+            three_d::surface::compile_surface_cached(&[src])
+                .map(|prog| prog.inputs().contains(InputMask::AUDIO))
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
 }
 
 /// Sample audio envelopes `(audio=[rms, bass, mid, high], onset)` for a sequence at `at`.
@@ -1578,7 +1640,7 @@ pub struct KernelCompileError {
     pub message: String,
 }
 
-/// Compile-check every inline `code` expression on `kernel.fx` (`op=map`) and
+/// Compile-check every inline `code` expression on `kernel.fx` (`op=map` and `op=surface`) and
 /// `kernel.transition` across all sequences in `project`.
 ///
 /// Unknown `stdlib` ids are validated by `kerf_model::validate`; this function focuses on
@@ -1596,17 +1658,24 @@ pub fn validate_kernels(project: &kerf_model::Project) -> Vec<KernelCompileError
                     continue;
                 }
                 for (index, effect) in clip.effects.iter().enumerate() {
-                    if !effect.enabled
-                        || effect.fx.as_str() != KERNEL_FX
-                        || kernel_op(&effect.params) != KernelOp::Map
-                    {
+                    if !effect.enabled || effect.fx.as_str() != KERNEL_FX {
+                        continue;
+                    }
+                    let op = kernel_op(&effect.params);
+                    if !matches!(op, KernelOp::Map | KernelOp::Surface) {
                         continue;
                     }
                     let code = static_text(&effect.params, "code").unwrap_or("").trim();
                     if code.is_empty() {
                         continue;
                     }
-                    if let Err(err) = compile_cached(&[code.to_owned()]) {
+                    let compiled = match op {
+                        KernelOp::Surface => {
+                            three_d::surface::compile_surface_cached(&[code.to_owned()])
+                        }
+                        _ => compile_cached(&[code.to_owned()]),
+                    };
+                    if let Err(err) = compiled {
                         errors.push(KernelCompileError {
                             sequence: sequence.id.to_string(),
                             entity: clip.id.to_string(),
@@ -1665,16 +1734,18 @@ fn passes_said(passes: &[&str]) -> String {
         .join(", ")
 }
 
-/// Every `kernel.fx` (`op=map`) on a clip that is not a `gen=camera` clip, and every
-/// `kernel.transition`, whose program reads a 3D scene pass (`depth`, `normal`, `velocity`,
+/// Every `kernel.fx` (`op=map`) on a clip that is not a `gen=camera` clip, every
+/// `kernel.fx` (`op=surface`) on a clip that is not a `gen=mesh` clip, and every
+/// `kernel.transition` whose program reads a 3D scene pass (`depth`, `normal`, `velocity`,
 /// `ids`), inline or through its `stdlib` kernel.
 ///
 /// Only a camera's effects are given those passes: anywhere else the program reads an empty
 /// scene on every pixel (depth 0, that is as far as can be; a normal facing the camera; no
 /// motion; no ids), so it applies uniformly as if the whole frame were background, without a
 /// word: a depth fog washes the whole clip over, a depth multiply turns it black. Footage carries
-/// no depth of its own, so an effect that means to read it is told so here. Programs that do not
-/// compile are [`validate_kernels`]'s to say.
+/// no depth of its own, so an effect that means to read it is told so here. Similarly,
+/// `op=surface` executes on a 3D mesh manifold and has no effect on non-mesh clips. Programs that
+/// do not compile are [`validate_kernels`]'s to say.
 pub fn kernel_scene_warnings(project: &kerf_model::Project) -> Vec<KernelCompileError> {
     let reads = |source: (String, Option<&'static StdlibKernel>)| {
         compile_cached(&[source.0])
@@ -1688,37 +1759,54 @@ pub fn kernel_scene_warnings(project: &kerf_model::Project) -> Vec<KernelCompile
                 continue;
             }
             for clip in &track.clips {
+                if !clip.enabled {
+                    continue;
+                }
                 let is_camera = matches!(
                     &clip.content,
                     kerf_model::Content::Generator { fx, .. } if fx == "camera"
                 );
-                if !clip.enabled || is_camera {
-                    continue;
-                }
+                let is_mesh = matches!(
+                    &clip.content,
+                    kerf_model::Content::Generator { fx, .. } if fx == "mesh"
+                );
                 for (index, effect) in clip.effects.iter().enumerate() {
-                    if !effect.enabled
-                        || effect.fx.as_str() != KERNEL_FX
-                        || kernel_op(&effect.params) != KernelOp::Map
-                    {
+                    if !effect.enabled || effect.fx.as_str() != KERNEL_FX {
                         continue;
                     }
-                    let Ok(source) = resolve_fx_source(&effect.params) else {
-                        continue;
-                    };
-                    let passes = reads(source);
-                    if passes.is_empty() {
-                        continue;
+                    match kernel_op(&effect.params) {
+                        KernelOp::Map if !is_camera => {
+                            let Ok(source) = resolve_fx_source(&effect.params) else {
+                                continue;
+                            };
+                            let passes = reads(source);
+                            if passes.is_empty() {
+                                continue;
+                            }
+                            warnings.push(KernelCompileError {
+                                sequence: sequence.id.to_string(),
+                                entity: clip.id.to_string(),
+                                message: format!(
+                                    "clip `{}` effect #{} (`kernel.fx`) reads {}, which only a `gen=camera@1` clip's effects are given; on this clip it reads an empty scene everywhere (depth 0 = as far as can be, a normal facing the camera, no motion, no ids), so the effect applies uniformly as if the whole frame were background. Footage has no depth of its own: put the effect on a camera over a 3D scene",
+                                    clip.id,
+                                    index + 1,
+                                    passes_said(&passes)
+                                ),
+                            });
+                        }
+                        KernelOp::Surface if !is_mesh => {
+                            warnings.push(KernelCompileError {
+                                sequence: sequence.id.to_string(),
+                                entity: clip.id.to_string(),
+                                message: format!(
+                                    "clip `{}` effect #{} (`kernel.fx op=surface`) runs on 3D mesh manifolds and has no effect on non-mesh clips; attach it to a `gen=mesh@1` clip (or use `op=map` for 2D/camera shaders)",
+                                    clip.id,
+                                    index + 1
+                                ),
+                            });
+                        }
+                        _ => {}
                     }
-                    warnings.push(KernelCompileError {
-                        sequence: sequence.id.to_string(),
-                        entity: clip.id.to_string(),
-                        message: format!(
-                            "clip `{}` effect #{} (`kernel.fx`) reads {}, which only a `gen=camera@1` clip's effects are given; on this clip it reads an empty scene everywhere (depth 0 = as far as can be, a normal facing the camera, no motion, no ids), so the effect applies uniformly as if the whole frame were background. Footage has no depth of its own: put the effect on a camera over a 3D scene",
-                            clip.id,
-                            index + 1,
-                            passes_said(&passes)
-                        ),
-                    });
                 }
             }
             for transition in &track.transitions {

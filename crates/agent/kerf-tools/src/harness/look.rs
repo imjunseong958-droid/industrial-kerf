@@ -1213,9 +1213,14 @@ fn effect_reference(catalog: &kerf_model::Catalog, id: &str) -> Result<Value, Mc
         && let Some(entry) = kerf_model::kernel_stdlib::get(id)
     {
         let host_fx = entry.kind.host_fx();
+        let is_surface = entry.kind == kerf_model::kernel_stdlib::KernelStdlibKind::Surface;
+        let invoke = if is_surface {
+            format!("{host_fx} op=surface stdlib=\"{}\"", entry.id)
+        } else {
+            format!("{host_fx} stdlib={}", entry.id)
+        };
         let reference = format!(
-            "{} (via `{host_fx} stdlib={}`)\n  {}\n  defaults: p0={} p1={} p2={} p3={} p4={} p5={} p6={} p7={}",
-            entry.id,
+            "{} (via `{invoke}`)\n  {}\n  defaults: p0={} p1={} p2={} p3={} p4={} p5={} p6={} p7={}",
             entry.id,
             entry.summary,
             entry.defaults[0],
@@ -1227,7 +1232,7 @@ fn effect_reference(catalog: &kerf_model::Catalog, id: &str) -> Result<Value, Mc
             entry.defaults[6],
             entry.defaults[7],
         );
-        return Ok(json!({
+        let mut out = json!({
             "effect": entry.id,
             "host_fx": host_fx,
             "stdlib": entry.id,
@@ -1237,7 +1242,11 @@ fn effect_reference(catalog: &kerf_model::Catalog, id: &str) -> Result<Value, Mc
             "engine": "kerf",
             "defaults": entry.defaults,
             "reference": reference,
-        }));
+        });
+        if is_surface {
+            out["op"] = json!("surface");
+        }
+        return Ok(out);
     }
     let fx = catalog.fx(id).ok_or_else(|| {
         let names = catalog
@@ -1338,18 +1347,19 @@ fn find_fx(
         .to_lowercase();
         let score = score_text(&haystack);
         if score > 0 {
-            found.push((
-                score,
-                json!({
-                    "id": entry.id,
-                    "kind": entry.kind.name(),
-                    "host_fx": entry.kind.host_fx(),
-                    "stdlib": entry.id,
-                    "category": "Kernel stdlib",
-                    "area": entry.area().name(),
-                    "doc": entry.summary,
-                }),
-            ));
+            let mut item = json!({
+                "id": entry.id,
+                "kind": entry.kind.name(),
+                "host_fx": entry.kind.host_fx(),
+                "stdlib": entry.id,
+                "category": "Kernel stdlib",
+                "area": entry.area().name(),
+                "doc": entry.summary,
+            });
+            if entry.kind == kerf_model::kernel_stdlib::KernelStdlibKind::Surface {
+                item["op"] = json!("surface");
+            }
+            found.push((score, item));
         }
     }
     found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));

@@ -480,11 +480,17 @@ pub fn check_with_catalog(project: &Project, catalog: &Catalog, dir: &Path) -> C
         finding.sequence = Some(err.sequence);
         findings.push(finding);
     }
-    // A kernel that reads a scene pass where none is given renders, but as if it read nothing.
+    // A kernel that reads a scene pass (or surface manifold) where none is given renders,
+    // but as a no-op / empty scene.
     for warning in kerf_compose::kernel_scene_warnings(project) {
+        let code = if warning.message.contains("op=surface") {
+            "kernel.no_mesh"
+        } else {
+            "kernel.no_scene"
+        };
         let mut finding = Finding::new(
             Severity::Warning,
-            "kernel.no_scene",
+            code,
             Some(warning.entity.as_str()),
             warning.message,
         );

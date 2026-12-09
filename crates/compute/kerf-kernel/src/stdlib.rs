@@ -1,8 +1,9 @@
 //! Programmable Kernel Standard Library.
 //!
-//! Canonical camera optics, 3D AOV effects, color grades, stylizers, and binary transitions
-//! written purely in the Kerf Kernel DSL ([`crate::program`]). Each entry compiles through the
-//! same E-Graph SSA pipeline to CPU (`f32`), Forward-Mode AD (`Dual`), and OpenCL-safe WGSL.
+//! Canonical camera optics, 3D AOV effects, color grades, stylizers, 3D surface manifold
+//! shaders, and binary transitions written purely in the Kerf Kernel DSL ([`crate::program`]).
+//! Each entry compiles through the same E-Graph SSA pipeline to CPU (`f32`), Forward-Mode AD
+//! (`Dual`), and OpenCL-safe WGSL.
 
 /// What a standard-library kernel is intended for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +14,8 @@ pub enum StdlibKind {
     Effect,
     /// Binary transition mixing outgoing `a` and incoming `b` by progress `u`.
     Transition,
+    /// 3D manifold surface shader (`kernel.fx@1 op=surface` on `gen=mesh` clips).
+    Surface,
 }
 
 /// One standard-library kernel written in Kerf Kernel DSL.
@@ -556,6 +559,55 @@ let hi = max(lo + 0.01, clamp(p1, 0.01, 1.0));
 let raw_m = smoothstep(lo, hi, lum);
 let m = mix(raw_m, 1.0 - raw_m, clamp(p2, 0.0, 1.0));
 vec4(color.xyz * m, a * m)
+"#,
+    },
+    // ----------------------------------------------------------------- 3D Surface Manifold Shaders
+    StdlibKernel {
+        id: "surface.curvature_cavity",
+        kind: StdlibKind::Surface,
+        summary: "DEC mean-curvature ridge highlight and cavity shading on gen=mesh (p0=strength, p1=bias, c0=ridge_color, c1=cavity_color).",
+        defaults: [0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        code: r#"
+let h = clamp((curvature - p1) * 0.25, -1.0, 1.0);
+let s = clamp(p0, 0.0, 2.0);
+let ridge = max(h, 0.0) * s;
+let cavity = max(-h, 0.0) * s;
+let tint = mix(base_color.xyz, c0.xyz, clamp(ridge, 0.0, 1.0));
+let shaded = mix(tint, c1.xyz, clamp(cavity, 0.0, 1.0));
+vec4(max(shaded, vec3(0.0)), base_color.w)
+"#,
+    },
+    StdlibKernel {
+        id: "surface.rim_fresnel",
+        kind: StdlibKind::Surface,
+        summary: "View-dependent Schlick Fresnel rim glow on gen=mesh (p0=power, p1=intensity, c0=rim_color).",
+        defaults: [3.0, 0.65, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        code: r#"
+let n = normalize(normal);
+let v = normalize(view_dir);
+let ndotv = clamp(abs(dot(n, v)), 0.0, 1.0);
+let rim = pow(1.0 - ndotv, max(p0, 0.25)) * max(p1, 0.0);
+vec4(max(base_color.xyz + c0.xyz * rim, vec3(0.0)), base_color.w)
+"#,
+    },
+    StdlibKernel {
+        id: "surface.iridescent",
+        kind: StdlibKind::Surface,
+        summary: "Thin-film interference shift driven by viewing angle, DEC curvature, and time (p0=strength, p1=frequency, p2=curvature_shift, p3=speed).",
+        defaults: [0.55, 2.5, 0.25, 0.5, 0.0, 0.0, 0.0, 0.0],
+        code: r#"
+let n = normalize(normal);
+let v = normalize(view_dir);
+let ndotv = clamp(abs(dot(n, v)), 0.0, 1.0);
+let phase = (1.0 - ndotv) * max(p1, 0.1) * tau + curvature * p2 + time * p3;
+let film = vec3(
+    0.5 + 0.5 * cos(phase),
+    0.5 + 0.5 * cos(phase + 2.0943951),
+    0.5 + 0.5 * cos(phase + 4.1887902)
+);
+let s = clamp(p0, 0.0, 1.0);
+let col = mix(base_color.xyz, base_color.xyz * (0.4 + 1.2 * film), s);
+vec4(max(col, vec3(0.0)), base_color.w)
 "#,
     },
 ];

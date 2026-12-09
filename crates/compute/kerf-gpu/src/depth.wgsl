@@ -914,7 +914,7 @@ fn shade_with(
         let metallic = clamp(mat.y, 0.0, 1.0);
         n_dot_v = max(dot(n, v), 1e-4);
         alpha = roughness * roughness;
-        f0 = mix(vec3<f32>(0.04), albedo, metallic);
+        f0 = clamp(mix(vec3<f32>(0.04), albedo, metallic), vec3<f32>(0.0), vec3<f32>(1.0));
         diffuse_albedo = albedo * (1.0 - metallic);
         let ab = env_brdf_approx(roughness, n_dot_v);
         let e_ss = clamp(ab.x + ab.y, 0.05, 1.0);
@@ -983,7 +983,7 @@ fn shade_with(
                 let om2 = om * om;
                 let fresnel = f0 + (vec3<f32>(1.0) - f0) * (om2 * om2 * om);
                 let spec = (d_pi * vis * norm_area) * fresnel * f_ms;
-                let diff = diffuse_albedo * (vec3<f32>(1.0) - fresnel);
+                let diff = diffuse_albedo * max(vec3<f32>(1.0) - fresnel, vec3<f32>(0.0));
                 let raw_scale = n_dot_l * through;
                 let scale = select(raw_scale, cel_quantize(raw_scale, mat.w), mat.w >= 1.5);
                 sum += (diff + spec) * color * scale;
@@ -1750,9 +1750,15 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         let has_slot = mat_slot > 0u && mat_slot <= u.depth_at.z;
         var has_ext_maps = false;
-        if EXTENDED_MAT && has_slot {
+        var has_baked_spec = false;
+        if has_slot {
             let mo_pre = u.depth_at.y + (mat_slot - 1u) * 28u;
-            has_ext_maps = (u32(raster_tris[mo_pre + 7u] + 0.5) & 8u) != 0u;
+            if EXTENDED_MAT {
+                has_ext_maps = (u32(raster_tris[mo_pre + 7u] + 0.5) & 8u) != 0u;
+            }
+            if BAKED_SPECULAR {
+                has_baked_spec = u32(raster_tris[mo_pre + 8u] + 0.5) > 0u;
+            }
         }
         let b0 = best_b0[s];
         let b1 = best_b1[s];
@@ -1776,7 +1782,7 @@ fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
             let vc2 = vec3(raster_tris[ab + 6u], raster_tris[ab + 7u], raster_tris[ab + 8u]);
             col = vc0 * b0 + vc1 * b1 + vc2 * b2;
             let tex_plus_1 = u32(raster_tris[base + 18u] + 0.5);
-            if tex_plus_1 > 0u || has_ext_maps {
+            if tex_plus_1 > 0u || has_ext_maps || has_baked_spec {
                 uv0 = vec2(raster_tris[ab + 9u], raster_tris[ab + 10u]);
                 uv1 = vec2(raster_tris[ab + 11u], raster_tris[ab + 12u]);
                 uv2 = vec2(raster_tris[ab + 13u], raster_tris[ab + 14u]);

@@ -1277,9 +1277,17 @@ impl Drawing {
             if effect.fx.as_str() != kernel::KERNEL_FX {
                 return None;
             }
-            if kernel::kernel_op(&effect.params) == kernel::KernelOp::Map {
-                let (src, _) = kernel::resolve_fx_source(&effect.params).ok()?;
-                let _ = kernel::compile_cached(&[src]).ok()?;
+            match kernel::kernel_op(&effect.params) {
+                kernel::KernelOp::Map => {
+                    let (src, _) = kernel::resolve_fx_source(&effect.params).ok()?;
+                    let _ = kernel::compile_cached(&[src]).ok()?;
+                }
+                kernel::KernelOp::Surface => {
+                    let (src, _) = three_d::surface::resolve_surface_source(&effect.params).ok()?;
+                    let _ = three_d::surface::compile_surface_cached(&[src]).ok()?;
+                    continue;
+                }
+                _ => {}
             }
             ops.push(Op::KernelProgram {
                 effect: effect.clone(),
@@ -2083,6 +2091,7 @@ impl Drawing {
                         )
                         .collect()
                 });
+                let has_multi = depth.multi.is_some();
                 let owned_next: Option<three_d::Scene>;
                 let next_scene_ref: Option<&three_d::Scene> = match bin_step {
                     Some(step) => {
@@ -2100,6 +2109,8 @@ impl Drawing {
                     }
                     None => None,
                 };
+                let include_surface =
+                    self.current_pass() == Pass::Picture || use_shared || has_multi;
                 let clip_ids: Vec<u32> = specs.iter().map(|(_, _, id)| *id).collect();
                 let pack = || {
                     three_d::mesh::pack_gpu_tris(
@@ -2107,6 +2118,7 @@ impl Drawing {
                         specs,
                         canvas_usize,
                         next_scene_ref.zip(next_placements.as_deref()),
+                        include_surface,
                     )
                 };
                 let packed = if use_shared {
@@ -2359,12 +2371,14 @@ impl Drawing {
         if self.current_pass() == Pass::Picture && !plan.effects.is_empty() {
             let shape = self.gpu_shape(sequence, plan, at, scale, None);
             let ops = self.gpu_ops(sequence, plan, time, at, scale, &shape)?;
-            let ctx = OpCtx {
-                sequence,
-                at,
-                scale,
-            };
-            drawn = self.run_gpu_ops_ctx(frame, drawn, &ops, &ctx)?;
+            if !ops.is_empty() {
+                let ctx = OpCtx {
+                    sequence,
+                    at,
+                    scale,
+                };
+                drawn = self.run_gpu_ops_ctx(frame, drawn, &ops, &ctx)?;
+            }
         }
         Some(Some((drawn, opacity)))
     }
@@ -2379,7 +2393,8 @@ impl Drawing {
         if !matches!(plan.source, Source::Mesh)
             || (self.current_pass() == Pass::Picture && plan.blend != Blend::Normal)
             || !plan.clip.masks.is_empty()
-            || (self.current_pass() == Pass::Picture && !plan.effects.is_empty())
+            || (self.current_pass() == Pass::Picture
+                && kernel::has_non_surface_effects(&plan.effects))
         {
             return false;
         }
@@ -3541,6 +3556,10 @@ impl Drawing {
         while i < ops.len() {
             let Op::KernelProgram { effect, at } = &ops[i];
             let op = kernel::kernel_op(&effect.params);
+            if op == kernel::KernelOp::Surface {
+                i += 1;
+                continue;
+            }
             if op == kernel::KernelOp::Map {
                 let mut k_effects = Vec::new();
                 let mut j = i;
