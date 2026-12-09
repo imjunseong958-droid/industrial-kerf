@@ -709,6 +709,8 @@ pub(super) struct Scene {
     carried: HashMap<Id, Affine3>,
     /// Deterministic `kerf-sim` poses and twists (in frame heights) for `physics=dynamic` clips.
     pub(super) simulated: HashMap<Id, (kerf_geom::lie::Se3, kerf_geom::lie::Twist)>,
+    /// Deterministic `kerf-sim` DEC deformed vertex buffers for `physics=cloth` clips.
+    pub(super) simulated_surfaces: HashMap<Id, Arc<physics::DeformedSurface>>,
     /// Per-clip PBR surface materials for 3D clips with non-default roughness/metallic/emissive.
     materials: HashMap<Id, Material>,
     /// Sequence audio bands `[rms, bass, mid, high]` at the scene moment, for `op=surface`.
@@ -845,7 +847,10 @@ impl Scene {
             fov: read("fov", DEFAULT_FOV),
         };
         let cam_rig = camera.and_then(rigged);
-        let simulated = sequence
+        let physics::PhysicsSample {
+            rigid: simulated,
+            surfaces: simulated_surfaces,
+        } = sequence
             .physics
             .as_ref()
             .and_then(|world| world.lock().ok().map(|mut w| w.sample(at)))
@@ -1088,6 +1093,7 @@ impl Scene {
             aperture: read("aperture", 0.0) * height,
             carried,
             simulated,
+            simulated_surfaces,
             materials,
             audio,
             onset,
@@ -1193,6 +1199,7 @@ impl Scene {
             aperture: 0.0,
             carried: self.carried.clone(),
             simulated: self.simulated.clone(),
+            simulated_surfaces: self.simulated_surfaces.clone(),
             materials: self.materials.clone(),
             audio: self.audio,
             onset: self.onset,

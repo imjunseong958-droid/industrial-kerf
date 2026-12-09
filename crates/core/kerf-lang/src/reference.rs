@@ -154,7 +154,7 @@ pub fn reference_compact(catalog: &Catalog) -> String {
             names.push(format!("`{}={}`", param.name, print_value(&param.default)));
         }
         let extra = if domain == Domain::Video {
-            "\n- Physics/PBR/cel/ink/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `roughness`, `metallic`, `emissive`, `cel_bands`, `ink`, `ink_color`, `border_mode`): `look(effect=\"<prop>\")`."
+            "\n- Physics/PBR/cel/ink/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `stretch`, `bending`, `cloth_pin`, `wind_x`, `wind_z`, `roughness`, `metallic`, `emissive`, `cel_bands`, `ink`, `ink_color`, `border_mode`): `look(effect=\"<prop>\")`."
         } else {
             ""
         };
@@ -311,6 +311,11 @@ const BRIEF_PHYSICS_PROPS: &[&str] = &[
     "vel_z",
     "linear_drag",
     "pin_distance",
+    "stretch",
+    "bending",
+    "cloth_pin",
+    "wind_x",
+    "wind_z",
     "roughness",
     "metallic",
     "emissive",

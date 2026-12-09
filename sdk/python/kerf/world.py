@@ -988,10 +988,15 @@ class WorldObject:
     opacity: float = 1.0
     visible: bool = True
     parent_id: str | None = None
-    physics: str = "none"  # "none" | "static" | "dynamic"
+    physics: str = "none"  # "none" | "static" | "dynamic" | "cloth"
     mass: float = 1.0
     restitution: float = 0.4
     friction: float = 0.35
+    stretch: float = 12.0
+    bending: float = 0.002
+    cloth_pin: str = "top"
+    wind_x: float = 0.0
+    wind_z: float = 0.0
     time_scale: float = 1.0
     time_offset: float = 0.0
     title_text: str | None = None
@@ -1114,12 +1119,44 @@ class WorldObject:
         restitution: float = 0.4,
         friction: float = 0.35,
     ) -> WorldObject:
-        if mode not in ("none", "static", "dynamic"):
-            raise ValueError(f"physics collider mode must be none|static|dynamic, got `{mode}`")
+        if mode not in ("none", "static", "dynamic", "cloth"):
+            raise ValueError(f"physics collider mode must be none|static|dynamic|cloth, got `{mode}`")
         self.physics = mode
         self.mass = max(0.01, float(mass))
         self.restitution = max(0.0, min(1.0, float(restitution)))
         self.friction = max(0.0, min(2.0, float(friction)))
+        return self
+
+    def set_cloth(
+        self,
+        *,
+        stretch: float = 12.0,
+        bending: float = 0.002,
+        cloth_pin: str = "top",
+        mass: float = 1.0,
+        wind_x: float = 0.0,
+        wind_z: float = 0.0,
+    ) -> WorldObject:
+        """Enable DEC variational cloth/soft-surface simulation (`physics=cloth`) on this mesh."""
+        pin = str(cloth_pin).strip().lower()
+        if pin not in ("top", "corners", "left", "right", "none"):
+            raise ValueError(f"cloth_pin must be top|corners|left|right|none, got `{cloth_pin}`")
+        for label, val in (
+            ("stretch", stretch),
+            ("bending", bending),
+            ("mass", mass),
+            ("wind_x", wind_x),
+            ("wind_z", wind_z),
+        ):
+            if not math.isfinite(float(val)):
+                raise ValueError(f"cloth `{label}` must be finite, got {val!r}")
+        self.physics = "cloth"
+        self.mass = max(0.01, float(mass))
+        self.stretch = max(0.0, float(stretch))
+        self.bending = max(0.0, float(bending))
+        self.cloth_pin = pin
+        self.wind_x = float(wind_x)
+        self.wind_z = float(wind_z)
         return self
 
     def set_scale(self, scale: float) -> WorldObject:
@@ -1925,8 +1962,17 @@ class World:
             if obj.physics != "none":
                 props["physics"] = obj.physics
                 props["mass"] = obj.mass
-                props["restitution"] = obj.restitution
-                props["friction"] = obj.friction
+                if obj.physics == "cloth":
+                    props["stretch"] = obj.stretch
+                    props["bending"] = obj.bending
+                    props["cloth_pin"] = obj.cloth_pin
+                    if abs(obj.wind_x) > 1e-12:
+                        props["wind_x"] = obj.wind_x
+                    if abs(obj.wind_z) > 1e-12:
+                        props["wind_z"] = obj.wind_z
+                else:
+                    props["restitution"] = obj.restitution
+                    props["friction"] = obj.friction
             props["enabled"] = obj.visible
             seq._place(
                 obj.id,
@@ -2881,7 +2927,7 @@ class World:
                 obj.tall_world = _keep_exact(obj.tall_world, max(1e-4, _eval_kf_float(oprops["height"], 0.0, obj.tall_world)))
             if "physics" in oprops:
                 pm = str(oprops["physics"]).strip().lower()
-                if pm in ("none", "static", "dynamic"):
+                if pm in ("none", "static", "dynamic", "cloth"):
                     obj.physics = pm
             elif "physics" in cleared or (is_full_clip and centry.get("gen") == "mesh"):
                 obj.physics = "none"
@@ -2895,6 +2941,18 @@ class World:
                 obj.friction = _keep_exact(
                     obj.friction, max(0.0, min(2.0, _eval_kf_float(oprops["friction"], 0.0, obj.friction)))
                 )
+            if "stretch" in oprops:
+                obj.stretch = _keep_exact(obj.stretch, max(0.0, _eval_kf_float(oprops["stretch"], 0.0, obj.stretch)))
+            if "bending" in oprops:
+                obj.bending = _keep_exact(obj.bending, max(0.0, _eval_kf_float(oprops["bending"], 0.0, obj.bending)))
+            if "cloth_pin" in oprops:
+                cp = str(oprops["cloth_pin"]).strip().lower()
+                if cp in ("top", "corners", "left", "right", "none"):
+                    obj.cloth_pin = cp
+            if "wind_x" in oprops:
+                obj.wind_x = _keep_exact(obj.wind_x, _eval_kf_float(oprops["wind_x"], 0.0, obj.wind_x))
+            if "wind_z" in oprops:
+                obj.wind_z = _keep_exact(obj.wind_z, _eval_kf_float(oprops["wind_z"], 0.0, obj.wind_z))
             if "file" in oprops and isinstance(oprops["file"], str) and oprops["file"].strip():
                 resolved_fp = _resolve_doc_file(oprops["file"], base_dir)
                 if resolved_fp is not None and (resolved_fp.is_file() or obj.glb_path is None):
@@ -3159,6 +3217,7 @@ _WORLD_PROPS_BY_GEN: dict[str, frozenset[str]] = {
             "file", "height", "x", "y", "z", "rotate_x", "rotate_y", "rotation", "scale", "opacity", "three_d",
             "unlit", "geodesic", "cubic", "roughness", "metallic", "emissive", "handles",
             "physics", "mass", "restitution", "friction",
+            "stretch", "bending", "cloth_pin", "wind_x", "wind_z",
         }
     ),
     "title": frozenset(

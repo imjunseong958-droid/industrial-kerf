@@ -46,7 +46,7 @@ _QUOTED_PROPS = frozenset({
 # Non-numeric string/enum/id parameters that should never be treated as math expressions.
 _LITERAL_PROPS = _QUOTED_PROPS | frozenset({
     "style", "id", "color", "fill", "stroke", "align", "kind", "mat", "animation", "past_end",
-    "physics", "framing", "look_at", "parent", "image", "preset", "region_lambdas", "session",
+    "physics", "cloth_pin", "framing", "look_at", "parent", "image", "preset", "region_lambdas", "session",
     "fork_branch", "memory_bank", "checkpoint_steps", "pose", "unlit", "stdlib", "op",
 })
 

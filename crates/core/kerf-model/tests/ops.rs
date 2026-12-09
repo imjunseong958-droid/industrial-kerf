@@ -1137,6 +1137,48 @@ fn validation_reports_broken_invariants() {
 }
 
 #[test]
+fn physics_cloth_validates_on_mesh_and_warns_on_non_mesh() {
+    let mut bad = scene();
+    bad.sequences[0].tracks[0].clips[0]
+        .props
+        .insert("physics".into(), Param::Static(Value::Enum("cloth".into())));
+    let diags = validate(&bad, Catalog::builtin());
+    assert!(
+        diags.iter().any(|d| d.code == "physics.cloth_no_mesh"),
+        "non-mesh clip with physics=cloth must emit physics.cloth_no_mesh: {diags:?}"
+    );
+
+    let mut good = scene();
+    let clip = &mut good.sequences[0].tracks[0].clips[0];
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("kind".into(), Param::Static(Value::Enum("sheet".into())));
+    clip.content = Content::Generator {
+        fx: id("mesh"),
+        version: 1,
+        params,
+    };
+    clip.props
+        .insert("physics".into(), Param::Static(Value::Enum("cloth".into())));
+    clip.props.insert(
+        "cloth_pin".into(),
+        Param::Static(Value::Enum("corners".into())),
+    );
+    clip.props
+        .insert("stretch".into(), Param::Static(Value::Number(12.0)));
+    clip.props
+        .insert("bending".into(), Param::Static(Value::Number(0.002)));
+    clip.props
+        .insert("wind_z".into(), Param::Static(Value::Number(1.5)));
+    let good_diags = validate(&good, Catalog::builtin());
+    assert!(
+        !good_diags.iter().any(|d| d.code == "physics.cloth_no_mesh"
+            || d.code == "param.invalid"
+            || d.code == "param.unknown"),
+        "gen=mesh@1 kind=sheet physics=cloth must validate cleanly: {good_diags:?}"
+    );
+}
+
+#[test]
 fn deleted_ids_are_retired_and_never_reused() {
     let project = scene();
     let catalog = Catalog::builtin();

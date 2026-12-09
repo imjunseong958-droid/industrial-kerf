@@ -1524,6 +1524,185 @@ fn rigid_body_mesh_falls_bounces_on_static_floor_and_random_seek_is_bit_identica
 }
 
 #[test]
+fn cloth_sheet_drapes_renders_on_gpu_random_seeks_bit_identical_and_composes_with_surface_kernel() {
+    let build_doc = |mesh_kind: &str, cloth_props: &str, extra_fx: &str| {
+        format!(
+            "kerf 1\nproject name=\"cloth_sim\"\nsequence s1 rate=24 size=256x144 audio=48000\n\
+             \x20\x20track V1 video\n\
+             \x20\x20\x20\x20clip banner gen=mesh@1 at=0f dur=36f\n\
+             \x20\x20\x20\x20\x20\x20set kind={mesh_kind} width=0.65 height=0.45 length=0.15 color=#e05533 z=0.25 physics=cloth {cloth_props}\n\
+             {extra_fx}\
+             \x20\x20track V2 video\n\
+             \x20\x20\x20\x20clip sun gen=light@1 at=0f dur=36f\n\
+             \x20\x20\x20\x20\x20\x20set kind=directional x=-0.4 y=-0.4 z=0.9 intensity=1.3\n\
+             \x20\x20track V3 video\n\
+             \x20\x20\x20\x20clip cam gen=camera@1 at=0f dur=36f\n\
+             \x20\x20\x20\x20\x20\x20set fov=40\n"
+        )
+    };
+    let base_props =
+        "cloth_pin=corners stretch=10 bending=0.002 world_gravity=2.5 wind_z=1.8 linear_drag=0.4";
+    let base_doc = build_doc("sheet", base_props, "");
+    let project = kerf_lang::parse_document(&base_doc, Catalog::builtin())
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .project;
+    let cpu_comp =
+        Compositor::new(&project, Catalog::builtin(), &ComposeOptions::default()).unwrap();
+
+    let t0 = Rate::FPS_24.time_of(0);
+    let t4 = Rate::FPS_24.time_of(4);
+    let t18 = Rate::FPS_24.time_of(18);
+
+    // 1. Cloth must visibly deform between rest (t=0f) and draped/billowed frame (t=18f).
+    let f0 = cpu_comp.frame(t0, 1.0);
+    let f18_a = cpu_comp.frame(t18, 1.0);
+    let changed_px = f0
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(f18_a.rgba.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| {
+            (i32::from(a[0]) - i32::from(b[0])).abs()
+                + (i32::from(a[1]) - i32::from(b[1])).abs()
+                + (i32::from(a[2]) - i32::from(b[2])).abs()
+                > 8
+        })
+        .count();
+    assert!(
+        changed_px > 500,
+        "draping cloth must visibly change rendered pixels between t=0f and t=18f (changed={changed_px})"
+    );
+
+    // 2. Random-access seeking must be bit-identical.
+    let _f4 = cpu_comp.frame(t4, 1.0);
+    let f18_b = cpu_comp.frame(t18, 1.0);
+    assert_eq!(
+        f18_a.rgba, f18_b.rgba,
+        "random-seek cloth frame must be bit-identical"
+    );
+
+    // 3. Changing any cloth simulation parameter must invalidate frame_key.
+    for variant in [
+        "cloth_pin=top stretch=10 bending=0.002 world_gravity=2.5 wind_z=1.8 linear_drag=0.4",
+        "cloth_pin=corners stretch=40 bending=0.002 world_gravity=2.5 wind_z=1.8 linear_drag=0.4",
+        "cloth_pin=corners stretch=10 bending=0.05 world_gravity=2.5 wind_z=1.8 linear_drag=0.4",
+        "cloth_pin=corners stretch=10 bending=0.002 world_gravity=2.5 wind_z=-1.0 linear_drag=0.4",
+    ] {
+        let proj_v =
+            kerf_lang::parse_document(&build_doc("sheet", variant, ""), Catalog::builtin())
+                .unwrap_or_else(|e| panic!("{e:?}"))
+                .project;
+        let comp_v =
+            Compositor::new(&proj_v, Catalog::builtin(), &ComposeOptions::default()).unwrap();
+        assert_ne!(
+            cpu_comp.frame_key(t18, 1.0),
+            comp_v.frame_key(t18, 1.0),
+            "changing cloth parameters ({variant}) must change frame_key"
+        );
+    }
+
+    // 4. Pass::Motion must produce non-zero motion vectors on the billowing cloth.
+    let motion_comp = Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            pass: kerf_compose::Pass::Motion,
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    let motion_img = motion_comp.frame(t4, 1.0);
+    let moving_px = motion_img
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| {
+            px[2] > 200
+                && ((i32::from(px[0]) - 128).abs() > 2 || (i32::from(px[1]) - 128).abs() > 2)
+        })
+        .count();
+    assert!(
+        moving_px > 100,
+        "Pass::Motion must report non-zero per-vertex cloth velocity (moving_px={moving_px})"
+    );
+
+    // 5. Cloth composes with `kernel.fx@1 op=surface stdlib="surface.curvature_cavity"` (live DEC curvature).
+    let surf_doc = build_doc(
+        "sheet",
+        base_props,
+        "      fx kernel.fx@1 op=surface stdlib=\"surface.curvature_cavity\" p0=2.5\n",
+    );
+    let surf_proj = kerf_lang::parse_document(&surf_doc, Catalog::builtin())
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .project;
+    let surf_comp =
+        Compositor::new(&surf_proj, Catalog::builtin(), &ComposeOptions::default()).unwrap();
+    let surf_f0 = surf_comp.frame(t0, 1.0);
+    let surf_f18 = surf_comp.frame(t18, 1.0);
+    assert_ne!(
+        surf_f18.rgba, f18_a.rgba,
+        "op=surface curvature shader must shade the deformed cloth folds distinctly"
+    );
+    assert_ne!(
+        surf_f0.rgba, surf_f18.rgba,
+        "op=surface on draping cloth must evolve with live DEC curvature"
+    );
+
+    // 6. Seam-welded split-vertex mesh (`kind=box physics=cloth`) must simulate & render cleanly.
+    let box_doc = build_doc("box", base_props, "");
+    let box_proj = kerf_lang::parse_document(&box_doc, Catalog::builtin())
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .project;
+    let box_comp =
+        Compositor::new(&box_proj, Catalog::builtin(), &ComposeOptions::default()).unwrap();
+    let box_f0 = box_comp.frame(t0, 1.0);
+    let box_f18 = box_comp.frame(t18, 1.0);
+    assert_ne!(
+        box_f0.rgba, box_f18.rgba,
+        "seam-welded box cloth must deform without stalling or crashing"
+    );
+
+    // 7. GPU execution with zero CPU fallback and tight CPU pixel parity when a GPU driver is present.
+    let gpu_comp = Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: kerf_compose::Accel::Always,
+            ..ComposeOptions::default()
+        },
+    )
+    .unwrap();
+    let why = gpu_comp.why_on_cpu(t18, 1.0);
+    if !why.iter().any(|w| w == "no GPU on this machine") {
+        assert!(
+            why.is_empty(),
+            "physics=cloth kind=sheet must run on GPU without CPU fallback, got {why:?}"
+        );
+        let gpu_f18 = gpu_comp.frame(t18, 1.0);
+        let mean_diff: f64 = gpu_f18
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(f18_a.rgba.as_chunks::<4>().0.iter())
+            .map(|(g, c)| {
+                f64::from((i32::from(g[0]) - i32::from(c[0])).abs())
+                    + f64::from((i32::from(g[1]) - i32::from(c[1])).abs())
+                    + f64::from((i32::from(g[2]) - i32::from(c[2])).abs())
+            })
+            .sum::<f64>()
+            / (gpu_f18.rgba.len() as f64 / 4.0 * 3.0);
+        assert!(
+            mean_diff < 2.5,
+            "GPU vs CPU cloth frame parity diverged: mean channel diff = {mean_diff:.3}"
+        );
+    }
+}
+
+#[test]
 fn geodesic_camera_follows_shortest_se3_arc_without_euler_wobble() {
     let scene = |cam_extra: &str| {
         format!(

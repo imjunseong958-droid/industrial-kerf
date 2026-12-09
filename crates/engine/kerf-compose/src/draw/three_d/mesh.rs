@@ -62,6 +62,8 @@ pub(in crate::draw) struct Mesh {
     /// The file it was read from, which has its parts' pictures and its corners' colors and
     /// places on them, corner for corner.
     file: Option<Arc<super::gltf::Read>>,
+    /// True for open procedural surfaces (`kind=sheet`) that never enclose a convex solid volume.
+    open_sheet: bool,
 }
 
 /// A run of triangles of one material.
@@ -229,7 +231,43 @@ impl Mesh {
             triangles: Vec::new(),
             parts: Vec::new(),
             file: None,
+            open_sheet: false,
         }
+    }
+
+    /// Subdivided 16×16 rectangular open sheet (`kind=sheet`, 289 vertices, 512 triangles)
+    /// centered at the origin facing `-Z` with `[0, 1]²` UVs for DEC cloth simulation and
+    /// procedural surface shaders.
+    fn a_sheet([w, h, _l]: Vector, color: [f32; 3]) -> Self {
+        const GRID: usize = 16;
+        let cols = GRID + 1;
+        let mut mesh = Self::new();
+        mesh.open_sheet = true;
+        mesh.points.reserve(cols * cols);
+        mesh.normals.reserve(cols * cols);
+        mesh.uvs.reserve(cols * cols);
+        mesh.triangles.reserve(GRID * GRID * 2);
+        for j in 0..cols {
+            let v = j as f64 / GRID as f64;
+            let y = (v - 0.5) * h;
+            for i in 0..cols {
+                let u = i as f64 / GRID as f64;
+                let x = (u - 0.5) * w;
+                mesh.corner_uv([x, y, 0.0], [0.0, 0.0, -1.0], [u as f32, v as f32]);
+            }
+        }
+        for j in 0..GRID {
+            for i in 0..GRID {
+                let v00 = (j * cols + i) as u32;
+                let v10 = v00 + 1;
+                let v01 = ((j + 1) * cols + i) as u32;
+                let v11 = v01 + 1;
+                // Front-facing toward `-Z` (`cross(p01 - p00, p11 - p00) = [0, 0, -dx*dy]`).
+                mesh.triangles.push([v00, v01, v11]);
+                mesh.triangles.push([v00, v11, v10]);
+            }
+        }
+        mesh.finished(color)
     }
 
     fn corner_uv(&mut self, point: Vector, normal: Vector, uv: [f32; 2]) -> u32 {
@@ -709,6 +747,18 @@ impl Mesh {
                 })
                 .collect(),
             file: Some(read.clone()),
+            open_sheet: false,
+        }
+    }
+
+    /// Replace local vertex positions and smooth normals with a simulated DEC soft-surface frame
+    /// when vertex counts match.
+    pub(super) fn apply_deformed_positions(&mut self, deformed: &super::physics::DeformedSurface) {
+        if deformed.points.len() == self.points.len()
+            && deformed.normals.len() == self.normals.len()
+        {
+            self.points.clone_from(&deformed.points);
+            self.normals.clone_from(&deformed.normals);
         }
     }
 
@@ -741,6 +791,7 @@ impl Mesh {
         let mut mesh = match generated(def, clip, "kind", at) {
             Some(Value::Enum(kind)) if kind == "ball" => Self::a_ball(size, [r, g, b]),
             Some(Value::Enum(kind)) if kind == "cylinder" => Self::a_cylinder(size, [r, g, b]),
+            Some(Value::Enum(kind)) if kind == "sheet" => Self::a_sheet(size, [r, g, b]),
             Some(Value::Enum(kind)) if kind == "car" => Self::a_car(size, [r, g, b]),
             Some(Value::Enum(kind)) if kind == "room" => Self::a_room(size, [r, g, b]),
             Some(Value::Enum(kind)) if kind == "human" => {
@@ -761,6 +812,9 @@ impl Mesh {
     /// box, a ball, or a cylinder, which are made closed, unless it has no size one way and
     /// so nothing inside it.
     fn closed(&self) -> bool {
+        if self.open_sheet {
+            return false;
+        }
         match &self.file {
             Some(read) => read.closed(),
             None => (0..3).all(|axis| {
@@ -1458,6 +1512,27 @@ pub(super) fn static_collider_triangles(clip: &Clip) -> Option<Vec<[Vector; 3]>>
     )
 }
 
+/// Rest-pose local mesh geometry for `physics=cloth` clips.
+pub(super) struct ClothRestMesh {
+    pub points: Vec<Vector>,
+    pub normals: Vec<Vector>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+/// Extract rest-pose local mesh geometry for `physics=cloth` clips.
+pub(super) fn cloth_rest_mesh(clip: &Clip) -> Option<ClothRestMesh> {
+    let mesh = Mesh::of(clip, clip.start);
+    let triangles = mesh.tris().to_vec();
+    if mesh.points.len() < 3 || triangles.is_empty() {
+        return None;
+    }
+    Some(ClothRestMesh {
+        points: mesh.points,
+        normals: mesh.normals,
+        triangles,
+    })
+}
+
 /// The declarative skin/cage handle overrides of a `handles` text, as the model reads one
 /// ([`kerf_model::handles::read`]: `index_or_name:dx,dy,dz[,rx,ry,rz]`, space- or
 /// semicolon-separated, a keyframed one blended to its time before it comes here), from Kerf
@@ -2123,7 +2198,10 @@ fn at_moment(
     plan: &ClipPlan,
     placement: &Placement,
 ) -> (Mesh, Affine3, Vec<Vector>) {
-    let mesh = Mesh::of(&plan.clip, placement.at());
+    let mut mesh = Mesh::of(&plan.clip, placement.at());
+    if let Some(deformed) = scene.simulated_surfaces.get(&plan.clip.id) {
+        mesh.apply_deformed_positions(deformed);
+    }
     let space = space_at(scene, plan, placement);
     let points = in_world(&mesh, &space);
     (mesh, space, points)
@@ -2149,10 +2227,11 @@ pub(in crate::draw) fn in_the_world(
     placement: &Placement,
 ) -> InWorld {
     let (mesh, _, points) = at_moment(scene, plan, placement);
+    let is_cloth = scene.simulated_surfaces.contains_key(&plan.clip.id);
     InWorld {
         points,
         closed: mesh.closed(),
-        convex: mesh.file.is_none(),
+        convex: mesh.file.is_none() && !mesh.open_sheet && !is_cloth,
         triangles: mesh.tris().to_vec(),
     }
 }

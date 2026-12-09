@@ -1,29 +1,74 @@
-//! Deterministic 3D rigid-body world built directly from a sequence's `physics=dynamic|static`
-//! clips and evaluated through [`kerf_sim::WorldTimeline`].
+//! Deterministic 3D rigid-body and DEC variational cloth/soft-surface simulation built directly
+//! from a sequence's `physics=dynamic|static|cloth` clips and evaluated through
+//! [`kerf_sim::WorldTimeline`] and [`kerf_sim::SurfaceTimeline`].
 
 use super::*;
 use kerf_geom::lie::{Quat, Se3, Twist};
-use kerf_sim::{Constraint, RigidBody, WorldSpec, WorldTimeline, DEFAULT_STEP_FLICKS};
+use kerf_sim::{
+    Constraint, RigidBody, SurfaceMeshSpec, SurfaceTimeline, WorldSpec, WorldTimeline,
+    DEFAULT_STEP_FLICKS,
+};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-/// Physics participation mode declared on a video clip via `physics=none|dynamic|static`.
+/// Maximum welded vertex count simulated per `physics=cloth` clip (guards against accidentally
+/// tagging giant external `.glb` meshes as cloth).
+const MAX_CLOTH_VERTICES: usize = 16_384;
+
+/// Physics participation mode declared on a video clip via `physics=none|dynamic|static|cloth`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::draw) enum PhysicsMode {
     None,
     Dynamic,
     Static,
+    Cloth,
 }
 
 pub(in crate::draw) fn physics_mode(clip: &Clip) -> PhysicsMode {
     match param(clip, "physics") {
         Param::Static(Value::Enum(kind)) if kind == "dynamic" => PhysicsMode::Dynamic,
         Param::Static(Value::Enum(kind)) if kind == "static" => PhysicsMode::Static,
+        Param::Static(Value::Enum(kind)) if kind == "cloth" => PhysicsMode::Cloth,
         _ => PhysicsMode::None,
     }
 }
 
-/// Declarative simulation world extracted from a sequence's 3D physics clips.
+/// Rest-pose boundary pinning mode declared on a `physics=cloth` clip via `cloth_pin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClothPinMode {
+    Top,
+    Corners,
+    Left,
+    Right,
+    None,
+}
+
+fn cloth_pin_mode(clip: &Clip) -> ClothPinMode {
+    match param(clip, "cloth_pin") {
+        Param::Static(Value::Enum(kind)) if kind == "corners" => ClothPinMode::Corners,
+        Param::Static(Value::Enum(kind)) if kind == "left" => ClothPinMode::Left,
+        Param::Static(Value::Enum(kind)) if kind == "right" => ClothPinMode::Right,
+        Param::Static(Value::Enum(kind)) if kind == "none" => ClothPinMode::None,
+        _ => ClothPinMode::Top,
+    }
+}
+
+/// Simulated deformed mesh vertices and smooth area-weighted vertex normals in unscaled
+/// mesh-local frame-height coordinates for one `physics=cloth` clip at a given sequence moment.
+#[derive(Clone, Debug)]
+pub(in crate::draw) struct DeformedSurface {
+    pub points: Vec<Vector>,
+    pub normals: Vec<Vector>,
+}
+
+/// Combined deterministic physics snapshot for a sequence at one moment.
+#[derive(Default)]
+pub(in crate::draw) struct PhysicsSample {
+    pub rigid: HashMap<Id, (Se3, Twist)>,
+    pub surfaces: HashMap<Id, Arc<DeformedSurface>>,
+}
+
+/// Declarative simulation world extracted from a sequence's 3D rigid-body physics clips.
 ///
 /// Shared between the compositor and the MCP director harness so inverse trajectory solving and
 /// live rendering always execute the exact same [`WorldSpec`].
@@ -40,7 +85,7 @@ pub struct SequenceWorldSpec {
     pub size: (u32, u32),
     /// Sequence frame rate.
     pub rate: Rate,
-    /// Content digest covering every physics body & constraint in this sequence.
+    /// Content digest covering every rigid physics body & constraint in this sequence.
     pub digest: u64,
 }
 
@@ -54,31 +99,81 @@ impl SequenceWorldSpec {
     }
 }
 
-/// Stateful per-sequence timeline cache wrapping [`WorldTimeline`].
+struct SurfaceClipRuntime {
+    timeline: SurfaceTimeline,
+    orig_to_welded: Vec<usize>,
+    welded_tris: Vec<[u32; 3]>,
+    welded_rest_normals: Vec<Vector>,
+    inv_scale: [f64; 3],
+    normal_sign: f64,
+}
+
+impl SurfaceClipRuntime {
+    fn sample(&mut self, at: Time) -> Arc<DeformedSurface> {
+        let state = self.timeline.state_at(at);
+        let nw = state.positions.len();
+        let [isx, isy, isz] = self.inv_scale;
+        let mut local_welded = Vec::with_capacity(nw);
+        for p in &state.positions {
+            local_welded.push([p[0] * isx, p[1] * isy, p[2] * isz]);
+        }
+        let mut acc = vec![[0.0f64; 3]; nw];
+        for &[a, b, c] in &self.welded_tris {
+            let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+            let e1 = minus(local_welded[ib], local_welded[ia]);
+            let e2 = minus(local_welded[ic], local_welded[ia]);
+            let fn_area = times(cross(e1, e2), self.normal_sign);
+            if fn_area.iter().all(|v| v.is_finite()) {
+                acc[ia] = add(acc[ia], fn_area);
+                acc[ib] = add(acc[ib], fn_area);
+                acc[ic] = add(acc[ic], fn_area);
+            }
+        }
+        let mut welded_normals = Vec::with_capacity(nw);
+        for i in 0..nw {
+            let n2 = dot(acc[i], acc[i]);
+            if n2.is_finite() && n2 > 1e-24 {
+                welded_normals.push(times(acc[i], 1.0 / n2.sqrt()));
+            } else {
+                welded_normals.push(self.welded_rest_normals[i]);
+            }
+        }
+        let orig_n = self.orig_to_welded.len();
+        let mut points = Vec::with_capacity(orig_n);
+        let mut normals = Vec::with_capacity(orig_n);
+        for &w in &self.orig_to_welded {
+            points.push(local_welded[w]);
+            normals.push(welded_normals[w]);
+        }
+        Arc::new(DeformedSurface { points, normals })
+    }
+}
+
+/// Stateful per-sequence physics cache wrapping rigid-body [`WorldTimeline`] and DEC cloth
+/// [`SurfaceTimeline`] instances.
 pub(in crate::draw) struct PhysicsWorld {
-    dynamic_clips: Vec<(Id, usize)>,
-    timeline: WorldTimeline,
+    rigid: Option<(Vec<(Id, usize)>, WorldTimeline)>,
+    surfaces: HashMap<Id, SurfaceClipRuntime>,
 }
 
 impl PhysicsWorld {
-    pub(in crate::draw) fn from_spec(world: SequenceWorldSpec) -> Self {
-        Self {
-            dynamic_clips: world.dynamic_clips,
-            timeline: WorldTimeline::new(world.spec, 12, 128),
-        }
-    }
-
-    /// Deterministically sample `(pose, twist)` in frame-height world coordinates for every
-    /// dynamic clip at sequence time `at`.
-    pub(in crate::draw) fn sample(&mut self, at: Time) -> HashMap<Id, (Se3, Twist)> {
-        let state = self.timeline.state_at(at);
-        let mut out = HashMap::with_capacity(self.dynamic_clips.len());
-        for (id, idx) in &self.dynamic_clips {
-            if let Some(body) = state.bodies.get(*idx) {
-                out.insert(id.clone(), (body.pose, body.twist));
+    /// Deterministically sample rigid-body poses and deformed cloth surfaces at sequence time `at`.
+    pub(in crate::draw) fn sample(&mut self, at: Time) -> PhysicsSample {
+        let mut rigid = HashMap::new();
+        if let Some((dynamic_clips, timeline)) = self.rigid.as_mut() {
+            let state = timeline.state_at(at);
+            rigid.reserve(dynamic_clips.len());
+            for (id, idx) in dynamic_clips.iter() {
+                if let Some(body) = state.bodies.get(*idx) {
+                    rigid.insert(id.clone(), (body.pose, body.twist));
+                }
             }
         }
-        out
+        let mut surfaces = HashMap::with_capacity(self.surfaces.len());
+        for (id, rt) in &mut self.surfaces {
+            surfaces.insert(id.clone(), rt.sample(at));
+        }
+        PhysicsSample { rigid, surfaces }
     }
 }
 
@@ -139,7 +234,7 @@ pub(in crate::draw) fn build_sequence_world(
             let plan = &shown.plan;
             let clip = &plan.clip;
             let mode = physics_mode(clip);
-            if mode == PhysicsMode::None || !plan.three_d {
+            if matches!(mode, PhysicsMode::None | PhysicsMode::Cloth) || !plan.three_d {
                 continue;
             }
             if body_by_clip.contains_key(&clip.id) {
@@ -401,4 +496,338 @@ pub(in crate::draw) fn build_sequence_world(
         rate,
         digest: hasher.finish(),
     })
+}
+
+struct WeldedClothMesh {
+    points: Vec<[f64; 3]>,
+    rest_normals: Vec<Vector>,
+    triangles: Vec<[u32; 3]>,
+    orig_to_welded: Vec<usize>,
+    normal_sign: f64,
+}
+
+/// Weld coincident vertices (quantized to `1e-6` frame heights) so glTF UV seams and box edges
+/// simulate as one watertight DEC manifold without tearing, while preserving exact original-to-welded
+/// mapping so all UVs, textures, and PBR parts stay intact.
+fn weld_cloth_mesh(
+    points: &[Vector],
+    normals: &[Vector],
+    triangles: &[[u32; 3]],
+    scale: [f64; 3],
+) -> Option<WeldedClothMesh> {
+    const QUANT: f64 = 1_000_000.0;
+    let [sx, sy, sz] = scale;
+    let mut map: HashMap<[i64; 3], u32> = HashMap::with_capacity(points.len());
+    let mut welded_pts: Vec<[f64; 3]> = Vec::new();
+    let mut welded_norm_acc: Vec<Vector> = Vec::new();
+    let mut orig_to_welded = Vec::with_capacity(points.len());
+
+    for (idx, p) in points.iter().enumerate() {
+        let sp = [p[0] * sx, p[1] * sy, p[2] * sz];
+        if !sp.iter().all(|c| c.is_finite() && c.abs() <= 1e9) {
+            return None;
+        }
+        let key = [
+            (sp[0] * QUANT).round() as i64,
+            (sp[1] * QUANT).round() as i64,
+            (sp[2] * QUANT).round() as i64,
+        ];
+        let w_idx = if let Some(&existing) = map.get(&key) {
+            existing as usize
+        } else {
+            let next = welded_pts.len();
+            if next >= MAX_CLOTH_VERTICES {
+                return None;
+            }
+            map.insert(key, next as u32);
+            welded_pts.push(sp);
+            welded_norm_acc.push([0.0; 3]);
+            next
+        };
+        orig_to_welded.push(w_idx);
+        let n = normals.get(idx).copied().unwrap_or([0.0, 0.0, -1.0]);
+        if n.iter().all(|c| c.is_finite()) {
+            welded_norm_acc[w_idx] = add(welded_norm_acc[w_idx], n);
+        }
+    }
+
+    if welded_pts.len() < 3 {
+        return None;
+    }
+
+    let welded_rest_normals: Vec<Vector> = welded_norm_acc
+        .into_iter()
+        .map(|n| {
+            let n2 = dot(n, n);
+            if n2.is_finite() && n2 > 1e-24 {
+                times(n, 1.0 / n2.sqrt())
+            } else {
+                [0.0, 0.0, -1.0]
+            }
+        })
+        .collect();
+
+    let mut welded_tris = Vec::with_capacity(triangles.len());
+    let mut align_sum = 0.0f64;
+    for &[a, b, c] in triangles {
+        let (Some(&wa), Some(&wb), Some(&wc)) = (
+            orig_to_welded.get(a as usize),
+            orig_to_welded.get(b as usize),
+            orig_to_welded.get(c as usize),
+        ) else {
+            continue;
+        };
+        if wa == wb || wb == wc || wc == wa {
+            continue;
+        }
+        let e1 = minus(welded_pts[wb], welded_pts[wa]);
+        let e2 = minus(welded_pts[wc], welded_pts[wa]);
+        let gn = cross(e1, e2);
+        let avg_n = add(
+            add(welded_rest_normals[wa], welded_rest_normals[wb]),
+            welded_rest_normals[wc],
+        );
+        align_sum += dot(gn, avg_n);
+        welded_tris.push([wa as u32, wb as u32, wc as u32]);
+    }
+    if welded_tris.is_empty() {
+        return None;
+    }
+    let normal_sign = if align_sum < 0.0 { -1.0 } else { 1.0 };
+    Some(WeldedClothMesh {
+        points: welded_pts,
+        rest_normals: welded_rest_normals,
+        triangles: welded_tris,
+        orig_to_welded,
+        normal_sign,
+    })
+}
+
+/// Pin rest-pose boundary vertices according to `cloth_pin` (`+Y` down, so `min_y` is top).
+fn apply_cloth_pins(points: &[[f64; 3]], mode: ClothPinMode, pinned: &mut [bool]) {
+    if mode == ClothPinMode::None || points.is_empty() {
+        return;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in points {
+        min_x = min_x.min(p[0]);
+        max_x = max_x.max(p[0]);
+        min_y = min_y.min(p[1]);
+        max_y = max_y.max(p[1]);
+    }
+    let span_x = (max_x - min_x).max(1e-6);
+    let span_y = (max_y - min_y).max(1e-6);
+    const EDGE_TOL: f64 = 0.015;
+    match mode {
+        ClothPinMode::Top => {
+            let cutoff = min_y + EDGE_TOL * span_y;
+            for (i, p) in points.iter().enumerate() {
+                if p[1] <= cutoff {
+                    pinned[i] = true;
+                }
+            }
+        }
+        ClothPinMode::Corners => {
+            let cutoff = min_y + EDGE_TOL * span_y;
+            let mut top_min_x = f64::INFINITY;
+            let mut top_max_x = f64::NEG_INFINITY;
+            for p in points {
+                if p[1] <= cutoff {
+                    top_min_x = top_min_x.min(p[0]);
+                    top_max_x = top_max_x.max(p[0]);
+                }
+            }
+            if top_min_x.is_finite() && top_max_x.is_finite() {
+                let x_tol = 1e-4 * span_x;
+                for (i, p) in points.iter().enumerate() {
+                    if p[1] <= cutoff
+                        && ((p[0] - top_min_x).abs() <= x_tol || (p[0] - top_max_x).abs() <= x_tol)
+                    {
+                        pinned[i] = true;
+                    }
+                }
+            }
+        }
+        ClothPinMode::Left => {
+            let cutoff = min_x + EDGE_TOL * span_x;
+            for (i, p) in points.iter().enumerate() {
+                if p[0] <= cutoff {
+                    pinned[i] = true;
+                }
+            }
+        }
+        ClothPinMode::Right => {
+            let cutoff = max_x - EDGE_TOL * span_x;
+            for (i, p) in points.iter().enumerate() {
+                if p[0] >= cutoff {
+                    pinned[i] = true;
+                }
+            }
+        }
+        ClothPinMode::None => {}
+    }
+}
+
+/// Build the unified per-sequence [`PhysicsWorld`] (rigid bodies + DEC variational cloth surfaces)
+/// and combined content digest for cache invalidation.
+pub(in crate::draw) fn build_sequence_physics(
+    tracks: &[TrackPlan],
+    rigs: &HashMap<Id, Rig>,
+    canvas: (u32, u32),
+    rate: Rate,
+) -> Option<(PhysicsWorld, u64)> {
+    let rigid_spec = build_sequence_world(tracks, rigs, canvas, rate);
+    let canvas_f = (f64::from(canvas.0.max(1)), f64::from(canvas.1.max(1)));
+
+    let mut surfaces: HashMap<Id, SurfaceClipRuntime> = HashMap::new();
+    let mut hasher = DefaultHasher::new();
+    if let Some(ref w) = rigid_spec {
+        1u8.hash(&mut hasher);
+        w.digest.hash(&mut hasher);
+    } else {
+        0u8.hash(&mut hasher);
+    }
+
+    for track in tracks.iter().filter(|t| t.shows) {
+        for shown in &track.shown {
+            let plan = &shown.plan;
+            let clip = &plan.clip;
+            if physics_mode(clip) != PhysicsMode::Cloth || !matches!(plan.source, Source::Mesh) {
+                continue;
+            }
+            if surfaces.contains_key(&clip.id) {
+                continue;
+            }
+            let Some(super::mesh::ClothRestMesh {
+                points: rest_pts,
+                normals: rest_norms,
+                triangles: rest_tris,
+            }) = super::mesh::cloth_rest_mesh(clip)
+            else {
+                continue;
+            };
+            let read = |name: &str| number(&param(clip, name).value_at(Time::ZERO));
+            let (pose, _) = initial_pose_and_extents(clip, plan.size, plan.fit, canvas_f);
+            let scale = read("scale").abs().max(1e-3);
+            let sx = scale * read("scale_x").abs().max(1e-3);
+            let sy = scale * read("scale_y").abs().max(1e-3);
+            let sz = (sx * sy).sqrt();
+
+            let Some(WeldedClothMesh {
+                points: welded_pts,
+                rest_normals: welded_rest_normals,
+                triangles: welded_tris,
+                orig_to_welded,
+                normal_sign,
+            }) = weld_cloth_mesh(&rest_pts, &rest_norms, &rest_tris, [sx, sy, sz])
+            else {
+                continue;
+            };
+            let pin_mode = cloth_pin_mode(clip);
+            let mut pinned = vec![false; welded_pts.len()];
+            apply_cloth_pins(&welded_pts, pin_mode, &mut pinned);
+
+            let Ok(mut spec) =
+                SurfaceMeshSpec::try_new(welded_pts, welded_tris.clone(), DEFAULT_STEP_FLICKS)
+            else {
+                continue;
+            };
+            let total_area = spec.operator().total_area();
+            if !(total_area.is_finite() && total_area > 1e-12) {
+                continue;
+            }
+
+            let mass = read("mass").max(0.01);
+            let gravity_y = read("world_gravity");
+            let wind_x = read("wind_x");
+            let wind_z = read("wind_z");
+            let stretch = read("stretch").max(0.0);
+            let bending = read("bending").max(0.0);
+            let linear_drag = read("linear_drag").max(0.0);
+            let vel_world = [read("vel_x"), read("vel_y"), read("vel_z")];
+            let spawn_flicks = clip.start.flicks().max(0);
+
+            // Rotate world acceleration & initial velocity into the mesh's local orthonormal frame
+            // so tilted or rotated cloths still drape downward in world space.
+            let [rx, ry, rz] = pose.rot.to_basis();
+            let acc_world = [wind_x, gravity_y, wind_z];
+            let acc_local = [dot(acc_world, rx), dot(acc_world, ry), dot(acc_world, rz)];
+            let vel_local = [dot(vel_world, rx), dot(vel_world, ry), dot(vel_world, rz)];
+
+            spec.area_density = (mass / total_area).clamp(1e-6, 1e8);
+            spec.gravity = acc_local;
+            spec.stretch_stiffness = stretch;
+            spec.bending_stiffness = bending;
+            spec.linear_damping = linear_drag;
+            spec.pinned = pinned;
+
+            let mut init = spec.initial_state();
+            let v_mass = spec.operator().mass();
+            for i in 0..init.velocities.len() {
+                if !spec.pinned[i] && v_mass[i] > 0.0 {
+                    init.velocities[i] = vel_local;
+                }
+            }
+            let Ok(timeline) = SurfaceTimeline::try_new(spec, init, spawn_flicks, 6, 64) else {
+                continue;
+            };
+
+            // Hash every deterministic cloth property into the sequence physics digest.
+            clip.id.hash(&mut hasher);
+            (PhysicsMode::Cloth as u8).hash(&mut hasher);
+            (pin_mode as u8).hash(&mut hasher);
+            spawn_flicks.hash(&mut hasher);
+            rest_pts.len().hash(&mut hasher);
+            welded_tris.len().hash(&mut hasher);
+            let stride = (rest_pts.len() / 64).max(1);
+            for p in rest_pts.iter().step_by(stride) {
+                for c in p {
+                    c.to_bits().hash(&mut hasher);
+                }
+            }
+            for v in [
+                sx,
+                sy,
+                sz,
+                mass,
+                gravity_y,
+                wind_x,
+                wind_z,
+                stretch,
+                bending,
+                linear_drag,
+                vel_world[0],
+                vel_world[1],
+                vel_world[2],
+                pose.rot.w,
+                pose.rot.x,
+                pose.rot.y,
+                pose.rot.z,
+            ] {
+                v.to_bits().hash(&mut hasher);
+            }
+
+            surfaces.insert(
+                clip.id.clone(),
+                SurfaceClipRuntime {
+                    timeline,
+                    orig_to_welded,
+                    welded_tris,
+                    welded_rest_normals,
+                    inv_scale: [1.0 / sx, 1.0 / sy, 1.0 / sz],
+                    normal_sign,
+                },
+            );
+        }
+    }
+
+    if rigid_spec.is_none() && surfaces.is_empty() {
+        return None;
+    }
+
+    let rigid = rigid_spec.map(|w| (w.dynamic_clips, WorldTimeline::new(w.spec, 12, 128)));
+    Some((PhysicsWorld { rigid, surfaces }, hasher.finish()))
 }
