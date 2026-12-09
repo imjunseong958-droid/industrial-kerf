@@ -677,4 +677,104 @@ mod tests {
             assert_eq!(interpolate(&p, &q, 0.5).px.len(), w * h * 4);
         }
     }
+
+    /// A picture of hashed blobs moved by `(dx, dy)`, its light and coverage from `seed`.
+    fn blobs(w: usize, h: usize, dx: f32, dy: f32, seed: u32) -> Image {
+        let mut img = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let (u, v) = (x as f32 - dx, y as f32 - dy);
+                let cell = |s: u32| {
+                    kerf_raster::hash_noise(
+                        (u.floor() as i64).div_euclid(5) as u32,
+                        (v.floor() as i64).div_euclid(4) as u32,
+                        seed * 4 + s,
+                    )
+                };
+                let a = 0.3 + 0.7 * cell(3);
+                let i = (y * w + x) * 4;
+                img.px[i..i + 4].copy_from_slice(&[2.0 * cell(0) * a, cell(1) * a, cell(2) * a, a]);
+            }
+        }
+        img
+    }
+
+    fn bits(img: &Image) -> Vec<u32> {
+        img.px.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn interpolate_is_the_shared_one() {
+        let sizes = [
+            (1, 1),
+            (2, 1),
+            (3, 2),
+            (17, 9),
+            (64, 48),
+            (160, 96),
+            (700, 260),
+        ];
+        for (k, &(w, h)) in sizes.iter().enumerate() {
+            let seed = k as u32;
+            let pairs = [
+                (blobs(w, h, 0.0, 0.0, seed), blobs(w, h, 4.5, -2.0, seed)),
+                (texture(w, h, 0.0, 0.0), texture(w, h, -7.0, 3.0)),
+                (blobs(w, h, 0.0, 0.0, seed), blobs(w, h, 0.0, 0.0, seed + 9)),
+            ];
+            for (a, b) in &pairs {
+                for t in [0.0f32, 0.25, 0.5, 0.73, 1.0, -1.0, 7.0, f32::NAN] {
+                    let old = interpolate(a, b, t);
+                    let new = kerf_raster::flow::interpolate(a, b, t);
+                    assert_eq!((old.w, old.h, old.encoding), (new.w, new.h, new.encoding));
+                    assert!(bits(&old) == bits(&new), "{w}x{h} t={t}");
+                }
+            }
+        }
+        let (a, mut b) = (blobs(64, 48, 0.0, 0.0, 3), blobs(64, 48, 2.0, 1.0, 3));
+        b.px[40] = f32::NAN;
+        b.px[41] = f32::INFINITY;
+        b.px[45] = -f32::INFINITY;
+        let small = blobs(16, 48, 0.0, 0.0, 3);
+        for (p, q) in [(&a, &b), (&a, &small)] {
+            let (old, new) = (
+                interpolate(p, q, 0.5),
+                kerf_raster::flow::interpolate(p, q, 0.5),
+            );
+            assert!(bits(&old) == bits(&new));
+        }
+    }
+
+    /// The digest the pinning test in `kerf_raster::flow` is to keep, from the code here, and the
+    /// time a 1080p frame takes here and there.
+    #[test]
+    #[ignore = "prints a digest and timings"]
+    fn digest_and_timing() {
+        let digest = |img: &Image| {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for v in &img.px {
+                for b in v.to_bits().to_le_bytes() {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            h
+        };
+        let (a, b) = (blobs(700, 260, 0.0, 0.0, 6), blobs(700, 260, 4.5, -2.0, 6));
+        for t in [0.25f32, 0.5] {
+            println!("flow {t}: {:#018x}", digest(&interpolate(&a, &b, t)));
+        }
+        let (a, b) = (
+            blobs(1920, 1080, 0.0, 0.0, 1),
+            blobs(1920, 1080, 6.0, -3.0, 1),
+        );
+        let (mut best_old, mut best_new) = (f64::INFINITY, f64::INFINITY);
+        for _ in 0..5 {
+            let start = std::time::Instant::now();
+            std::hint::black_box(interpolate(&a, &b, 0.5));
+            best_old = best_old.min(start.elapsed().as_secs_f64() * 1000.0);
+            let start = std::time::Instant::now();
+            std::hint::black_box(kerf_raster::flow::interpolate(&a, &b, 0.5));
+            best_new = best_new.min(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("flow 1080p: old {best_old:.1} ms, new {best_new:.1} ms");
+    }
 }
