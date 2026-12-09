@@ -694,6 +694,213 @@ fn a_stale_proposal_is_rejected_at_the_revision_the_editor_is_at() {
     assert_eq!(pending(rejected), 0);
 }
 
+/// A proposal an agent makes reaches the editor as kerfd tells the bridge it was made, not at
+/// the bridge's next look: each of several comes in a `state` well within the half second
+/// the bridge once asked kerfd every.
+#[test]
+fn a_proposal_made_reaches_the_editor_as_kerfd_tells_of_it() {
+    let project = Project::new("told");
+    let mut editor = Editor::open(&project.0);
+    ready(&mut editor);
+    let client = RuntimeClient::new(&project.0).unwrap();
+    editor.state("the project", |_| true);
+    let mut took = Vec::new();
+    for at in 0..6 {
+        // Quiet for a moment first, so that no look the bridge takes of its own is due.
+        std::thread::sleep(Duration::from_millis(700));
+        editor.forget("state");
+        let revision = client.get_state().unwrap().revision;
+        let made = Instant::now();
+        let staged = client
+            .stage_script_proposal(
+                &format!("agent-{at}"),
+                revision,
+                &format!("marker add at={at}f name=\"m{at}\""),
+                None,
+            )
+            .unwrap();
+        let id = staged.proposals[0].proposal_id.clone();
+        editor.state("the proposal", |snapshot| proposal(snapshot, &id).is_some());
+        took.push(made.elapsed());
+    }
+    took.sort();
+    let middle = took[took.len() / 2];
+    assert!(
+        middle < Duration::from_millis(250) && took.iter().all(|t| *t < Duration::from_secs(2)),
+        "{took:?}"
+    );
+}
+
+/// The files of a project folder, each by what it holds.
+fn files_of(directory: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut folders = vec![directory.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if let Ok(bytes) = fs::read(&path) {
+                files.insert(path, bytes);
+            }
+        }
+    }
+    files
+}
+
+impl Editor {
+    /// The `preview` that says the viewer plays `proposal` previewed live, on `side`.
+    fn live(&mut self, proposal: &str, side: &str) -> Value {
+        self.expect("the proposal previewed live", |event| {
+            event["type"] == "preview"
+                && ["ready", "live"].contains(&event["status"].as_str().unwrap_or(""))
+                && event["proposalId"] == proposal
+                && event["side"] == side
+        })
+    }
+
+    /// The `preview` that says the proposal previewed live is no longer.
+    fn ended(&mut self, proposal: &str) -> Value {
+        self.expect("the live preview ended", |event| {
+            event["type"] == "preview"
+                && event["status"] == "exited"
+                && event["proposalId"] == proposal
+        })
+    }
+}
+
+/// A proposal previewed live plays what accepting it makes, frame for frame, at once and
+/// with nothing written to the project folder; either side of it is shown in turn; and it
+/// ends as it can no longer be accepted as it is (another chosen, rejected, made out of date,
+/// accepted, or left), leaving the project as it is in the viewer.
+#[test]
+fn a_proposal_previews_live_as_accepting_it_makes_it_and_ends_when_it_cannot_be_accepted() {
+    let Some(project) = tone_project("live") else {
+        return;
+    };
+    let mut editor = Editor::open(&project.0);
+    ready(&mut editor);
+    let client = RuntimeClient::new(&project.0).unwrap();
+    editor.state("the project", |_| true);
+    let program = editor.frame_at(1.0);
+
+    // Proposals of several kinds: each previewed is, frame for frame, what accepting it makes.
+    for (at, (script, position)) in [
+        ("set c1 opacity=0.25", 1.0),
+        ("move c1 by=+12f", 0.25),
+        ("insert gen=solid at=0f dur=24f on=V1 as=g1", 0.5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let revision = client.get_state().unwrap().revision;
+        let id = client
+            .stage_script_proposal(&format!("kind-{at}"), revision, script, None)
+            .unwrap()
+            .proposals[0]
+            .proposal_id
+            .clone();
+        editor.state("the proposal", |snapshot| proposal(snapshot, &id).is_some());
+        let before = files_of(&project.0);
+        editor.forget("preview");
+        editor.send(json!({"type": "preview_live", "proposalId": id}));
+        editor.live(&id, "proposed");
+        let previewed = editor.frame_at(position);
+        // The other side, and back: the project as it is, then the proposal again.
+        assert!(crate::send(
+            &mut editor.bridge,
+            &json!({"type": "preview_side", "side": "committed"})
+        ));
+        editor.live(&id, "committed");
+        let committed = editor.frame_at(position);
+        assert!(crate::send(
+            &mut editor.bridge,
+            &json!({"type": "preview_side", "side": "proposed"})
+        ));
+        editor.live(&id, "proposed");
+        assert_eq!(editor.frame_at(position), previewed, "{script}");
+        assert_ne!(committed, previewed, "{script} changes the picture");
+        assert_eq!(
+            files_of(&project.0),
+            before,
+            "previewing {script} wrote nothing"
+        );
+
+        // Accepted, the preview ends and the program plays what it showed.
+        editor.forget("state");
+        editor.send(json!({"type": "accept", "proposalId": id, "revision": revision}));
+        editor.ended(&id);
+        editor.state("the accept", |snapshot| {
+            snapshot["revision"].as_u64() > Some(revision)
+        });
+        assert_eq!(editor.frame_at(position), previewed, "{script}, accepted");
+    }
+    assert_ne!(editor.frame_at(1.0), program);
+
+    // Another chosen replaces it; rejected, it ends.
+    let revision = client.get_state().unwrap().revision;
+    let stage = |key: &str, script: &str| {
+        client
+            .stage_script_proposal(key, revision, script, None)
+            .unwrap()
+            .proposals[0]
+            .proposal_id
+            .clone()
+    };
+    let first = stage("first", "set c1 opacity=0.5");
+    let second = stage("second", "set c1 opacity=0.75");
+    editor.state("both", |snapshot| pending(snapshot) == 2);
+    editor.forget("preview");
+    editor.send(json!({"type": "preview_live", "proposalId": first}));
+    editor.live(&first, "proposed");
+    editor.send(json!({"type": "preview_live", "proposalId": second}));
+    editor.live(&second, "proposed");
+    editor.send(json!({"type": "reject", "proposalId": second, "revision": revision}));
+    editor.ended(&second);
+
+    // Made out of date by an edit, it ends, and is refused once out of date.
+    editor.send(json!({"type": "preview_live", "proposalId": first}));
+    editor.live(&first, "proposed");
+    client
+        .apply_script_request("ui", "edit", "marker add at=0f name=\"later\"", revision)
+        .unwrap();
+    editor.ended(&first);
+    editor.forget("error");
+    editor.send(json!({"type": "preview_live", "proposalId": first}));
+    let refused = editor.expect("the refusal", |event| event["type"] == "error");
+    assert_eq!(refused["command"], "preview_live");
+    assert_eq!(refused["code"], "PROPOSAL_STALE");
+    // With none previewed there is no side to show.
+    assert!(!crate::send(
+        &mut editor.bridge,
+        &json!({"type": "preview_side", "side": "committed"})
+    ));
+
+    // Left, it ends.
+    let revision = client.get_state().unwrap().revision;
+    let third = client
+        .stage_script_proposal("third", revision, "set c1 opacity=0.4", None)
+        .unwrap()
+        .proposals[0]
+        .proposal_id
+        .clone();
+    editor.state("the third", |snapshot| proposal(snapshot, &third).is_some());
+    editor.send(json!({"type": "preview_live", "proposalId": third}));
+    editor.live(&third, "proposed");
+    editor.send(json!({"type": "preview_live"}));
+    editor.ended(&third);
+    editor.send(json!({"type": "preview_live", "proposalId": third}));
+    editor.live(&third, "proposed");
+    editor.send(json!({"type": "preview_exit"}));
+    editor.expect("the preview left", |event| {
+        event["type"] == "preview" && event["status"] == "exited"
+    });
+    assert!(!crate::send(
+        &mut editor.bridge,
+        &json!({"type": "preview_side", "side": "proposed"})
+    ));
+}
+
 /// What the viewer says when it opens something to play: a preview shown,
 /// or the program again.
 fn opened(event: &Value) -> bool {

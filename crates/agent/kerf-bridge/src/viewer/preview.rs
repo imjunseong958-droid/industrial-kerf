@@ -351,7 +351,9 @@ fn exited_preview(shared: &Shared, tx: &Outbox) {
             .lock()
             .is_ok_and(|shown| shown.is_some());
         let waiting = matches!(*slot, Some(MediaProject::Rendered(..)));
-        if showing || waiting {
+        // A proposal previewed live ends too.
+        let live = super::live::end_held(shared).is_some();
+        if showing || waiting || live {
             // A preview finishing now is of the program as it was.
             shared.revision.fetch_add(1, Ordering::SeqCst);
             install_project(shared, &mut slot, MediaProject::Native(model));
@@ -379,13 +381,17 @@ pub(crate) fn cancel_preview(shared: &Shared) {
     }
 }
 
-/// Put `project` in the media slot. A rendered preview it replaces there was
-/// never opened, so its file goes now.
+/// Put `project` in the media slot, which the caller holds. A rendered preview it replaces
+/// there was never opened, so its file goes now; a rendered preview put there ends the
+/// proposal previewed live, as it takes the viewer's place.
 pub(crate) fn install_project(
     shared: &Shared,
     slot: &mut Option<MediaProject>,
     project: MediaProject,
 ) {
+    if matches!(project, MediaProject::Rendered(..)) {
+        super::live::end_held(shared);
+    }
     if let Some(MediaProject::Rendered(_, file, _)) = slot.replace(project) {
         discard_preview(shared, file);
     }

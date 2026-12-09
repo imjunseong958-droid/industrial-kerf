@@ -3,33 +3,54 @@
 //! viewer's project with it.
 
 use crate::event::{ConnectionStatus, Snapshot};
-use crate::viewer::preview::{self, install_project, preview_unstarted};
+use crate::viewer::live;
+use crate::viewer::preview::{self, preview_unstarted};
 use crate::wake::Outbox;
 use crate::{
-    analysis, emit, error, key, media, paperwork, presets, queue, recipes, takes, tracks, Command,
-    CommandName, Event, MediaProject, Shared,
+    analysis, emit, error, key, media, paperwork, presets, proposed, queue, recipes, takes, tracks,
+    Command, CommandName, Event, Shared,
 };
 use kerf_mcp::{KerfMcpRouter, PresetInspection, ToolError};
+use kerf_model::Project;
 use kerf_runtime::{RuntimeClient, StateSnapshot};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-fn publish(state: StateSnapshot, shared: &Arc<Shared>, tx: &Outbox, previous: &mut Option<Value>) {
-    publish_snapshot(state, shared, tx, previous, false);
+/// What the runtime worker published last: the snapshot as JSON, to publish again only what
+/// changed; the state it was of; what the open proposals make of its document, each worked
+/// out once; and the project as it is, its media paths resolved, as the viewer plays it.
+#[derive(Default)]
+struct Published {
+    snapshot: Option<Value>,
+    state: Option<StateSnapshot>,
+    made: proposed::Made,
+    committed: Option<Arc<Project>>,
+}
+
+impl Published {
+    /// Publish the next state in full, as though none had been published: the viewer's
+    /// project is opened again.
+    fn forget(&mut self) {
+        self.snapshot = None;
+    }
+}
+
+fn publish(state: StateSnapshot, shared: &Arc<Shared>, tx: &Outbox, published: &mut Published) {
+    publish_snapshot(state, shared, tx, published, false);
 }
 
 fn publish_force(
     state: StateSnapshot,
     shared: &Arc<Shared>,
     tx: &Outbox,
-    previous: &mut Option<Value>,
+    published: &mut Published,
 ) {
-    publish_snapshot(state, shared, tx, previous, true);
+    publish_snapshot(state, shared, tx, published, true);
 }
 
 /// Fetch authoritative state for the bridge's currently selected sequence, falling back to the
@@ -55,11 +76,11 @@ fn publish_snapshot(
     state: StateSnapshot,
     shared: &Arc<Shared>,
     tx: &Outbox,
-    previous: &mut Option<Value>,
+    published: &mut Published,
     force: bool,
 ) {
     let snapshot = serde_json::to_value(&state).unwrap_or_default();
-    if !force && previous.as_ref() == Some(&snapshot) {
+    if !force && published.snapshot.as_ref() == Some(&snapshot) {
         return;
     }
 
@@ -71,12 +92,11 @@ fn publish_snapshot(
         .or_else(|| shared.active_sequence());
     // Proposal-only refreshes must not reopen decoders or interrupt playback,
     // while document edits OR switching active sequences must reopen playback.
+    let previous = published.snapshot.as_ref();
     let prev_doc = previous
-        .as_ref()
         .and_then(|snapshot| snapshot.get("document"))
         .and_then(Value::as_str);
     let prev_seq = previous
-        .as_ref()
         .and_then(|snapshot| snapshot.get("timeline"))
         .and_then(|tl| tl.get("sequence"))
         .and_then(Value::as_str);
@@ -97,64 +117,93 @@ fn publish_snapshot(
                 if let Ok(mut model) = shared.model.lock() {
                     *model = Some(project.clone());
                 }
-                if let Ok(mut slot) = shared.viewer.project.lock() {
-                    shared.revision.fetch_add(1, Ordering::SeqCst);
-                    install_project(shared, &mut slot, MediaProject::Native(project));
-                }
-                crate::viewer::neural::refresh_if_active(shared, tx);
+                published.committed = Some(Arc::new(project));
             }
-            Err(err) => error(tx, err.message),
+            Err(err) => {
+                published.committed = None;
+                error(tx, err.message);
+            }
         }
     }
-    *previous = Some(snapshot);
+    let (proposal_timeline, proposal_timelines) =
+        published
+            .made
+            .timelines(&state, &catalog, active_seq.as_deref(), &shared.directory);
+    if let Some(committed) = published.committed.clone() {
+        show_program(
+            shared,
+            tx,
+            &state,
+            committed,
+            &mut published.made,
+            project_changed,
+        );
+    }
+    if project_changed {
+        crate::viewer::neural::refresh_if_active(shared, tx);
+    }
+    published.snapshot = Some(snapshot);
     emit(
         tx,
         Event::State {
-            snapshot: Box::new(snapshot_of(&state, &catalog, active_seq.as_deref())),
+            snapshot: Box::new(snapshot_of(&state, proposal_timeline, proposal_timelines)),
         },
     );
+    published.state = Some(state);
+}
+
+/// What the viewer shows of the project as `state` has it (`committed`): the project itself,
+/// opened again where it changed (`changed`), or the proposal previewed live, made again on it
+/// while it can still be accepted as it is, and ended where it cannot (`viewer::live`).
+fn show_program(
+    shared: &Shared,
+    tx: &Outbox,
+    state: &StateSnapshot,
+    committed: Arc<Project>,
+    made: &mut proposed::Made,
+    changed: bool,
+) {
+    let Some((id, made_on)) = live::previewed(shared) else {
+        if changed {
+            live::program(shared, tx, committed, state.revision, None, true);
+        }
+        return;
+    };
+    match proposed::acceptable(state, &id) {
+        // Previewed on this very project: it goes on as it is.
+        Some(_) if !changed && made_on == state.revision => {}
+        Some(script) => {
+            let proposed = made
+                .project(&id, script, &shared.catalog(), &shared.directory)
+                .map(|proposed| (id, resolved(shared, &proposed)));
+            live::program(shared, tx, committed, state.revision, proposed, changed);
+        }
+        None => live::program(shared, tx, committed, state.revision, None, changed),
+    }
+}
+
+/// `project` with its media paths resolved against the project folder, as the viewer plays it.
+fn resolved(shared: &Shared, project: &Project) -> Arc<Project> {
+    let mut project = project.clone();
+    kerf_runtime::resolve_media_paths_with_catalog(
+        &mut project,
+        &shared.catalog(),
+        &shared.directory,
+    );
+    Arc::new(project)
 }
 
 /// The `state` event's snapshot: the state, and each open proposal's timeline beside the
 /// current one, so the editor can show proposals on the timeline before they are
 /// accepted: `proposalTimelines` by proposal id (an open proposal's earlier versions too,
 /// while they were made on this revision), and `proposalTimeline` for the pending
-/// proposal. The lists a state leaves out while empty are always there.
+/// proposal ([`proposed::Made::timelines`]). The lists a state leaves out while empty are
+/// always there.
 fn snapshot_of(
     state: &StateSnapshot,
-    catalog: &kerf_model::Catalog,
-    sequence: Option<&str>,
+    proposal_timeline: Option<kerf_runtime::TimelineView>,
+    proposal_timelines: std::collections::BTreeMap<String, kerf_runtime::TimelineView>,
 ) -> Snapshot {
-    let proposal_timeline = match &state.pending_proposal {
-        Some(kerf_runtime::PendingProposal::Pending { script, .. }) => {
-            kerf_runtime::proposal_timeline_view_for_with_catalog(
-                &state.document,
-                script,
-                catalog,
-                sequence,
-            )
-            .ok()
-        }
-        _ => None,
-    };
-    let mut proposal_timelines = std::collections::BTreeMap::new();
-    for entry in state.proposals.iter().filter(|entry| entry.is_pending()) {
-        let earlier = entry.versions.iter().filter(|version| {
-            version.proposal_id != entry.proposal_id && version.base_revision == state.revision
-        });
-        let scripts = std::iter::once((&entry.proposal_id, &entry.script))
-            .chain(earlier.map(|version| (&version.proposal_id, &version.script)));
-        for (id, script) in scripts {
-            if let Ok(timeline) = kerf_runtime::proposal_timeline_view_for_with_catalog(
-                &state.document,
-                script,
-                catalog,
-                sequence,
-            ) {
-                proposal_timelines.insert(id.clone(), timeline);
-            }
-        }
-    }
     Snapshot {
         document: state.document.clone(),
         // kerfd's timeline view, as its own TimelineView wrote it.
@@ -189,7 +238,7 @@ fn connect_runtime(
     binary: &std::path::Path,
     tx: &Outbox,
     shared: &Arc<Shared>,
-    previous: &mut Option<Value>,
+    published: &mut Published,
 ) -> Option<RuntimeClient> {
     connection_event(tx, ConnectionStatus::Connecting, None);
     let bootstrap = match RuntimeClient::connect_or_spawn(directory, Some(binary)) {
@@ -217,10 +266,55 @@ fn connect_runtime(
     };
     // Rebuild the viewer after a reconnect even when the canonical snapshot
     // did not change while the transport was down.
-    *previous = None;
-    publish(state, shared, tx, previous);
+    published.forget();
+    publish(state, shared, tx, published);
     connection_event(tx, ConnectionStatus::Ready, None);
     Some(client)
+}
+
+/// How often the state is asked of kerfd while kerfd says when the project changes: for what
+/// its changes do not count, such as takes and the document on disk as another program leaves
+/// them.
+const UNTOLD_POLL: Duration = Duration::from_secs(5);
+
+/// Wait on kerfd for each change to the project, and have the runtime worker publish the state
+/// as it comes (`changed`). `told` says whether kerfd answers so: one too old to (it does not
+/// know `wait_change`), and one gone or not yet reached, leave the worker asking every half
+/// second, as it finds out itself. Each change is a number kerfd moves, and a wait from the
+/// last number told is answered at once when it has moved, so none is missed: one the worker's
+/// queue has no room for is told again once it has.
+fn follow_changes(
+    directory: &Path,
+    commands: &SyncSender<Command>,
+    shared: &Shared,
+    told: &AtomicBool,
+) {
+    let Ok(client) = RuntimeClient::new(directory) else {
+        return;
+    };
+    let mut after = None;
+    while !shared.closed.load(Ordering::Relaxed) {
+        match client.wait_change(after, kerf_runtime::MAX_WAIT_CHANGE) {
+            Ok(change) if after == Some(change) => told.store(true, Ordering::Relaxed),
+            Ok(change) => {
+                told.store(true, Ordering::Relaxed);
+                match commands.try_send(Command::Changed) {
+                    Ok(()) => after = Some(change),
+                    Err(TrySendError::Full(_)) => std::thread::sleep(Duration::from_millis(20)),
+                    Err(TrySendError::Disconnected(_)) => return,
+                }
+            }
+            Err(error) if error.code == kerf_runtime::ErrorCode::UnknownOperation => {
+                told.store(false, Ordering::Relaxed);
+                return;
+            }
+            Err(_) => {
+                told.store(false, Ordering::Relaxed);
+                after = None;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    }
 }
 
 /// Reach kerfd for the project in `directory` (starting `binary` when none runs for it yet),
@@ -235,8 +329,8 @@ pub(crate) fn runtime_worker(
     tx: Outbox,
     shared: Arc<Shared>,
 ) {
-    let mut previous = None;
-    let client = connect_runtime(&directory, &binary, &tx, &shared, &mut previous);
+    let mut published = Published::default();
+    let client = connect_runtime(&directory, &binary, &tx, &shared, &mut published);
     let mut worker = Worker {
         directory,
         binary,
@@ -244,15 +338,31 @@ pub(crate) fn runtime_worker(
         media,
         tx,
         shared,
-        previous,
+        published,
         client,
         router: None,
+        polled: Instant::now(),
     };
     // Hold kerfd for as long as the editor is open; it exits on its own
     // once the editor and every other client are gone.
     let _lease = RuntimeClient::new(&worker.directory)
         .ok()
         .map(|lease| lease.hold());
+    // kerfd says when the project changes, and the state is published then.
+    let told = Arc::new(AtomicBool::new(false));
+    {
+        let directory = worker.directory.clone();
+        let commands = worker.commands.clone();
+        let shared = worker.shared.clone();
+        let told = told.clone();
+        worker
+            .shared
+            .workers
+            .clone()
+            .spawn("bridge:changes", move || {
+                follow_changes(&directory, &commands, &shared, &told)
+            });
+    }
     while !worker.shared.closed.load(Ordering::Relaxed) {
         // What `kerf make` or an agent's own kerf-mcp is making of this project shows as the
         // editor's own makings do.
@@ -260,7 +370,16 @@ pub(crate) fn runtime_worker(
         let command = match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => {
-                worker.poll();
+                // Asked of kerfd every half second only while it does not say when the
+                // project changes; else now and then, for what its changes do not count.
+                let every = if told.load(Ordering::Relaxed) {
+                    UNTOLD_POLL
+                } else {
+                    Duration::from_millis(500)
+                };
+                if worker.polled.elapsed() >= every {
+                    worker.poll();
+                }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -280,7 +399,9 @@ pub(crate) fn runtime_worker(
 struct Worker {
     client: Option<RuntimeClient>,
     router: Option<KerfMcpRouter>,
-    previous: Option<Value>,
+    published: Published,
+    /// When the state was last asked of kerfd.
+    polled: Instant,
     shared: Arc<Shared>,
     tx: Outbox,
     /// The media worker's queue: playback pauses when kerfd goes.
@@ -314,9 +435,10 @@ impl Worker {
     /// With no command for a while: the state kerfd has now, published when it changed, or
     /// kerfd said to be gone.
     fn poll(&mut self) {
+        self.polled = Instant::now();
         if let Some(active_client) = self.client.as_ref() {
             match state_for_active(active_client, &self.shared) {
-                Ok(state) => publish(state, &self.shared, &self.tx, &mut self.previous),
+                Ok(state) => publish(state, &self.shared, &self.tx, &mut self.published),
                 Err(error) if error.is_transport() => self.disconnect(&error.message),
                 Err(_) => {}
             }
@@ -346,7 +468,7 @@ impl Worker {
             &self.binary,
             &self.tx,
             &self.shared,
-            &mut self.previous,
+            &mut self.published,
         );
     }
 
@@ -357,6 +479,11 @@ impl Worker {
             matches!(command, Command::Preview { .. }).then(|| self.shared.preview.turns.take());
         if matches!(command, Command::Reconnect) {
             self.reconnect();
+            return;
+        }
+        // kerfd said the project changed.
+        if matches!(command, Command::Changed) {
+            self.poll();
             return;
         }
         let Some(active_client) = self.client.clone() else {
@@ -435,7 +562,7 @@ impl Worker {
                         if let Ok(mut slot) = self.shared.selected_sequence.lock() {
                             *slot = normalized;
                         }
-                        self.previous = None;
+                        self.published.forget();
                         Ok(state)
                     }
                     Err(err) => {
@@ -445,7 +572,7 @@ impl Worker {
                 }
             }
             Command::Reload => {
-                self.previous = None;
+                self.published.forget();
                 state_for_active(active_client, &self.shared)
             }
             // A shared project copies the file into media/ on another
@@ -575,6 +702,10 @@ impl Worker {
                     &self.tx,
                     &self.shared,
                 );
+                return None;
+            }
+            Command::PreviewLive { proposal_id } => {
+                self.preview_live(proposal_id, active_client);
                 return None;
             }
             command => {
@@ -996,9 +1127,9 @@ impl Worker {
                     state = projected;
                 }
                 if force_refresh {
-                    publish_force(state, &self.shared, &self.tx, &mut self.previous);
+                    publish_force(state, &self.shared, &self.tx, &mut self.published);
                 } else {
-                    publish(state, &self.shared, &self.tx, &mut self.previous);
+                    publish(state, &self.shared, &self.tx, &mut self.published);
                 }
                 if let Some(event) = then.take() {
                     emit(&self.tx, event);
@@ -1017,10 +1148,73 @@ impl Worker {
         }
     }
 
+    /// `preview_live`: the state as kerfd has it now is published, then the version `proposal`
+    /// is previewed live on it (`viewer::live`), or with none the one previewed is left.
+    fn preview_live(&mut self, proposal: Option<String>, active_client: &RuntimeClient) {
+        match state_for_active(active_client, &self.shared) {
+            Ok(state) => publish(state, &self.shared, &self.tx, &mut self.published),
+            Err(error) if error.is_transport() => return self.disconnect(&error.message),
+            Err(error) => {
+                queue::refused(&self.tx, CommandName::PreviewLive, &error);
+                return;
+            }
+        }
+        let Some(id) = proposal else {
+            live::end(&self.shared, &self.tx);
+            return;
+        };
+        let refused = |code, message: String| {
+            queue::refused(
+                &self.tx,
+                CommandName::PreviewLive,
+                &kerf_runtime::RuntimeError::new(code, message),
+            );
+        };
+        let Published {
+            state,
+            made,
+            committed,
+            ..
+        } = &mut self.published;
+        let (Some(state), Some(committed)) = (state.as_ref(), committed.clone()) else {
+            refused(
+                kerf_runtime::ErrorCode::InvalidRequest,
+                "the project does not read, so nothing can be previewed on it".to_owned(),
+            );
+            return;
+        };
+        let Some(script) = proposed::acceptable(state, &id) else {
+            refused(
+                kerf_runtime::ErrorCode::ProposalStale,
+                format!(
+                    "{id} is not open on the project as it is: only a version made on revision {} \
+                     can be previewed live",
+                    state.revision
+                ),
+            );
+            return;
+        };
+        let catalog = self.shared.catalog();
+        let Some(project) = made.project(&id, script, &catalog, &self.shared.directory) else {
+            refused(
+                kerf_runtime::ErrorCode::InvalidRequest,
+                format!("{id} does not run on the project as it is"),
+            );
+            return;
+        };
+        live::select(
+            &self.shared,
+            id,
+            state.revision,
+            committed,
+            resolved(&self.shared, &project),
+        );
+    }
+
     /// Publish the state as it is, after a command that left none; or say kerfd is gone.
     fn publish_as_it_is(&mut self, active_client: &RuntimeClient) {
         if let Ok(state) = state_for_active(active_client, &self.shared) {
-            publish_force(state, &self.shared, &self.tx, &mut self.previous);
+            publish_force(state, &self.shared, &self.tx, &mut self.published);
         } else {
             self.disconnect("runtime became unavailable");
         }

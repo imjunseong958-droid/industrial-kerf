@@ -2,11 +2,12 @@
 //! playback session, its frames put where the editor takes them and its clock, state and
 //! levels said as events.
 
+pub(crate) mod live;
 pub(crate) mod neural;
 pub(crate) mod preview;
 pub(crate) mod three_d;
 
-use crate::event::{Preview, PreviewStatus};
+use crate::event::{Preview, PreviewSide, PreviewStatus};
 use crate::wake::Outbox;
 use crate::{emit, error, meter, Command, Event, MediaProject, PendingSeek, Shared};
 use kerf_model::{Id, Project};
@@ -40,12 +41,14 @@ fn preview_frame_size(project: &Project, sequence: Option<&str>) -> (u32, u32) {
 }
 
 /// What the viewer plays and shows: the newest frame not taken yet, the seek it was last
-/// asked for, and the project to open next (the program, or a rendered preview of it).
+/// asked for, the project to open next (the program, or a rendered preview of it), and the
+/// proposal previewed live. Whoever holds both locks takes `project`'s first.
 #[derive(Default)]
 pub(crate) struct Showing {
     pub(crate) frame: Mutex<Option<PlaybackFrame>>,
     pub(crate) seek: Mutex<Option<PendingSeek>>,
     pub(crate) project: Mutex<Option<MediaProject>>,
+    pub(crate) live: Mutex<Option<live::Previewed>>,
 }
 
 /// With `KERF_PLAYBACK_STATS` set, a line on stderr every 5 seconds of playing: frames shown and
@@ -135,8 +138,8 @@ pub(crate) fn media_worker(rx: Receiver<Command>, tx: Outbox, shared: Arc<Shared
         // What waits in the slot becomes what is shown with the slot held,
         // so `preview_exit` finds a preview in one place or the other.
         let taken = take_waiting(&shared);
-        if let Some((project, rendered, shown_proposal, old)) = taken
-            && !player.show(project, rendered, shown_proposal, old, &tx, &shared)
+        if let Some((project, shows, old)) = taken
+            && !player.show(project, shows, old, &tx, &shared)
         {
             thread::sleep(Duration::from_millis(4));
             continue;
@@ -184,28 +187,53 @@ struct Player {
     native: bool,
     /// Active live G-buffer pass when showing the native program (`Picture` by default).
     pass: kerf_model::Pass,
-    /// Most recent native program project so changing `pass` reopens it cleanly in place.
-    current_project: Option<Project>,
+    /// Most recent native program project, and what it shows, so changing `pass` reopens it
+    /// cleanly in place.
+    current_project: Option<(Project, Shows)>,
+}
+
+/// What the viewer shows of a project: whether it is a rendered preview, and the proposal it
+/// shows, rendered or previewed live (with the side of it shown).
+#[derive(Clone, Default)]
+struct Shows {
+    rendered: bool,
+    proposal: Option<String>,
+    side: Option<PreviewSide>,
 }
 
 /// Take what waits in the media slot and make it what is shown, with the slot held: the
-/// project, whether it is a rendered preview, the proposal that preview shows, and the
-/// preview file shown until now.
-fn take_waiting(shared: &Shared) -> Option<(Project, bool, Option<String>, Option<PathBuf>)> {
+/// project, what it shows, and the preview file shown until now.
+fn take_waiting(shared: &Shared) -> Option<(Project, Shows, Option<PathBuf>)> {
     shared.viewer.project.lock().ok().and_then(|mut slot| {
-        // The proposal a rendered preview shows.
-        let (project, file, shown_proposal) = match slot.take()? {
-            MediaProject::Native(project) => (project, None, None),
-            MediaProject::Rendered(project, file, proposal) => (project, Some(file), proposal),
+        let (project, file, shows) = match slot.take()? {
+            MediaProject::Native(project) => (project, None, Shows::default()),
+            MediaProject::Rendered(project, file, proposal) => (
+                project,
+                Some(file),
+                Shows {
+                    rendered: true,
+                    proposal,
+                    side: None,
+                },
+            ),
+            // A side of a proposal previewed live: the playback session takes its own copy.
+            MediaProject::Live(project, proposal, side) => (
+                Project::clone(&project),
+                None,
+                Shows {
+                    rendered: false,
+                    proposal: Some(proposal),
+                    side: Some(side),
+                },
+            ),
         };
-        let rendered = file.is_some();
         let old = shared
             .preview
             .shown
             .lock()
             .ok()
             .and_then(|mut shown| std::mem::replace(&mut *shown, file));
-        Some((project, rendered, shown_proposal, old))
+        Some((project, shows, old))
     })
 }
 
@@ -224,9 +252,9 @@ impl Player {
             if parsed != self.pass {
                 self.pass = parsed;
                 if self.native
-                    && let Some(project) = self.current_project.clone()
+                    && let Some((project, shows)) = self.current_project.clone()
                 {
-                    self.show(project, false, None, None, tx, shared);
+                    self.show(project, shows, None, tx, shared);
                 }
             }
             return;
@@ -261,22 +289,31 @@ impl Player {
         }
     }
 
-    /// Show `project` in place of what was shown: the program, or a rendered preview of it
-    /// (`rendered`) showing `shown_proposal`. `old`, the preview file shown until now, goes.
-    /// `false` when the program cannot be played here, which leaves nothing playing.
+    /// Show `project` in place of what was shown: the program, a rendered preview of it, or a
+    /// side of a proposal previewed live, as `shows` says. `old`, the preview file shown until
+    /// now, goes. `false` when the program cannot be played here, which leaves nothing
+    /// playing.
     fn show(
         &mut self,
         project: Project,
-        rendered: bool,
-        shown_proposal: Option<String>,
+        shows: Shows,
         old: Option<PathBuf>,
         tx: &Outbox,
         shared: &Shared,
     ) -> bool {
+        let rendered = shows.rendered;
         self.native = !rendered;
         if !rendered {
-            self.current_project = Some(project.clone());
+            self.current_project = Some((project.clone(), shows.clone()));
         }
+        // A proposal previewed live says which proposal, and which side, every status of it.
+        let live = |status: PreviewStatus, message: Option<String>| Preview {
+            status,
+            message,
+            proposal_id: shows.side.and(shows.proposal.clone()),
+            side: shows.side,
+            ..Preview::default()
+        };
         // Close the old session before the preview it played goes.
         drop(self.session.take());
         if let Some(old) = old {
@@ -318,15 +355,14 @@ impl Player {
             emit(tx, Event::Playback { playing: false });
             emit(
                 tx,
-                Event::Preview(Preview {
-                    status: if plan.unavailable() {
+                Event::Preview(live(
+                    if plan.unavailable() {
                         PreviewStatus::Unavailable
                     } else {
                         PreviewStatus::Required
                     },
-                    message: Some(message),
-                    ..Preview::default()
-                }),
+                    Some(message),
+                )),
             );
             return false;
         }
@@ -335,22 +371,15 @@ impl Player {
         emit(
             tx,
             Event::Preview(if composited {
-                Preview {
-                    status: PreviewStatus::Live,
-                    message: Some(message),
-                    ..Preview::default()
-                }
-            } else if let Some(proposal) = &shown_proposal {
+                live(PreviewStatus::Live, Some(message))
+            } else if rendered && let Some(proposal) = &shows.proposal {
                 Preview {
                     status: PreviewStatus::Ready,
                     proposal_id: Some(proposal.clone()),
                     ..Preview::default()
                 }
             } else {
-                Preview {
-                    status: PreviewStatus::Ready,
-                    ..Preview::default()
-                }
+                live(PreviewStatus::Ready, None)
             }),
         );
         self.open(project, composited, pass, tx, shared);

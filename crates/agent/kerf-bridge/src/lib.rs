@@ -110,6 +110,7 @@ mod paperwork;
 mod presets;
 mod preview_turns;
 mod previews;
+mod proposed;
 mod qc;
 mod queue;
 mod recipes;
@@ -182,13 +183,15 @@ use viewer::media_worker;
 use viewer::preview::{cancel_preview, discard_previews, exit_preview, stop_preview};
 use wake::Outbox;
 
-/// What the viewer plays: the project itself, or a rendered preview of it,
-/// the file that preview plays, and the proposal it previews. Both have
-/// their media paths resolved.
+/// What the viewer plays: the project itself; a rendered preview of it, the file that
+/// preview plays, and the proposal it previews; or one side of a proposal previewed live
+/// (`viewer::live`), shared rather than copied, the proposal, and which side it is. Each has
+/// its media paths resolved.
 #[derive(Clone)]
 enum MediaProject {
     Native(Project),
     Rendered(Project, PathBuf, Option<String>),
+    Live(Arc<Project>, String, event::PreviewSide),
 }
 
 struct PendingSeek {
@@ -667,6 +670,16 @@ impl Bridge {
             Command::PreviewStop => {
                 stop_preview(&self.shared, &self.events_tx);
                 Ok(())
+            }
+            // A swap of what the viewer plays, here rather than behind the runtime worker's
+            // queue: nothing it does waits on kerfd.
+            Command::PreviewSide { side } => {
+                if side == event::PreviewSide::Other {
+                    return Err(Refused::Invalid);
+                }
+                viewer::live::show(&self.shared, side)
+                    .then_some(())
+                    .ok_or(Refused::Busy)
             }
             Command::PreviewExit => {
                 exit_preview(&self.shared, &self.events_tx);
