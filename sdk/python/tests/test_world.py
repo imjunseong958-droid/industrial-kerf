@@ -1094,24 +1094,36 @@ class WorldJsonOfBefore(WorldCase):
 # -- round trips -----------------------------------------------------------------------------------
 
 
+def keyed_numbers(doc: str, clip_id: str, name: str) -> list[tuple[str, str]]:
+    """`(frame, number)` of each key of a keyed parameter of a clip, its easing left out."""
+    return re.findall(r"(\d+)f:([-0-9.]+)", re.search(rf" {name}=(\{{[^}}]*\}})", set_line(doc, clip_id)).group(1))
+
+
+def carried_world(out_dir: Path) -> tuple[World, WorldObject]:
+    """A world at 10 fps with a mesh `c` on a scaled, moving parent `p`, keyed off its parent's
+    keys and eased, which the SDK writes keyed on every frame of a stretch; and `c`."""
+    world = World(size=(320, 180), fps=10, duration_s=2.0, out_dir=out_dir)
+    box = Scene3D("box")
+    box.box((0.3, 0.3, 0.3))
+    parent = world.add_scene3d("p", box, height=0.2).set_scale(1.3)
+    child = world.add_scene3d("c", box, height=0.1, parent=parent)
+    for t, x, turn in ((0.0, -0.2, 0.0), (1.0, 0.1, 40.0), (2.0, 0.3, 90.0)):
+        parent.set_pose(x, 0.0, 0.2, rx=turn / 2, ry=turn, rz=turn, at=t)
+    for t in (0.0, 0.5, 2.0):
+        there = parent.effective_pose_at(t) @ SE3.from_kerf_euler_deg(10.0 + 20.0 * t, 20.0, 30.0, (0.1, 0.0, 0.0))
+        rx, ry, rz = there.to_kerf_euler_deg()
+        child.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+    child._pose_easing = {0: {"x": "ease-in"}, 5: {"x": "ease-out"}}
+    return world, child
+
+
 class RoundTrips(WorldCase):
     def test_a_carried_object_keyed_between_its_keys_comes_back_as_it_was(self):
         """A mesh on a moving parent, keyed off its parent's keys and eased, is written keyed on
         every frame where the engine would otherwise carry it elsewhere than the world has it:
         loading that and saving it, or reading it into the world that wrote it and saving that,
         writes the same document, and the world keeps its own keys and easing."""
-        world = World(size=(320, 180), fps=10, duration_s=2.0, out_dir=self.tmp / "w")
-        box = Scene3D("box")
-        box.box((0.3, 0.3, 0.3))
-        parent = world.add_scene3d("p", box, height=0.2).set_scale(1.3)
-        child = world.add_scene3d("c", box, height=0.1, parent=parent)
-        for t, x, turn in ((0.0, -0.2, 0.0), (1.0, 0.1, 40.0), (2.0, 0.3, 90.0)):
-            parent.set_pose(x, 0.0, 0.2, rx=turn / 2, ry=turn, rz=turn, at=t)
-        for t in (0.0, 0.5, 2.0):
-            there = parent.effective_pose_at(t) @ SE3.from_kerf_euler_deg(10.0 + 20.0 * t, 20.0, 30.0, (0.1, 0.0, 0.0))
-            rx, ry, rz = there.to_kerf_euler_deg()
-            child.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
-        child._pose_easing = {0: {"x": "ease-in"}, 5: {"x": "ease-out"}}
+        world, child = carried_world(self.tmp / "w")
         world.save()
         doc = world.out_dir / "project.kerf"
         first = doc.read_text(encoding="utf-8")
@@ -1126,6 +1138,63 @@ class RoundTrips(WorldCase):
         world.sync_from_project(doc)
         self.assertEqual(child._pose_easing, {0: {"x": "ease-in"}, 5: {"x": "ease-out"}})
         self.assertEqual(len(child.delta_track), 3)
+
+    def test_an_edit_script_that_moves_a_carried_object_on_a_frame_keyed_for_its_parent_is_saved(self):
+        """An edit script that sets only `x` of a carried mesh, on a frame the SDK keyed only
+        because its parent carries it, is an edit: the next save writes the script's `x` there
+        and every other key as it was. A script that sets `x` as it was changes nothing."""
+        self.need_kerf()
+        world, _ = carried_world(self.tmp / "w")
+        doc = world.save()
+        first = doc.read_text(encoding="utf-8")
+        said_x = re.search(r" x=(\{[^}]*\})", set_line(first, "c")).group(1)
+        keys = re.findall(r"(\d+)f:([-0-9.]+)", said_x)
+        self.assertGreater(len(keys), 3)
+        script = self.tmp / "edit.kerf"
+        script.write_text(f"use main\nset c x={said_x}\n", encoding="utf-8")
+        world.sync_from_project(script)
+        world.save()
+        self.assertEqual(doc.read_text(encoding="utf-8"), first)
+
+        frame, was = keys[len(keys) // 2]
+        moved = str(round(float(was) + 0.05, 5))
+        script.write_text(f"use main\nset c x={said_x.replace(f' {frame}f:{was} ', f' {frame}f:{moved} ')}\n", encoding="utf-8")
+        world.sync_from_project(script)
+        world.save()
+        written = doc.read_text(encoding="utf-8")
+        self.assertEqual(keyed_numbers(written, "c", "x"), [(f, moved if f == frame else x) for f, x in keys])
+        for name in ("y", "z", "rotate_x", "rotate_y", "rotation"):
+            self.assertEqual(keyed_numbers(written, "c", name), keyed_numbers(first, "c", name), name)
+
+    def test_a_world_block_value_written_by_hand_that_cannot_be_read_loses_no_key(self):
+        """Where a carried object's line in the world block says its frames or easing in words
+        the SDK cannot read, it loads all the same, as if the line did not say them, and the
+        next save writes each of its keys where its document had it."""
+        self.need_kerf()
+        world, _ = carried_world(self.tmp / "w")
+        doc = world.save()
+        first = doc.read_text(encoding="utf-8")
+        has = re.search(r"^\s*has between=.*$", first, re.MULTILINE).group(0)
+        for said, hostile in (
+            ('between="', 'between="1.5,'),
+            ('between="', 'between="a,'),
+            ("easing=\"0:", "easing=\"x:"),
+            ("easing=\"0:x=ease-in", "easing=\"0:x=1e999,0,0,1"),
+            ('straight="', 'straight="0.5,'),
+        ):
+            with self.subTest(hostile=hostile):
+                self.assertIn(said, has)
+                doc.write_text(first.replace(has, has.replace(said, hostile, 1)), encoding="utf-8")
+                with self.assertWarnsRegex(RuntimeWarning, "object `c`.*cannot be read"):
+                    loaded = World.load(doc.parent)
+                loaded.save()
+                written = doc.read_text(encoding="utf-8")
+                for name in ("x", "y", "z", "rotate_x", "rotate_y", "rotation"):
+                    self.assertEqual(keyed_numbers(written, "c", name), keyed_numbers(first, "c", name), name)
+        doc.write_text(first.replace(has, re.sub(r'between="[^"]*"', "between=12", has)), encoding="utf-8")
+        World.load(doc.parent).save()
+        for name in ("x", "y", "z", "rotate_x", "rotate_y", "rotation"):
+            self.assertEqual(keyed_numbers(doc.read_text(encoding="utf-8"), "c", name), keyed_numbers(first, "c", name), name)
 
     def test_random_worlds_come_back_equal_and_saving_them_again_changes_nothing(self):
         """For any world, `load(save(w))` equals `w`, and saving the loaded world changes no file."""

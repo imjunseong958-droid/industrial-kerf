@@ -1164,6 +1164,11 @@ class WorldObject:
     # the world has it there, as a loaded world's rounded numbers would not quite.
     _said_between: dict[int, tuple[float, ...]] = field(default_factory=dict, repr=False, compare=False)
     _said_straight: set[int] = field(default_factory=set, repr=False, compare=False)
+    # `(_said_between, its items in frame order)` as `World._emit_state` last read them: that
+    # map is only ever replaced, never changed in place, so while it is the same one so is this.
+    _said_between_held: tuple[dict[int, tuple[float, ...]], tuple[Any, ...]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         _validate_object_id(self.id)
@@ -1357,6 +1362,13 @@ class WorldObject:
             return track[0][1]
         if t >= track[-1][0]:
             return track[-1][1]
+        # The first stretch that holds `t`, found by halving in a track in time order (every
+        # one the SDK makes is), and by looking at each in turn in one that is not.
+        i = bisect.bisect_left(track, t, key=lambda key: key[0]) - 1
+        if i >= 0 and track[i][0] <= t <= track[i + 1][0]:
+            t0, p0 = track[i]
+            t1, p1 = track[i + 1]
+            return p0.interpolate(p1, (t - t0) / max(t1 - t0, 1e-9))
         for i in range(len(track) - 1):
             t0, p0 = track[i]
             t1, p1 = track[i + 1]
@@ -2119,12 +2131,21 @@ class World:
                     tuple(cur.base_track),
                     tuple(cur.delta_track),
                     tuple(sorted((f, tuple(sorted(e.items()))) for f, e in cur._pose_easing.items())),
-                    tuple(sorted(cur._said_between.items())),
+                    self._said_between_items(cur),
                     frozenset(cur._said_straight),
                 )
             )
             cur = self._objects.get(cur.parent_id) if cur.parent_id else None
         return (self.fps, self.duration_s, self.size, tuple(chain))
+
+    @staticmethod
+    def _said_between_items(obj: WorldObject) -> tuple[Any, ...]:
+        """`obj._said_between`'s items in frame order, sorted once for each map it holds."""
+        held = obj._said_between_held
+        if held is None or held[0] is not obj._said_between:
+            held = (obj._said_between, tuple(sorted(obj._said_between.items())))
+            obj._said_between_held = held
+        return held[1]
 
     def _own_easing(self, obj: WorldObject, frames: Sequence[int], plain: set[int]) -> dict[int, dict[str, Any]]:
         """How the clip `_emit` writes for `obj` eases on from each of its `frames`: as `obj`'s
@@ -3555,7 +3576,6 @@ class World:
             if any(k in oprops for k in _POSE_KEYS):
                 pid = composed.get(cid)
                 parent_obj = self._objects.get(pid) if pid else None
-                parent_track = self._emit(parent_obj)["world"] if parent_obj is not None else None
                 assert before is not None
                 cur_track = before["world"]
                 frames = sorted({max(0, _frame_of(t, fps)) for t in _collect_kf_times(oprops, _POSE_KEYS)})
@@ -3594,11 +3614,10 @@ class World:
                             obj._pose_easing[frame] = eased
                         else:
                             obj._pose_easing.pop(frame, None)
-                    parent_w = WorldObject._eval_track(parent_track, float(frame)) if parent_track is not None else None
                     cur_w = WorldObject._eval_track(cur_track, float(frame))
                     # What the clip says, and so what it does not say keeps (`_said_of_local`).
                     roll = self._carry_roll(parent_obj, float(frame), carried) if obj.kind == "title_3d" else 0.0
-                    took_w, across = self._carry_frame(obj, parent_obj, parent_w, float(frame), carried)
+                    took_w, across = self._carry_frame(obj, parent_obj, None, float(frame), carried)
                     cur_local = _said_of_local(took_w.inverse() @ cur_w, across, roll) if took_w is not None else cur_w
                     cur_rx, cur_ry, cur_rz = cur_local.to_kerf_euler_deg()
 
@@ -3616,10 +3635,16 @@ class World:
                         (frame, (took_w @ _local_of_said(local_pose, across, roll)) if took_w is not None else local_pose)
                     )
                 poses_by_cid[cid] = world_poses
+                # The six numbers the document says on each key: where a clip says only some
+                # of them on the keys the world wrote, the rest are still the ones it wrote.
+                unsaid = dict(zip(before["frames"], before["local"])) if same_keys else {}
                 said_by_cid[cid] = {
-                    frame: tuple(_kf_at_frame(oprops[k], frame, fps, 0.0) for k in _POSE_KEYS)
+                    frame: tuple(
+                        _kf_at_frame(oprops[k], frame, fps, 0.0) if k in oprops else unsaid[frame][i]
+                        for i, k in enumerate(_POSE_KEYS)
+                    )
                     for frame in frames
-                } if all(k in oprops for k in _POSE_KEYS) else {}
+                } if all(k in oprops for k in _POSE_KEYS) or same_keys else {}
 
                 if cid in new_obj_ids:
                     # Nothing holds a base for this object: where the document puts it is its base.
@@ -3996,7 +4021,8 @@ def _eased(easing: Any, t: float) -> float:
         return t * t * (3.0 - 2.0 * t)
     try:
         x1, y1, x2, y2 = (math.copysign(math.floor(abs(float(v)) * 10_000.0 + 0.5), float(v)) / 10_000.0 for v in str(easing).split(","))
-    except ValueError:
+    except (ValueError, OverflowError):
+        # Not a curve's four finite numbers: straight on.
         return t
 
     def cubic(a: float, b: float, s: float) -> float:
@@ -4274,15 +4300,62 @@ def _easing_text(easing: dict[str, dict[str, Any]]) -> str:
     ) or "-"
 
 
-def _easing_of_text(text: Any) -> dict[str, dict[str, str]]:
-    """[`_easing_text`] read back."""
+def _easing_of_text(text: Any) -> dict[str, dict[str, str]] | None:
+    """[`_easing_text`] read back; None where a frame in it is not a whole number or an
+    easing is neither one the engine names nor a curve's four finite numbers."""
     out: dict[str, dict[str, str]] = {}
     for part in str(text).split("|"):
         if ":" not in part:
             continue
         frame, said = part.split(":", 1)
-        out[str(int(frame))] = dict(kv.split("=", 1) for kv in said.split(";") if "=" in kv)
+        at = _whole_frame(frame)
+        eased = dict(kv.split("=", 1) for kv in said.split(";") if "=" in kv)
+        if at is None or not all(_is_easing(e) for e in eased.values()):
+            return None
+        out[str(at)] = eased
     return out
+
+
+def _is_easing(text: str) -> bool:
+    """Whether `text` is an easing the engine names, or a curve's four finite numbers."""
+    if text in ("linear", "hold", "ease-in", "ease-out", "ease"):
+        return True
+    try:
+        numbers = [float(v) for v in text.split(",")]
+    except ValueError:
+        return False
+    return len(numbers) == 4 and all(math.isfinite(n) for n in numbers)
+
+
+def _frames_of_text(text: Any) -> list[int] | None:
+    """A world block's list of frames (`1,2,3`, as `between` and `straight` say them) read
+    back; None where one of them is not a whole number."""
+    frames = [_whole_frame(part) for part in str(text).split(",") if part.strip()]
+    return None if any(f is None for f in frames) else frames  # type: ignore[return-value]
+
+
+def _whole_frame(text: str) -> int | None:
+    """A frame said as a whole number (`12`, or `12.0` as the engine gives a number it read
+    unquoted); None for anything else."""
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return int(number) if number.is_integer() else None
+
+
+def _warn_unread(oid: Any, word: str, value: Any) -> None:
+    """Warn that a value of an object's line in a world block cannot be read: it is left out,
+    as if the block did not say it."""
+    warnings.warn(
+        f"`{word}={value}` of object `{oid}` in the world block cannot be read; loading as if it were not there",
+        RuntimeWarning,
+        stacklevel=5,
+    )
 
 
 def _world_of_meta(meta: dict[str, Any]) -> dict[str, Any] | None:
@@ -4405,13 +4478,22 @@ def _meta_of_world(world: dict[str, Any] | None) -> dict[str, Any]:
         if fields:
             rec["fields"] = fields
             doc["fields"] = {name: said[name] for name in fields if name in said}
+        # A value that cannot be read (written by hand) is left out: the object is then read
+        # from its clip as if its world said nothing of it.
         for word in ("between", "straight"):
             if has.get(word):
-                rec[word] = [int(f) for f in str(has[word]).split(",") if f.strip()]
-        if "easing" in has:
-            rec["easing"] = _easing_of_text(has["easing"])
-        if "easing" in said:
-            doc["easing"] = _easing_of_text(said["easing"])
+                frames = _frames_of_text(has[word])
+                if frames is None:
+                    _warn_unread(obj["id"], word, has[word])
+                else:
+                    rec[word] = frames
+        for kept, said_by in ((rec, has), (doc, said)):
+            if "easing" in said_by:
+                easing = _easing_of_text(said_by["easing"])
+                if easing is None:
+                    _warn_unread(obj["id"], "easing", said_by["easing"])
+                else:
+                    kept["easing"] = easing
         if "parent" in obj:
             rec["parent_id"] = obj["parent"] or None
             if "parent_id" in said:
