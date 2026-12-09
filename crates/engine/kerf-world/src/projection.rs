@@ -3067,6 +3067,57 @@ mod tests {
     }
 
     #[test]
+    fn sheaf_gains_of_frames_cut_off_from_the_anchor_do_not_depend_on_frame_order() {
+        // Frames 0 and 1 overlap; frames 2, 3 and 4 overlap each other but not the anchor.
+        let brightness = [0.30, 0.45, 0.20, 0.40, 0.70];
+        let patches: [&[usize]; 2] = [&[0, 1], &[2, 3, 4]];
+        let solve = |order: &[usize], mode: ExposureMode| {
+            // `order[k]` is the frame listed at index `k`.
+            let overlaps: Vec<Vec<OverlapSample>> = patches
+                .iter()
+                .map(|patch| {
+                    patch
+                        .iter()
+                        .map(|&frame| OverlapSample {
+                            frame: order.iter().position(|&f| f == frame).unwrap(),
+                            rgb: [brightness[frame]; 3],
+                            weight: 1.0,
+                        })
+                        .collect()
+                })
+                .collect();
+            let gains = solve_sheaf_exposure(5, &overlaps, mode, 0).gains;
+            let mut by_frame = [[0.0; 3]; 5];
+            for (k, &frame) in order.iter().enumerate() {
+                by_frame[frame] = gains[k];
+            }
+            by_frame
+        };
+        for mode in [ExposureMode::Scalar, ExposureMode::PerChannel] {
+            let listed = solve(&[0, 1, 2, 3, 4], mode);
+            for order in [[0, 1, 4, 3, 2], [0, 3, 1, 2, 4], [0, 4, 2, 1, 3]] {
+                let reordered = solve(&order, mode);
+                for frame in 0..5 {
+                    for ch in 0..3 {
+                        assert!(
+                            (listed[frame][ch] - reordered[frame][ch]).abs() < 1e-9,
+                            "{mode:?} frame {frame}: {:?} listed as {order:?} vs {:?}",
+                            reordered[frame],
+                            listed[frame]
+                        );
+                    }
+                }
+            }
+            // Ratios inside the cut-off group still follow the overlaps.
+            assert!(
+                (listed[4][0] / listed[2][0] - 3.5).abs() < 1e-6,
+                "{listed:?}"
+            );
+            assert!((listed[1][0] - 1.5).abs() < 1e-6, "{listed:?}");
+        }
+    }
+
+    #[test]
     fn ultra_dense_metric_preserves_psd_ratio_and_high_trust() {
         let clamped = clamp_metric_f32([1e40, 2e39, 1e40]);
         let (lmax, lmin) = sym2_eigenvalues(clamped);

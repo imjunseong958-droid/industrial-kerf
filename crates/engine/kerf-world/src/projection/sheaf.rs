@@ -35,8 +35,10 @@ pub enum ExposureMode {
 /// Summary of cellular-sheaf photometric gauge harmonization across reference frames.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SheafHarmonization {
-    /// Solved multiplicative gain `[r, g, b]` of each frame relative to its component's anchor.
-    /// Dividing frame `i`'s linear RGB by `gains[i]` aligns it into the anchor frame's gauge.
+    /// Solved multiplicative gain `[r, g, b]` of each frame. Frames that overlap the anchor
+    /// frame, directly or through others, are relative to it; a group of frames that does not
+    /// has gains whose geometric mean is `1`. Dividing frame `i`'s linear RGB by `gains[i]`
+    /// aligns it into the anchor frame's gauge.
     pub gains: Vec<[f64; 3]>,
     /// Number of pairwise overlapping frame edges `(i, j)` with valid log-ratio observations.
     pub edge_count: usize,
@@ -504,6 +506,16 @@ fn solve_channel_laplacian(
                         log_g[node] = sol[k];
                     }
                 }
+            }
+        }
+        // Overlaps fix only gain ratios inside a component; the anchor fixes the level of its
+        // own. A component without it has no datum, and pinning whichever of its frames happens
+        // to be listed first would make its gains depend on the order the frames came in. Its
+        // log-gains are centred on zero instead, the level closest to unit gain on every frame.
+        if !has_pref {
+            let mean = nodes.iter().map(|&u| log_g[u]).sum::<f64>() / nodes.len() as f64;
+            for &u in &nodes {
+                log_g[u] -= mean;
             }
         }
 
