@@ -14,6 +14,9 @@ pub(super) struct Moment<'a> {
     /// Whether a clip a model films (`filmed=true`) leaves its place clear: the sequence is
     /// drawn as a clip of another, where the take laid under that clip is to show.
     pub(super) clears: bool,
+    /// Whether the scene's light alone is drawn ([`Drawing::scene_radiance_image`]): a mesh's effects
+    /// beyond its surface, which grade its picture, are left out.
+    pub(super) radiance: bool,
 }
 
 /// Whether a clip's picture is one the spare pictures hand out ([`spare`]), to be given back to
@@ -109,8 +112,29 @@ impl Drawing {
         drawn
     }
 
+    /// The program's meshes at `at`, at `scale` of its canvas, as lit, transparent where none
+    /// is: lit and shadowed by the whole scene, but with nothing else drawn (no flat clip, title,
+    /// solid or adjustment, in depth or not), no effect beyond a mesh's surface, no camera
+    /// effect and no caption.
+    pub(super) fn scene_radiance_image(&self, at: Time, scale: f64) -> Image {
+        let _memo = CpuNestedMemoGuard::enter();
+        self.draw_kept(0, at, scale, None, true)
+    }
+
     /// [`Drawing::draw`], of the one track `angle` when it names one.
     pub(super) fn draw_of(&self, index: usize, at: Time, scale: f64, angle: Option<&Id>) -> Image {
+        self.draw_kept(index, at, scale, angle, false)
+    }
+
+    /// [`Self::draw_of`], or, where `radiance` says, [`Self::scene_radiance_image`].
+    fn draw_kept(
+        &self,
+        index: usize,
+        at: Time,
+        scale: f64,
+        angle: Option<&Id>,
+        radiance: bool,
+    ) -> Image {
         let plan = &self.sequences[index];
         let (w, h) = output_size(plan.width, plan.height, scale);
         let mut canvas = spare::clear(w, h);
@@ -121,6 +145,7 @@ impl Drawing {
                 .iter()
                 .any(|shown| shown.shows(at) && shown.plan.three_d)
         });
+        // Lit by the whole scene, whatever of it is drawn.
         let scene = in_depth.then(|| self.scene(plan, &tracks, at, scale, (w, h)));
         let moment = Moment {
             at,
@@ -128,6 +153,23 @@ impl Drawing {
             scene: scene.as_ref(),
             // The program's sequence is the first, and every other is a clip of another.
             clears: index != 0,
+            radiance,
+        };
+        let tracks: Vec<&TrackPlan> = match radiance {
+            // Tracks of meshes alone: each clip they show then a mesh, or nothing.
+            true => tracks
+                .into_iter()
+                .filter(|track| {
+                    let mut shown = track.shown.iter().filter(|shown| shown.shows(at));
+                    shown
+                        .clone()
+                        .any(|shown| matches!(shown.plan.source, Source::Mesh))
+                        && shown.all(|shown| {
+                            matches!(shown.plan.source, Source::Mesh | Source::Nothing)
+                        })
+                })
+                .collect(),
+            false => tracks,
         };
         let mut next = 0;
         while next < tracks.len() {
@@ -142,6 +184,7 @@ impl Drawing {
         }
         let pass = self.current_pass();
         if pass == Pass::Picture
+            && !radiance
             && let Some(camera) = plan.active_camera(at)
             && !camera.effects.is_empty()
         {
@@ -177,7 +220,7 @@ impl Drawing {
                 ),
             );
         }
-        if self.captions && pass == Pass::Picture {
+        if self.captions && pass == Pass::Picture && !radiance {
             for caption in plan.captions.iter().filter(|caption| caption.shows(at)) {
                 let text_size = caption_size(plan, scale);
                 let text = caption_text(caption, text_size);
@@ -821,7 +864,10 @@ impl Drawing {
             picture.mul_coverage(&covered);
         }
         // A pass says which clip a pixel is of and how near it is, which no effect changes.
-        if self.current_pass() == Pass::Picture && kernel::has_non_surface_effects(&plan.effects) {
+        if self.current_pass() == Pass::Picture
+            && !moment.radiance
+            && kernel::has_non_surface_effects(&plan.effects)
+        {
             let placed = Placed {
                 sequence,
                 at,

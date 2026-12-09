@@ -247,6 +247,67 @@ impl Landing {
     }
 }
 
+/// The lossless AOVs of a program's meshes at a moment ([`Compositor::mesh_aovs`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshAovs {
+    /// Each pixel's, as [`SurfacePixel`] says: a pixel's `entity` is its clip's place in
+    /// `clips`.
+    pub pixels: SurfaceAovs,
+    /// The ids of the clips whose meshes they are.
+    pub clips: Vec<String>,
+}
+
+pub use kerf_raster::zbuf::{SurfaceAovs, SurfacePixel};
+
+/// A picture of a moment as light, before any display is fitted to it
+/// ([`Compositor::scene_radiance`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Linear Rec.709 light over black, three floats a pixel, row by row from the top: the
+    /// numbers the picture is drawn in, with nothing clamped or rounded.
+    pub rgb: Vec<f32>,
+    /// How much of each pixel is covered, from 0 to 1, one float a pixel.
+    pub alpha: Vec<f32>,
+}
+
+/// How the program's scene is seen and lit at a moment ([`Compositor::scene_at`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneAt {
+    pub camera: SceneCamera,
+    /// The camera clip the scene is seen through, by its id; none where no camera clip shows
+    /// and the sequence's own camera does.
+    pub camera_clip: Option<String>,
+    pub lights: Vec<SceneLight>,
+}
+
+/// A light of the program's scene at a moment ([`Compositor::scene_at`]), as it lights the
+/// picture: its color is linear Rec.709 times its intensity.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneLight {
+    /// The same from every way.
+    Ambient { color: [f32; 3] },
+    /// From a place in the world of [`Compositor::in_depth`], a disc `radius` wide, both in
+    /// frame heights.
+    Point {
+        place: [f64; 3],
+        color: [f32; 3],
+        radius: f64,
+    },
+    /// From far away, shining the unit way `way`.
+    Directional { way: [f64; 3], color: [f32; 3] },
+    /// From all around, as the track `track` shows it.
+    Environment { color: [f32; 3], track: String },
+    /// Order-2 real spherical harmonics, `coeffs` a row of nine for each of red, green and blue
+    /// over the basis `[1, y, z, x, xy, yz, 3z² - 1, xz, x² - y²]` of the way the light comes
+    /// from, times `tint`.
+    Sh {
+        tint: [f32; 3],
+        coeffs: [[f32; 9]; 3],
+    },
+}
+
 /// The sequence's active 3D pinhole camera at a moment, expressed in frame-height world units
 /// (`+X` right, `+Y` down, `+Z` forward; matches [`Compositor::in_depth`] world coordinates).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -355,6 +416,23 @@ impl Compositor {
         self.drawing.camera_at(at)
     }
 
+    /// The camera and the lights of the program's scene at sequence time `at` as a frame drawn
+    /// at `scale` has them, the lights in the order its tracks do: in the world of
+    /// [`Self::mesh_aovs`] at that scale, which is [`Self::camera_at`]'s but where rounding the
+    /// canvas to whole pixels changes its shape.
+    pub fn scene_at(&self, at: Time, scale: f64) -> SceneAt {
+        self.drawing.scene_at(at, scale)
+    }
+
+    /// The scene's light at sequence time `at`, at `scale` of the canvas: the program's meshes as
+    /// lit, over black, as [`Self::mesh_aovs`] sees them. They are lit and shadowed by the whole
+    /// scene, and nothing else is drawn: no flat clip, in depth or not, no title, solid or
+    /// adjustment, no effect beyond a mesh's surface, no camera effect, no caption, no display
+    /// or HDR signal fitted. Drawn by the CPU's path, the reference.
+    pub fn scene_radiance(&self, at: Time, scale: f64) -> LinearFrame {
+        self.drawing.scene_radiance(at, scale)
+    }
+
     /// What the program has in depth at sequence time `at`, in the world its frame is drawn
     /// from: each clip in depth that draws as its corners and its surface, where the document
     /// puts it and its parents and its file's animation have it then. Nothing is drawn for
@@ -362,6 +440,20 @@ impl Compositor {
     /// footage fitted to the frame, which is fitted to whole pixels of it.
     pub fn in_depth(&self, at: Time) -> World {
         self.drawing.in_depth(at)
+    }
+
+    /// The lossless AOVs of the program's mesh clips at sequence time `at`, drawn at `scale`:
+    /// for each pixel, the depth, normal, motion to the next frame, place in the world and on
+    /// its mesh at rest of the surface it sees, and which clip and triangle that is, as
+    /// [`SurfacePixel`] says, all from one visibility buffer of their triangles. Meshes hide
+    /// each other by depth alone, whatever tracks they are on, and every part counts as
+    /// opaque but where `alphaMode=MASK` cuts it. Nothing else is in it: a clip in depth that
+    /// is a flat picture, and anything not in depth, are not. A place on a mesh at rest is
+    /// where it is on the mesh as [`World`]'s own space has it, at the size the clip has at
+    /// its first frame, before any animation, skin, morph, or simulation moves it; a mesh whose
+    /// corners then are not the ones it has has none.
+    pub fn mesh_aovs(&self, at: Time, scale: f64) -> MeshAovs {
+        self.drawing.mesh_aovs(at, scale)
     }
 
     /// Where the program's clip `clip` has its media's picture on the frame at sequence time

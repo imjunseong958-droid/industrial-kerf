@@ -12,7 +12,8 @@
 //! - [`Sim3`] and [`Sim3Twist`]: 7-DOF similarity group with exact closed-form $\exp/\log$,
 //!   left-invariant geodesic interpolation, and Umeyama closed-form 3D point-cloud alignment.
 //! - [`Motor`]: 3D PGA even subalgebra $\mathbb{R}_{3,0,1}^+ \cong \mathrm{Spin}(3)\ltimes\mathbb{R}^3$
-//!   with exact $SE(3)$ isomorphism and Plücker-renormalized motor blending (DLB).
+//!   with exact $SE(3)$ isomorphism, Plücker-renormalized motor blending (DLB), and the blend of
+//!   a weighted sum of motors with its forward and reverse derivative in the sum ([`MotorBlend`]).
 //! - [`Ray3`] and [`Plane3`]: exact ray-plane and plane-plane geometric primitives.
 
 use crate::place::{Camera, Lens};
@@ -1554,6 +1555,41 @@ impl Motor {
         ))
     }
 
+    /// Where a weighted sum of motors ([`Self::add_scaled`]) takes the point `p`, written as one
+    /// quotient so it can be differentiated in the sum, with that derivative ([`MotorBlend`]):
+    ///
+    /// $$x = \operatorname{vec}\big((r\,p + 2d)\,\tilde r\big) / \lVert r \rVert^2,$$
+    ///
+    /// `r` and `d` the sum's parts and `p` a pure quaternion. It is the point
+    /// [`Self::blend_apply`] gives (dividing `r` through by its length and taking `d` onto the
+    /// Plücker condition changes neither the turn nor the vector part of `2 d r̃`), rounded
+    /// otherwise: this is the form `kerf-solve`'s cage fit bends a mesh with, kept bit for bit,
+    /// `‖r‖²` summed scalar part first.
+    ///
+    /// `None` where the sum's rotor is too short to say a motion (`‖r‖² <= 1e-12`).
+    #[inline]
+    pub fn blend_with_jacobian(&self, p: Vector) -> Option<MotorBlend> {
+        let r = self.r;
+        let length_sq = dot4_scalar_first(r, r);
+        if length_sq <= 1e-12 {
+            return None;
+        }
+        let turned = quat_product(r, [0.0, p[0], p[1], p[2]]);
+        let carried = [0, 1, 2, 3].map(|i| turned[i] + 2.0 * self.d[i]);
+        let placed = quat_product(carried, reverse4(r));
+        Some(MotorBlend {
+            point: [
+                placed[1] / length_sq,
+                placed[2] / length_sq,
+                placed[3] / length_sq,
+            ],
+            at: p,
+            r,
+            carried,
+            length_sq,
+        })
+    }
+
     /// Normalized linear blend (DLB / PGA motor blending) with antipodal sign alignment and
     /// Study-norm / Plücker renormalization. Always yields a rigid $SE(3)$ isometry, preventing
     /// candy-wrapper volume collapse even under $180^\circ$ twist.
@@ -1576,6 +1612,75 @@ impl Motor {
             sum.add_scaled(&unit, signed_w);
         }
         sum.normalized()
+    }
+}
+
+/// `a b` of two `[w, x, y, z]` quaternions, in the order of [`Quat`]'s product.
+#[inline]
+fn quat_product(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+}
+
+/// The quaternion conjugate (reversion) of `[w, x, y, z]`.
+#[inline]
+fn reverse4(q: [f64; 4]) -> [f64; 4] {
+    [q[0], -q[1], -q[2], -q[3]]
+}
+
+/// `a · b` of two `[w, x, y, z]` quadruples, scalar part first.
+#[inline]
+fn dot4_scalar_first(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+
+/// A point carried by a weighted sum of motors ([`Motor::blend_with_jacobian`]), and how it moves
+/// with the sum's eight numbers `(r, d)`: forward along a change of the sum ([`Self::jvp`]), and
+/// back from a change wanted of the point ([`Self::vjp`]), the adjoint a reverse-mode fit takes,
+/// one product whatever the number of parameters behind the sum.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MotorBlend {
+    /// Where the sum takes the point.
+    pub point: Vector,
+    at: Vector,
+    r: [f64; 4],
+    /// `r p + 2 d`.
+    carried: [f64; 4],
+    length_sq: f64,
+}
+
+impl MotorBlend {
+    /// How [`Self::point`] moves when the sum's rotor moves by `dr` and its dual part by `dd`:
+    /// with `C = r p + 2d` and `Ċ = ṙ p + 2ḋ`,
+    /// `ẋ = (vec(Ċ r̃ + C ṙ̃) − x · 2 (r · ṙ)) / ‖r‖²`.
+    #[inline]
+    pub fn jvp(&self, dr: [f64; 4], dd: [f64; 4]) -> Vector {
+        let turned = quat_product(dr, [0.0, self.at[0], self.at[1], self.at[2]]);
+        let d_carried = [0, 1, 2, 3].map(|i| turned[i] + 2.0 * dd[i]);
+        let a = quat_product(d_carried, reverse4(self.r));
+        let b = quat_product(self.carried, reverse4(dr));
+        let d_length = 2.0 * dot4_scalar_first(self.r, dr);
+        [1, 2, 3].map(|i| (a[i] + b[i] - self.point[i - 1] * d_length) / self.length_sq)
+    }
+
+    /// The change `(r̄, d̄)` of the sum's parts whose dot with any `(dr, dd)` is the dot of
+    /// `x_bar` with [`Self::jvp`] of it. With `ȳ = x̄ / ‖r‖²` as a pure quaternion and
+    /// `g = ȳ r`: `r̄ = g p̃ + (C̃ ȳ)~ − 2 (x · x̄ / ‖r‖²) r` and `d̄ = 2 g`, from the adjoint of
+    /// right multiplication by `q` being right multiplication by `q̃` (and of left by left).
+    #[inline]
+    pub fn vjp(&self, x_bar: Vector) -> ([f64; 4], [f64; 4]) {
+        let inv = 1.0 / self.length_sq;
+        let y = [0.0, x_bar[0] * inv, x_bar[1] * inv, x_bar[2] * inv];
+        let g = quat_product(y, self.r);
+        let along_p = quat_product(g, [0.0, -self.at[0], -self.at[1], -self.at[2]]);
+        let along_c = reverse4(quat_product(reverse4(self.carried), y));
+        let shrink = 2.0 * dot(self.point, x_bar) * inv;
+        let r_bar = [0, 1, 2, 3].map(|i| along_p[i] + along_c[i] - shrink * self.r[i]);
+        (r_bar, g.map(|v| 2.0 * v))
     }
 }
 

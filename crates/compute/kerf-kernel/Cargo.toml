@@ -8,3 +8,6 @@ description = "One source for a kernel: runs on the CPU and writes itself out as
 
 [lints]
 workspace = true
+
+[dependencies]
+kerf-geom = { path = "../../core/kerf-geom" }

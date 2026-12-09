@@ -13,6 +13,7 @@
 //! A camera key's numbers are a lens's own (`x y z pan tilt roll fov`), as a camera clip says
 //! them, not a place.
 
+use crate::clock::ClockMorphism;
 use crate::id::Id;
 
 /// What a clip is to the world it is in.
@@ -53,6 +54,20 @@ impl EntityRole {
     /// alone.
     pub const fn is_background(self) -> bool {
         !matches!(self, Self::Foreground)
+    }
+
+    /// The role of a new clip that is given none, however it is made (a document's line, an
+    /// edit's `insert` or `overwrite`, a program): a mesh named as an environment shell was
+    /// before roles ([`LEGACY_SHELL_PREFIX`]) is one, and any other clip is a thing in front.
+    /// So a document or a script of before means what it meant.
+    pub fn unsaid(id: &str, content: &crate::model::Content) -> Self {
+        let mesh =
+            matches!(content, crate::model::Content::Generator { fx, .. } if fx.as_str() == "mesh");
+        if mesh && id.starts_with(LEGACY_SHELL_PREFIX) {
+            Self::EnvironmentShell
+        } else {
+            Self::Foreground
+        }
     }
 }
 
@@ -100,6 +115,25 @@ impl World {
             .chain(entities)
     }
 
+    /// The clips it keeps something of: its objects, the parents it keeps for them, and those
+    /// its orders name. The lights it wrote itself are not among them: they are named as
+    /// they were written, a deleted one too.
+    pub fn clips_kept(&self) -> impl Iterator<Item = &Id> {
+        self.entities
+            .iter()
+            .flat_map(|entity| std::iter::once(&entity.id).chain(entity.parent.iter().flatten()))
+            .chain(&self.light_order)
+            .chain(&self.object_order)
+    }
+
+    /// Forget every clip it keeps something of that is not `live` ([`World::forget`]).
+    pub fn keep_live(&mut self, live: impl Fn(&Id) -> bool) {
+        let gone: Vec<Id> = self.clips_kept().filter(|id| !live(id)).cloned().collect();
+        for id in &gone {
+            self.forget(id);
+        }
+    }
+
     /// Keep for the clip `tail`, cut off the end of the clip `head`, what it keeps of `head`:
     /// the tail is the same thing of the world for the rest of its time, and comes right after
     /// it in the world's order. The lights it wrote itself are as they were written.
@@ -117,11 +151,16 @@ impl World {
         }
     }
 
-    /// Forget what it keeps of the clip `id`, which no longer exists. The lights it wrote
-    /// itself are as they were written: that one of them is gone is what makes the rest the
-    /// world's own.
+    /// Forget what it keeps of the clip `id`, which no longer exists, as a parent too: a clip
+    /// no longer moves with one that is gone. The lights it wrote itself are as they were
+    /// written: that one of them is gone is what makes the rest the world's own.
     pub fn forget(&mut self, id: &Id) {
         self.entities.retain(|entity| entity.id != *id);
+        for entity in &mut self.entities {
+            if matches!(&entity.parent, Some(Some(parent)) if parent == id) {
+                entity.parent = None;
+            }
+        }
         self.light_order.retain(|light| light != id);
         self.object_order.retain(|object| object != id);
     }
@@ -211,6 +250,13 @@ impl Entity {
             said: Vec::new(),
         }
     }
+}
+
+/// The clock an object's `retime` ([`Entity::retime`]) gives it from its world's, in seconds:
+/// its scale, then its offset, and the world's own where it has none.
+pub fn retimed(retime: Option<[f64; 2]>) -> ClockMorphism<'static> {
+    let [scale, offset] = retime.unwrap_or([1.0, 0.0]);
+    ClockMorphism::scaled(scale).then(ClockMorphism::shifted(offset))
 }
 
 /// A pose of a track: when, in seconds of the object's own time, where, and how it is turned.

@@ -815,7 +815,7 @@ impl Drawing {
         results
     }
 
-    fn gpu(&self) -> Option<&'static Gpu> {
+    pub(super) fn gpu(&self) -> Option<&'static Gpu> {
         match self.accel {
             Accel::Never => None,
             // Built here if they are not yet, with whoever else asks meanwhile waiting too.
@@ -1368,6 +1368,7 @@ impl Drawing {
                         scale,
                         scene: Some(&depth.scene),
                         clears: false,
+                        radiance: false,
                     };
                     self.crossing_run(plan, &tracks[next..], &moment)
                 }
@@ -1619,6 +1620,7 @@ impl Drawing {
                 scale,
                 scene: depth.as_deref().map(|depth| &depth.scene),
                 clears: false,
+                radiance: false,
             };
             let Some(mesh) =
                 self.mesh(sequence, shown, &moment, (size.0 as usize, size.1 as usize))
@@ -2119,6 +2121,7 @@ impl Drawing {
                         canvas_usize,
                         next_scene_ref.zip(next_placements.as_deref()),
                         include_surface,
+                        false,
                     )
                 };
                 let packed = if use_shared {
@@ -2728,6 +2731,7 @@ impl Drawing {
                     scale,
                     scene: Some(&depth.scene),
                     clears: false,
+                    radiance: false,
                 };
                 let Some(mesh) =
                     self.mesh(sequence, shown, &moment, (size.0 as usize, size.1 as usize))

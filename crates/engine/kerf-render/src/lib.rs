@@ -23,6 +23,7 @@ pub use kerf_media::ffmpeg_encode::{
     run_ffmpeg_with_progress, spawn_cancel_file_watcher, stderr_progress_callback,
 };
 mod kept_sound;
+pub mod kpb2;
 pub mod ramps;
 pub mod sections;
 pub mod still;

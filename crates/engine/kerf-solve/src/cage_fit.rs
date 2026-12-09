@@ -39,7 +39,8 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::time::Instant;
 
-use kerf_geom::lie::Quat;
+use kerf_geom::lie::{Motor, Quat};
+use kerf_geom::linalg::symmetric_eigen_sweeps;
 
 use super::adjoint_fit::{
     cross3, dot3, eval_reynolds_adjoint, fit_rigid_adjoint, kerf_rotate, mask_bbox_norm,
@@ -246,7 +247,7 @@ fn bend(
     let mut slots = Vec::with_capacity(count);
     let mut moves = Vec::with_capacity(if with_moves { count } else { 0 });
     for (corner, &at) in mesh.points.iter().enumerate() {
-        let (mut sum_r, mut sum_d) = ([0.0f64; 4], [0.0f64; 4]);
+        let mut sum = Motor::ZERO;
         let mut pivot: Option<Q> = None;
         let mut all = 0.0;
         let mut signed = [0.0f64; 4];
@@ -268,36 +269,34 @@ fn bend(
                 }
             };
             all += weight;
-            for i in 0..4 {
-                sum_r[i] += motor.r[i] * weight * sign;
-                sum_d[i] += motor.d[i] * weight * sign;
-            }
+            // `r w s` with `s = ±1` is `r (w s)` to the bit: a sign flip rounds nothing.
+            sum.add_scaled(
+                &Motor {
+                    r: motor.r,
+                    d: motor.d,
+                },
+                weight * sign,
+            );
             signed[slot] = weight * sign;
             if joint < handles.len() {
                 slot_of[slot] = joint as u16;
             }
         }
-        let length_sq = dot4(sum_r, sum_r);
-        if all <= 1e-9 || length_sq <= 1e-12 {
+        // The sum taken back to a motion: `x = vec((r v r* + 2 d r*)) / |r|²`.
+        let blend = if all <= 1e-9 {
+            None
+        } else {
+            sum.blend_with_jacobian(at)
+        };
+        let Some(blend) = blend else {
             points.push(at);
             slots.push([NO_HANDLE; 4]);
             if with_moves {
                 moves.push([[0.0; 3]; 24]);
             }
             continue;
-        }
-        // The sum taken back to a motion: `x = vec((r v r* + 2 d r*)) / |r|²`.
-        let carried = {
-            let turned = qmul(sum_r, pure(at));
-            [0, 1, 2, 3].map(|i| turned[i] + 2.0 * sum_d[i])
         };
-        let placed = qmul(carried, conj(sum_r));
-        let x = [
-            placed[1] / length_sq,
-            placed[2] / length_sq,
-            placed[3] / length_sq,
-        ];
-        points.push(x);
+        points.push(blend.point);
         slots.push(slot_of);
         if !with_moves {
             continue;
@@ -311,13 +310,7 @@ fn bend(
             for number in 0..6 {
                 let dr = motor.dr[number].map(|v| v * signed[slot]);
                 let dd = motor.dd[number].map(|v| v * signed[slot]);
-                let turned = qmul(dr, pure(at));
-                let d_carried = [0, 1, 2, 3].map(|i| turned[i] + 2.0 * dd[i]);
-                let a = qmul(d_carried, conj(sum_r));
-                let b = qmul(carried, conj(dr));
-                let d_length = 2.0 * dot4(sum_r, dr);
-                moved[6 * slot + number] =
-                    [1, 2, 3].map(|i| (a[i] + b[i] - x[i - 1] * d_length) / length_sq);
+                moved[6 * slot + number] = blend.jvp(dr, dd);
             }
         }
         moves.push(moved);
@@ -700,56 +693,11 @@ fn pose_with(clip_height: f64, aspect: f64, motion: &Motion, pose: [f64; 7]) -> 
     ]
 }
 
-/// The unit eigenvector of a symmetric 4×4 matrix's largest eigenvalue (cyclic Jacobi).
-fn top_eigenvector4(mut a: [[f64; 4]; 4]) -> Q {
-    let mut v = [[0.0f64; 4]; 4];
-    for (i, row) in v.iter_mut().enumerate() {
-        row[i] = 1.0;
-    }
-    for _ in 0..64 {
-        let off: f64 = (0..4)
-            .flat_map(|p| (p + 1..4).map(move |q| (p, q)))
-            .map(|(p, q)| a[p][q] * a[p][q])
-            .sum();
-        if off < 1e-30 {
-            break;
-        }
-        for p in 0..4 {
-            for q in p + 1..4 {
-                let apq = a[p][q];
-                if apq.abs() < 1e-300 {
-                    continue;
-                }
-                let theta = (a[q][q] - a[p][p]) / (2.0 * apq);
-                let t = if theta == 0.0 {
-                    1.0
-                } else {
-                    theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt())
-                };
-                let c = 1.0 / (t * t + 1.0).sqrt();
-                let s = t * c;
-                for row in &mut a {
-                    let (akp, akq) = (row[p], row[q]);
-                    row[p] = c * akp - s * akq;
-                    row[q] = s * akp + c * akq;
-                }
-                for k in 0..4 {
-                    let (apk, aqk) = (a[p][k], a[q][k]);
-                    a[p][k] = c * apk - s * aqk;
-                    a[q][k] = s * apk + c * aqk;
-                }
-                for row in &mut v {
-                    let (vkp, vkq) = (row[p], row[q]);
-                    row[p] = c * vkp - s * vkq;
-                    row[q] = s * vkp + c * vkq;
-                }
-            }
-        }
-    }
-    let top = (0..4)
-        .max_by(|&i, &j| a[i][i].total_cmp(&a[j][j]))
-        .unwrap_or(0);
-    let q = [v[0][top], v[1][top], v[2][top], v[3][top]];
+/// The unit eigenvector of a symmetric 4×4 matrix's largest eigenvalue (cyclic Jacobi, at most
+/// 64 sweeps), with its first component not below zero.
+fn top_eigenvector4(a: [[f64; 4]; 4]) -> Q {
+    let (_, vectors) = symmetric_eigen_sweeps(a.as_flattened(), 4, 64);
+    let q = [vectors[3], vectors[7], vectors[11], vectors[15]];
     let length = dot4(q, q).sqrt().max(1e-300);
     let sign = if q[0] < 0.0 { -1.0 } else { 1.0 };
     q.map(|x| sign * x / length)

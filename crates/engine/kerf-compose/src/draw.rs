@@ -467,6 +467,32 @@ impl Drawing {
         Some(scene.camera_in_frame_heights())
     }
 
+    /// See [`Compositor::scene_at`](crate::Compositor::scene_at).
+    pub fn scene_at(&self, at: Time, scale: f64) -> crate::SceneAt {
+        let Some(sequence) = self.sequences.first() else {
+            return crate::SceneAt {
+                camera: crate::SceneCamera {
+                    eye: [0.0; 3],
+                    right: [1.0, 0.0, 0.0],
+                    down: [0.0, 1.0, 0.0],
+                    forward: [0.0, 0.0, 1.0],
+                    focal_norm: Camera::focal_norm_for_fov(Camera::RESTING_FOV),
+                },
+                camera_clip: None,
+                lights: Vec::new(),
+            };
+        };
+        let size = output_size(sequence.width, sequence.height, scale);
+        let scene = three_d::Scene::at(sequence, at, size);
+        crate::SceneAt {
+            camera: scene.camera_in_frame_heights(),
+            camera_clip: sequence
+                .active_camera(at)
+                .map(|camera| camera.clip.id.to_string()),
+            lights: scene.lights_in_frame_heights(),
+        }
+    }
+
     /// See [`Compositor::in_depth`](crate::Compositor::in_depth).
     pub fn in_depth(&self, at: Time) -> World {
         let mut world = World::default();

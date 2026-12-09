@@ -1100,3 +1100,188 @@ fn merge_preserves_audio_track_bus_assignment() {
         "3-way merge must preserve audio track bus routing"
     );
 }
+
+/// Three mesh objects of a world, one of them with a parent the world keeps.
+const WORLD: &str = r#"kerf 1
+project name="World"
+
+sequence s1 name="" rate=24 size=320x180 audio=48000 start=00:00:00:00
+  world objects=b,a,hero
+    object hero retime=2,0.1
+      key t=0 at=0.1,0,1
+    object a mid=0,0,1
+    object b parent=a mid=1,0,1
+  track V1 video
+    clip hero gen=mesh@1 at=00:00:00:00 dur=00:00:02:00
+  track V2 video
+    clip a gen=mesh@1 at=00:00:00:00 dur=00:00:02:00
+  track V3 video
+    clip b gen=mesh@1 at=00:00:00:00 dur=00:00:02:00
+"#;
+
+/// `WORLD` after `script`, as the edit leaves it.
+fn edited(script: &str) -> Project {
+    kerf_lang::apply_script(&project(WORLD), Catalog::builtin(), script)
+        .unwrap_or_else(|errors| panic!("`{script}`: {errors:?}"))
+        .project
+}
+
+/// Every id a sequence's world keeps something of (its objects, their parents, its orders) is
+/// a clip of that sequence. The lights it wrote itself are named as written, a deleted one
+/// too: that one is gone is what makes the rest the world's own.
+fn assert_world_names_live_clips(merged: &Project) {
+    for sequence in &merged.sequences {
+        let Some(world) = &sequence.world else {
+            continue;
+        };
+        let live: HashSet<&Id> = sequence
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .map(|clip| &clip.id)
+            .collect();
+        let named = world
+            .entities
+            .iter()
+            .flat_map(|entity| {
+                std::iter::once(&entity.id).chain(match &entity.parent {
+                    Some(Some(parent)) => Some(parent),
+                    _ => None,
+                })
+            })
+            .chain(&world.light_order)
+            .chain(&world.object_order);
+        for id in named {
+            assert!(
+                live.contains(id),
+                "the world keeps `{id}`, which is no clip: {world:?}"
+            );
+        }
+    }
+}
+
+/// `WORLD` edited by `ours` and by `theirs`, merged; it reads back as it prints.
+fn world_merge(ours: &str, theirs: &str) -> Merged {
+    let merged = merge_projects(
+        &project(WORLD),
+        &edited(ours),
+        &edited(theirs),
+        Catalog::builtin(),
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    assert_world_names_live_clips(&merged.project);
+    let text = print_document(&merged.project, Catalog::builtin(), PrintOptions::default());
+    assert_eq!(project(&text), merged.project, "{text}");
+    merged
+}
+
+fn objects(merged: &Merged) -> Vec<&str> {
+    let world = merged.project.sequences[0]
+        .world
+        .as_ref()
+        .expect("the world");
+    world
+        .entities
+        .iter()
+        .map(|entity| entity.id.as_str())
+        .collect()
+}
+
+fn world_of(merged: &Merged) -> &kerf_model::World {
+    merged.project.sequences[0]
+        .world
+        .as_ref()
+        .expect("the world")
+}
+
+fn id(text: &str) -> Id {
+    Id::new(text).unwrap()
+}
+
+#[test]
+fn a_clip_kept_against_its_deletion_keeps_what_its_world_kept_of_it() {
+    let merged = world_merge("set hero enabled=false", "delete hero");
+    let world = world_of(&merged);
+    let hero = world
+        .entity("hero")
+        .expect("hero's entry stays with its clip");
+    assert_eq!(hero.retime, Some([2.0, 0.1]));
+    assert_eq!(hero.base.len(), 1);
+    assert_eq!(world.object_order, [id("b"), id("a"), id("hero")]);
+    // The clip merge says what collided; the world adds nothing to it.
+    assert_eq!(
+        merged.conflicts,
+        [conflict(
+            "s1/V1/hero",
+            "changed here, removed there",
+            "ours"
+        )]
+    );
+}
+
+#[test]
+fn clips_deleted_on_each_side_leave_the_world_without_either() {
+    let merged = world_merge("delete hero", "delete b");
+    assert_eq!(merged.conflicts, []);
+    assert_eq!(objects(&merged), ["a"]);
+    assert_eq!(world_of(&merged).object_order, [id("a")]);
+
+    // A parent's clip deleted on one side: its child no longer has it, on either side's word.
+    let merged = world_merge("set hero enabled=false", "delete a");
+    assert_eq!(merged.conflicts, []);
+    assert_eq!(objects(&merged), ["hero", "b"]);
+    assert_eq!(world_of(&merged).entity("b").expect("b").parent, None);
+}
+
+#[test]
+fn a_split_on_one_side_and_a_deletion_on_the_other_both_hold_in_the_world() {
+    let merged = world_merge("split hero at=12f as=hero2", "delete b");
+    assert_eq!(merged.conflicts, []);
+    assert_eq!(objects(&merged), ["hero", "a", "hero2"]);
+    let world = world_of(&merged);
+    assert_eq!(
+        world.entity("hero2").expect("hero2").retime,
+        Some([2.0, 0.1])
+    );
+    assert_eq!(world.object_order, [id("a"), id("hero"), id("hero2")]);
+
+    // The clip split on one side and deleted on the other: the merge keeps the split clip,
+    // and both its parts keep what the world kept of it, with no word of the world.
+    let merged = world_merge("split hero at=12f as=hero2", "delete hero");
+    assert_eq!(objects(&merged), ["hero", "a", "b", "hero2"]);
+    assert!(
+        merged
+            .conflicts
+            .iter()
+            .all(|conflict| !conflict.path.contains("world")),
+        "{:?}",
+        merged.conflicts
+    );
+}
+
+#[test]
+fn only_an_entry_both_sides_changed_differently_is_a_conflict_of_the_world() {
+    let ours = "world set objects=b,a,hero\n  object hero retime=3,0\n  object a mid=0,0,1\n  object b parent=a mid=1,0,1";
+    let theirs_same_object = "world set objects=b,a,hero\n  object hero retime=4,0\n  object a mid=0,0,1\n  object b parent=a mid=1,0,1";
+    let merged = world_merge(ours, theirs_same_object);
+    assert_eq!(
+        merged.conflicts,
+        [conflict(
+            "s1 world object hero",
+            "retime changed on both sides",
+            "ours"
+        )]
+    );
+    assert_eq!(
+        world_of(&merged).entity("hero").unwrap().retime,
+        Some([3.0, 0.0])
+    );
+
+    // Different objects changed on each side: both changes hold.
+    let theirs_other_object = "world set objects=b,a,hero\n  object hero retime=2,0.1\n    key t=0 at=0.1,0,1\n  object a mid=5,0,1\n  object b parent=a mid=1,0,1";
+    let merged = world_merge(ours, theirs_other_object);
+    assert_eq!(merged.conflicts, []);
+    let world = world_of(&merged);
+    assert_eq!(world.entity("hero").unwrap().retime, Some([3.0, 0.0]));
+    assert_eq!(world.entity("a").unwrap().mid, Some([5.0, 0.0, 1.0]));
+}

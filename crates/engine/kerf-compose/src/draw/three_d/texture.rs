@@ -27,7 +27,7 @@ impl Wrap {
         }
     }
 
-    /// Compact 2-bit code read by `depth.wgsl::raster_wrap`.
+    /// Compact 2-bit code read by `raster_tex.wgsl::raster_wrap`.
     fn code(self) -> u32 {
         match self {
             Self::Repeat => 0,

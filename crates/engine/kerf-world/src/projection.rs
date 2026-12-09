@@ -15,7 +15,7 @@
 //!   disagreement `residual`, analytical 2×2 pullback metric $G = \sum V_t w_t J_t^\top J_t$
 //!   (`anisotropy`), and calibrated continuous `trust_u8` (`0` strictly where unobserved).
 //! - Optional **Rank-2 Blinn-Phong specular residual decomposition** matching `kerf-compose`'s
-//!   `SpecularMap` (`materials[].extras.specularImage`) and `kerf-gpu`'s `depth.wgsl::raster_lit`.
+//!   `SpecularMap` (`materials[].extras.specularImage`) and `kerf-gpu`'s `depth.wgsl::shade_pbr`.
 //! - Optional **preview-only hole filling** ([`HoleFillMode::None`] by default) written to a
 //!   separate buffer so unobserved texels are never silently forged as observed truth.
 //! - Precision-weighted Order-1/Order-2 real **Spherical Harmonics** light probe estimation
@@ -394,7 +394,7 @@ impl RigidFramePose {
             return None;
         }
         let b_norm = [b[0] / v_scale, b[1] / v_scale, b[2] / v_scale];
-        let x = math::solve_linear::<3>(a, b_norm)?;
+        let x = kerf_geom::linalg::solve_gepp(a, b_norm, math::PIVOT_FLOOR)?;
         let out = [x[0] * v_scale, x[1] * v_scale, x[2] * v_scale];
         out.iter().all(|c| c.is_finite()).then_some(out)
     }

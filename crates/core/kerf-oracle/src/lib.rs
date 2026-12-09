@@ -40,7 +40,9 @@ pub use physics::{
 };
 pub use registry::{OracleManifest, OracleRegistry};
 #[cfg(feature = "render")]
-pub use render::{GeneratorRenderOracle, PosteriorOracle, PosteriorSession, RenderOracle, SlabPut};
+pub use render::{
+    stream_clock, GeneratorRenderOracle, PosteriorOracle, PosteriorSession, RenderOracle, SlabPut,
+};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
