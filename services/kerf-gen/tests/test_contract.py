@@ -1,6 +1,7 @@
 """The Kerf generation API as Kerf writes it (`contract.json`, which kerf-generate-api's
 `contract` test writes from its types): this server reads what Kerf sends and answers as Kerf
 reads it. A change to either side alone fails one test or the other."""
+import functools
 import json
 import math
 import os
@@ -234,6 +235,19 @@ def _kerf_binary():
     return shutil.which("kerf")
 
 
+@functools.lru_cache(maxsize=None)
+def _kerf_packs():
+    """The `kerf` to run where it can pack: one built before `kerf posterior pack` cannot."""
+    found = _kerf_binary()
+    if not found:
+        return None
+    try:
+        done = subprocess.run([found, "posterior", "pack", "--help"], capture_output=True, timeout=60)
+    except OSError:
+        return None
+    return found if done.returncode == 0 else None
+
+
 # Six frames, a cut after the third: a room the scene is inside, a box, a ball that moves, and a
 # camera that moves and then another.
 _SCENE = """kerf 1
@@ -259,7 +273,8 @@ sequence s1 rate=24 size=64x36 audio=48000
 """
 
 
-@unittest.skipUnless(_kerf_binary(), "no kerf binary: build it with `cargo build -p kerf-cli`, or set KERF_BIN")
+@unittest.skipUnless(_kerf_packs(), "no kerf binary that packs: build it with `cargo build -p kerf-cli`, "
+                                    "or set KERF_BIN")
 class PackedByKerfTest(unittest.TestCase):
     """A `.kpb2` file `kerf posterior pack` writes reads here as the catalog says, and what this
     reader finds in it is what Kerf found."""
@@ -272,7 +287,7 @@ class PackedByKerfTest(unittest.TestCase):
             file.write(_SCENE)
 
     def kerf(self, *args, fails=False):
-        done = subprocess.run([_kerf_binary(), *args], capture_output=True, text=True, timeout=600,
+        done = subprocess.run([_kerf_packs(), *args], capture_output=True, text=True, timeout=600,
                               env={**os.environ, "KERF_GPU": "0"})
         if fails:
             self.assertNotEqual(done.returncode, 0, done.stdout)
@@ -344,6 +359,29 @@ class PackedByKerfTest(unittest.TestCase):
         for at, source in enumerate(sources):
             self.assertNotEqual(source, at // pixels)
             self.assertEqual(precision[at] > 0, source >= 0)
+
+    def test_a_dataset_of_a_held_out_file_is_of_its_targets(self):
+        _, container, _ = self.packed("listed.kpb2", "--holdout", "anchors=0+3+5,nearest=1")
+        roles = [c["extra"]["role"] for c in container.manifest["stream_c"]]
+        self.assertEqual(roles, ["anchor", "target", "target", "anchor", "target", "anchor"])
+        targets = container.manifest["cross_time_holdout"]["targets"]
+        self.assertEqual([(t["frame"], t["anchors"]) for t in targets], [(1, [0]), (2, [3]), (4, [3])])
+        path = os.path.join(self.dir, "listed.kpb2")
+        dataset = kpb2.Kpb2Dataset([path])
+        try:
+            self.assertEqual([dataset[i]["stream_c"]["extra"]["frame"] for i in range(len(dataset))], [1, 2, 4])
+            self.assertTrue(all(dataset[i]["stream_c"]["extra"]["role"] == "target" for i in range(len(dataset))))
+        finally:
+            dataset.close()
+        every = kpb2.Kpb2Dataset([path], targets_only=False)
+        try:
+            self.assertEqual(len(every), 6)
+        finally:
+            every.close()
+        # Nor is a pack past the sequence's end written.
+        self.kerf("posterior", "pack", self.document, "--frames", "0..7", "-o",
+                  os.path.join(self.dir, "past.kpb2"), fails=True)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "past.kpb2")))
 
 
 if __name__ == "__main__":

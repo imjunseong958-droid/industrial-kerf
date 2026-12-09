@@ -68,9 +68,10 @@ pub enum PosteriorAction {
         policy: Option<String>,
         /// Hold each target frame out of its own observations, as training data:
         /// `anchors=near2` (every frame a target, observed from up to 2 frames on each side) or
-        /// `anchors=0+8+16` (those frames observed as themselves, the rest from them),
-        /// `seed=N`, `exposure=0.75` (the share of patches left observed) and `patch=16` (a
-        /// patch's side in pixels), each optional, comma-separated.
+        /// `anchors=0+8+16` (those frames shown as themselves, each other frame observed from
+        /// the `nearest=2` of them nearest it), `seed=N`, `exposure=0.75` (the share of patches
+        /// left observed) and `patch=16` (a patch's side in pixels), each optional,
+        /// comma-separated. Each frame's Stream C says its role, `target` or `anchor`.
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         holdout: Option<String>,
         /// How many metres a frame height is: the catalog's lengths are metres, and a
@@ -113,18 +114,20 @@ fn frames(said: &str) -> Result<std::ops::Range<i64>> {
 
 /// A mode by its name, or a whole policy as JSON.
 fn policy(said: &str) -> Result<PosteriorPolicy> {
-    if said.trim_start().starts_with('{') {
-        return serde_json::from_str(said).context("`--policy` is not a policy");
+    let policy = if said.trim_start().starts_with('{') {
+        serde_json::from_str(said).context("`--policy` is not a policy")?
+    } else {
+        let mode: Mode = serde_json::from_value(Value::String(said.trim().to_owned()))
+            .context("`--policy` is a mode or a policy as JSON")?;
+        PosteriorPolicy {
+            mode,
+            ..PosteriorPolicy::default()
+        }
+    };
+    if policy.mode == Mode::Unknown {
+        bail!("`--policy {said}` asks for no mode this Kerf knows");
     }
-    let mode: Mode = serde_json::from_value(Value::String(said.trim().to_owned()))
-        .context("`--policy` is a mode or a policy as JSON")?;
-    if mode == Mode::Unknown {
-        bail!("`--policy {said}` is no mode this Kerf knows");
-    }
-    Ok(PosteriorPolicy {
-        mode,
-        ..PosteriorPolicy::default()
-    })
+    Ok(policy)
 }
 
 /// `anchors=…,seed=…,exposure=…,patch=…`, each optional.
@@ -154,10 +157,13 @@ fn holdout(said: &str) -> Result<HoldoutOptions> {
                     ),
                 };
             }
+            "nearest" => options.nearest = value.parse().with_context(number)?,
             "seed" => options.seed = value.parse().with_context(number)?,
             "exposure" => options.keep_ratio = value.parse().with_context(number)?,
             "patch" => options.patch = value.parse().with_context(number)?,
-            _ => bail!("`--holdout` has no `{key}`: it takes anchors, seed, exposure and patch"),
+            _ => bail!(
+                "`--holdout` has no `{key}`: it takes anchors, nearest, seed, exposure and patch"
+            ),
         }
     }
     Ok(options)
@@ -297,6 +303,29 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
             let document = crate::direct::resolve_document(Some(project), None)?;
             let (project, catalog, _) =
                 kerf_engine::render::still::load_project_document_with_catalog(&document)?;
+            // A file the document is, or names, is never written over.
+            let place = |path: &std::path::Path| {
+                let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+                let folder = parent.unwrap_or(std::path::Path::new("."));
+                kerf_paths::canonicalize(folder)
+                    .ok()
+                    .zip(path.file_name())
+                    .map(|(folder, name)| folder.join(name))
+            };
+            let beside = document.parent().unwrap_or(std::path::Path::new("."));
+            let named = std::iter::once(document.clone())
+                .chain(project.media.iter().map(|media| beside.join(&media.path)));
+            let target = place(out);
+            if let Some(clash) = named
+                .into_iter()
+                .find(|path| target.is_some() && place(path) == target)
+            {
+                bail!(
+                    "{} is {}, which the document is or names: write the .kpb2 file elsewhere",
+                    out.display(),
+                    clash.display()
+                );
+            }
             if let Some(parent) = out.parent().filter(|parent| !parent.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("cannot make {}", parent.display()))?;

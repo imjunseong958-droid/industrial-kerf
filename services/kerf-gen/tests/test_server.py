@@ -512,7 +512,12 @@ class PosteriorV2ServerTest(unittest.TestCase):
         path = os.path.join(folder, "shot.kpb2")
         with open(path, "wb") as file:
             file.write(bytes.fromhex(CONTRACT_V2["kpb2_file"]))
-        dataset = kpb2.Kpb2Dataset([path, path])
+        # Of a held-out file, its target frames are what is learnt from, unless every frame is asked for.
+        targets = kpb2.Kpb2Dataset([path, path])
+        self.assertEqual([targets[i]["stream_c"]["clock"]["time_flicks"] for i in range(len(targets))],
+                         [29_400_000, 29_400_000])
+        targets.close()
+        dataset = kpb2.Kpb2Dataset([path, path], targets_only=False)
         self.assertEqual(len(dataset), 4)
         frame = dataset[3]
         self.assertEqual(frame["stream_c"]["clock"]["time_flicks"], 29_400_000)

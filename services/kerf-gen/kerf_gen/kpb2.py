@@ -507,9 +507,14 @@ class Kpb2Dataset:
     `i` of them all, a dict of each tensor's frame (`[H, W, C]`, a NumPy array over the map where
     NumPy is there, else a memoryview) and its `stream_c`. Nothing is copied until it is used.
     Every file's tensors are checked against their SHA-256 when it is opened, unless `verify` is
-    False."""
+    False.
 
-    def __init__(self, paths, verify=True):
+    Of a file held out across time, only its target frames are training frames by default: an
+    anchor frame (its `stream_c.extra.role`) is shown to the model as it is, and has nothing to
+    learn. `targets_only=False` takes every frame, and `True` takes no frame of a file with no
+    holdout."""
+
+    def __init__(self, paths, verify=True, targets_only=None):
         self._files = []
         self._maps = []
         self._index = []
@@ -521,7 +526,12 @@ class Kpb2Dataset:
             if verify:
                 container.verify_hashes()
             self._files.append(container)
-            for t in range(container.manifest["frames"]):
+            holdout = container.manifest.get("cross_time_holdout")
+            frames = range(container.manifest["frames"])
+            if targets_only or (targets_only is None and holdout is not None):
+                targets = {target["frame"] for target in (holdout or {}).get("targets", [])}
+                frames = [t for t in frames if t in targets]
+            for t in frames:
                 self._index.append((len(self._files) - 1, t))
 
     def __len__(self):
