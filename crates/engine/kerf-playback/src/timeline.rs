@@ -1,9 +1,7 @@
 use crate::PlaybackError;
 use kerf_compose::{ComposeOptions, Compositor};
 use kerf_core::preview::{FindingSeverity, PreviewMode, PreviewPlan, PreviewRange, PreviewReason};
-use kerf_core::program::{
-    compile_program, program_sequence, program_sound, ProgramError, ProgramOptions, ProgramSound,
-};
+use kerf_core::program::{compile_program, program_sequence, ProgramError, ProgramOptions};
 use kerf_model::{
     Catalog, Clip, Content, Domain, Effect, Id, Mask, Param, Project, Rate, Sequence, Time,
     TimeChain, TimeMap, TrackKind, Value,
@@ -158,11 +156,23 @@ pub struct PlaybackTimeline {
     caption_prefix_max_end: Vec<f64>,
     clip_index: Vec<ClipIndexEntry>,
     clip_prefix_max_end: Vec<f64>,
-    sounds: Arc<[ProgramSound]>,
+    /// The program's sound as the mixer plans it.
+    sounds: Planned,
     /// The project as it plays (looks expanded), for a solo to remix.
     program: Arc<Project>,
     /// The sequence id played (or `None` for the first sequence).
     sequence_id: Option<String>,
+}
+
+/// A program's sound as the mixer plans it; `None` for one it cannot mix. It is made from the
+/// timeline's project and sequence, so timelines that are the same in those have the same.
+#[derive(Clone, Debug)]
+struct Planned(Option<kerf_audio::Program>);
+
+impl PartialEq for Planned {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl PlaybackTimeline {
@@ -195,20 +205,20 @@ impl PlaybackTimeline {
         self.rate
     }
 
-    /// The program's sound clip by clip, as a render mixes it.
-    pub(crate) fn sounds(&self) -> Arc<[ProgramSound]> {
-        Arc::clone(&self.sounds)
+    /// The program's sound, as a render mixes it.
+    pub(crate) fn sounds(&self) -> Option<kerf_audio::Program> {
+        self.sounds.0.clone()
     }
 
     /// The program's sound with only the audio tracks `solo` heard; the
     /// whole mix when `solo` names none of them (see
     /// [`crate::mix::soloed_sounds`]).
-    pub(crate) fn soloed_sounds(&self, solo: &[Id]) -> Arc<[ProgramSound]> {
+    pub(crate) fn soloed_sounds(&self, solo: &[Id]) -> Option<kerf_audio::Program> {
         if solo.is_empty() {
             return self.sounds();
         }
         crate::mix::soloed_sounds(&self.program, self.sequence_id.as_deref(), solo)
-            .map_or_else(|| self.sounds(), Into::into)
+            .unwrap_or_else(|| self.sounds())
     }
 
     /// Build a playback plan from the first sequence of a validated project.
@@ -298,12 +308,11 @@ impl PlaybackTimeline {
             .collect();
         let (width, height) = sequence.map_or((1920, 1080), kerf_core::program::canvas);
         // A program a render cannot mix plays no sound; the preview plan
-        // says why.
-        // A clip that ramps plays sound made for it.
-        let heard = kerf_compose::ramps::with_sound(project, |_, _, _| None);
+        // says why. The mixer plays a clip that ramps as it is, with its
+        // pitch kept, as a render does.
         let selected_id = sequence.map(|s| s.id.as_str());
-        let sounds = program_sound(&heard, catalog, selected_id).unwrap_or_default();
-        let program = heard.into_owned();
+        let sounds = Planned(crate::mix::program_sound(project, catalog, selected_id));
+        let program = project.clone();
         let rate = sequence.map_or(Rate::FPS_30, |sequence| sequence.rate);
         Ok(Self {
             fps: rate.fps(),
@@ -319,7 +328,7 @@ impl PlaybackTimeline {
             caption_prefix_max_end,
             clip_index,
             clip_prefix_max_end,
-            sounds: sounds.into(),
+            sounds,
             program: Arc::new(program),
             sequence_id: selected_id.map(str::to_owned),
         })
