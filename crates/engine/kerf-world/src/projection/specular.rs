@@ -1,6 +1,6 @@
 //! Rank-2 view-dependent Blinn-Phong specular residual decomposition and evaluation, matching
 //! `kerf-compose`'s `SpecularMap` (`materials[].extras.specularImage`) and `kerf-gpu`'s
-//! `depth.wgsl::raster_lit`.
+//! `depth.wgsl::shade_pbr`.
 
 use std::f64::consts::FRAC_1_SQRT_2;
 

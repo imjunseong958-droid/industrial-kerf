@@ -1,29 +1,25 @@
-// GPU compute 2x2 MSAA 3D guide rasterizer for AI-render passes (Ids, Depth/Relative, Normals,
-// Motion) reading the lock-free tile lists built by `raster_bin.wgsl`.
-//
-// Determinism invariant: depth ties resolve by canonical triangle index (`ti < best_tri`), making
-// subsample visibility invariant to concurrent atomic insertion order in `raster_bin`.
+// AI-render guide passes of 3D meshes (Ids, Depth/Relative, Normals, Clay, Motion), made of the
+// 2x2 MSAA visibility buffer `vis_raster.wgsl` made: which triangle each subsample sees, and
+// where on it (`covers`), as the beauty pass shades it. No tile list is walked here.
 
 struct GuideU {
-    size: vec4<u32>,     // canvas w, h, tiles_x, tri_stride
+    size: vec4<u32>,     // canvas w, h, unused, tri_stride
     mode: vec4<u32>,     // pass_mode (0=Ids, 1=Depth, 2=Normals, 3=Motion), write_depth, first_row, first_col
     cam_r: vec4<f32>,    // camera right.xyz, focal
     cam_d: vec4<f32>,    // camera down.xyz, center_x
     cam_f: vec4<f32>,    // camera forward.xyz, center_y
     guide: vec4<f32>,    // near_unit (Depth), next_focal (Motion), next_cx, next_cy
-    guide2: vec4<f32>,   // next_near, most_motion, hard_ids (1.0=hard), max_nodes
-    tile: vec4<u32>,     // a tile's width in pixels as a shift, then unused
+    guide2: vec4<f32>,   // next_near, most_motion, hard_ids (1.0=hard), unused
 };
 
 @group(0) @binding(0) var<uniform> u: GuideU;
-@group(0) @binding(1) var<storage, read> tris: array<f32>;
-@group(0) @binding(2) var<storage, read> tile_head: array<u32>;
-@group(0) @binding(3) var<storage, read> nodes: array<u32>;
+@group(0) @binding(1) var<storage, read> raster_tris: array<f32>;
+@group(0) @binding(2) var<storage, read> raster_vis: array<u32>;
 @group(0) @binding(4) var<storage, read> id_colors: array<vec4<f32>>;
 @group(0) @binding(5) var dst: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(6) var depth_out: texture_storage_2d<r32float, write>;
 
-const EMPTY: u32 = 0xffffffffu;
+const EMPTY: u32 = VIS_EMPTY;
 const NO_DEPTH: f32 = 1e30;
 
 const MODE_IDS: u32 = 0u;
@@ -45,14 +41,6 @@ fn unit3(v: vec3<f32>) -> vec3<f32> {
     return select(v, v / l, l > 1e-12);
 }
 
-// Exact antisymmetric Pineda half-space edge function (eliminates shared-edge f32 cracks).
-fn canon_edge(px: f32, py: f32, qx: f32, qy: f32, sx: f32, sy: f32) -> f32 {
-    if py < qy || (py == qy && px < qx) {
-        return (qx - px) * (sy - py) - (qy - py) * (sx - px);
-    }
-    return -((px - qx) * (sy - qy) - (py - qy) * (sx - qx));
-}
-
 fn write_out(p: vec2<u32>, color: vec4<f32>, depth: f32) {
     textureStore(dst, vec2<i32>(p), color);
     if u.mode.y != 0u {
@@ -66,16 +54,7 @@ fn raster_guide(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= u.size.x || id.y >= u.size.y {
         return;
     }
-    let tx = id.x >> u.tile.x;
-    let ty = id.y >> u.tile.x;
-    var node = tile_head[ty * u.size.z + tx];
-    if node == 0u {
-        write_out(id.xy, vec4(0.0), NO_DEPTH);
-        return;
-    }
-
     let stride = u.size.w;
-    let max_steps = u32(max(u.guide2.w, 1.0));
     let sx_base = f32(id.x * 2u) + 0.5;
     let sy_base = f32(id.y * 2u) + 0.5;
     let sub_x = array<f32, 4>(sx_base, sx_base + 1.0, sx_base, sx_base + 1.0);
@@ -85,68 +64,15 @@ fn raster_guide(@builtin(global_invocation_id) id: vec3<u32>) {
     var best_z = array<f32, 4>(NO_DEPTH, NO_DEPTH, NO_DEPTH, NO_DEPTH);
     var best_b0 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
     var best_b1 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-
-    var steps = 0u;
-    while node != 0u && steps < max_steps {
-        steps += 1u;
-        let slot = node - 1u;
-        let ti = nodes[slot * 2u];
-        node = nodes[slot * 2u + 1u];
-        let base = ti * stride;
-        let ax = tris[base];
-        let ay = tris[base + 1u];
-        let iz0 = tris[base + 2u];
-        let bx = tris[base + 3u];
-        let by = tris[base + 4u];
-        let iz1 = tris[base + 5u];
-        let cx = tris[base + 6u];
-        let cy = tris[base + 7u];
-        let iz2 = tris[base + 8u];
-        let area = tris[base + 22u];
-        let owns = u32(tris[base + 23u] + 0.5);
-        let own0 = (owns & 1u) != 0u;
-        let own1 = (owns & 2u) != 0u;
-        let own2 = (owns & 4u) != 0u;
-
-        // Fast pixel-2x2 bounding-box reject before subsample edge tests.
-        let min_x = min(min(ax, bx), cx);
-        let max_x = max(max(ax, bx), cx);
-        let min_y = min(min(ay, by), cy);
-        let max_y = max(max(ay, by), cy);
-        if max_x < sx_base || min_x > sx_base + 1.0 || max_y < sy_base || min_y > sy_base + 1.0 {
-            continue;
-        }
-
-        for (var s = 0u; s < 4u; s++) {
-            let px = sub_x[s];
-            let py = sub_y[s];
-            let e0 = canon_edge(bx, by, cx, cy, px, py);
-            if !(e0 > 0.0 || (e0 == 0.0 && own0)) {
-                continue;
-            }
-            let e1 = canon_edge(cx, cy, ax, ay, px, py);
-            if !(e1 > 0.0 || (e1 == 0.0 && own1)) {
-                continue;
-            }
-            let e2 = canon_edge(ax, ay, bx, by, px, py);
-            if !(e2 > 0.0 || (e2 == 0.0 && own2)) {
-                continue;
-            }
-            let s0 = e0 * iz0;
-            let s1 = e1 * iz1;
-            let s2 = e2 * iz2;
-            let s_sum = s0 + s1 + s2;
-            if s_sum <= 0.0 {
-                continue;
-            }
-            let ahead = area / s_sum;
-            let cur_z = best_z[s];
-            if ahead < cur_z || (ahead == cur_z && ti < best_tri[s]) {
-                best_z[s] = ahead;
-                best_tri[s] = ti;
-                best_b0[s] = s0 / s_sum;
-                best_b1[s] = s1 / s_sum;
-            }
+    let seen_at = (id.y * u.size.x + id.x) * 4u;
+    for (var s = 0u; s < 4u; s++) {
+        let ti = raster_vis[seen_at + s];
+        if ti != EMPTY {
+            let hit = covers(raster_tri(ti * stride), sub_x[s], sub_y[s]);
+            best_tri[s] = ti;
+            best_z[s] = hit.ahead;
+            best_b0[s] = hit.b0;
+            best_b1[s] = hit.b1;
         }
     }
 
@@ -176,7 +102,7 @@ fn raster_guide(@builtin(global_invocation_id) id: vec3<u32>) {
             var clips = array<u32, 4>(EMPTY, EMPTY, EMPTY, EMPTY);
             for (var s = 0u; s < 4u; s++) {
                 if best_tri[s] != EMPTY {
-                    let tag = u32(tris[best_tri[s] * stride + 21u] + 0.5);
+                    let tag = u32(raster_tris[best_tri[s] * stride + 21u] + 0.5);
                     clips[s] = tag >> 1u;
                 }
             }
@@ -215,7 +141,7 @@ fn raster_guide(@builtin(global_invocation_id) id: vec3<u32>) {
         var sum = vec4(0.0);
         for (var s = 0u; s < 4u; s++) {
             if best_tri[s] != EMPTY {
-                let tag = u32(tris[best_tri[s] * stride + 21u] + 0.5);
+                let tag = u32(raster_tris[best_tri[s] * stride + 21u] + 0.5);
                 let col = id_colors[tag >> 1u].rgb;
                 sum += vec4(col * 0.25, 0.25);
             }
@@ -244,9 +170,9 @@ fn raster_guide(@builtin(global_invocation_id) id: vec3<u32>) {
             let g = srgb_to_lin1(nearness);
             col = vec3(g, g, g);
         } else if pass_mode == MODE_NORMALS || pass_mode == MODE_CLAY {
-            let n0 = vec3(tris[base + 9u], tris[base + 10u], tris[base + 11u]);
-            let n1 = vec3(tris[base + 12u], tris[base + 13u], tris[base + 14u]);
-            let n2 = vec3(tris[base + 15u], tris[base + 16u], tris[base + 17u]);
+            let n0 = vec3(raster_tris[base + 9u], raster_tris[base + 10u], raster_tris[base + 11u]);
+            let n1 = vec3(raster_tris[base + 12u], raster_tris[base + 13u], raster_tris[base + 14u]);
+            let n2 = vec3(raster_tris[base + 15u], raster_tris[base + 16u], raster_tris[base + 17u]);
             var n = unit3(n0 * b0 + n1 * b1 + n2 * b2);
             let ray_s = u.cam_r.xyz * (sub_x[s] * 0.5 - u.cam_d.w)
                 + u.cam_d.xyz * (sub_y[s] * 0.5 - u.cam_f.w)
@@ -273,9 +199,9 @@ fn raster_guide(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         } else {
             // MODE_MOTION: perspective-correct next-frame camera-space interpolation.
-            let l0 = vec3(tris[base + 24u], tris[base + 25u], tris[base + 26u]);
-            let l1 = vec3(tris[base + 27u], tris[base + 28u], tris[base + 29u]);
-            let l2 = vec3(tris[base + 30u], tris[base + 31u], tris[base + 32u]);
+            let l0 = vec3(raster_tris[base + 24u], raster_tris[base + 25u], raster_tris[base + 26u]);
+            let l1 = vec3(raster_tris[base + 27u], raster_tris[base + 28u], raster_tris[base + 29u]);
+            let l2 = vec3(raster_tris[base + 30u], raster_tris[base + 31u], raster_tris[base + 32u]);
             let later = l0 * b0 + l1 * b1 + l2 * b2;
             var mv = vec2(0.0);
             if later.z > u.guide2.x {

@@ -15,7 +15,7 @@ struct U {
     to_u: vec4<f32>,
     to_v: vec4<f32>,
     bevel: vec4<f32>,  // how wide its bevel is and how deep the solid, in the pixels the picture is read at; 1 if round; `Plane::stretch`
-    depth_at: vec4<u32>, // depth tile x origin (`first_col`), `part_mat_off`, `part_mat_count`, a raster tile's width in pixels as a shift
+    depth_at: vec4<u32>, // depth tile x origin (`first_col`), `part_mat_off`, `part_mat_count`, unused
 };
 
 struct Light {
@@ -58,10 +58,11 @@ struct Caster {
 @group(0) @binding(8) var<storage, read> own_table: array<u32>;
 @group(0) @binding(9) var distance: texture_2d<f32>;
 
+// The 3D mesh rasterizer's triangles and materials, the visibility buffer `vis_raster` made of
+// them, and their pictures, which `shade_pbr` reads.
 @group(1) @binding(0) var<storage, read> raster_tris: array<f32>;
-@group(1) @binding(1) var<storage, read> raster_heads: array<u32>;
-@group(1) @binding(2) var<storage, read> raster_nodes: array<u32>;
-@group(1) @binding(3) var<storage, read> raster_tex: array<u32>;
+@group(1) @binding(1) var<storage, read> raster_vis: array<u32>;
+@group(1) @binding(2) var<storage, read> raster_tex: array<u32>;
 
 const RAYS: u32 = 32u;
 const MOST_STEPS: u32 = 1024u;
@@ -1292,199 +1293,6 @@ fn gbuffer(@builtin(global_invocation_id) id: vec3<u32>) {
     put(id.xy, vec4(rgb, alpha), ahead);
 }
 
-// Exact antisymmetric Pineda half-space edge function: ordering endpoints lexicographically
-// guarantees adjacent triangles sharing an edge evaluate the exact same IEEE-754 expression
-// with opposite signs, eliminating floating-point pinhole cracks on curved meshes.
-fn canon_edge(px: f32, py: f32, qx: f32, qy: f32, sx: f32, sy: f32) -> f32 {
-    if py < qy || (py == qy && px < qx) {
-        return (qx - px) * (sy - py) - (qy - py) * (sx - px);
-    }
-    return -((px - qx) * (sy - qy) - (py - qy) * (sx - qx));
-}
-
-// Degree-5 minimax polynomial for IEC 61966-2-1 sRGB u8 -> linear f32.
-// Max error across all 256 u8 levels is 5.28e-5 (~0.013/255), avoiding both per-texel `pow()`
-// FP64 promotions under OpenCL KERF_EXACT and 1 KB private-array VGPR spilling on Wave64 GPUs.
-fn raster_srgb1(u8_val: u32) -> f32 {
-    if u8_val >= 255u {
-        return 1.0;
-    }
-    let c = f32(u8_val) * (1.0 / 255.0);
-    if c <= 0.04045 {
-        return c * (1.0 / 12.92);
-    }
-    return ((((0.05407845 * c - 0.22468241) * c + 0.59403116) * c + 0.54689738) * c + 0.02860450) * c + 0.00110084;
-}
-
-fn raster_decode_texel(packed: u32) -> vec3<f32> {
-    return vec3(
-        raster_srgb1(packed & 255u),
-        raster_srgb1((packed >> 8u) & 255u),
-        raster_srgb1((packed >> 16u) & 255u),
-    );
-}
-
-fn raster_wrap(at: i32, size: i32, mode: u32) -> i32 {
-    if mode == 2u {
-        return clamp(at, 0, size - 1);
-    }
-    if mode == 1u {
-        let twice_sz = size * 2;
-        var t = at % twice_sz;
-        if t < 0 {
-            t += twice_sz;
-        }
-        return select(twice_sz - 1 - t, t, t < size);
-    }
-    var r = at % size;
-    if r < 0 {
-        r += size;
-    }
-    return r;
-}
-
-fn raster_sample_level(entry: u32, u_coord: f32, v_coord: f32, wrap_u: u32, wrap_v: u32) -> vec3<f32> {
-    let off = raster_tex[entry * 4u];
-    let w = i32(raster_tex[entry * 4u + 1u]);
-    let h = i32(raster_tex[entry * 4u + 2u]);
-    let x = u_coord * f32(w) - 0.5;
-    let y = v_coord * f32(h) - 0.5;
-    let fl_x = floor(x);
-    let fl_y = floor(y);
-    let rs = x - fl_x;
-    let bs = y - fl_y;
-    let left = i32(fl_x);
-    let top = i32(fl_y);
-    let c0 = raster_wrap(left, w, wrap_u);
-    let c1 = raster_wrap(left + 1, w, wrap_u);
-    let r0 = raster_wrap(top, h, wrap_v);
-    let r1 = raster_wrap(top + 1, h, wrap_v);
-    let a = raster_decode_texel(raster_tex[off + u32(r0 * w + c0)]);
-    let b = raster_decode_texel(raster_tex[off + u32(r0 * w + c1)]);
-    let c = raster_decode_texel(raster_tex[off + u32(r1 * w + c0)]);
-    let d = raster_decode_texel(raster_tex[off + u32(r1 * w + c1)]);
-    let upper = a + (b - a) * rs;
-    let lower = c + (d - c) * rs;
-    return upper + (lower - upper) * bs;
-}
-
-fn raster_sample_tex(first_level: u32, uv: vec2<f32>, lod_in: f32, wrap_bits: u32) -> vec3<f32> {
-    let max_lvl = raster_tex[first_level * 4u + 3u];
-    let lod = select(0.0, clamp(lod_in, 0.0, f32(max_lvl)), lod_in >= 0.0);
-    let finer = min(u32(floor(lod)), max_lvl);
-    let share = lod - f32(finer);
-    let wrap_u = wrap_bits & 3u;
-    let wrap_v = (wrap_bits >> 2u) & 3u;
-    let fine = raster_sample_level(first_level + finer, uv.x, uv.y, wrap_u, wrap_v);
-    if !(share > 0.0) || finer >= max_lvl {
-        return fine;
-    }
-    let coarse = raster_sample_level(first_level + finer + 1u, uv.x, uv.y, wrap_u, wrap_v);
-    return fine + (coarse - fine) * share;
-}
-
-// The mip level a picture is read at where its place moves by `duv_dx` and `duv_dy` across one
-// output pixel: by how many of ITS texels that is, so two pictures of different sizes read at the
-// same place each have their own.
-fn raster_lod(first_level: u32, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> f32 {
-    let tex_size = vec2<f32>(
-        f32(raster_tex[first_level * 4u + 1u]),
-        f32(raster_tex[first_level * 4u + 2u]),
-    );
-    let rho = max(length(duv_dx * tex_size), length(duv_dy * tex_size));
-    return log2(max(rho, 1.0));
-}
-
-fn raster_decode_texel_linear(packed: u32) -> vec4<f32> {
-    return vec4<f32>(
-        f32(packed & 255u),
-        f32((packed >> 8u) & 255u),
-        f32((packed >> 16u) & 255u),
-        f32((packed >> 24u) & 255u),
-    ) * (1.0 / 255.0);
-}
-
-fn raster_sample_level_linear(entry: u32, u_coord: f32, v_coord: f32, wrap_u: u32, wrap_v: u32) -> vec4<f32> {
-    let off = raster_tex[entry * 4u];
-    let w = i32(raster_tex[entry * 4u + 1u]);
-    let h = i32(raster_tex[entry * 4u + 2u]);
-    let x = u_coord * f32(w) - 0.5;
-    let y = v_coord * f32(h) - 0.5;
-    let fl_x = floor(x);
-    let fl_y = floor(y);
-    let rs = x - fl_x;
-    let bs = y - fl_y;
-    let left = i32(fl_x);
-    let top = i32(fl_y);
-    let c0 = raster_wrap(left, w, wrap_u);
-    let c1 = raster_wrap(left + 1, w, wrap_u);
-    let r0 = raster_wrap(top, h, wrap_v);
-    let r1 = raster_wrap(top + 1, h, wrap_v);
-    let a = raster_decode_texel_linear(raster_tex[off + u32(r0 * w + c0)]);
-    let b = raster_decode_texel_linear(raster_tex[off + u32(r0 * w + c1)]);
-    let c = raster_decode_texel_linear(raster_tex[off + u32(r1 * w + c0)]);
-    let d = raster_decode_texel_linear(raster_tex[off + u32(r1 * w + c1)]);
-    let upper = a + (b - a) * rs;
-    let lower = c + (d - c) * rs;
-    return upper + (lower - upper) * bs;
-}
-
-fn raster_sample_tex_linear(first_level: u32, uv: vec2<f32>, lod_in: f32, wrap_bits: u32) -> vec4<f32> {
-    let max_lvl = raster_tex[first_level * 4u + 3u];
-    let lod = select(0.0, clamp(lod_in, 0.0, f32(max_lvl)), lod_in >= 0.0);
-    let finer = min(u32(floor(lod)), max_lvl);
-    let share = lod - f32(finer);
-    let wrap_u = wrap_bits & 3u;
-    let wrap_v = (wrap_bits >> 2u) & 3u;
-    let fine = raster_sample_level_linear(first_level + finer, uv.x, uv.y, wrap_u, wrap_v);
-    if !(share > 0.0) || finer >= max_lvl {
-        return fine;
-    }
-    let coarse = raster_sample_level_linear(first_level + finer + 1u, uv.x, uv.y, wrap_u, wrap_v);
-    return fine + (coarse - fine) * share;
-}
-
-fn raster_sample_level_alpha(entry: u32, u_coord: f32, v_coord: f32, wrap_u: u32, wrap_v: u32) -> f32 {
-    let off = raster_tex[entry * 4u];
-    let w = i32(raster_tex[entry * 4u + 1u]);
-    let h = i32(raster_tex[entry * 4u + 2u]);
-    let x = u_coord * f32(w) - 0.5;
-    let y = v_coord * f32(h) - 0.5;
-    let fl_x = floor(x);
-    let fl_y = floor(y);
-    let rs = x - fl_x;
-    let bs = y - fl_y;
-    let left = i32(fl_x);
-    let top = i32(fl_y);
-    let c0 = raster_wrap(left, w, wrap_u);
-    let c1 = raster_wrap(left + 1, w, wrap_u);
-    let r0 = raster_wrap(top, h, wrap_v);
-    let r1 = raster_wrap(top + 1, h, wrap_v);
-    let inv = 1.0 / 255.0;
-    let a = f32((raster_tex[off + u32(r0 * w + c0)] >> 24u) & 255u) * inv;
-    let b = f32((raster_tex[off + u32(r0 * w + c1)] >> 24u) & 255u) * inv;
-    let c = f32((raster_tex[off + u32(r1 * w + c0)] >> 24u) & 255u) * inv;
-    let d = f32((raster_tex[off + u32(r1 * w + c1)] >> 24u) & 255u) * inv;
-    let upper = a + (b - a) * rs;
-    let lower = c + (d - c) * rs;
-    return upper + (lower - upper) * bs;
-}
-
-fn raster_sample_tex_alpha(first_level: u32, uv: vec2<f32>, lod_in: f32, wrap_bits: u32) -> f32 {
-    let max_lvl = raster_tex[first_level * 4u + 3u];
-    let lod = select(0.0, clamp(lod_in, 0.0, f32(max_lvl)), lod_in >= 0.0);
-    let finer = min(u32(floor(lod)), max_lvl);
-    let share = lod - f32(finer);
-    let wrap_u = wrap_bits & 3u;
-    let wrap_v = (wrap_bits >> 2u) & 3u;
-    let fine = raster_sample_level_alpha(first_level + finer, uv.x, uv.y, wrap_u, wrap_v);
-    if !(share > 0.0) || finer >= max_lvl {
-        return fine;
-    }
-    let coarse = raster_sample_level_alpha(first_level + finer + 1u, uv.x, uv.y, wrap_u, wrap_v);
-    return fine + (coarse - fine) * share;
-}
-
 fn unproject_subpx(sx: f32, sy: f32, iz: f32, inv_focal: f32) -> vec3<f32> {
     let ray = scene.right.xyz * (sx * 0.5 - scene.down.w)
         + scene.down.xyz * (sy * 0.5 - scene.forward.w)
@@ -1542,146 +1350,39 @@ fn apply_normal_map(
     return select(n, perturbed / p_len, p_len > 1e-8);
 }
 
-// Unified GPU compute 2x2 MSAA 3D mesh rasterizer + direct lighting, hard/soft BVH shadows,
-// environment IBL, and unlit glTF vertex-color / mipmapped albedo textures. Reads lock-free
-// tile lists built by `raster_bin.wgsl`, shading flat interior pixels once and
-// multi-mesh silhouettes / textured pixels per subsample.
+// Pass 2a of the 3D mesh rasterizer: shades what `vis_raster.wgsl` found each of a pixel's 2x2
+// subsamples to see, with direct lighting, hard/soft BVH shadows, environment IBL, and unlit glTF
+// vertex-color / mipmapped albedo textures. No tile list is walked here: the visibility buffer
+// says which triangle a subsample sees, and `covers` makes again where on it. A pixel whose
+// subsamples all see one flat-albedo triangle is shaded once, multi-mesh silhouettes and textured
+// pixels per subsample. Built three ways (`shade_pbr_{basic,baked,ext}` in depth.rs), so that what
+// only some materials read costs only the frames that have them.
 @compute @workgroup_size(16, 16)
-fn raster_lit(@builtin(global_invocation_id) id: vec3<u32>) {
+fn shade_pbr(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= u.size.x || id.y >= u.size.y {
         return;
     }
-    let tx = id.x >> u.depth_at.w;
-    let ty = id.y >> u.depth_at.w;
-    var node = raster_heads[ty * u.size.z + tx];
-    if node == 0u {
-        put(id.xy, vec4(0.0), NO_DEPTH);
-        return;
-    }
-
     let stride = u.size.w;
     let has_albedo = stride == 40u || stride == 52u;
     let albedo_off = select(24u, 36u, stride == 52u);
-    let max_steps = u.what.w;
     let sx_base = f32(id.x * 2u) + 0.5;
     let sy_base = f32(id.y * 2u) + 0.5;
     let sub_x = array<f32, 4>(sx_base, sx_base + 1.0, sx_base, sx_base + 1.0);
     let sub_y = array<f32, 4>(sy_base, sy_base, sy_base + 1.0, sy_base + 1.0);
 
-    var best_tri = array<u32, 4>(0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu);
+    var best_tri = array<u32, 4>(VIS_EMPTY, VIS_EMPTY, VIS_EMPTY, VIS_EMPTY);
     var best_z = array<f32, 4>(NO_DEPTH, NO_DEPTH, NO_DEPTH, NO_DEPTH);
     var best_b0 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
     var best_b1 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-
-    var steps = 0u;
-    while node != 0u && steps < max_steps {
-        steps += 1u;
-        let slot = node - 1u;
-        let ti = raster_nodes[slot * 2u];
-        node = raster_nodes[slot * 2u + 1u];
-        let base = ti * stride;
-        let ax = raster_tris[base];
-        let ay = raster_tris[base + 1u];
-        let iz0 = raster_tris[base + 2u];
-        let bx = raster_tris[base + 3u];
-        let by = raster_tris[base + 4u];
-        let iz1 = raster_tris[base + 5u];
-        let cx = raster_tris[base + 6u];
-        let cy = raster_tris[base + 7u];
-        let iz2 = raster_tris[base + 8u];
-        let area = raster_tris[base + 22u];
-        let owns = u32(raster_tris[base + 23u] + 0.5);
-        let own0 = (owns & 1u) != 0u;
-        let own1 = (owns & 2u) != 0u;
-        let own2 = (owns & 4u) != 0u;
-
-        let min_x = min(min(ax, bx), cx);
-        let max_x = max(max(ax, bx), cx);
-        let min_y = min(min(ay, by), cy);
-        let max_y = max(max(ay, by), cy);
-        if max_x < sx_base || min_x > sx_base + 1.0 || max_y < sy_base || min_y > sy_base + 1.0 {
-            continue;
-        }
-
-        for (var s = 0u; s < 4u; s++) {
-            let px = sub_x[s];
-            let py = sub_y[s];
-            let e0 = canon_edge(bx, by, cx, cy, px, py);
-            if !(e0 > 0.0 || (e0 == 0.0 && own0)) {
-                continue;
-            }
-            let e1 = canon_edge(cx, cy, ax, ay, px, py);
-            if !(e1 > 0.0 || (e1 == 0.0 && own1)) {
-                continue;
-            }
-            let e2 = canon_edge(ax, ay, bx, by, px, py);
-            if !(e2 > 0.0 || (e2 == 0.0 && own2)) {
-                continue;
-            }
-            let s0 = e0 * iz0;
-            let s1 = e1 * iz1;
-            let s2 = e2 * iz2;
-            let s_sum = s0 + s1 + s2;
-            if s_sum <= 0.0 {
-                continue;
-            }
-            let ahead = area / s_sum;
-            let cur_z = best_z[s];
-            if ahead < cur_z || (ahead == cur_z && ti < best_tri[s]) {
-                let b0_s = s0 / s_sum;
-                let b1_s = s1 / s_sum;
-                if EXTENDED_MAT {
-                    let m_slot = owns >> 4u;
-                    if m_slot > 0u && m_slot <= u.depth_at.z {
-                        let m_off = u.depth_at.y + (m_slot - 1u) * 28u;
-                        let m_flags = u32(raster_tris[m_off + 7u] + 0.5);
-                        if (m_flags & 4u) != 0u {
-                            var alpha_m = raster_tris[m_off + 15u];
-                            let tri_alb_s = (u32(raster_tris[base + 21u] + 0.5) & 1u) != 0u;
-                            if has_albedo && tri_alb_s {
-                                let tp1 = u32(raster_tris[base + 18u] + 0.5);
-                                if tp1 > 0u {
-                                    let tf = tp1 - 1u;
-                                    let ab_m = base + albedo_off;
-                                    let uv0_m = vec2(raster_tris[ab_m + 9u], raster_tris[ab_m + 10u]);
-                                    let uv1_m = vec2(raster_tris[ab_m + 11u], raster_tris[ab_m + 12u]);
-                                    let uv2_m = vec2(raster_tris[ab_m + 13u], raster_tris[ab_m + 14u]);
-                                    let b2_s = 1.0 - b0_s - b1_s;
-                                    let uv_m = uv0_m * b0_s + uv1_m * b1_s + uv2_m * b2_s;
-                                    var lod_m = raster_tris[ab_m + 15u];
-                                    if area > 1e-12 && ahead > 0.0 {
-                                        let inv_s_m = (2.0 * ahead) / area;
-                                        let du0_m = uv0_m - uv_m;
-                                        let du1_m = uv1_m - uv_m;
-                                        let du2_m = uv2_m - uv_m;
-                                        let dx_m = (
-                                            du0_m * ((by - cy) * iz0)
-                                            + du1_m * ((cy - ay) * iz1)
-                                            + du2_m * ((ay - by) * iz2)
-                                        ) * inv_s_m;
-                                        let dy_m = (
-                                            du0_m * ((cx - bx) * iz0)
-                                            + du1_m * ((ax - cx) * iz1)
-                                            + du2_m * ((bx - ax) * iz2)
-                                        ) * inv_s_m;
-                                        lod_m = raster_lod(tf, dx_m, dy_m);
-                                    }
-                                    let wb_m = u32(raster_tris[base + 19u] + 0.5);
-                                    alpha_m *= raster_sample_tex_alpha(tf, uv_m, lod_m, wb_m);
-                                }
-                            }
-                            let alpha_c = select(-1.0, clamp(alpha_m, 0.0, 1.0), alpha_m >= 0.0 || alpha_m < 0.0);
-                            if !(alpha_c >= raster_tris[m_off + 16u]) {
-                                continue;
-                            }
-                        }
-                    }
-                }
-                best_z[s] = ahead;
-                best_tri[s] = ti;
-                best_b0[s] = b0_s;
-                best_b1[s] = b1_s;
-            }
+    let seen_at = (id.y * u.size.x + id.x) * 4u;
+    for (var s = 0u; s < 4u; s++) {
+        let ti = raster_vis[seen_at + s];
+        if ti != VIS_EMPTY {
+            let hit = covers(raster_tri(ti * stride), sub_x[s], sub_y[s]);
+            best_tri[s] = ti;
+            best_z[s] = hit.ahead;
+            best_b0[s] = hit.b0;
+            best_b1[s] = hit.b1;
         }
     }
 
