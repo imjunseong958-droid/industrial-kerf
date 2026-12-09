@@ -3,18 +3,22 @@
 //! Compiles a single declarative kernel source string into an E-Graph-optimized SSA
 //! [`crate::ir::Graph`] that executes identically across three backends:
 //!
-//! 1. **CPU (`f32`)**: direct evaluation via [`CompiledProgram::eval_pixel`].
-//! 2. **Forward-mode AD (`Dual`)**: exact analytical derivatives via [`CompiledProgram::eval_dual`],
-//!    differentiating cleanly through arithmetic, transcendentals, color-gauge ops, AND bilinear
-//!    2D texture/AOV sampling.
+//! 1. **CPU (`f32`)**: direct evaluation via [`CompiledProgram::eval_pixel`] (2D `Image`) or
+//!    [`CompiledProgram::eval_surface`] / [`CompiledProgram::eval_surface_slice`] (3D `Surface`).
+//! 2. **Forward-mode AD (`Dual`)**: exact analytical derivatives via [`CompiledProgram::eval_dual`]
+//!    and [`CompiledProgram::eval_surface_dual`], differentiating cleanly through arithmetic,
+//!    transcendentals, color-gauge ops, bilinear 2D texture/AOV sampling, and 3D surface inputs.
 //! 3. **GPU (`WGSL`)**: OpenCL-safe compute shader via [`CompiledProgram::emit_wgsl`], targeting
-//!    either the 4-binding `kerf_gpu::kernel_layout` (effects & binary transitions) or the
-//!    8-binding AOV layout (`src`, `aux`, `depth`, `normal`, `velocity`, `ids`) for 3D camera optics.
+//!    the 4-binding `kerf_gpu::kernel_layout` (effects & binary transitions), the 8-binding AOV
+//!    layout (`src`, `aux`, `depth`, `normal`, `velocity`, `ids`) for 3D camera optics, or the
+//!    3-binding storage-buffer layout (`kerf_gpu::surface_kernel_layout`, `fn fused_surface`) for
+//!    [`KernelDomain::Surface`] shaders.
 //!
-//! Multiple kernel stages compose as an **operator monoid** ([`CompiledProgram::compose`]):
-//! chaining $K$ programs wires each stage's output into the next stage's `color` input inside a
-//! single SSA graph before bounded E-Graph saturation, collapsing multi-pass stacks into one
-//! GPU compute dispatch and cancelling redundant `lin_to_srgb ∘ srgb_to_lin` color-gauge pairs.
+//! Multiple kernel stages compose as an **operator monoid** ([`CompiledProgram::compose`] /
+//! [`CompiledProgram::compose_surface`]): chaining $K$ programs wires each stage's output into
+//! the next stage's `color` (`base_color`) input inside a single SSA graph before bounded E-Graph
+//! saturation, collapsing multi-pass stacks into one GPU compute dispatch and cancelling redundant
+//! `lin_to_srgb ∘ srgb_to_lin` color-gauge pairs.
 
 use crate::dual::Dual;
 use crate::egraph::EGraphLimits;
@@ -47,28 +51,59 @@ pub const TEX_NORMAL: u8 = 3;
 pub const TEX_VELOCITY: u8 = 4;
 pub const TEX_IDS: u8 = 5;
 
+/// Number of packed `vec4<f32>` elements per [`SurfacePoint`] in storage-buffer Surface WGSL.
+pub const SURFACE_POINT_VEC4S: usize = 5;
+/// 1D compute workgroup width for emitted Surface-domain WGSL shaders.
+pub const SURFACE_WORKGROUP_SIZE: u32 = 64;
+
+/// Execution domain of a compiled Kerf Kernel DSL program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KernelDomain {
+    /// 2D screen-space image/AOV compute domain (`@workgroup_size(16, 16)`, `fn fused`).
+    #[default]
+    Image,
+    /// 3D manifold surface-point compute domain (`@workgroup_size(64, 1, 1)`, `fn fused_surface`)
+    /// evaluating pointwise PBR / geometric shaders over packed storage buffers (`uv`,
+    /// `world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, `curvature`).
+    Surface,
+}
+
 /// Bitmask of inputs read by a compiled kernel program.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct InputMask(pub u8);
+pub struct InputMask(pub u32);
 
 impl InputMask {
     pub const EMPTY: Self = Self(0);
-    /// Reads primary input image (`color` or `a`).
+    /// Reads primary input image (`color` or `a`) or surface `base_color`/`color`.
     pub const COLOR: Self = Self(1 << 0);
     /// Calls `sample(...)` with arbitrary UV coordinates (spatial / warp / stencil).
     pub const SPATIAL: Self = Self(1 << 1);
     /// Reads secondary input image (`b` / `aux`, e.g., binary transitions).
     pub const AUX: Self = Self(1 << 2);
-    /// Reads 3D scene `depth` AOV.
+    /// Reads 3D scene `depth` AOV (2D Image domain).
     pub const DEPTH: Self = Self(1 << 3);
-    /// Reads 3D scene `normal` AOV.
+    /// Reads 3D scene `normal(uv)` AOV (2D Image domain).
     pub const NORMAL: Self = Self(1 << 4);
-    /// Reads 3D scene `velocity` (screen-space motion) AOV.
+    /// Reads 3D scene `velocity` (screen-space motion) AOV (2D Image domain).
     pub const VELOCITY: Self = Self(1 << 5);
     /// Reads `audio` or `onset` reactive uniforms.
     pub const AUDIO: Self = Self(1 << 6);
-    /// Reads 3D scene `ids` (exact object/clip ID matte) AOV.
+    /// Reads 3D scene `ids` (exact object/clip ID matte) AOV (2D Image domain).
     pub const IDS: Self = Self(1 << 7);
+    /// Reads 3D surface `world_pos` / `pos` (`vec3`, Surface domain).
+    pub const WORLD_POS: Self = Self(1 << 8);
+    /// Reads 3D surface geometric/shading `normal` (`vec3`, Surface domain).
+    pub const SURFACE_NORMAL: Self = Self(1 << 9);
+    /// Reads 3D surface outgoing `view_dir` (`vec3`, Surface domain).
+    pub const VIEW_DIR: Self = Self(1 << 10);
+    /// Reads 3D surface PBR `roughness` (`float`, Surface domain).
+    pub const ROUGHNESS: Self = Self(1 << 11);
+    /// Reads 3D surface PBR `metallic` (`float`, Surface domain).
+    pub const METALLIC: Self = Self(1 << 12);
+    /// Reads 3D surface discrete mean `curvature` (`float`, Surface domain).
+    pub const CURVATURE: Self = Self(1 << 13);
+    /// Reads normalized `uv` coordinates (`vec2`).
+    pub const UV: Self = Self(1 << 14);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -80,11 +115,25 @@ impl InputMask {
         (self.0 & flag.0) == flag.0
     }
 
-    /// True if the program reads any 3D camera AOV (`depth`, `normal`, `velocity`, or `ids`) and
-    /// therefore requires the 8-binding AOV GPU layout.
+    /// True if the program reads any 2D screen-space camera AOV (`depth`, `normal(uv)`,
+    /// `velocity`, or `ids`) and therefore requires the 8-binding AOV GPU layout.
     #[inline]
     pub const fn needs_aov_layout(self) -> bool {
         (self.0 & (Self::DEPTH.0 | Self::NORMAL.0 | Self::VELOCITY.0 | Self::IDS.0)) != 0
+    }
+
+    /// True if the program reads any 3D surface-manifold attribute (`world_pos`, `normal`,
+    /// `view_dir`, `roughness`, `metallic`, or `curvature`).
+    #[inline]
+    pub const fn needs_surface_inputs(self) -> bool {
+        (self.0
+            & (Self::WORLD_POS.0
+                | Self::SURFACE_NORMAL.0
+                | Self::VIEW_DIR.0
+                | Self::ROUGHNESS.0
+                | Self::METALLIC.0
+                | Self::CURVATURE.0))
+            != 0
     }
 
     /// True if the program is purely pointwise in `color` (does not call `sample(color, ...)` at
@@ -326,7 +375,101 @@ pub struct EvalContext<'a> {
     pub uniforms: &'a ProgramUniforms,
 }
 
-/// Which scalar input to differentiate with respect to during [`CompiledProgram::eval_dual`].
+/// One 3D surface sample point evaluated by a [`KernelDomain::Surface`] kernel program.
+///
+/// Packs losslessly into [`SURFACE_POINT_VEC4S`] (`5`) contiguous `vec4<f32>` elements (`80`
+/// bytes, 16-byte aligned) for zero-padding WGSL/OpenCL storage-buffer dispatch:
+/// - `[0]` = `base_color` (`rgba`)
+/// - `[1]` = `[world_pos.x, world_pos.y, world_pos.z, roughness]`
+/// - `[2]` = `[normal.x, normal.y, normal.z, metallic]`
+/// - `[3]` = `[view_dir.x, view_dir.y, view_dir.z, curvature]`
+/// - `[4]` = `[uv.x, uv.y, 0.0, 0.0]`
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfacePoint {
+    pub uv: [f32; 2],
+    pub world_pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub view_dir: [f32; 3],
+    pub base_color: [f32; 4],
+    pub roughness: f32,
+    pub metallic: f32,
+    /// Optional scalar mean curvature `H` (e.g., from `kerf_geom::dec::CotangentOperator`).
+    pub curvature: f32,
+}
+
+impl Default for SurfacePoint {
+    fn default() -> Self {
+        Self {
+            uv: [0.0, 0.0],
+            world_pos: [0.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            view_dir: [0.0, 0.0, 1.0],
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            roughness: 0.5,
+            metallic: 0.0,
+            curvature: 0.0,
+        }
+    }
+}
+
+impl SurfacePoint {
+    /// Pack this surface point into `5` `vec4<f32>` slots matching the `fused_surface` WGSL
+    /// storage-buffer layout.
+    #[inline]
+    pub const fn pack_vec4s(&self) -> [[f32; 4]; SURFACE_POINT_VEC4S] {
+        [
+            self.base_color,
+            [
+                self.world_pos[0],
+                self.world_pos[1],
+                self.world_pos[2],
+                self.roughness,
+            ],
+            [
+                self.normal[0],
+                self.normal[1],
+                self.normal[2],
+                self.metallic,
+            ],
+            [
+                self.view_dir[0],
+                self.view_dir[1],
+                self.view_dir[2],
+                self.curvature,
+            ],
+            [self.uv[0], self.uv[1], 0.0, 0.0],
+        ]
+    }
+
+    #[inline]
+    fn to_cpu_input(self) -> CpuPixelInput {
+        CpuPixelInput {
+            src_px: self.base_color,
+            px: [0.0, 0.0],
+            size: [0.0, 0.0],
+            uv: self.uv,
+            world_pos: self.world_pos,
+            surface_normal: self.normal,
+            view_dir: self.view_dir,
+            roughness: self.roughness,
+            metallic: self.metallic,
+            curvature: self.curvature,
+        }
+    }
+}
+
+/// Pack a slice of [`SurfacePoint`] values into flat `vec4<f32>` elements (`points.len() * 5`)
+/// for uploading to binding `@group(0) @binding(1)` of a [`KernelDomain::Surface`] shader.
+pub fn pack_surface_points(points: &[SurfacePoint]) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(points.len().saturating_mul(SURFACE_POINT_VEC4S));
+    for pt in points {
+        out.extend_from_slice(&pt.pack_vec4s());
+    }
+    out
+}
+
+/// Which scalar input to differentiate with respect to during [`CompiledProgram::eval_dual`] or
+/// [`CompiledProgram::eval_surface_dual`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DualSeed {
     /// Differentiate w.r.t. parameter `p[index]` (`0..8`) of `stage`.
@@ -339,8 +482,20 @@ pub enum DualSeed {
     UvX,
     /// Differentiate w.r.t. vertical normalized coordinate `uv.y`.
     UvY,
-    /// Differentiate w.r.t. primary input color channel (`0..4`).
+    /// Differentiate w.r.t. primary input color / `base_color` channel (`0..4`).
     ColorChannel(usize),
+    /// Differentiate w.r.t. 3D `world_pos` axis (`0..3`, Surface domain).
+    WorldPos(usize),
+    /// Differentiate w.r.t. 3D `normal` axis (`0..3`, Surface domain).
+    Normal(usize),
+    /// Differentiate w.r.t. 3D `view_dir` axis (`0..3`, Surface domain).
+    ViewDir(usize),
+    /// Differentiate w.r.t. scalar `roughness` (Surface domain).
+    Roughness,
+    /// Differentiate w.r.t. scalar `metallic` (Surface domain).
+    Metallic,
+    /// Differentiate w.r.t. scalar mean `curvature` (Surface domain).
+    Curvature,
 }
 
 /// Compiled WGSL shader artifact produced from a [`CompiledProgram`].
@@ -349,6 +504,8 @@ pub struct ProgramShader {
     pub wgsl: String,
     pub stats: GraphStats,
     pub inputs: InputMask,
+    pub domain: KernelDomain,
+    pub entry_point: &'static str,
     pub uniform_vec4s: usize,
     pub stage_count: usize,
 }
@@ -359,6 +516,7 @@ pub struct CompiledProgram {
     roots: [Sym; 4],
     cpu_plan: CpuPlan,
     wgsl_cache: OnceLock<ProgramShader>,
+    domain: KernelDomain,
     inputs: InputMask,
     stage_count: usize,
     stats: GraphStats,
@@ -375,6 +533,7 @@ impl Clone for CompiledProgram {
             roots: self.roots,
             cpu_plan: self.cpu_plan.clone(),
             wgsl_cache,
+            domain: self.domain,
             inputs: self.inputs,
             stage_count: self.stage_count,
             stats: self.stats,
@@ -385,6 +544,7 @@ impl Clone for CompiledProgram {
 impl fmt::Debug for CompiledProgram {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledProgram")
+            .field("domain", &self.domain)
             .field("inputs", &self.inputs)
             .field("stage_count", &self.stage_count)
             .field("stats", &self.stats)
@@ -393,18 +553,41 @@ impl fmt::Debug for CompiledProgram {
 }
 
 impl CompiledProgram {
-    /// Compile a single Kerf Kernel DSL program source into an E-Graph-optimized SSA graph.
+    /// Compile a single 2D Image-domain Kerf Kernel DSL program into an E-Graph-optimized SSA graph.
     pub fn compile(source: &str) -> Result<Self, CompileError> {
-        Self::compose(&[source])
+        Self::compose_in_domain(KernelDomain::Image, &[source])
     }
 
-    /// Compose $K \ge 1$ kernel programs into a single SSA graph (operator monoid) before
-    /// bounded E-Graph saturation.
+    /// Compile a single 3D Surface-domain Kerf Kernel DSL shader into an E-Graph-optimized SSA graph.
+    ///
+    /// Exposes `uv`, `world_pos` (`pos`), `normal`, `view_dir`, `base_color` (`color`),
+    /// `roughness`, `metallic`, `curvature`, `time` (`t`), `u`, `onset`, `audio`, `p0..p7`, `c0`,
+    /// and `c1`. Rejects 2D image-only calls (`sample(...)`, `depth(uv)`, `normal(uv)`,
+    /// `velocity(uv)`, `ids(uv)`) and identifiers (`px`, `size`, `a`, `b`).
+    pub fn compile_surface(source: &str) -> Result<Self, CompileError> {
+        Self::compose_in_domain(KernelDomain::Surface, &[source])
+    }
+
+    /// Compose $K \ge 1$ 2D Image-domain kernel programs into a single SSA graph (operator monoid)
+    /// before bounded E-Graph saturation.
     ///
     /// Stage 0 may read `color` spatially (`sample(color, ...)`) as well as any AOVs; stages
     /// `1..K` wire the previous stage's output directly into `color` (and must be pointwise in
     /// `color` so no intermediate framebuffer is required).
     pub fn compose(sources: &[&str]) -> Result<Self, CompileError> {
+        Self::compose_in_domain(KernelDomain::Image, sources)
+    }
+
+    /// Compose $K \ge 1$ 3D Surface-domain shaders into a single SSA graph before bounded E-Graph
+    /// saturation, chaining each stage's `vec4` output directly into the next stage's
+    /// `base_color` (`color`) input.
+    pub fn compose_surface(sources: &[&str]) -> Result<Self, CompileError> {
+        Self::compose_in_domain(KernelDomain::Surface, sources)
+    }
+
+    /// Compose $K \ge 1$ kernel programs in an explicit [`KernelDomain`]. Mixing `Image` and
+    /// `Surface` constructs inside the same chain returns a [`CompileError`].
+    pub fn compose_in_domain(domain: KernelDomain, sources: &[&str]) -> Result<Self, CompileError> {
         if sources.is_empty() {
             return Err(CompileError {
                 position: 0,
@@ -444,6 +627,7 @@ impl CompiledProgram {
 
                 for (stage_idx, block) in parsed.iter().enumerate() {
                     let mut lower = Lowerer {
+                        domain,
                         stage: stage_idx,
                         env: HashMap::new(),
                         mask: InputMask::EMPTY,
@@ -453,11 +637,11 @@ impl CompiledProgram {
                     let out = lower.lower_block(block)?;
                     if stage_idx > 0 && lower.mask.contains(InputMask::SPATIAL) {
                         return Err(CompileError {
-                        position: 0,
-                        message: format!(
-                            "composed stage {stage_idx} calls spatial sample(color, ...); only stage 0 may displace primary color in a fused chain"
-                        ),
-                    });
+                            position: 0,
+                            message: format!(
+                                "composed stage {stage_idx} calls spatial sample(color, ...); only stage 0 may displace primary color in a fused chain"
+                            ),
+                        });
                     }
                     total_mask = total_mask.union(lower.mask);
                     current_color = Some(out);
@@ -486,10 +670,16 @@ impl CompiledProgram {
             roots: roots_arr,
             cpu_plan,
             wgsl_cache: OnceLock::new(),
+            domain,
             inputs,
             stage_count: sources.len(),
             stats,
         })
+    }
+
+    #[inline]
+    pub fn domain(&self) -> KernelDomain {
+        self.domain
     }
 
     pub fn inputs(&self) -> InputMask {
@@ -513,9 +703,14 @@ impl CompiledProgram {
     #[inline]
     pub fn fingerprint(&self) -> (u64, u64) {
         let (h1, h2) = self.cpu_plan.fingerprint();
-        let meta = ((self.inputs.0 as u64) << 32) ^ (self.stage_count as u64);
+        let dom_bit = match self.domain {
+            KernelDomain::Image => 0u64,
+            KernelDomain::Surface => 1u64 << 48,
+        };
+        let meta = dom_bit | ((self.inputs.0 as u64) << 16) | (self.stage_count as u64 & 0xffff);
+        let mixed = meta.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (
-            h1 ^ meta.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            h1 ^ mixed ^ (mixed >> 32),
             h2.wrapping_add(meta.rotate_left(23)),
         )
     }
@@ -527,6 +722,9 @@ impl CompiledProgram {
 
     /// Zero-allocation CPU (`f32`) evaluation at pixel `(x, y)` using a caller-owned
     /// [`CpuScratch`] buffer and caller-packed uniforms.
+    ///
+    /// # Panics
+    /// Panics if called on a [`KernelDomain::Surface`] program (use [`Self::eval_surface`]).
     #[inline]
     pub fn eval_pixel_scratch(
         &self,
@@ -536,8 +734,13 @@ impl CompiledProgram {
         y: usize,
         scratch: &mut CpuScratch,
     ) -> [f32; 4] {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Image,
+            "cannot evaluate a Surface-domain program with eval_pixel*; use eval_surface*"
+        );
         let src_px = ctx.color.at(x as isize, y as isize);
-        let mix = ctx.uniforms.mix.clamp(0.0, 1.0);
+        let mix = clamp_mix(ctx.uniforms.mix);
         if mix <= 0.0 {
             return src_px;
         }
@@ -547,19 +750,20 @@ impl CompiledProgram {
         let py_f = y as f32;
         let uv_x = (px_f + 0.5) / w;
         let uv_y = (py_f + 0.5) / h;
+        let input = CpuPixelInput {
+            src_px,
+            px: [px_f, py_f],
+            size: [w, h],
+            uv: [uv_x, uv_y],
+            ..CpuPixelInput::default()
+        };
 
-        let raw = self.cpu_plan.eval_f32(
-            scratch,
-            CpuPixelInput {
-                src_px,
-                px: [px_f, py_f],
-                size: [w, h],
-                uv: [uv_x, uv_y],
-            },
-            packed,
-            |tex, u, v| sample_ctx_f32(ctx, tex, u, v),
-        );
-        if (mix - 1.0).abs() <= 1e-6 {
+        let raw = self
+            .cpu_plan
+            .eval_f32(scratch, &input, packed, |tex, u, v| {
+                sample_ctx_f32(ctx, tex, u, v)
+            });
+        if mix >= 1.0 {
             raw
         } else {
             std::array::from_fn(|i| src_px[i] + (raw[i] - src_px[i]) * mix)
@@ -587,7 +791,15 @@ impl CompiledProgram {
 
     /// Evaluate the compiled program over an entire RGBA32F buffer on CPU (sequential row-major,
     /// reusing a single [`CpuScratch`] across all pixels with zero per-pixel heap allocations).
+    ///
+    /// # Panics
+    /// Panics if called on a [`KernelDomain::Surface`] program (use [`Self::eval_surface_slice`]).
     pub fn eval_image(&self, ctx: &EvalContext<'_>) -> Vec<f32> {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Image,
+            "cannot evaluate a Surface-domain program with eval_image; use eval_surface_slice"
+        );
         let (w, h) = (ctx.color.w, ctx.color.h);
         let packed = ctx.uniforms.pack();
         let mut out = vec![0.0f32; w * h * 4];
@@ -602,8 +814,81 @@ impl CompiledProgram {
         out
     }
 
+    /// Zero-allocation CPU (`f32`) evaluation of a [`KernelDomain::Surface`] shader at one
+    /// [`SurfacePoint`] using caller-packed uniforms (`packed[0][3]` holds dry/wet `mix`,
+    /// matching WGSL `u.p[0u].w`) and caller-owned [`CpuScratch`].
+    ///
+    /// # Panics
+    /// Panics if called on a [`KernelDomain::Image`] program (use [`Self::eval_pixel_scratch`]).
+    #[inline]
+    pub fn eval_surface_packed(
+        &self,
+        point: &SurfacePoint,
+        packed: &[[f32; 4]],
+        scratch: &mut CpuScratch,
+    ) -> [f32; 4] {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Surface,
+            "cannot evaluate an Image-domain program with eval_surface*; use eval_pixel/eval_image"
+        );
+        let mix = clamp_mix(packed.first().map_or(0.0, |v| v[3]));
+        if mix <= 0.0 {
+            return point.base_color;
+        }
+        let input = point.to_cpu_input();
+        let raw = self
+            .cpu_plan
+            .eval_f32(scratch, &input, packed, |_, _, _| [0.0; 4]);
+        if mix >= 1.0 {
+            raw
+        } else {
+            std::array::from_fn(|i| point.base_color[i] + (raw[i] - point.base_color[i]) * mix)
+        }
+    }
+
+    /// Evaluate a [`KernelDomain::Surface`] shader on CPU (`f32`) at one [`SurfacePoint`].
+    ///
+    /// # Panics
+    /// Panics if called on a [`KernelDomain::Image`] program.
+    pub fn eval_surface(
+        &self,
+        point: &SurfacePoint,
+        uniforms: &ProgramUniforms,
+        scratch: &mut CpuScratch,
+    ) -> [f32; 4] {
+        let packed = uniforms.pack();
+        self.eval_surface_packed(point, &packed, scratch)
+    }
+
+    /// Evaluate a [`KernelDomain::Surface`] shader across a slice of [`SurfacePoint`] values,
+    /// reusing one packed uniform buffer and one [`CpuScratch`].
+    ///
+    /// # Panics
+    /// Panics if called on a [`KernelDomain::Image`] program.
+    pub fn eval_surface_slice(
+        &self,
+        points: &[SurfacePoint],
+        uniforms: &ProgramUniforms,
+    ) -> Vec<[f32; 4]> {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Surface,
+            "cannot evaluate an Image-domain program with eval_surface_slice; use eval_image"
+        );
+        let packed = uniforms.pack();
+        let mut scratch = CpuScratch::new();
+        points
+            .iter()
+            .map(|pt| self.eval_surface_packed(pt, &packed, &mut scratch))
+            .collect()
+    }
+
     /// Evaluate the compiled program with exact Forward-Mode AD ([`Dual`]) at pixel `(x, y)` with
     /// respect to `seed`, differentiating cleanly through both scalar math and bilinear sampling.
+    ///
+    /// # Panics
+    /// Panics if called on a [`KernelDomain::Surface`] program (use [`Self::eval_surface_dual`]).
     pub fn eval_dual(
         &self,
         ctx: &EvalContext<'_>,
@@ -611,8 +896,13 @@ impl CompiledProgram {
         y: usize,
         seed: DualSeed,
     ) -> [Dual; 4] {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Image,
+            "cannot evaluate a Surface-domain program with eval_dual; use eval_surface_dual"
+        );
         let src_px = ctx.color.at(x as isize, y as isize);
-        let mix = ctx.uniforms.mix.clamp(0.0, 1.0);
+        let mix = clamp_mix(ctx.uniforms.mix);
         if mix <= 0.0 {
             return std::array::from_fn(|i| {
                 if seed == DualSeed::ColorChannel(i) {
@@ -629,44 +919,100 @@ impl CompiledProgram {
         let py_f = y as f32;
         let uv_x = (px_f + 0.5) / w;
         let uv_y = (py_f + 0.5) / h;
+        let input = CpuPixelInput {
+            src_px,
+            px: [px_f, py_f],
+            size: [w, h],
+            uv: [uv_x, uv_y],
+            ..CpuPixelInput::default()
+        };
 
         let out = self.graph.eval_generic::<Dual>(
             &self.roots,
-            |name| {
-                resolve_input_dual(
-                    name,
-                    src_px,
-                    [px_f, py_f],
-                    [w, h],
-                    [uv_x, uv_y],
-                    &packed,
-                    seed,
-                )
-            },
+            |name| resolve_input_dual(name, &input, &packed, seed),
             |tex, u, v| sample_ctx_dual(ctx, tex, u, v),
         );
         let raw = [out[0], out[1], out[2], out[3]];
-        if (mix - 1.0).abs() <= 1e-6 {
-            raw
-        } else {
-            let m = Dual::constant(mix);
-            std::array::from_fn(|i| {
-                let base = if seed == DualSeed::ColorChannel(i) {
-                    Dual::variable(src_px[i])
+        blend_dual_mix(src_px, raw, mix, seed)
+    }
+
+    /// Evaluate a [`KernelDomain::Surface`] shader with exact Forward-Mode AD ([`Dual`]) at
+    /// `point` with respect to `seed` (including `WorldPos`, `Normal`, `ViewDir`, `Roughness`,
+    /// `Metallic`, `Curvature`, `ColorChannel`, `UvX`/`UvY`, `Time`, `Progress`, and `Param`).
+    ///
+    /// # Panics
+    /// Panics if called on a [`KernelDomain::Image`] program (use [`Self::eval_dual`]).
+    pub fn eval_surface_dual(
+        &self,
+        point: &SurfacePoint,
+        uniforms: &ProgramUniforms,
+        seed: DualSeed,
+    ) -> [Dual; 4] {
+        assert_eq!(
+            self.domain,
+            KernelDomain::Surface,
+            "cannot evaluate an Image-domain program with eval_surface_dual; use eval_dual"
+        );
+        let mix = clamp_mix(uniforms.mix);
+        if mix <= 0.0 {
+            return std::array::from_fn(|i| {
+                if seed == DualSeed::ColorChannel(i) {
+                    Dual::variable(point.base_color[i])
                 } else {
-                    Dual::constant(src_px[i])
-                };
-                base + (raw[i] - base) * m
-            })
+                    Dual::constant(point.base_color[i])
+                }
+            });
+        }
+        let packed = uniforms.pack();
+        let input = point.to_cpu_input();
+        let out = self.graph.eval_generic::<Dual>(
+            &self.roots,
+            |name| resolve_input_dual(name, &input, &packed, seed),
+            |_, _, _| [Dual::constant(0.0); 4],
+        );
+        let raw = [out[0], out[1], out[2], out[3]];
+        blend_dual_mix(point.base_color, raw, mix, seed)
+    }
+
+    /// Emit a complete OpenCL-safe WGSL `@compute` shader for this program's [`KernelDomain`].
+    ///
+    /// - For [`KernelDomain::Image`]: emits `fn fused` (`@workgroup_size(16, 16)`) targeting
+    ///   either the 4-binding `kerf_gpu::kernel_layout` or the 8-binding AOV layout.
+    /// - For [`KernelDomain::Surface`]: emits `fn fused_surface` (`@workgroup_size(64, 1, 1)`)
+    ///   over 3 bindings (`uniform` `u`, read-only storage `src: array<vec4<f32>>`, read-write
+    ///   storage `dst: array<vec4<f32>>`).
+    pub fn emit_wgsl(&self) -> ProgramShader {
+        match self.domain {
+            KernelDomain::Image => self.emit_image_wgsl_inner(),
+            KernelDomain::Surface => self.emit_surface_wgsl_inner(),
         }
     }
 
-    /// Emit a complete OpenCL-safe WGSL `@compute` shader (`fn fused`) for this program.
+    /// Emit an OpenCL-safe storage-buffer WGSL `@compute` shader (`fn fused_surface`,
+    /// `@workgroup_size(64, 1, 1)`) for a [`KernelDomain::Surface`] program.
     ///
-    /// Uses the standard 4-binding `kerf_gpu::kernel_layout` when `!inputs.needs_aov_layout()`,
-    /// or the 8-binding `kerf_gpu::aov_kernel_layout` when `depth`, `normal`, `velocity`, or `ids`
-    /// AOVs are referenced.
-    pub fn emit_wgsl(&self) -> ProgramShader {
+    /// Returns [`CompileError`] if called on a [`KernelDomain::Image`] program.
+    ///
+    /// Bindings:
+    /// - `@group(0) @binding(0) var<uniform> u: Uniforms;` (`ProgramUniforms::pack_padded()`)
+    /// - `@group(0) @binding(1) var<storage, read> src: array<vec4<f32>>;` (`pack_surface_points`)
+    /// - `@group(0) @binding(2) var<storage, read_write> dst: array<vec4<f32>>;` (1 `vec4` / point)
+    ///
+    /// Note: uses 1D `global_invocation_id.x`, covering up to `65535 * 64 = 4,194,240` points per
+    /// standard WebGPU dispatch.
+    pub fn emit_surface_wgsl(&self) -> Result<ProgramShader, CompileError> {
+        if self.domain != KernelDomain::Surface {
+            return Err(CompileError {
+                position: 0,
+                message:
+                    "emit_surface_wgsl requires a Surface-domain program (use compile_surface)"
+                        .into(),
+            });
+        }
+        Ok(self.emit_surface_wgsl_inner())
+    }
+
+    fn emit_image_wgsl_inner(&self) -> ProgramShader {
         let (body, root_exprs, stats) = self.graph.emit_wgsl_body(&self.roots, "    ");
         let aov = self.inputs.needs_aov_layout();
 
@@ -701,7 +1047,8 @@ impl CompiledProgram {
                  if id.x >= size.x || id.y >= size.y { return; }\n\
                  let p = vec2<i32>(id.xy);\n\
                  let c = textureLoad(src, p, 0);\n\
-                 let mix_w = clamp(u.p[0u].w, 0.0, 1.0);\n\
+                 let raw_mix = u.p[0u].w;\n\
+                 let mix_w = clamp(select(0.0, raw_mix, raw_mix >= 0.0), 0.0, 1.0);\n\
                  if mix_w <= 0.0 { textureStore(dst, p, c); return; }\n\
                  let sz = vec2<f32>(f32(size.x), f32(size.y));\n\
                  let px = vec2<f32>(f32(id.x), f32(id.y));\n\
@@ -710,8 +1057,11 @@ impl CompiledProgram {
         wgsl.push_str(&body);
         wgsl.push_str(&format!(
             "    let raw_out = vec4<f32>({}, {}, {}, {});\n\
-                 let final_out = mix(c, raw_out, mix_w);\n\
-                 textureStore(dst, p, final_out);\n\
+                 if mix_w >= 1.0 {{\n\
+                     textureStore(dst, p, raw_out);\n\
+                 }} else {{\n\
+                     textureStore(dst, p, mix(c, raw_out, mix_w));\n\
+                 }}\n\
              }}\n",
             root_exprs[0], root_exprs[1], root_exprs[2], root_exprs[3]
         ));
@@ -720,9 +1070,127 @@ impl CompiledProgram {
             wgsl,
             stats,
             inputs: self.inputs,
+            domain: KernelDomain::Image,
+            entry_point: "fused",
             uniform_vec4s: MAX_FUSED_VEC4S,
             stage_count: self.stage_count,
         }
+    }
+
+    fn emit_surface_wgsl_inner(&self) -> ProgramShader {
+        let (body, root_exprs, stats) = self.graph.emit_wgsl_body(&self.roots, "    ");
+        let stride = SURFACE_POINT_VEC4S as u32;
+        let need_pr = self.inputs.contains(InputMask::WORLD_POS)
+            || self.inputs.contains(InputMask::ROUGHNESS);
+        let need_nm = self.inputs.contains(InputMask::SURFACE_NORMAL)
+            || self.inputs.contains(InputMask::METALLIC);
+        let need_vc =
+            self.inputs.contains(InputMask::VIEW_DIR) || self.inputs.contains(InputMask::CURVATURE);
+        let need_mat = self.inputs.contains(InputMask::ROUGHNESS)
+            || self.inputs.contains(InputMask::METALLIC)
+            || self.inputs.contains(InputMask::CURVATURE);
+        let need_uv = self.inputs.contains(InputMask::UV);
+
+        let mut wgsl = String::with_capacity(body.len() + 1800);
+        wgsl.push_str(
+            "// Compiled by kerf-kernel::program (Surface domain, E-Graph SSA -> OpenCL-safe WGSL)\n",
+        );
+        wgsl.push_str(&format!(
+            "struct Uniforms {{ p: array<vec4<f32>, {MAX_FUSED_VEC4S}> }}\n\
+             @group(0) @binding(0) var<uniform> u: Uniforms;\n\
+             @group(0) @binding(1) var<storage, read> src: array<vec4<f32>>;\n\
+             @group(0) @binding(2) var<storage, read_write> dst: array<vec4<f32>>;\n"
+        ));
+        wgsl.push_str(FUSED_HELPERS);
+        wgsl.push_str(&format!(
+            "\n@compute @workgroup_size({SURFACE_WORKGROUP_SIZE}, 1, 1)\n\
+             fn fused_surface(@builtin(global_invocation_id) id: vec3<u32>) {{\n\
+                 let n_src = arrayLength(&src) / {stride}u;\n\
+                 let count = min(arrayLength(&dst), n_src);\n\
+                 let idx = id.x;\n\
+                 if idx >= count {{ return; }}\n\
+                 let base = idx * {stride}u;\n\
+                 let c = src[base];\n\
+                 let raw_mix = u.p[0u].w;\n\
+                 let mix_w = clamp(select(0.0, raw_mix, raw_mix >= 0.0), 0.0, 1.0);\n\
+                 if mix_w <= 0.0 {{ dst[idx] = c; return; }}\n"
+        ));
+        if need_pr {
+            wgsl.push_str("    let pr = src[base + 1u];\n");
+            if self.inputs.contains(InputMask::WORLD_POS) {
+                wgsl.push_str("    let wp = pr.xyz;\n");
+            }
+        }
+        if need_nm {
+            wgsl.push_str("    let nm = src[base + 2u];\n");
+            if self.inputs.contains(InputMask::SURFACE_NORMAL) {
+                wgsl.push_str("    let wn = nm.xyz;\n");
+            }
+        }
+        if need_vc {
+            wgsl.push_str("    let vc = src[base + 3u];\n");
+            if self.inputs.contains(InputMask::VIEW_DIR) {
+                wgsl.push_str("    let vd = vc.xyz;\n");
+            }
+        }
+        if need_mat {
+            let rx = if need_pr { "pr.w" } else { "0.0" };
+            let my = if need_nm { "nm.w" } else { "0.0" };
+            let cz = if need_vc { "vc.w" } else { "0.0" };
+            wgsl.push_str(&format!("    let mat = vec3<f32>({rx}, {my}, {cz});\n"));
+        }
+        if need_uv {
+            wgsl.push_str("    let uv = src[base + 4u].xy;\n");
+        }
+        wgsl.push_str(&body);
+        wgsl.push_str(&format!(
+            "    let raw_out = vec4<f32>({}, {}, {}, {});\n\
+                 if mix_w >= 1.0 {{\n\
+                     dst[idx] = raw_out;\n\
+                 }} else {{\n\
+                     dst[idx] = mix(c, raw_out, mix_w);\n\
+                 }}\n\
+             }}\n",
+            root_exprs[0], root_exprs[1], root_exprs[2], root_exprs[3]
+        ));
+
+        ProgramShader {
+            wgsl,
+            stats,
+            inputs: self.inputs,
+            domain: KernelDomain::Surface,
+            entry_point: "fused_surface",
+            uniform_vec4s: MAX_FUSED_VEC4S,
+            stage_count: self.stage_count,
+        }
+    }
+}
+
+/// NaN-safe clamp of dry/wet `mix` to `[0.0, 1.0]` (`NaN` and negative values map to `0.0`),
+/// matching `clamp(select(0.0, raw_mix, raw_mix >= 0.0), 0.0, 1.0)` in emitted WGSL.
+#[inline]
+fn clamp_mix(mix: f32) -> f32 {
+    if mix >= 0.0 {
+        mix.min(1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn blend_dual_mix(base_color: [f32; 4], raw: [Dual; 4], mix: f32, seed: DualSeed) -> [Dual; 4] {
+    if mix >= 1.0 {
+        raw
+    } else {
+        let m = Dual::constant(mix);
+        std::array::from_fn(|i| {
+            let base = if seed == DualSeed::ColorChannel(i) {
+                Dual::variable(base_color[i])
+            } else {
+                Dual::constant(base_color[i])
+            };
+            base + (raw[i] - base) * m
+        })
     }
 }
 
@@ -882,25 +1350,30 @@ fn parse_uniform_slot(name: &str) -> Option<(usize, usize)> {
     Some((slot, comp))
 }
 
-fn resolve_input_f32(
-    name: &str,
-    src_px: [f32; 4],
-    px: [f32; 2],
-    size: [f32; 2],
-    uv: [f32; 2],
-    packed: &[[f32; 4]],
-) -> f32 {
+fn resolve_input_f32(name: &str, input: &CpuPixelInput, packed: &[[f32; 4]]) -> f32 {
     match name {
-        "c.x" => src_px[0],
-        "c.y" => src_px[1],
-        "c.z" => src_px[2],
-        "c.w" => src_px[3],
-        "px.x" => px[0],
-        "px.y" => px[1],
-        "sz.x" => size[0],
-        "sz.y" => size[1],
-        "uv.x" => uv[0],
-        "uv.y" => uv[1],
+        "c.x" => input.src_px[0],
+        "c.y" => input.src_px[1],
+        "c.z" => input.src_px[2],
+        "c.w" => input.src_px[3],
+        "px.x" => input.px[0],
+        "px.y" => input.px[1],
+        "sz.x" => input.size[0],
+        "sz.y" => input.size[1],
+        "uv.x" => input.uv[0],
+        "uv.y" => input.uv[1],
+        "wp.x" => input.world_pos[0],
+        "wp.y" => input.world_pos[1],
+        "wp.z" => input.world_pos[2],
+        "wn.x" => input.surface_normal[0],
+        "wn.y" => input.surface_normal[1],
+        "wn.z" => input.surface_normal[2],
+        "vd.x" => input.view_dir[0],
+        "vd.y" => input.view_dir[1],
+        "vd.z" => input.view_dir[2],
+        "mat.x" => input.roughness,
+        "mat.y" => input.metallic,
+        "mat.z" => input.curvature,
         _ => {
             if let Some((slot, comp)) = parse_uniform_slot(name) {
                 packed.get(slot).map_or(0.0, |v| v[comp])
@@ -913,25 +1386,28 @@ fn resolve_input_f32(
 
 fn resolve_input_dual(
     name: &str,
-    src_px: [f32; 4],
-    px: [f32; 2],
-    size: [f32; 2],
-    uv: [f32; 2],
+    input: &CpuPixelInput,
     packed: &[[f32; 4]],
     seed: DualSeed,
 ) -> Dual {
-    let val = resolve_input_f32(name, src_px, px, size, uv, packed);
+    let val = resolve_input_f32(name, input, packed);
     let is_var = match seed {
         DualSeed::ColorChannel(ch) => matches!(
             (name, ch),
             ("c.x", 0) | ("c.y", 1) | ("c.z", 2) | ("c.w", 3)
         ),
+        DualSeed::WorldPos(ax) => matches!((name, ax), ("wp.x", 0) | ("wp.y", 1) | ("wp.z", 2)),
+        DualSeed::Normal(ax) => matches!((name, ax), ("wn.x", 0) | ("wn.y", 1) | ("wn.z", 2)),
+        DualSeed::ViewDir(ax) => matches!((name, ax), ("vd.x", 0) | ("vd.y", 1) | ("vd.z", 2)),
+        DualSeed::Roughness => name == "mat.x",
+        DualSeed::Metallic => name == "mat.y",
+        DualSeed::Curvature => name == "mat.z",
         DualSeed::UvX => name == "uv.x",
         DualSeed::UvY => name == "uv.y",
         DualSeed::Time => name == "u.p[0u].x",
         DualSeed::Progress => name == "u.p[0u].y",
         DualSeed::Param { stage, index } => {
-            if index < 8 {
+            if stage < MAX_COMPOSED_STAGES && index < 8 {
                 let target_slot = 2 + 4 * stage + (index / 4);
                 let target_comp = index % 4;
                 parse_uniform_slot(name) == Some((target_slot, target_comp))
@@ -1805,6 +2281,7 @@ impl Val {
 }
 
 struct Lowerer<'a> {
+    domain: KernelDomain,
     stage: usize,
     env: HashMap<String, Val>,
     mask: InputMask,
@@ -2000,9 +2477,27 @@ impl Lowerer<'_> {
             "pi" | "PI" => Ok(Val::F1(Sym::lit(std::f32::consts::PI))),
             "tau" | "TAU" => Ok(Val::F1(Sym::lit(std::f32::consts::TAU))),
             "e" | "E" => Ok(Val::F1(Sym::lit(std::f32::consts::E))),
-            "uv" => Ok(Val::F2([Graph::input("uv.x"), Graph::input("uv.y")])),
-            "px" => Ok(Val::F2([Graph::input("px.x"), Graph::input("px.y")])),
-            "size" => Ok(Val::F2([Graph::input("sz.x"), Graph::input("sz.y")])),
+            "uv" => {
+                self.mask = self.mask.union(InputMask::UV);
+                Ok(Val::F2([Graph::input("uv.x"), Graph::input("uv.y")]))
+            }
+            "px" => match self.domain {
+                KernelDomain::Image => Ok(Val::F2([Graph::input("px.x"), Graph::input("px.y")])),
+                KernelDomain::Surface => Err(CompileError {
+                    position: pos,
+                    message: "`px` is only available in Image-domain kernels (not Surface shaders)"
+                        .into(),
+                }),
+            },
+            "size" => match self.domain {
+                KernelDomain::Image => Ok(Val::F2([Graph::input("sz.x"), Graph::input("sz.y")])),
+                KernelDomain::Surface => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`size` is only available in Image-domain kernels (not Surface shaders)"
+                            .into(),
+                }),
+            },
             "time" | "t" => Ok(Val::F1(Graph::input("u.p[0u].x"))),
             "u" => Ok(Val::F1(Graph::input("u.p[0u].y"))),
             "onset" => {
@@ -2018,12 +2513,122 @@ impl Lowerer<'_> {
                     Graph::input("u.p[1u].w"),
                 ]))
             }
-            "color" | "a" => Ok(Val::F4(self.color_input())),
-            "b" => {
-                self.mask = self.mask.union(InputMask::AUX);
-                let uv = [Graph::input("uv.x"), Graph::input("uv.y")];
-                Ok(Val::F4(Graph::sample_2d(TEX_AUX, uv[0], uv[1])))
-            }
+            "color" => Ok(Val::F4(self.color_input())),
+            "a" => match self.domain {
+                KernelDomain::Image => Ok(Val::F4(self.color_input())),
+                KernelDomain::Surface => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`a` is only available in Image-domain kernels; use `base_color` or `color` in Surface shaders"
+                            .into(),
+                }),
+            },
+            "b" => match self.domain {
+                KernelDomain::Image => {
+                    self.mask = self.mask.union(InputMask::AUX).union(InputMask::UV);
+                    let uv = [Graph::input("uv.x"), Graph::input("uv.y")];
+                    Ok(Val::F4(Graph::sample_2d(TEX_AUX, uv[0], uv[1])))
+                }
+                KernelDomain::Surface => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`b` (secondary image) is only available in Image-domain kernels (not Surface shaders)"
+                            .into(),
+                }),
+            },
+            "base_color" => match self.domain {
+                KernelDomain::Surface => Ok(Val::F4(self.color_input())),
+                KernelDomain::Image => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`base_color` is only available in Surface-domain shaders (compile with `compile_surface`)"
+                            .into(),
+                }),
+            },
+            "world_pos" | "pos" => match self.domain {
+                KernelDomain::Surface => {
+                    self.mask = self.mask.union(InputMask::WORLD_POS);
+                    Ok(Val::F3([
+                        Graph::input("wp.x"),
+                        Graph::input("wp.y"),
+                        Graph::input("wp.z"),
+                    ]))
+                }
+                KernelDomain::Image => Err(CompileError {
+                    position: pos,
+                    message: format!(
+                        "`{name}` is only available in Surface-domain shaders (compile with `compile_surface`)"
+                    ),
+                }),
+            },
+            "normal" => match self.domain {
+                KernelDomain::Surface => {
+                    self.mask = self.mask.union(InputMask::SURFACE_NORMAL);
+                    Ok(Val::F3([
+                        Graph::input("wn.x"),
+                        Graph::input("wn.y"),
+                        Graph::input("wn.z"),
+                    ]))
+                }
+                KernelDomain::Image => Err(CompileError {
+                    position: pos,
+                    message:
+                        "bare `normal` is only available in Surface-domain shaders (compile with `compile_surface`, or call `normal(uv)` for the 2D AOV)"
+                            .into(),
+                }),
+            },
+            "view_dir" => match self.domain {
+                KernelDomain::Surface => {
+                    self.mask = self.mask.union(InputMask::VIEW_DIR);
+                    Ok(Val::F3([
+                        Graph::input("vd.x"),
+                        Graph::input("vd.y"),
+                        Graph::input("vd.z"),
+                    ]))
+                }
+                KernelDomain::Image => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`view_dir` is only available in Surface-domain shaders (compile with `compile_surface`)"
+                            .into(),
+                }),
+            },
+            "roughness" => match self.domain {
+                KernelDomain::Surface => {
+                    self.mask = self.mask.union(InputMask::ROUGHNESS);
+                    Ok(Val::F1(Graph::input("mat.x")))
+                }
+                KernelDomain::Image => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`roughness` is only available in Surface-domain shaders (compile with `compile_surface`)"
+                            .into(),
+                }),
+            },
+            "metallic" => match self.domain {
+                KernelDomain::Surface => {
+                    self.mask = self.mask.union(InputMask::METALLIC);
+                    Ok(Val::F1(Graph::input("mat.y")))
+                }
+                KernelDomain::Image => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`metallic` is only available in Surface-domain shaders (compile with `compile_surface`)"
+                            .into(),
+                }),
+            },
+            "curvature" => match self.domain {
+                KernelDomain::Surface => {
+                    self.mask = self.mask.union(InputMask::CURVATURE);
+                    Ok(Val::F1(Graph::input("mat.z")))
+                }
+                KernelDomain::Image => Err(CompileError {
+                    position: pos,
+                    message:
+                        "`curvature` is only available in Surface-domain shaders (compile with `compile_surface`)"
+                            .into(),
+                }),
+            },
             "p0" => Ok(Val::F1(Graph::input(format!("u.p[{base_slot}u].x")))),
             "p1" => Ok(Val::F1(Graph::input(format!("u.p[{base_slot}u].y")))),
             "p2" => Ok(Val::F1(Graph::input(format!("u.p[{base_slot}u].z")))),
@@ -2058,6 +2663,22 @@ impl Lowerer<'_> {
     }
 
     fn lower_call(&mut self, name: &str, args: &[Expr], pos: usize) -> Result<Val, CompileError> {
+        if self.domain == KernelDomain::Surface
+            && matches!(name, "sample" | "ids" | "depth" | "normal" | "velocity")
+        {
+            let hint = if name == "normal" {
+                " (use the `vec3` identifier `normal` without parentheses in Surface shaders)"
+            } else {
+                ""
+            };
+            return Err(CompileError {
+                position: pos,
+                message: format!(
+                    "`{name}(...)` is a 2D texture/AOV call and is not available in Surface-domain shaders{hint}"
+                ),
+            });
+        }
+
         // Special form: `sample(tex_handle, uv)`
         if name == "sample" {
             if args.len() != 2 {

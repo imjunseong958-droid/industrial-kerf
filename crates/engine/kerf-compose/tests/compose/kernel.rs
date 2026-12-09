@@ -482,3 +482,358 @@ fn all_stdlib_kernels_compile_valid_gpu_compute_pipelines() {
         });
     }
 }
+
+fn subdivided_icosphere(radius: f64, subdivisions: usize) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+    let phi = 0.5 * (1.0 + 5.0f64.sqrt());
+    let norm = |p: [f64; 3]| -> [f64; 3] {
+        let l = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        [p[0] / l * radius, p[1] / l * radius, p[2] / l * radius]
+    };
+    let mut verts = vec![
+        norm([-1.0, phi, 0.0]),
+        norm([1.0, phi, 0.0]),
+        norm([-1.0, -phi, 0.0]),
+        norm([1.0, -phi, 0.0]),
+        norm([0.0, -1.0, phi]),
+        norm([0.0, 1.0, phi]),
+        norm([0.0, -1.0, -phi]),
+        norm([0.0, 1.0, -phi]),
+        norm([phi, 0.0, -1.0]),
+        norm([phi, 0.0, 1.0]),
+        norm([-phi, 0.0, -1.0]),
+        norm([-phi, 0.0, 1.0]),
+    ];
+    let mut tris: Vec<[u32; 3]> = vec![
+        [0, 11, 5],
+        [0, 5, 1],
+        [0, 1, 7],
+        [0, 7, 10],
+        [0, 10, 11],
+        [1, 5, 9],
+        [5, 11, 4],
+        [11, 10, 2],
+        [10, 7, 6],
+        [7, 1, 8],
+        [3, 9, 4],
+        [3, 4, 2],
+        [3, 2, 6],
+        [3, 6, 8],
+        [3, 8, 9],
+        [4, 9, 5],
+        [2, 4, 11],
+        [6, 2, 10],
+        [8, 6, 7],
+        [9, 8, 1],
+    ];
+    for _ in 0..subdivisions {
+        let mut midpoints = std::collections::HashMap::<(u32, u32), u32>::new();
+        let mut next = Vec::with_capacity(tris.len() * 4);
+        let mut mid = |a: u32, b: u32, vs: &mut Vec<[f64; 3]>| -> u32 {
+            let key = if a < b { (a, b) } else { (b, a) };
+            *midpoints.entry(key).or_insert_with(|| {
+                let pa = vs[a as usize];
+                let pb = vs[b as usize];
+                let idx = vs.len() as u32;
+                vs.push(norm([
+                    0.5 * (pa[0] + pb[0]),
+                    0.5 * (pa[1] + pb[1]),
+                    0.5 * (pa[2] + pb[2]),
+                ]));
+                idx
+            })
+        };
+        for [a, b, c] in tris {
+            let ab = mid(a, b, &mut verts);
+            let bc = mid(b, c, &mut verts);
+            let ca = mid(c, a, &mut verts);
+            next.push([a, ab, ca]);
+            next.push([b, bc, ab]);
+            next.push([c, ca, bc]);
+            next.push([ab, bc, ca]);
+        }
+        tris = next;
+    }
+    (verts, tris)
+}
+
+#[test]
+fn dec_icosphere_surface_kernel_opencl_and_vulkan_gpu_parity() {
+    use kerf_geom::dec::CotangentOperator;
+    use kerf_kernel::program::{
+        pack_surface_points, CompiledProgram, ProgramUniforms, StageParams, SurfacePoint,
+        SURFACE_WORKGROUP_SIZE,
+    };
+
+    // 2 subdivisions => 162 vertices (intentionally not a multiple of workgroup_size 64).
+    let radius = 1.5f64;
+    let (verts, tris) = subdivided_icosphere(radius, 2);
+    assert_eq!(verts.len(), 162);
+    let normals: Vec<[f64; 3]> = verts
+        .iter()
+        .map(|p| [p[0] / radius, p[1] / radius, p[2] / radius])
+        .collect();
+    let op = CotangentOperator::build(&verts, &tris).expect("CotangentOperator builds");
+    let curv = op
+        .signed_mean_curvature(&verts, &normals)
+        .expect("signed_mean_curvature succeeds");
+    let expected_h = 1.0 / radius;
+    let mean_h = curv.iter().sum::<f64>() / curv.len() as f64;
+    assert!(
+        (mean_h - expected_h).abs() / expected_h < 0.02,
+        "icosphere mean curvature {mean_h} diverged from 1/R={expected_h}"
+    );
+
+    let eye = [0.0f64, 0.8, 4.2];
+    let points: Vec<SurfacePoint> = verts
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let n = normals[i];
+            let dv = [eye[0] - p[0], eye[1] - p[1], eye[2] - p[2]];
+            let vl = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
+            let u = 0.5 + n[2].atan2(n[0]) / std::f64::consts::TAU;
+            let v = 0.5 - n[1].clamp(-1.0, 1.0).asin() / std::f64::consts::PI;
+            SurfacePoint {
+                uv: [u as f32, v as f32],
+                world_pos: [p[0] as f32, p[1] as f32, p[2] as f32],
+                normal: [n[0] as f32, n[1] as f32, n[2] as f32],
+                view_dir: [
+                    (dv[0] / vl) as f32,
+                    (dv[1] / vl) as f32,
+                    (dv[2] / vl) as f32,
+                ],
+                base_color: [
+                    0.2 + 0.6 * u as f32,
+                    0.15 + 0.55 * v as f32,
+                    0.3 + 0.4 * (0.5 + 0.5 * n[1] as f32),
+                    0.92,
+                ],
+                roughness: 0.2 + 0.6 * v as f32,
+                metallic: 0.1 + 0.7 * (0.5 + 0.5 * n[0] as f32),
+                curvature: curv[i] as f32,
+            }
+        })
+        .collect();
+
+    // Multi-stage Surface PBR shader with Schlick Fresnel, GGX-style roughness lobe,
+    // DEC curvature ridge highlight, integer lattice hash21, and an adjacent sRGB gauge pair.
+    let s0 = r#"
+        let n = normalize(normal);
+        let v = normalize(view_dir);
+        let l = normalize(vec3(0.45, 0.75, 0.48));
+        let h = normalize(v + l);
+        let ndotl = max(dot(n, l), 0.0);
+        let ndoth = max(dot(n, h), 0.0);
+        let ndotv = max(dot(n, v), 0.0);
+        let a = max(roughness * roughness, 0.02);
+        let denom = ndoth * ndoth * (a * a - 1.0) + 1.0;
+        let d_ggx = (a * a) / max(PI * denom * denom, 1e-4);
+        let f0 = mix(vec3(0.04), base_color.xyz, metallic);
+        let f = f0 + (vec3(1.0) - f0) * pow(1.0 - ndotv, 5.0);
+        let diff = base_color.xyz * (1.0 - metallic) * ndotl / PI;
+        let ridge = clamp(curvature * p0, -0.5, 0.8);
+        let grain = (hash21(uv * 32.0) - 0.5) * 0.015;
+        let lit = max(diff + f * d_ggx * 0.18 + c0.xyz * ridge * 0.25 + vec3(grain), vec3(0.0));
+        vec4(srgb_to_lin(clamp(lin_to_srgb(lit), vec3(0.0), vec3(1.0))), base_color.w)
+    "#;
+    let s1 = r#"
+        let s = lin_to_srgb(base_color.xyz);
+        let tone = clamp(s * (1.0 + p0 * sin(world_pos.y + time)), vec3(0.0), vec3(1.0));
+        vec4(srgb_to_lin(tone), base_color.w)
+    "#;
+    let prog = CompiledProgram::compose_surface(&[s0, s1]).expect("compose_surface compiles");
+    assert!(prog.stats().gauge_cancellations > 0);
+    let shader = prog.emit_surface_wgsl().expect("emit_surface_wgsl");
+
+    // 1. Validate WGSL via Naga AND translate every entry point to OpenCL C (`exact=false/true`),
+    //    including minimal shaders that leave most surface storage slots unused.
+    assert_eq!(
+        kerf_gpu::written_for_opencl(&shader.wgsl),
+        Ok(1),
+        "Surface WGSL must translate cleanly to OpenCL C"
+    );
+    for minimal in [
+        "vec4(1.0, 0.0, 0.0, 1.0)",
+        "vec4(roughness, 0.0, 0.0, 1.0)",
+        "vec4(metallic, curvature, uv.x, 1.0)",
+    ] {
+        let min_wgsl = CompiledProgram::compile_surface(minimal)
+            .unwrap()
+            .emit_surface_wgsl()
+            .unwrap()
+            .wgsl;
+        assert_eq!(
+            kerf_gpu::written_for_opencl(&min_wgsl),
+            Ok(1),
+            "minimal surface shader `{minimal}` must translate cleanly to OpenCL C"
+        );
+    }
+
+    // 2. Live Vulkan / software-Vulkan GPU == CPU parity across unaligned 162 vertices,
+    //    exercising partial mix, dry short-circuit, clamped extremes, and NaN mix.
+    let Some(gpu) = kerf_gpu::shared() else {
+        return;
+    };
+    let (layout, pipeline) = gpu
+        .build(|device| {
+            let layout = kerf_gpu::surface_kernel_layout(device);
+            let module = device.create_shader_module(kerf_gpu::wgpu::ShaderModuleDescriptor {
+                label: Some("dec-surface-pbr"),
+                source: kerf_gpu::wgpu::ShaderSource::Wgsl(shader.wgsl.clone().into()),
+            });
+            let pl = device.create_pipeline_layout(&kerf_gpu::wgpu::PipelineLayoutDescriptor {
+                label: Some("dec-surface-pbr-pl"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipe = device.create_compute_pipeline(&kerf_gpu::wgpu::ComputePipelineDescriptor {
+                label: Some("dec-surface-pbr-pipe"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(shader.entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (layout, pipe)
+        })
+        .expect("Surface PBR WGSL compiles on GPU");
+
+    let packed_pts = pack_surface_points(&points);
+    for mix in [0.65f32, 0.0f32, 1.0f32, -0.5f32, 1.5f32, f32::NAN] {
+        let uniforms = ProgramUniforms {
+            time: 1.2,
+            progress: 0.5,
+            onset: 0.1,
+            mix,
+            audio: [0.0; 4],
+            stages: vec![
+                StageParams {
+                    p: [0.45, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    c0: [0.95, 0.85, 0.7, 1.0],
+                    ..StageParams::default()
+                },
+                StageParams {
+                    p: [0.08, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                    ..StageParams::default()
+                },
+            ],
+        };
+        let cpu = prog.eval_surface_slice(&points, &uniforms);
+        let gpu_out = gpu
+            .dispatch_surface_kernel(
+                &layout,
+                &pipeline,
+                &uniforms.pack_padded(),
+                &packed_pts,
+                points.len(),
+                SURFACE_WORKGROUP_SIZE,
+            )
+            .expect("dispatch_surface_kernel succeeds");
+        assert_eq!(gpu_out.len(), cpu.len());
+        let mut max_diff = 0.0f32;
+        for (i, (c, g)) in cpu.iter().zip(gpu_out.iter()).enumerate() {
+            for ch in 0..4 {
+                assert!(g[ch].is_finite(), "non-finite GPU output at v={i} ch={ch}");
+                max_diff = max_diff.max((c[ch] - g[ch]).abs());
+            }
+        }
+        assert!(
+            max_diff < 1e-4,
+            "Surface GPU vs CPU parity failed for mix={mix}: max_diff={max_diff}"
+        );
+    }
+
+    // Constant shader at mix=1.0 must bypass non-finite base_color without NaN on GPU too.
+    let const_shader = CompiledProgram::compile_surface("vec4(0.25, 0.5, 0.75, 1.0)")
+        .unwrap()
+        .emit_surface_wgsl()
+        .unwrap();
+    let const_pipe = gpu
+        .build(|device| {
+            let module = device.create_shader_module(kerf_gpu::wgpu::ShaderModuleDescriptor {
+                label: Some("const-surface"),
+                source: kerf_gpu::wgpu::ShaderSource::Wgsl(const_shader.wgsl.into()),
+            });
+            let pl = device.create_pipeline_layout(&kerf_gpu::wgpu::PipelineLayoutDescriptor {
+                label: Some("const-surface-pl"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            device.create_compute_pipeline(&kerf_gpu::wgpu::ComputePipelineDescriptor {
+                label: Some("const-surface-pipe"),
+                layout: Some(&pl),
+                module: &module,
+                entry_point: Some(const_shader.entry_point),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        })
+        .expect("const Surface WGSL compiles on GPU");
+    let inf_pt = SurfacePoint {
+        base_color: [f32::INFINITY, f32::NAN, 0.0, 1.0],
+        ..SurfacePoint::default()
+    };
+    let u_one = ProgramUniforms::default().pack_padded();
+    let const_out = gpu
+        .dispatch_surface_kernel(
+            &layout,
+            &const_pipe,
+            &u_one,
+            &pack_surface_points(&[inf_pt]),
+            1,
+            SURFACE_WORKGROUP_SIZE,
+        )
+        .expect("const dispatch succeeds");
+    assert_eq!(const_out, vec![[0.25, 0.5, 0.75, 1.0]]);
+
+    // Empty dispatch succeeds cleanly; mis-sized/truncated/invalid calls return None.
+    let empty_u = ProgramUniforms::default().pack_padded();
+    let empty = gpu
+        .dispatch_surface_kernel(&layout, &pipeline, &empty_u, &[], 0, SURFACE_WORKGROUP_SIZE)
+        .expect("empty dispatch succeeds");
+    assert!(empty.is_empty());
+    assert!(gpu
+        .dispatch_surface_kernel(
+            &layout,
+            &pipeline,
+            &empty_u,
+            &packed_pts[..packed_pts.len() - 1],
+            points.len(),
+            SURFACE_WORKGROUP_SIZE,
+        )
+        .is_none());
+    assert!(gpu
+        .dispatch_surface_kernel(
+            &layout,
+            &pipeline,
+            &empty_u,
+            &packed_pts[..4],
+            1,
+            SURFACE_WORKGROUP_SIZE,
+        )
+        .is_none());
+    assert!(gpu
+        .dispatch_surface_kernel(
+            &layout,
+            &pipeline,
+            &empty_u,
+            &packed_pts[..5],
+            0,
+            SURFACE_WORKGROUP_SIZE,
+        )
+        .is_none());
+    assert!(gpu
+        .dispatch_surface_kernel(&layout, &pipeline, &empty_u, &packed_pts, points.len(), 0)
+        .is_none());
+    let unpadded_u = ProgramUniforms::default().pack();
+    assert!(gpu
+        .dispatch_surface_kernel(
+            &layout,
+            &pipeline,
+            &unpadded_u,
+            &packed_pts,
+            points.len(),
+            SURFACE_WORKGROUP_SIZE,
+        )
+        .is_none());
+}

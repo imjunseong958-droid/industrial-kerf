@@ -1235,6 +1235,12 @@ pub(crate) enum InputSlot {
     Px(u8),
     Size(u8),
     Uv(u8),
+    WorldPos(u8),
+    SurfaceNormal(u8),
+    ViewDir(u8),
+    Roughness,
+    Metallic,
+    Curvature,
     Uniform { slot: u16, comp: u8 },
     Zero,
 }
@@ -1252,6 +1258,18 @@ impl InputSlot {
             "sz.y" => Self::Size(1),
             "uv.x" => Self::Uv(0),
             "uv.y" => Self::Uv(1),
+            "wp.x" => Self::WorldPos(0),
+            "wp.y" => Self::WorldPos(1),
+            "wp.z" => Self::WorldPos(2),
+            "wn.x" => Self::SurfaceNormal(0),
+            "wn.y" => Self::SurfaceNormal(1),
+            "wn.z" => Self::SurfaceNormal(2),
+            "vd.x" => Self::ViewDir(0),
+            "vd.y" => Self::ViewDir(1),
+            "vd.z" => Self::ViewDir(2),
+            "mat.x" => Self::Roughness,
+            "mat.y" => Self::Metallic,
+            "mat.z" => Self::Curvature,
             _ => {
                 if let Some(rest) = name.strip_prefix("u.p[")
                     && let Some((slot_str, tail)) = rest.split_once("u].")
@@ -1272,19 +1290,18 @@ impl InputSlot {
     }
 
     #[inline(always)]
-    fn eval(
-        self,
-        src_px: [f32; 4],
-        px: [f32; 2],
-        size: [f32; 2],
-        uv: [f32; 2],
-        packed: &[[f32; 4]],
-    ) -> f32 {
+    fn eval(self, input: &CpuPixelInput, packed: &[[f32; 4]]) -> f32 {
         match self {
-            Self::Color(c) => src_px[c as usize],
-            Self::Px(c) => px[c as usize],
-            Self::Size(c) => size[c as usize],
-            Self::Uv(c) => uv[c as usize],
+            Self::Color(c) => input.src_px[c as usize],
+            Self::Px(c) => input.px[c as usize],
+            Self::Size(c) => input.size[c as usize],
+            Self::Uv(c) => input.uv[c as usize],
+            Self::WorldPos(c) => input.world_pos[c as usize],
+            Self::SurfaceNormal(c) => input.surface_normal[c as usize],
+            Self::ViewDir(c) => input.view_dir[c as usize],
+            Self::Roughness => input.roughness,
+            Self::Metallic => input.metallic,
+            Self::Curvature => input.curvature,
             Self::Uniform { slot, comp } => {
                 packed.get(slot as usize).map_or(0.0, |v| v[comp as usize])
             }
@@ -1345,13 +1362,19 @@ pub(crate) enum CpuOp {
     },
 }
 
-/// Per-pixel coordinate and source color inputs passed to [`CpuPlan::eval_f32`].
-#[derive(Clone, Copy, Debug)]
+/// Per-pixel or per-surface-point input payload passed to [`CpuPlan::eval_f32`].
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CpuPixelInput {
     pub(crate) src_px: [f32; 4],
     pub(crate) px: [f32; 2],
     pub(crate) size: [f32; 2],
     pub(crate) uv: [f32; 2],
+    pub(crate) world_pos: [f32; 3],
+    pub(crate) surface_normal: [f32; 3],
+    pub(crate) view_dir: [f32; 3],
+    pub(crate) roughness: f32,
+    pub(crate) metallic: f32,
+    pub(crate) curvature: f32,
 }
 
 /// Reusable per-thread scratch workspace for zero-allocation CPU kernel execution.
@@ -1389,7 +1412,7 @@ impl CpuPlan {
     pub(crate) fn eval_f32(
         &self,
         scratch: &mut CpuScratch,
-        input: CpuPixelInput,
+        input: &CpuPixelInput,
         packed: &[[f32; 4]],
         mut sample: impl FnMut(u8, f32, f32) -> [f32; 4],
     ) -> [f32; 4] {
@@ -1411,9 +1434,7 @@ impl CpuPlan {
         for (idx, op) in self.ops.iter().enumerate() {
             vals[idx] = match *op {
                 CpuOp::Lit(v) => v,
-                CpuOp::Input(slot) => {
-                    slot.eval(input.src_px, input.px, input.size, input.uv, packed)
-                }
+                CpuOp::Input(slot) => slot.eval(input, packed),
                 CpuOp::Add(a, b) => vals[a as usize] + vals[b as usize],
                 CpuOp::Sub(a, b) => vals[a as usize] - vals[b as usize],
                 CpuOp::Mul(a, b) => vals[a as usize] * vals[b as usize],
@@ -1520,6 +1541,12 @@ fn fingerprint_cpu_plan(ops: &[CpuOp], roots: [u32; 4]) -> (u64, u64) {
                         mix((5u64 << 24) | (u64::from(slot) << 8) | u64::from(comp))
                     }
                     InputSlot::Zero => mix(6u64 << 24),
+                    InputSlot::WorldPos(c) => mix((7u64 << 24) | u64::from(c)),
+                    InputSlot::SurfaceNormal(c) => mix((8u64 << 24) | u64::from(c)),
+                    InputSlot::ViewDir(c) => mix((9u64 << 24) | u64::from(c)),
+                    InputSlot::Roughness => mix(10u64 << 24),
+                    InputSlot::Metallic => mix(11u64 << 24),
+                    InputSlot::Curvature => mix(12u64 << 24),
                 }
             }
             CpuOp::Add(a, b) => {
