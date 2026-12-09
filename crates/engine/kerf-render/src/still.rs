@@ -1049,16 +1049,20 @@ fn project_zero_decode_for_3d(project: &Project, seq_id: &str) -> Project {
     clone
 }
 
-/// Whether `clip` is a background environment shell mesh (`gen=mesh` whose id is `"bg_shell"` or
-/// starts with `"bg_shell"`).
-fn is_bg_shell_clip(clip: &kerf_model::Clip) -> bool {
+/// Whether `clip` is a mesh the world has as its background: an environment shell or a backdrop
+/// plate (`role=shell|plate`; a document from before roles names a shell `bg_shell…`, which
+/// reads as one).
+fn is_background_mesh(clip: &kerf_model::Clip) -> bool {
     matches!(&clip.content, kerf_model::Content::Generator { fx, .. } if fx == "mesh")
-        && (clip.id.as_str() == "bg_shell" || clip.id.as_str().starts_with("bg_shell"))
+        && clip.role.is_background()
 }
 
 /// Build a clean-background projection of `project` by stripping foreground `gen=mesh` clips on
-/// `seq_id` (while retaining `bg_shell*` environment shells) so `"bg"` (`Pass::Picture`) renders
-/// untouched original footage or environment geometry without foreground 3D proxies drawn on top.
+/// `seq_id` (while retaining background meshes, [`is_background_mesh`]) so `"bg"`
+/// (`Pass::Picture`) renders untouched original footage or environment geometry without
+/// foreground 3D proxies drawn on top.
+///
+/// It is a whole project because a [`Compositor`] draws one: it has no way to leave clips out.
 fn project_clean_bg_without_3d(project: &Project, seq_id: &str) -> Option<Project> {
     let seq = project.sequences.iter().find(|s| s.id.as_str() == seq_id)?;
     let has_bg_layer = seq.tracks.iter().filter(|t| t.enabled).any(|t| {
@@ -1068,7 +1072,7 @@ fn project_clean_bg_without_3d(project: &Project, seq_id: &str) -> Option<Projec
             .any(|c| match &c.content {
                 kerf_model::Content::Media { .. } => true,
                 kerf_model::Content::Generator { fx, .. } => {
-                    is_bg_shell_clip(c)
+                    is_background_mesh(c)
                         || !matches!(fx.as_str(), "mesh" | "camera" | "light" | "null" | "signal")
                 }
                 _ => false,
@@ -1081,7 +1085,7 @@ fn project_clean_bg_without_3d(project: &Project, seq_id: &str) -> Option<Projec
     if let Some(s) = clone.sequences.iter_mut().find(|s| s.id.as_str() == seq_id) {
         for track in &mut s.tracks {
             track.clips.retain(|c| {
-                is_bg_shell_clip(c)
+                is_background_mesh(c)
                     || !matches!(&c.content, kerf_model::Content::Generator { fx, .. } if fx == "mesh")
             });
         }
@@ -1432,7 +1436,7 @@ pub fn write_multipass_bundle_from_with_catalog(
                                         Some(kerf_model::Value::Enum(k)) | Some(kerf_model::Value::Text(k))
                                             if k == "room"
                                     )
-                                    && !is_bg_shell_clip(c)
+                                    && !is_background_mesh(c)
                                     && c.id.as_str() != "room"
                         )
                     })
@@ -1977,19 +1981,27 @@ mod tests {
     }
 
     #[test]
-    fn clean_bg_without_3d_retains_bg_shell_and_rejects_light_only_foreground_scene() {
-        // Pure 3D World project with `bg_shell` (+ prefixed `bg_shell_sky`) + `fg_0` + `light`:
-        // must detect a real background layer, retain `bg_shell*` and `light`, and strip `fg_0`.
+    fn clean_bg_without_3d_retains_background_meshes_and_rejects_light_only_foreground_scene() {
+        // Pure 3D World project with a shell and a plate by role, a shell named as before roles
+        // (`bg_shell_old`), a mesh named so whose document says it is in front (`bg_shell_fg`),
+        // `fg_0`, and a light: must detect a real background layer, retain the background
+        // meshes and the light, and strip the foreground meshes.
         let world_doc = concat!(
             "kerf 1\n",
             "project name=\"pure_world\"\n",
             "sequence s1 rate=16 size=320x192\n",
             "  track V1 video\n",
-            "    clip bg_shell gen=mesh@1 at=0f dur=8f\n",
+            "    clip sky gen=mesh@1 at=0f dur=8f role=shell\n",
             "      set kind=room height=4.0 z=2.0\n",
             "  track V1b video\n",
-            "    clip bg_shell_ext gen=mesh@1 at=0f dur=8f\n",
+            "    clip far gen=mesh@1 at=0f dur=8f role=plate\n",
             "      set kind=box height=2.0 z=6.0\n",
+            "  track V1c video\n",
+            "    clip bg_shell_old gen=mesh@1 at=0f dur=8f\n",
+            "      set kind=box height=2.0 z=7.0\n",
+            "  track V1d video\n",
+            "    clip bg_shell_fg gen=mesh@1 at=0f dur=8f role=foreground\n",
+            "      set kind=box height=0.5 z=3.0\n",
             "  track V2 video\n",
             "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
             "      set kind=box height=0.6 z=2.0\n",
@@ -2001,27 +2013,20 @@ mod tests {
             .expect("valid pure world doc")
             .project;
         let clean = project_clean_bg_without_3d(&world_proj, "s1")
-            .expect("pure world project with bg_shell must have a clean background layer");
+            .expect("pure world project with a shell must have a clean background layer");
         let kept_ids: Vec<&str> = clean.sequences[0]
             .tracks
             .iter()
             .flat_map(|t| &t.clips)
             .map(|c| c.id.as_str())
             .collect();
-        assert!(
-            kept_ids.contains(&"bg_shell") && kept_ids.contains(&"bg_shell_ext"),
-            "bg_shell* clips must be retained in clean background: {kept_ids:?}"
-        );
-        assert!(
-            kept_ids.contains(&"key_light"),
-            "light clip must be retained to illuminate bg_shell: {kept_ids:?}"
-        );
-        assert!(
-            !kept_ids.contains(&"fg_0"),
-            "foreground mesh fg_0 must be stripped from clean background: {kept_ids:?}"
+        assert_eq!(
+            kept_ids,
+            ["sky", "far", "bg_shell_old", "key_light"],
+            "background meshes and the light that lights them are kept, foreground meshes not"
         );
 
-        // Foreground-mesh + light + camera + null + signal ONLY (no media, no bg_shell, no
+        // Foreground-mesh + light + camera + null + signal ONLY (no media, no shell, no
         // visual generator) must return None instead of rendering a fake black background.
         let no_bg_doc = concat!(
             "kerf 1\n",
