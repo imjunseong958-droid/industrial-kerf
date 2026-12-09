@@ -494,6 +494,7 @@ pub(crate) fn rendered_video_only_preview(
             height,
             tracks: vec![picture],
             markers: Vec::new(),
+            world: None,
             start: Time::ZERO,
             ..sequence.clone()
         }],
@@ -566,6 +567,7 @@ fn rendered_preview(
             name: String::new(),
             tracks: vec![picture, sound],
             markers: Vec::new(),
+            world: None,
             start: Time::ZERO,
             ..sequence.clone()
         }],

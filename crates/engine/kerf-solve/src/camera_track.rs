@@ -1928,6 +1928,7 @@ pub(crate) fn single_video_project(video_path: &Path) -> Result<Project> {
         buses: Vec::new(),
         tracks: vec![track],
         markers: Vec::new(),
+        world: None,
     };
 
     Ok(Project {

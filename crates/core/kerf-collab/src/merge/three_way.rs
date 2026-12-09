@@ -203,6 +203,8 @@ pub(super) fn merge_sequence(
         start: pick("start", &base.start, &ours.start, &theirs.start, clashes),
         // Buses merge as one, since what one feeds depends on the others.
         buses: pick("buses", &base.buses, &ours.buses, &theirs.buses, clashes),
+        // A world merges as one, since what it keeps of one object depends on the others.
+        world: pick("world", &base.world, &ours.world, &theirs.world, clashes),
         tracks: Vec::new(),
         markers: Vec::new(),
     }
@@ -309,6 +311,7 @@ pub(super) fn merge_clip(
     let follows = pick("follows", &b.follows, &o.follows, &t.follows, clashes);
     let retime = pick("retime", &b.retime, &o.retime, &t.retime, clashes);
     let angle = pick("angle", &b.angle, &o.angle, &t.angle, clashes);
+    let role = pick("role", &b.role, &o.role, &t.role, clashes);
     let effects = pick("effects", &b.effects, &o.effects, &t.effects, clashes);
     Written {
         at,
@@ -326,6 +329,7 @@ pub(super) fn merge_clip(
                 follows,
                 retime,
                 angle,
+                role,
                 link,
                 props,
                 masks,
