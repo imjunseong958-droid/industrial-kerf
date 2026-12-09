@@ -508,6 +508,7 @@ pub enum Mode {
     /// Keep what was observed, and make the rest.
     Complete,
     /// Compose a 4D scene of several references.
+    #[serde(rename = "compose_4d")]
     Compose4d,
     /// A mode a later protocol names, which this Kerf never asks for.
     #[serde(other)]
