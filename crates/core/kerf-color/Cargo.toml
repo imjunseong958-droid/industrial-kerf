@@ -3,7 +3,7 @@ name = "kerf-color"
 description = "Kerf's color science: transfer functions, log curves, gamuts, input transforms, and LUTs (from FilmCraft)"
 version.workspace = true
 edition.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
 publish.workspace = true
 
 [lints]

@@ -13,7 +13,9 @@
 //! glTF's x runs right, its y up, and its z toward the viewer. Kerf's y runs down and its z away,
 //! so a model is turned half round about x, which keeps it the way round it was.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use kerf_draw::Affine3;
 use kerf_geom::glb::{self, Component};
@@ -496,9 +498,14 @@ impl Read {
             }
             let eval_corner = |corner: usize| -> (Vector, Vector) {
                 let mut at = rig.points[corner];
+                let point = corner - run.corners.0;
+                let point = run
+                    .points_of
+                    .as_ref()
+                    .map_or(point, |points| points[point] as usize);
                 for &(morph, weight) in &active_morphs {
                     // A target that moves nothing adds its zeros all the same, as one read.
-                    let by = morph.map_or([0.0; 3], |morph| morph[corner - run.corners.0]);
+                    let by = morph.map_or([0.0; 3], |morph| morph[point]);
                     at = [0, 1, 2].map(|axis| at[axis] + by[axis] * weight);
                 }
                 let nrm = rig.normals[corner];
@@ -1023,9 +1030,13 @@ struct Run {
     skin: Option<usize>,
     /// Whether the file told no way its corners face, so that each triangle is flat.
     flat: bool,
-    /// Its morph targets: for each, how far it takes each of the run's corners from where
-    /// it is, at a weight of 1, or none where it takes them nowhere.
-    morphs: Vec<Option<Vec<Vector>>>,
+    /// Its morph targets: for each, how far it takes each of its primitive's points from
+    /// where it is, at a weight of 1, or none where it takes them nowhere: shared by every
+    /// run of one primitive, and by every primitive whose targets read the same numbers.
+    morphs: Arc<Targets>,
+    /// For a flat run, the point of its primitive at each of its corners, where its targets
+    /// say how far they take it; a run that is not flat has its points as its corners.
+    points_of: Option<Arc<[u32]>>,
     /// How much of each target it has at rest.
     weights: Vec<f64>,
     /// Optional names for each morph target (from glTF `mesh.extras.targetNames`).
@@ -1621,6 +1632,9 @@ fn parts_of(bytes: &[u8]) -> Result<(json::Gltf, Option<&[u8]>), String> {
     Ok((typed(file.json)?, file.bin))
 }
 
+/// A primitive's morph targets: for each, how far it takes each of its points.
+type Targets = Vec<Option<Arc<[Vector]>>>;
+
 struct File<'a> {
     json: &'a json::Gltf,
     buffers: Vec<Vec<u8>>,
@@ -1628,22 +1642,39 @@ struct File<'a> {
     folder: &'a Path,
     /// The pictures read so far: `(image_index, is_srgb)` → index in `Read::textures`.
     pictures: std::cell::RefCell<Vec<((usize, bool), usize)>>,
-    /// How many more corners' morph deltas the file's bytes justify ([`MORPHS_PER_BYTE`]).
+    /// How many more morph deltas the file's bytes justify ([`MORPHS_PER_BYTE`]).
     morphs_left: std::cell::Cell<usize>,
-    /// The primitives whose morph targets are charged to it: each once, however many nodes
-    /// show it.
-    morphs_charged: std::cell::RefCell<std::collections::HashSet<*const json::Primitive>>,
+    /// How many more morph deltas posing may add up, each frame ([`MORPHS_POSED`]).
+    morphs_posed: std::cell::Cell<usize>,
+    /// Each morph target's points, by what its accessor reads, read once.
+    morph_reads: std::cell::RefCell<HashMap<Read3, Arc<[Vector]>>>,
+    /// Each primitive's morph targets, and for one with no normals the point at each of its
+    /// corners, made once and shared by every node that shows it.
+    morphs_made: std::cell::RefCell<HashMap<*const json::Primitive, Made>>,
 }
 
-/// How many corners' morph deltas (24 bytes each) a byte the reader holds (the file and its
-/// buffers) justifies, past [`MORPHS_FREE`]: what reading a target takes (the corners it is
-/// drawn at, or its accessor's, where that has more) is charged before it is read, and past it
-/// the file is refused. A primitive is charged once, however many nodes show it, as its
-/// corners are read for each without a charge. A target names its deltas in a few bytes of
-/// JSON, and many can name one accessor, so what they ask for is held to the bytes. Targets that each have bytes of their
-/// own ask for less: floats take 12 bytes a corner, so a twelfth of a delta a byte, and with no
-/// normals, where each triangle's corners are its own, about six times that, a half.
-const MORPHS_PER_BYTE: usize = 1;
+/// What an accessor reads: where its first element starts in the file's buffers, how far
+/// apart they are, their kind (component, whether shares, how many numbers), and how many.
+/// Accessors that agree read the same numbers.
+type Read3 = (usize, usize, u64, bool, usize, usize);
+
+/// A primitive's morph targets, and the point at each of its corners where it has no normals.
+type Made = (Arc<Targets>, Option<Arc<[u32]>>);
+
+/// How many morph deltas (24 bytes each) a byte the reader holds (the file and the buffers
+/// beside it, each byte once) justifies, past [`MORPHS_FREE`]. A target's deltas are read
+/// once for all the accessors that read the same numbers, charged before they are, and kept
+/// as read: every primitive and node whose targets name them shares them, and a primitive
+/// with no normals finds the point at each corner of its own. Accessors are a few bytes of
+/// JSON and can each read the same bytes from another start, so what they ask for is held to
+/// the bytes: a file whose targets each have their own bytes asks a twelfth of a delta a byte
+/// for float targets, or a quarter for quantized ones.
+const MORPHS_PER_BYTE: usize = 4;
+/// How many morph deltas posing a file may add up each frame: for each node that shows a
+/// primitive, each of its targets that says how far it takes its points, at each corner.
+/// Kept to what the reader before could hold (6 GB of deltas, as each node kept them),
+/// so that a file of many targets of one accessor, kept once, is not posed for minutes.
+const MORPHS_POSED: usize = 1 << 28;
 /// The morph deltas any file may ask for: no small file is refused by [`MORPHS_PER_BYTE`].
 const MORPHS_FREE: usize = 1 << 16;
 
@@ -1702,6 +1733,93 @@ impl File<'_> {
             .doc
             .elements(index, &self.buffers, glb::json::Bound::Buffer)
             .map_err(|error| error.to_string())
+    }
+
+    /// `count` more morph deltas of [`MORPHS_PER_BYTE`], or the file is refused.
+    fn charge_morphs(&self, count: usize) -> Result<(), String> {
+        let left = self
+            .morphs_left
+            .get()
+            .checked_sub(count)
+            .ok_or("its morph targets ask for more than its bytes hold")?;
+        self.morphs_left.set(left);
+        Ok(())
+    }
+
+    /// The points of morph target accessor `told`, read and charged once for every accessor
+    /// that reads the same numbers.
+    fn morph_points(&self, told: json::Named) -> Result<Arc<[Vector]>, String> {
+        // What it reads, where it reads within its buffer.
+        let read = self.accessor(told).ok().and_then(|_| {
+            let doc = &self.json.doc;
+            let accessor = doc.accessor(told).ok()?;
+            let component = glb::Component::of(accessor.component_type)?;
+            let across = accessor.shape?.across();
+            let (bytes, stride) = doc
+                .bytes(accessor, &self.buffers, glb::json::Bound::Buffer)
+                .ok()?;
+            Some((
+                bytes.as_ptr() as usize,
+                stride.max(component.width() * across),
+                accessor.component_type,
+                accessor.normalized,
+                across,
+                accessor.count,
+            ))
+        });
+        if let Some(kept) = read.and_then(|read| self.morph_reads.borrow().get(&read).cloned()) {
+            return Ok(kept);
+        }
+        self.charge_morphs(self.json.doc.accessor(told).map_or(0, |told| told.count))?;
+        let points: Arc<[Vector]> = self.threes(told)?.into();
+        if let Some(read) = read {
+            self.morph_reads.borrow_mut().insert(read, points.clone());
+        }
+        Ok(points)
+    }
+
+    /// The morph targets of `primitive`, of `points` points: how far each takes each point,
+    /// at a weight of 1. One that does not say, or says it of another number of points, takes
+    /// none anywhere: it is none. With no `normals`, each triangle of `corners` has corners of
+    /// its own, and with them the point at each, where its targets are read. Made once,
+    /// however many nodes show it ([`MORPHS_PER_BYTE`]).
+    fn morphs_of(
+        &self,
+        primitive: &json::Primitive,
+        points: usize,
+        normals: bool,
+        corners: &[[u32; 3]],
+    ) -> Result<Made, String> {
+        let key = std::ptr::from_ref(primitive);
+        if let Some(made) = self.morphs_made.borrow().get(&key) {
+            return Ok(made.clone());
+        }
+        let mut targets = Vec::with_capacity(primitive.targets.len());
+        for target in &primitive.targets {
+            let Some(told) = target.position else {
+                targets.push(None);
+                continue;
+            };
+            let moved = self.morph_points(told)?;
+            targets.push((moved.len() == points).then_some(moved));
+        }
+        let points_of = (!normals && targets.iter().any(Option::is_some))
+            .then(|| corners.iter().flatten().copied().collect());
+        let made = (Arc::new(targets), points_of);
+        self.morphs_made.borrow_mut().insert(key, made.clone());
+        Ok(made)
+    }
+
+    /// `count` more morph deltas to add up in posing ([`MORPHS_POSED`]), or the file is
+    /// refused.
+    fn charge_posing(&self, count: usize) -> Result<(), String> {
+        let left = self
+            .morphs_posed
+            .get()
+            .checked_sub(count)
+            .ok_or("its morph targets ask for more than can be posed")?;
+        self.morphs_posed.set(left);
+        Ok(())
     }
 
     fn threes(&self, index: json::Named) -> Result<Vec<Vector>, String> {
@@ -2109,50 +2227,23 @@ impl File<'_> {
                 .as_ref()
                 .map_or(1.0, |alphas| alphas[corner as usize])
         };
-        // Its morph targets: how far each takes each point. One that does not say, or says
-        // it of another number of points, takes none anywhere: it is none. Each that says is
-        // held to what the file's bytes justify, before it is read.
-        let drawn = if normals.is_some() {
-            points.len()
-        } else {
-            corners.len().saturating_mul(3)
+        // Its morph targets, made once however many nodes show it ([`File::morphs_of`]), and
+        // what posing them asks: each that says, at each corner.
+        let (morphs, points_of) =
+            self.morphs_of(primitive, points.len(), normals.is_some(), &corners)?;
+        let kept = match normals {
+            Some(_) => points.len(),
+            None => corners.len().saturating_mul(3),
         };
-        let charged = !self
-            .morphs_charged
-            .borrow_mut()
-            .insert(std::ptr::from_ref(primitive));
-        let targets: Vec<Option<Vec<Vector>>> = primitive
-            .targets
-            .iter()
-            .map(|target| match target.position {
-                None => Ok(None),
-                Some(told) => {
-                    // What reading it takes, too, where its accessor has more points.
-                    let read = self.json.doc.accessor(told).map_or(0, |told| told.count);
-                    if !charged {
-                        let left = self.morphs_left.get().checked_sub(drawn.max(read)).ok_or(
-                            "its morph targets ask for more than its bytes hold".to_owned(),
-                        )?;
-                        self.morphs_left.set(left);
-                    }
-                    self.threes(told)
-                        .map(|moved| (moved.len() == points.len()).then_some(moved))
-                }
-            })
-            .collect::<Result<_, String>>()?;
+        self.charge_posing(morphs.iter().flatten().count().saturating_mul(kept))?;
         let rig = &mut out.rig;
         let first = rig.points.len();
         let first_triangle = out.triangles.len();
-        let mut morphs: Vec<Option<Vec<Vector>>> = targets
-            .iter()
-            .map(|target| target.as_ref().map(|_| Vec::new()))
-            .collect();
         let track_alphas = has_vertex_alpha || !out.alphas.is_empty();
         match &normals {
             Some(normals) => {
                 rig.points.extend(&points);
                 rig.normals.extend(normals);
-                morphs.clone_from(&targets);
                 rig.bones.extend((0..points.len() as u32).map(bone));
                 out.uvs.extend((0..points.len() as u32).map(uv));
                 out.colors.extend((0..points.len() as u32).map(colored));
@@ -2172,11 +2263,6 @@ impl File<'_> {
                     let at = rig.points.len() as u32;
                     rig.points
                         .extend(three.map(|corner| points[corner as usize]));
-                    for (morph, target) in morphs.iter_mut().zip(&targets) {
-                        if let (Some(morph), Some(target)) = (morph, target) {
-                            morph.extend(three.map(|corner| target[corner as usize]));
-                        }
-                    }
                     rig.normals.extend([[0.0; 3]; 3]);
                     rig.bones.extend(three.map(bone));
                     out.uvs.extend(three.map(uv));
@@ -2199,6 +2285,7 @@ impl File<'_> {
                 .collect(),
             target_names: target_names.to_vec(),
             morphs,
+            points_of,
         });
         let color = material.map(|material| {
             match material.pbr_metallic_roughness.base_color_factor.as_deref() {
@@ -2376,21 +2463,27 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
         folder,
         pictures: std::cell::RefCell::new(Vec::new()),
         morphs_left: std::cell::Cell::new(0),
-        morphs_charged: std::cell::RefCell::new(std::collections::HashSet::new()),
+        morphs_posed: std::cell::Cell::new(MORPHS_POSED),
+        morph_reads: std::cell::RefCell::new(HashMap::new()),
+        morphs_made: std::cell::RefCell::new(HashMap::new()),
     };
+    // The bytes it holds, each once: the file's, and those of the files beside it that it
+    // names (a `.glb`'s buffer and one written in a URI are among the file's already).
+    let mut held = bytes.len();
     for (index, buffer) in json.doc.buffers.iter().enumerate() {
         let bytes = match &buffer.uri {
-            Some(uri) => file.beside(uri).map_err(|why| format!("a buffer: {why}"))?,
+            Some(uri) => {
+                let bytes = file.beside(uri).map_err(|why| format!("a buffer: {why}"))?;
+                if !uri.starts_with("data:") {
+                    held = held.saturating_add(bytes.len());
+                }
+                bytes
+            }
             None if index == 0 => binary.ok_or("its first buffer is nowhere")?.to_vec(),
             None => return Err("a buffer is nowhere".into()),
         };
         file.buffers.push(bytes);
     }
-    let held = file
-        .buffers
-        .iter()
-        .map(Vec::len)
-        .fold(bytes.len(), usize::saturating_add);
     file.morphs_left.set(
         held.saturating_mul(MORPHS_PER_BYTE)
             .saturating_add(MORPHS_FREE),

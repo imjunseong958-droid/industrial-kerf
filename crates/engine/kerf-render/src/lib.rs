@@ -25,6 +25,8 @@ pub use kerf_media::ffmpeg_encode::{
 mod kept_sound;
 pub mod kpb2;
 mod mixed;
+#[doc(hidden)]
+pub use mixed::set_decode_ceiling;
 pub mod ramps;
 pub mod sections;
 pub mod still;

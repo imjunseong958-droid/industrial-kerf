@@ -567,6 +567,15 @@ proptest! {
             prop_assert!(elements.iter().all(|element| element.len() == component.width() * across));
             prop_assert_eq!(elements.numbers(true).len(), count * across);
         }
+        // Those of them that lie whole within the bytes: as many as one more would not.
+        let prefix = Elements::prefix(&bytes, count, stride, component, across, true);
+        prop_assert!(prefix.len() <= count);
+        prop_assert!(Elements::new(&bytes, prefix.len(), stride, component, across, true).is_ok());
+        prop_assert!(
+            prefix.len() == count
+                || Elements::new(&bytes, prefix.len() + 1, stride, component, across, true).is_err()
+        );
+        prop_assert!(prefix.iter().all(|element| element.len() == component.width() * across));
     }
 }
 

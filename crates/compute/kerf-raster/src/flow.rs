@@ -1,15 +1,21 @@
-//! Optical flow by block matching, carried from EffectCraft.
+//! Optical flow on the CPU: block motion fields for tracking ([`block_flow`]) and the dense
+//! flow that makes the frame between two frames of a speed-changed clip ([`interpolate`]).
 //!
-//! The method is the textbook hierarchical block matcher used in video coding and frame-rate
-//! conversion: build a luma pyramid of both frames; at the coarsest level, find for each block of
-//! frame A the integer displacement into frame B with the smallest sum of absolute differences
-//! (SAD) in a search window; at each finer level, start from the doubled coarse vectors (and the
-//! neighbours' vectors) and refine in a small window; finish with a sub-pixel parabola fit of the
-//! SAD around the best vector and a 3×3 vector median to remove outliers.
+//! The block matcher, carried from EffectCraft, is the textbook hierarchical block matcher used
+//! in video coding and frame-rate conversion: build a luma pyramid of both frames; at the
+//! coarsest level, find for each block of frame A the integer displacement into frame B with the
+//! smallest sum of absolute differences (SAD) in a search window; at each finer level, start from
+//! the doubled coarse vectors (and the neighbours' vectors) and refine in a small window; finish
+//! with a sub-pixel parabola fit of the SAD around the best vector and a 3×3 vector median to
+//! remove outliers.
 
 use rayon::prelude::*;
 
 use crate::Image;
+
+mod dense;
+
+pub use dense::{interpolate, WIN, WORK_W};
 
 /// A block motion field: one vector per `block × block` tile of frame A (in pixels, A → B).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -241,27 +247,6 @@ pub fn block_flow_window(a: &Image, b: &Image, tile: u32, window: u32, radius: i
     flow
 }
 
-/// A cross-fade of two frames: `a·(1 − w) + b·w`.
-pub fn mix(a: &Image, b: &Image, w: f32) -> Image {
-    if a.w != b.w || a.h != b.h {
-        return if w < 0.5 { a.clone() } else { b.clone() };
-    }
-    debug_assert_eq!(
-        a.encoding, b.encoding,
-        "flow::mix requires matching ColorEncoding"
-    );
-    let mut out = a.clone();
-    out.pixels_mut()
-        .par_iter_mut()
-        .zip(b.pixels().par_iter())
-        .for_each(|(p, q)| {
-            for c in 0..4 {
-                p[c] += (q[c] - p[c]) * w;
-            }
-        });
-    out
-}
-
 /// Zero-copy cross-fade of two flat RGBA `f32` buffers: `a·(1 − w) + b·w`.
 pub fn mix_rgba_slices(a: &[f32], b: &[f32], w: f32) -> Vec<f32> {
     if a.len() != b.len() {
@@ -271,43 +256,6 @@ pub fn mix_rgba_slices(a: &[f32], b: &[f32], w: f32) -> Vec<f32> {
         .zip(b.par_iter())
         .map(|(&p, &q)| p + (q - p) * w)
         .collect()
-}
-
-/// The frame a fraction `w` of the way from `a` to `b`, each moved along the motion between them
-/// before they are cross-faded.
-pub fn interpolate(a: &Image, b: &Image, w: f32) -> Image {
-    if a.w != b.w || a.h != b.h {
-        return mix(a, b, w);
-    }
-    debug_assert_eq!(
-        a.encoding, b.encoding,
-        "flow::interpolate requires matching ColorEncoding"
-    );
-    if a.is_empty() {
-        return Image::with_encoding(a.w, a.h, a.encoding);
-    }
-    let flow = block_flow(a, b, 8, 6);
-    let mut out = Image::with_encoding(a.w, a.h, a.encoding);
-    let width = a.w;
-    let along = f64::from(w);
-    out.pixels_mut()
-        .par_chunks_mut(width)
-        .enumerate()
-        .for_each(|(y, row)| {
-            let cy = y as f64 + 0.5;
-            for (x, px) in row.iter_mut().enumerate() {
-                let cx = x as f64 + 0.5;
-                let f = flow.at(cx, cy);
-                let (fx, fy) = (f64::from(f[0]), f64::from(f[1]));
-                let pa = a.sample_bilinear_clamped_f64(cx - along * fx, cy - along * fy);
-                let pb =
-                    b.sample_bilinear_clamped_f64(cx + (1.0 - along) * fx, cy + (1.0 - along) * fy);
-                for c in 0..4 {
-                    px[c] = pa[c] + (pb[c] - pa[c]) * w;
-                }
-            }
-        });
-    out
 }
 
 #[cfg(test)]

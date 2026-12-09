@@ -17,13 +17,13 @@
 
 use super::*;
 use kerf_draw::effect::{EffectRun, Files, PictureEffect};
-use kerf_gpu::pyramid::{kawase_schedule, BloomSpec, LowRankPsf};
 use kerf_gpu::{wgpu, Frame as GpuFrame, Gpu, Picture as GpuPicture};
 use kerf_kernel::program::{
     CompiledProgram, CpuScratch, EvalContext, ImageView, InputMask, ProgramUniforms, StageParams,
     MAX_COMPOSED_STAGES,
 };
 use kerf_kernel::stdlib::{self, StdlibKernel};
+use kerf_raster::pyramid::{self, BloomSpec, LowRankPsf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Catalog id of the programmable clip/camera kernel effect.
@@ -594,7 +594,7 @@ pub(super) fn run_non_map_op_cpu(
             if sigma <= 0.25 {
                 return;
             }
-            let blurred = dual_kawase_blur_cpu(picture, sigma, repeat_edge);
+            let blurred = pyramid::dual_kawase_blur(picture, sigma, repeat_edge);
             blend_mix_cpu(picture, &blurred, mix);
         }
         KernelOp::Unsharp => {
@@ -607,7 +607,7 @@ pub(super) fn run_non_map_op_cpu(
             let Some(prog) = unsharp_program() else {
                 return;
             };
-            let blurred = dual_kawase_blur_cpu(picture, sigma, true);
+            let blurred = pyramid::dual_kawase_blur(picture, sigma, true);
             let uniforms = ProgramUniforms {
                 time: at.seconds() as f32,
                 progress: 0.0,
@@ -633,7 +633,7 @@ pub(super) fn run_non_map_op_cpu(
             if spec.intensity <= 0.0 || spec.radius <= 0.25 {
                 return;
             }
-            let bloomed = kerf_gpu::pyramid::anamorphic_bloom_cpu(picture, spec);
+            let bloomed = pyramid::anamorphic_bloom(picture, spec);
             blend_mix_cpu(picture, &bloomed, mix);
         }
         KernelOp::Bokeh => {
@@ -647,7 +647,7 @@ pub(super) fn run_non_map_op_cpu(
             let Some(psf) = cached_bokeh_psf(radius, blades, angle_rad) else {
                 return;
             };
-            let out = convolve_low_rank_psf_cpu(picture, &psf, repeat_edge);
+            let out = pyramid::convolve_low_rank_psf(picture, &psf, repeat_edge);
             blend_mix_cpu(picture, &out, mix);
         }
         KernelOp::SdfOutline => {
@@ -798,343 +798,7 @@ pub(super) fn run_non_map_op_gpu(
     }
 }
 
-// ------------------------------------------------------------------------- CPU Pyramid & Bokeh Helpers
-
-#[inline(always)]
-fn load_cpu(img: &Image, x: i32, y: i32, repeat_edge: bool) -> [f32; 4] {
-    let (w, h) = (img.w as i32, img.h as i32);
-    let (ix, iy) = if repeat_edge {
-        (x.clamp(0, w - 1), y.clamp(0, h - 1))
-    } else if x < 0 || y < 0 || x >= w || y >= h {
-        return [0.0; 4];
-    } else {
-        (x, y)
-    };
-    let at = (iy as usize * img.w + ix as usize) * 4;
-    [img.px[at], img.px[at + 1], img.px[at + 2], img.px[at + 3]]
-}
-
-#[inline(always)]
-fn sample_cpu(img: &Image, x: f32, y: f32, repeat_edge: bool) -> [f32; 4] {
-    let mut fx = x - 0.5;
-    let mut fy = y - 0.5;
-    if repeat_edge {
-        fx = fx.clamp(0.0, (img.w - 1) as f32);
-        fy = fy.clamp(0.0, (img.h - 1) as f32);
-    }
-    let x0 = fx.floor();
-    let y0 = fy.floor();
-    let tx = fx - x0;
-    let ty = fy - y0;
-    let (ix, iy) = (x0 as i32, y0 as i32);
-    let (w, h) = (img.w as i32, img.h as i32);
-    if ix >= 0 && iy >= 0 && ix + 1 < w && iy + 1 < h {
-        let px = &img.px;
-        let stride = img.w * 4;
-        let i00 = iy as usize * stride + ix as usize * 4;
-        let i01 = i00 + 4;
-        let i10 = i00 + stride;
-        let i11 = i10 + 4;
-        return std::array::from_fn(|k| {
-            let a = px[i00 + k];
-            let b = px[i01 + k];
-            let c = px[i10 + k];
-            let d = px[i11 + k];
-            let top = a + (b - a) * tx;
-            let bot = c + (d - c) * tx;
-            top + (bot - top) * ty
-        });
-    }
-    let a = load_cpu(img, ix, iy, repeat_edge);
-    let b = load_cpu(img, ix + 1, iy, repeat_edge);
-    let c = load_cpu(img, ix, iy + 1, repeat_edge);
-    let d = load_cpu(img, ix + 1, iy + 1, repeat_edge);
-    std::array::from_fn(|k| {
-        let top = a[k] + (b[k] - a[k]) * tx;
-        let bot = c[k] + (d[k] - c[k]) * tx;
-        top + (bot - top) * ty
-    })
-}
-
-fn for_each_row_band<F>(px: &mut [f32], dw: usize, dh: usize, f: F)
-where
-    F: Fn(usize, &mut [f32]) + Sync + Send,
-{
-    let row_stride = dw * 4;
-    if dw * dh < 32_768 {
-        for (y, row) in px.chunks_exact_mut(row_stride).enumerate() {
-            f(y, row);
-        }
-    } else {
-        let rows_per_band = (dh / 64).clamp(4, 32);
-        let band_stride = row_stride * rows_per_band;
-        px.par_chunks_mut(band_stride)
-            .enumerate()
-            .for_each(|(band_idx, band)| {
-                let y0 = band_idx * rows_per_band;
-                for (dy, row) in band.chunks_exact_mut(row_stride).enumerate() {
-                    f(y0 + dy, row);
-                }
-            });
-    }
-}
-
-/// CPU Dual Kawase blur matching [`kerf_gpu::Frame::dual_kawase_blur`] tap-for-tap.
-fn dual_kawase_blur_cpu(img: &Image, sigma: f32, repeat_edge: bool) -> Image {
-    let (levels, delta) = kawase_schedule(sigma, img.w as u32, img.h as u32);
-    if levels == 0 {
-        return img.clone();
-    }
-    let mut sizes = Vec::with_capacity(levels + 1);
-    sizes.push((img.w, img.h));
-    let mut cur = img.clone();
-    for level in 0..levels {
-        let (sw, sh) = (cur.w, cur.h);
-        let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
-        sizes.push((dw, dh));
-        let (sx, sy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
-        let mut next = Image::new(dw, dh);
-        let fast_bilinear = levels >= 2 && level == 0;
-        for_each_row_band(&mut next.px, dw, dh, |y, row| {
-            let v = (y as f32 + 0.5) * sy;
-            for x in 0..dw {
-                let u = (x as f32 + 0.5) * sx;
-                let at = x * 4;
-                if fast_bilinear {
-                    let s = sample_cpu(&cur, u, v, repeat_edge);
-                    row[at..at + 4].copy_from_slice(&s);
-                } else {
-                    let c = sample_cpu(&cur, u, v, repeat_edge);
-                    let d0 = sample_cpu(&cur, u - delta, v - delta, repeat_edge);
-                    let d1 = sample_cpu(&cur, u + delta, v - delta, repeat_edge);
-                    let d2 = sample_cpu(&cur, u - delta, v + delta, repeat_edge);
-                    let d3 = sample_cpu(&cur, u + delta, v + delta, repeat_edge);
-                    for k in 0..4 {
-                        row[at + k] = c[k] * 0.5 + (d0[k] + d1[k] + d2[k] + d3[k]) * 0.125;
-                    }
-                }
-            }
-        });
-        cur = next;
-    }
-    for level in (0..levels).rev() {
-        let (sw, sh) = (cur.w, cur.h);
-        let (dw, dh) = sizes[level];
-        let (sx, sy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
-        let mut next = Image::new(dw, dh);
-        let fast_bilinear = levels >= 2 && level == 0;
-        for_each_row_band(&mut next.px, dw, dh, |y, row| {
-            let v = (y as f32 + 0.5) * sy;
-            for x in 0..dw {
-                let u = (x as f32 + 0.5) * sx;
-                let at = x * 4;
-                if fast_bilinear {
-                    let s = sample_cpu(&cur, u, v, repeat_edge);
-                    row[at..at + 4].copy_from_slice(&s);
-                } else {
-                    let a0 = sample_cpu(&cur, u - 2.0 * delta, v, repeat_edge);
-                    let a1 = sample_cpu(&cur, u + 2.0 * delta, v, repeat_edge);
-                    let a2 = sample_cpu(&cur, u, v - 2.0 * delta, repeat_edge);
-                    let a3 = sample_cpu(&cur, u, v + 2.0 * delta, repeat_edge);
-                    let d0 = sample_cpu(&cur, u - delta, v - delta, repeat_edge);
-                    let d1 = sample_cpu(&cur, u + delta, v - delta, repeat_edge);
-                    let d2 = sample_cpu(&cur, u - delta, v + delta, repeat_edge);
-                    let d3 = sample_cpu(&cur, u + delta, v + delta, repeat_edge);
-                    for k in 0..4 {
-                        row[at + k] = (a0[k] + a1[k] + a2[k] + a3[k]) * (1.0 / 12.0)
-                            + (d0[k] + d1[k] + d2[k] + d3[k]) * (1.0 / 6.0);
-                    }
-                }
-            }
-        });
-        cur = next;
-    }
-    cur
-}
-
-/// Generate a normalized 2D regular polygonal aperture bokeh PSF.
-fn polygonal_bokeh_psf(radius: f32, blades: usize, angle_rad: f32) -> (Vec<f32>, usize, usize) {
-    let r = radius.max(1.0);
-    let n = blades.max(3) as f32;
-    let bound = r.ceil() as usize + 1;
-    let size = 2 * bound + 1;
-    let mut k = vec![0.0f32; size * size];
-    let mut sum = 0.0f64;
-    let sector = std::f32::consts::TAU / n;
-    let apothem = r * (sector * 0.5).cos();
-    for y in 0..size {
-        let dy = y as f32 - bound as f32;
-        for x in 0..size {
-            let dx = x as f32 - bound as f32;
-            let mut max_proj = f32::NEG_INFINITY;
-            for b in 0..blades.max(3) {
-                let theta = angle_rad + b as f32 * sector;
-                let proj = dx * theta.cos() + dy * theta.sin();
-                max_proj = max_proj.max(proj);
-            }
-            let cov = (apothem - max_proj + 0.5).clamp(0.0, 1.0);
-            if cov > 0.0 {
-                k[y * size + x] = cov;
-                sum += f64::from(cov);
-            }
-        }
-    }
-    if sum > 0.0 {
-        let inv = (1.0 / sum) as f32;
-        for v in &mut k {
-            *v *= inv;
-        }
-    }
-    (k, size, size)
-}
-
-/// Classical cyclic Jacobi eigendecomposition for a symmetric `n × n` matrix.
-fn jacobi_symmetric_eigen(a: &mut [f64], n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut v = vec![0.0f64; n * n];
-    for i in 0..n {
-        v[i * n + i] = 1.0;
-    }
-    for _ in 0..64 {
-        let mut max_off = 0.0f64;
-        for p in 0..n {
-            for q in (p + 1)..n {
-                let apq = a[p * n + q];
-                let abs_apq = apq.abs();
-                if abs_apq > max_off {
-                    max_off = abs_apq;
-                }
-                if abs_apq <= 1e-15 {
-                    continue;
-                }
-                let app = a[p * n + p];
-                let aqq = a[q * n + q];
-                let tau = (aqq - app) / (2.0 * apq);
-                let t = if tau >= 0.0 {
-                    1.0 / (tau + (1.0 + tau * tau).sqrt())
-                } else {
-                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = t * c;
-                a[p * n + p] = app - t * apq;
-                a[q * n + q] = aqq + t * apq;
-                a[p * n + q] = 0.0;
-                a[q * n + p] = 0.0;
-                for r in 0..n {
-                    if r == p || r == q {
-                        continue;
-                    }
-                    let arp = a[r * n + p];
-                    let arq = a[r * n + q];
-                    let nrp = c * arp - s * arq;
-                    let nrq = s * arp + c * arq;
-                    a[r * n + p] = nrp;
-                    a[p * n + r] = nrp;
-                    a[r * n + q] = nrq;
-                    a[q * n + r] = nrq;
-                }
-                for r in 0..n {
-                    let vrp = v[r * n + p];
-                    let vrq = v[r * n + q];
-                    v[r * n + p] = c * vrp - s * vrq;
-                    v[r * n + q] = s * vrp + c * vrq;
-                }
-            }
-        }
-        if max_off <= 1e-13 {
-            break;
-        }
-    }
-    let evals = (0..n).map(|i| a[i * n + i]).collect();
-    (evals, v)
-}
-
-/// Decompose a square/rectangular 2D PSF kernel into its rank-`k` (`1..=3`) [`LowRankPsf`].
-fn decompose_low_rank_psf(
-    kernel: &[f32],
-    width: usize,
-    height: usize,
-    rank: usize,
-) -> Option<LowRankPsf> {
-    if width == 0 || height == 0 || kernel.len() != width * height {
-        return None;
-    }
-    let k = rank.clamp(1, 3).min(width).min(height);
-    let total_energy: f64 = kernel.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
-    if total_energy <= 1e-18 {
-        return None;
-    }
-    let mut raw_components: Vec<(f64, Vec<f64>, Vec<f64>)> = Vec::with_capacity(k);
-    let mut captured = 0.0f64;
-    let mut gram = vec![0.0f64; width * width];
-    for r in 0..height {
-        let row = &kernel[r * width..(r + 1) * width];
-        for i in 0..width {
-            let ri = f64::from(row[i]);
-            if ri == 0.0 {
-                continue;
-            }
-            for j in i..width {
-                gram[i * width + j] += ri * f64::from(row[j]);
-            }
-        }
-    }
-    for i in 0..width {
-        for j in 0..i {
-            gram[i * width + j] = gram[j * width + i];
-        }
-    }
-    let (evals, evecs) = jacobi_symmetric_eigen(&mut gram, width);
-    let mut order: Vec<usize> = (0..width).collect();
-    order.sort_by(|&a, &b| evals[b].total_cmp(&evals[a]));
-    for &idx in order.iter().take(k) {
-        let lam = evals[idx];
-        if lam <= 1e-16 * total_energy {
-            break;
-        }
-        let sigma = lam.sqrt();
-        let v: Vec<f64> = (0..width).map(|r| evecs[r * width + idx]).collect();
-        let mut u = vec![0.0f64; height];
-        for y in 0..height {
-            let mut sum = 0.0f64;
-            let row = &kernel[y * width..(y + 1) * width];
-            for x in 0..width {
-                sum += f64::from(row[x]) * v[x];
-            }
-            u[y] = sum / sigma;
-        }
-        captured += lam;
-        raw_components.push((sigma, u, v));
-    }
-    if raw_components.is_empty() {
-        return None;
-    }
-    let dc_gain: f64 = raw_components
-        .iter()
-        .map(|(s, u, v)| s * u.iter().sum::<f64>() * v.iter().sum::<f64>())
-        .sum();
-    let norm = if dc_gain.abs() > 1e-9 {
-        1.0 / dc_gain
-    } else {
-        1.0
-    };
-    let components = raw_components
-        .into_iter()
-        .map(|(s, u, v)| {
-            (
-                (s * norm) as f32,
-                u.into_iter().map(|x| x as f32).collect(),
-                v.into_iter().map(|x| x as f32).collect(),
-            )
-        })
-        .collect();
-    Some(LowRankPsf {
-        width,
-        height,
-        components,
-        energy_captured: (captured / total_energy).clamp(0.0, 1.0) as f32,
-    })
-}
+// ------------------------------------------------------------------------- CPU Bokeh PSF
 
 fn cached_bokeh_psf(radius: f32, blades: usize, angle_rad: f32) -> Option<Arc<LowRankPsf>> {
     type Key = (u32, usize, u32);
@@ -1147,58 +811,14 @@ fn cached_bokeh_psf(radius: f32, blades: usize, angle_rad: f32) -> Option<Arc<Lo
             return Some(Arc::clone(hit));
         }
     }
-    let (k, w, h) = polygonal_bokeh_psf(radius, blades, angle_rad);
-    let psf = Arc::new(decompose_low_rank_psf(&k, w, h, 3)?);
+    let (k, w, h) = pyramid::polygonal_bokeh_psf(radius, blades, angle_rad);
+    let psf = Arc::new(LowRankPsf::decompose(&k, w, h, 3)?);
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.len() >= 64 {
         guard.clear();
     }
     guard.insert(key, Arc::clone(&psf));
     Some(psf)
-}
-
-/// CPU separable low-rank PSF convolution matching [`kerf_gpu::Frame::convolve_low_rank_psf`].
-fn convolve_low_rank_psf_cpu(img: &Image, psf: &LowRankPsf, repeat_edge: bool) -> Image {
-    let (w, h) = (img.w, img.h);
-    let mut out = Image::new(w, h);
-    let rx = (psf.width / 2) as i32;
-    let ry = (psf.height / 2) as i32;
-    let mut horiz = Image::new(w, h);
-    for (sigma, u_vec, v_vec) in &psf.components {
-        for_each_row_band(&mut horiz.px, w, h, |y, row| {
-            for x in 0..w {
-                let mut acc = [0.0f32; 4];
-                for (k, &wt) in v_vec.iter().enumerate() {
-                    if wt != 0.0 {
-                        let p = load_cpu(img, x as i32 + k as i32 - rx, y as i32, repeat_edge);
-                        for c in 0..4 {
-                            acc[c] += p[c] * wt;
-                        }
-                    }
-                }
-                let at = x * 4;
-                row[at..at + 4].copy_from_slice(&acc);
-            }
-        });
-        for_each_row_band(&mut out.px, w, h, |y, row| {
-            for x in 0..w {
-                let mut acc = [0.0f32; 4];
-                for (k, &wt) in u_vec.iter().enumerate() {
-                    if wt != 0.0 {
-                        let p = load_cpu(&horiz, x as i32, y as i32 + k as i32 - ry, repeat_edge);
-                        for c in 0..4 {
-                            acc[c] += p[c] * wt;
-                        }
-                    }
-                }
-                let at = x * 4;
-                for c in 0..4 {
-                    row[at + c] += acc[c] * sigma;
-                }
-            }
-        });
-    }
-    out
 }
 
 // ------------------------------------------------------------------------- GPU JFA SDF Outline
