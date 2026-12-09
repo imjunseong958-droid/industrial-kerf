@@ -4693,7 +4693,8 @@ mod tests {
         let nodes = tile_nodes(&tris, stride, (w, h), shift);
         let drawn = |binding: Option<u64>| {
             depth::BAND_BYTES.with(|bytes| bytes.set(binding));
-            let passes: [&dyn Fn(Frame, &depth::BinnedMeshes) -> Vec<u32>; 5] = [
+            type Pass<'a> = &'a dyn Fn(Frame, &depth::BinnedMeshes) -> Vec<u32>;
+            let passes: [Pass; 5] = [
                 &|mut frame, binned| {
                     let scene = frame.depth_scene(&seen, &[], &[], &[]).expect("a scene");
                     let lit = frame.raster_lit(binned, &scene, None).expect("lit");
