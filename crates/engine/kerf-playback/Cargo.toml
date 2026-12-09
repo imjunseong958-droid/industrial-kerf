@@ -16,6 +16,7 @@ native-audio = ["dep:cpal", "dep:windows-sys"]
 
 [dependencies]
 cpal = { version = "0.15.3", optional = true }
+kerf-audio = { path = "../../compute/kerf-audio" }
 kerf-compose = { path = "../kerf-compose" }
 kerf-core = { path = "../../core/kerf-core" }
 kerf-draw = { path = "../../compute/kerf-draw" }

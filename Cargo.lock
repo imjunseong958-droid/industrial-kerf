@@ -4136,6 +4136,7 @@ version = "0.1.8"
 dependencies = [
  "cpal",
  "ffmpeg-next",
+ "kerf-audio",
  "kerf-compose",
  "kerf-core",
  "kerf-draw",
