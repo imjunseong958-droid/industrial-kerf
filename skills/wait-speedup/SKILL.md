@@ -8,14 +8,14 @@ description: Play a stretch of a screen recording fast where nobody speaks but t
 - A wait is a stretch where nobody speaks. What the screen shows in it
   decides: play it fast where something is going on, cut it where nothing
   is.
-- Find them in the transcript. `look` with `media` and `transcript`: where
+- Find them in the transcript. `observe` `measure` with `media` and `transcript`: where
   one cue's `to` is seconds before the next one's `from`, nothing is said.
   `unheard` marks those that hold sound as loud as speech, keys or a
-  system sound. `look` with `cuts` as `{"pauses": 2}` lists the quiet ones
+  system sound. `observe` `measure` with `cuts` as `{"pauses": 2}` lists the quiet ones
   as the sequence plays them, by the words `after` and `before`. A wait
   with sound in it reads short there, so go by the cues for those. Under
   two or three seconds is a pause, for `speech-cleanup`.
-- Look at each before deciding: `look` with `sheet`, eight frames or so,
+- Look at each before deciding: `observe` `frame` with `sheet`, eight frames or so,
   `from` and `to` the wait's ends on the sequence. A media's time is a
   sequence position as `<clip>@<media time>`.
 - Speed it where the frames differ in a way that tells the viewer
@@ -50,10 +50,10 @@ description: Play a stretch of a screen recording fast where nobody speaks but t
   splits named the sound clip.
 - Do the last wait of the sequence first, so that the positions read for
   the earlier ones still hold.
-- Look at what it made. `look` with `sheet` from `wait1.start` to
+- Look at what it made. `observe` `frame` with `sheet` from `wait1.start` to
   `wait1.end` shows the thing going on, and the frame after it the
-  result. `look` with `cuts`: `summary` has no `inWords` and no `sound`,
-  and the `joins` either side are whole. `look` with `transcript` over
+  result. `observe` `measure` with `cuts`: `summary` has no `inWords` and no `sound`,
+  and the `joins` either side are whole. `observe` `measure` with `transcript` over
   it: nothing heard in the wait, and every word either side still there.
 - Say for each wait where it was, how long it ran, and what it plays for
   now or that it was cut, and which were left as they were.

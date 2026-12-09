@@ -5,7 +5,7 @@ description: Change a part of filmed footage with the models set up, cutting a t
 
 # A part of footage
 
-- Start from the models. `look` lists `models`, and each one's `about` says
+- Start from the models. `observe` lists `models`, and each one's `about` says
   what it makes: one makes a matte of a thing it finds by name, one draws
   what such a matte would find, each thing numbered, and two read a matte
   as `guide_mask`, one taking the thing out, one making it anew. `about`
@@ -71,7 +71,7 @@ description: Change a part of filmed footage with the models set up, cutting a t
   another `seed`. The thing twice in the sequence: the low track wants the
   plate. Outside the mask a take is the footage's own: do not judge it there.
 - A making costs minutes. Mend what `toMake`'s `cannot` says, then call
-  `make` once the edit that wrote the steps is accepted, with `why`; let
+  `produce` `make` once the edit that wrote the steps is accepted, with `why`; let
   through, `wait` for the job, look at the take, and change one thing for
   the next (`step <media> set <n> reach=96`). Asked of the person instead,
   say which making comes first and what the next waits on. Stop and say
