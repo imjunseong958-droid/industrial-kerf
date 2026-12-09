@@ -25,6 +25,7 @@
 //! frame height `H = 1.0`, canvas width `W = aspect = width / height`, `+X` right, `+Y` down,
 //! `+Z` away from the viewer).
 
+mod field;
 mod hole_fill;
 mod intrinsic;
 mod lighting;
@@ -40,6 +41,7 @@ use serde::{Deserialize, Serialize};
 
 use kerf_media::error::{EngineError, Result};
 
+pub use field::{EpistemicFieldStats, EpistemicFieldView};
 pub use hole_fill::HoleFillMode;
 pub use intrinsic::{
     estimate_tangential_displacement, separate_shadow_albedo, DisplacementConfig,
@@ -674,43 +676,32 @@ pub struct ProjectionResult {
 }
 
 impl ProjectionResult {
+    /// Zero-copy natural-parameter epistemic field view over this projected UV atlas.
+    pub fn epistemic_field(&self) -> EpistemicFieldView<'_> {
+        EpistemicFieldView {
+            width: self.width,
+            height: self.height,
+            support_samples: self.total_mesh_texels,
+            linear_rgb: &self.linear_rgb,
+            rgb_u8: &self.rgb_u8,
+            precision: &self.precision,
+            residual: &self.residual,
+            observation_count: &self.observation_count,
+            trust_u8: &self.trust_u8,
+            anisotropy: Some(&self.anisotropy),
+        }
+    }
+
     /// Return `(mean_precision, mean_residual, max_residual)` computed strictly over observed
     /// texels (`observation_count > 0 && precision > 0`). Returns `(0.0, 0.0, 0.0)` when nothing
     /// was observed.
     pub fn summary_stats(&self) -> (f64, f64, f64) {
-        let mut prec_sum = 0.0f64;
-        let mut resid_sum = 0.0f64;
-        let mut resid_max = 0.0f64;
-        let mut count = 0usize;
-        let mut resid_count = 0usize;
-        for ((&p, &r), &cnt) in self
-            .precision
-            .iter()
-            .zip(&self.residual)
-            .zip(&self.observation_count)
-        {
-            if cnt > 0 && p.is_finite() && p > 0.0 {
-                prec_sum += f64::from(p);
-                count += 1;
-                if r.is_finite() && r >= 0.0 {
-                    let rf = f64::from(r);
-                    resid_sum += rf;
-                    resid_max = resid_max.max(rf);
-                    resid_count += 1;
-                }
-            }
-        }
-        if count == 0 {
-            (0.0, 0.0, 0.0)
-        } else {
-            let mean_prec = prec_sum / count as f64;
-            let mean_resid = if resid_count > 0 {
-                resid_sum / resid_count as f64
-            } else {
-                0.0
-            };
-            (mean_prec, mean_resid, resid_max)
-        }
+        field::summary_stats_raw(
+            &self.precision,
+            &self.residual,
+            &self.observation_count,
+            false,
+        )
     }
 
     /// Fit a precision-weighted Order-1/Order-2 Spherical Harmonics light probe from up to ~2048
@@ -2560,6 +2551,16 @@ mod tests {
             mean_resid < 0.015,
             "harmonized multi-view residual should collapse near zero, got {mean_resid}"
         );
+        let field_stats = res.epistemic_field().stats();
+        assert_eq!(field_stats.support_samples, res.total_mesh_texels);
+        assert_eq!(field_stats.observed_samples, res.observed_texels);
+        assert!(
+            (field_stats.observed_ratio - res.observed_ratio).abs() < 1e-12,
+            "epistemic_field observed_ratio={} != ProjectionResult observed_ratio={}",
+            field_stats.observed_ratio,
+            res.observed_ratio
+        );
+        assert_eq!(res.epistemic_field().summary_stats(), res.summary_stats());
 
         // Synthetic non-exact 1-cocycle on a 3-node loop: d_01 = 0, d_12 = 0, d_02 = ln(2) != 0.
         let overlaps = vec![

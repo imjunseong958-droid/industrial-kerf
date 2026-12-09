@@ -55,7 +55,7 @@ pub(in crate::draw) fn resolve_surface_source(
     Ok(("base_color".to_owned(), None))
 }
 
-/// Compile (or fetch from bounded cache) a single or fused multi-stage [`KernelDomain::Surface`]
+/// Compile (or fetch from bounded cache) a single or fused multi-stage `KernelDomain::Surface`
 /// [`CompiledProgram`].
 pub(in crate::draw) fn compile_surface_cached(
     sources: &[String],

@@ -175,30 +175,30 @@ pub struct VdtmResult {
 }
 
 impl VdtmResult {
+    /// Zero-copy natural-parameter epistemic field view over this VDTM novel-view render.
+    pub fn epistemic_field(&self) -> super::EpistemicFieldView<'_> {
+        super::EpistemicFieldView {
+            width: self.width,
+            height: self.height,
+            support_samples: self.mesh_pixels,
+            linear_rgb: &self.linear_rgb,
+            rgb_u8: &self.rgb_u8,
+            precision: &self.precision,
+            residual: &self.residual,
+            observation_count: &self.observation_count,
+            trust_u8: &self.trust_u8,
+            anisotropy: None,
+        }
+    }
+
     /// Compute `(mean_precision, mean_residual, max_residual)` across observed pixels.
     pub fn summary_stats(&self) -> (f64, f64, f64) {
-        let mut p_sum = 0.0f64;
-        let mut r_sum = 0.0f64;
-        let mut r_max = 0.0f64;
-        let mut cnt = 0usize;
-        for ((&p, &r), &n) in self
-            .precision
-            .iter()
-            .zip(&self.residual)
-            .zip(&self.observation_count)
-        {
-            if n > 0 && p.is_finite() && p > 0.0 && r.is_finite() && r >= 0.0 {
-                p_sum += f64::from(p);
-                r_sum += f64::from(r);
-                r_max = r_max.max(f64::from(r));
-                cnt += 1;
-            }
-        }
-        if cnt == 0 {
-            (0.0, 0.0, 0.0)
-        } else {
-            (p_sum / cnt as f64, r_sum / cnt as f64, r_max)
-        }
+        super::field::summary_stats_raw(
+            &self.precision,
+            &self.residual,
+            &self.observation_count,
+            true,
+        )
     }
 }
 
@@ -1289,5 +1289,16 @@ mod tests {
         assert_eq!(res.alpha_u8[0], 0);
         assert_eq!(res.trust_u8[0], 0);
         assert!(!res.depth_f32[0].is_finite());
+
+        let field_stats = res.epistemic_field().stats();
+        assert_eq!(field_stats.support_samples, res.mesh_pixels);
+        assert_eq!(field_stats.observed_samples, res.observed_pixels);
+        assert!(
+            (field_stats.observed_ratio - res.observed_ratio).abs() < 1e-12,
+            "epistemic_field observed_ratio={} != VdtmResult observed_ratio={}",
+            field_stats.observed_ratio,
+            res.observed_ratio
+        );
+        assert_eq!(res.epistemic_field().summary_stats(), res.summary_stats());
     }
 }
