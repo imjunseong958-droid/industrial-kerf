@@ -8,6 +8,16 @@
 //! A script is a program run as the person: it runs only where they let an agent act on its
 //! own (`auto`). Anywhere else it is saved and the person is asked, as a making is.
 //!
+//! The `kerf` a script calls acts as the agent that ran it ([`super::ACTING_AS`]): it stages
+//! that agent's proposals and decides only what the agent's own tools would. That binds Kerf's
+//! programs, not the script: code running as the user can drop the variable, or write the
+//! project's files itself, and nothing in Kerf can stop it. That is why `runs` is the person's
+//! explicit grant.
+//!
+//! A script an agent runs is started without the variables a provider's key is read from
+//! ([`KEY_VARIABLES`]), and with the keychain off for the `kerf` it calls: a key it printed
+//! would be in the agent's transcript. The person's own `/run` keeps their environment.
+//!
 //! How Python and the SDK are found is here too, and `kerf run` uses the same.
 
 use super::harness::{input, input_schema};
@@ -31,6 +41,30 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The folder of a project its scripts are kept in.
 const SCRIPTS: &str = "scripts";
+
+/// The variables Kerf reads a provider's key from: the agent providers' (`kerf-providers`, and
+/// the editor's settings), the account token Claude Code would take, and the generation key
+/// (`kerf-generate`). A script an agent runs is started without them, so that printing its
+/// environment puts no key in a tool's answer and the transcript.
+pub const KEY_VARIABLES: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    kerf_generate::KEY_ENV,
+];
+
+impl KerfMcpRouter {
+    /// What a script this router's agent runs is started with: who it acts as
+    /// ([`Self::acting_env`]), no provider key ([`KEY_VARIABLES`]), and the keychain off for
+    /// the `kerf` it calls (`KERF_SECRETS=off`). What would need a key there (a making, a
+    /// render model) is the agent's to ask with its own tools, whose host holds the key.
+    fn agents_env(&self) -> Result<Vec<(&'static str, Option<String>)>, McpError> {
+        let mut told = self.acting_env()?;
+        told.extend(KEY_VARIABLES.iter().map(|name| (*name, None)));
+        told.push(("KERF_SECRETS", Some("off".to_owned())));
+        Ok(told)
+    }
+}
 const DEFAULT_TIMEOUT_SECONDS: u64 = 300;
 const MAX_TIMEOUT_SECONDS: u64 = 1800;
 /// The end of what a script printed that an agent is shown, of each stream.
@@ -64,7 +98,7 @@ struct RunInput {
 
 pub(super) fn metadata() -> (&'static str, Value, ToolAnnotations) {
     (
-        "Run a Python authoring script with the `kerf` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), authored 4D scenes (`World`), math-computed filters/transitions (`Kernel`/`Transition`), and timeline changes staged as a proposal (`Project.stage_proposal()`). Returns exit status, the end of stdout/stderr, and the files it `wrote`. Runs in `auto` mode; otherwise the script is saved and the user is asked (`asked`). See `look(help=\"python\")`.",
+        "Run a Python authoring script with the `kerf` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), authored 4D scenes (`World`), math-computed filters/transitions (`Kernel`/`Transition`), and timeline changes staged as a proposal (`Project.stage_proposal()`). Returns exit status, the end of stdout/stderr, and the files it `wrote`. Runs in `auto` mode; otherwise nothing is written and the user is asked (`asked`). See `observe` `catalog` `help: \"python\"`.",
         input_schema::<RunInput>(),
         ToolAnnotations {
             read_only_hint: Some(false),
@@ -78,8 +112,30 @@ impl KerfMcpRouter {
     pub(super) fn run(&self, arguments: Value) -> Result<Value, McpError> {
         let input: RunInput = input(arguments)?;
         let invalid = |message: String| McpError::new(McpCode::InvalidArguments, message);
+        let permissions = self.permissions().map_err(|error| {
+            McpError::new(
+                McpCode::Permissions,
+                format!("{error}; the person mends their own permissions file"),
+            )
+        })?;
         let script = match (&input.script, &input.file) {
-            (Some(source), None) => self.save_script(source, input.name.as_deref())?,
+            (Some(source), None) => {
+                let path = self.script_path(source, input.name.as_deref())?;
+                // Nothing is written into the project before the person lets it run: one they
+                // are asked about waits outside it, and is kept in `scripts/` by their `/run`.
+                if !permissions.runs_scripts() {
+                    let shown = shown(&self.dir, &path);
+                    pend(&self.dir, &shown, source)?;
+                    return Ok(asked(&shown));
+                }
+                keep(&self.dir, &path, source.as_bytes()).map_err(|error| {
+                    McpError::new(
+                        McpCode::HandlerFailed,
+                        format!("could not save {}: {error}", path.display()),
+                    )
+                })?;
+                path
+            }
             (None, Some(file)) => {
                 if input.name.is_some() {
                     return Err(invalid(
@@ -97,24 +153,8 @@ impl KerfMcpRouter {
             _ => return Err(invalid("give exactly one of `script` or `file`".into())),
         };
         let shown = shown(&self.dir, &script);
-        let permissions = self.permissions().map_err(|error| {
-            McpError::new(
-                McpCode::Permissions,
-                format!("{error}; the person mends their own permissions file"),
-            )
-        })?;
         if !permissions.runs_scripts() {
-            return Ok(json!({
-                "status": kerf_providers::status::ASKED,
-                "script": shown,
-                "ask": format!(
-                    "The script is saved but was not run: a script runs as the person, so \
-                     it is theirs to start. Tell the user they can run it by sending \
-                     `{PERSON_RUNS} {shown}` in the chat (you are then given what it did), \
-                     switch the chat to Auto (or set `\"runs\": true` in ~/.kerf/agent.json) \
-                     and ask again, or run `kerf run {shown}` in a terminal."
-                ),
-            }));
+            return Ok(asked(&shown));
         }
         execute(
             &self.dir,
@@ -122,11 +162,12 @@ impl KerfMcpRouter {
             &input.args,
             input.timeout_seconds,
             Some(&self.cancel),
+            &self.agents_env()?,
         )
     }
 
-    /// Keep `source` as `scripts/<name>.py`, and say where.
-    fn save_script(&self, source: &str, name: Option<&str>) -> Result<PathBuf, McpError> {
+    /// Where `source` is kept: `scripts/<name>.py`. Nothing is written.
+    fn script_path(&self, source: &str, name: Option<&str>) -> Result<PathBuf, McpError> {
         let invalid = |message: String| McpError::new(McpCode::InvalidArguments, message);
         if source.trim().is_empty() {
             return Err(invalid("`script` is empty".into()));
@@ -159,20 +200,14 @@ impl KerfMcpRouter {
         };
         let folder = self.dir.join(SCRIPTS);
         let path = folder.join(format!("{name}.py"));
-        let io = |error: std::io::Error| {
-            McpError::new(
-                McpCode::HandlerFailed,
-                format!("could not save {}: {error}", path.display()),
-            )
-        };
-        fs::create_dir_all(&folder).map_err(io)?;
         // A project is opened from anywhere: a `scripts` or a script in it that is a link
-        // would have the source written wherever it points.
+        // would have the source written wherever it points. One not made yet is no link.
         let leaves = match (
             kerf_paths::canonicalize(&folder),
             kerf_paths::canonicalize(&self.dir),
         ) {
             (Ok(real), Ok(root)) => !real.starts_with(&root),
+            (Err(_), Ok(_)) => fs::symlink_metadata(&folder).is_ok(),
             _ => true,
         };
         let linked = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink());
@@ -181,9 +216,106 @@ impl KerfMcpRouter {
                 "`{SCRIPTS}/{name}.py` is a link out of the project; scripts are kept in it"
             )));
         }
-        fs::write(&path, source).map_err(io)?;
         Ok(path)
     }
+}
+
+/// Keep `source` as the project's file `path` (in `directory`), as a tool's output is kept:
+/// never through a link on its way or at it, nor into a file with another name as well (a
+/// hard link), which may be the document or a file outside the project. It is written whole
+/// to a name of its own beside and moved into place, so a file there by another name is left
+/// as it was even where one is made between the check and the write.
+fn keep(directory: &Path, path: &Path, source: &[u8]) -> Result<(), String> {
+    let relative = path
+        .strip_prefix(directory)
+        .ok()
+        .and_then(|inside| {
+            inside
+                .components()
+                .filter(|part| !matches!(part, Component::CurDir))
+                .map(|part| part.as_os_str().to_str())
+                .collect::<Option<Vec<_>>>()
+        })
+        .map(|parts| parts.join("/"))
+        .ok_or_else(|| format!("{} is no file named in the project", path.display()))?;
+    let checked = || -> Result<(), String> {
+        kerf_runtime::cas::check_one_name(directory, &relative).map_err(|error| error.message)?;
+        match kerf_runtime::cas::real_path(directory, &relative) {
+            Ok(real) if real == relative => Ok(()),
+            Ok(real) => Err(format!(
+                "`{relative}` is `{real}` through a link; a script is kept by its own name"
+            )),
+            Err(error) => Err(error.message),
+        }
+    };
+    checked()?;
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!("{} is no file", path.display()));
+    };
+    fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    checked()?;
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let staged = folder.join(format!(
+        ".{}.{}-{stamp:x}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let written = (|| {
+        use std::io::Write;
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        out.write_all(source)?;
+        out.sync_all()?;
+        fs::rename(&staged, path)
+    })();
+    written.map_err(|error| {
+        let _ = fs::remove_file(&staged);
+        error.to_string()
+    })
+}
+
+/// What `run` answers where the person has not let a script run: what they send to run it.
+fn asked(shown: &str) -> Value {
+    json!({
+        "status": kerf_providers::status::ASKED,
+        "script": shown,
+        "ask": format!(
+            "The script was not run, and nothing was written: a script runs as the person, so \
+             it is theirs to start. Tell the user they can run it by sending \
+             `{PERSON_RUNS} {shown}` in the chat (it is then kept in the project and run, and \
+             you are given what it did), or switch the chat to Auto (or set `\"runs\": true` \
+             in ~/.kerf/agent.json) and ask again."
+        ),
+    })
+}
+
+/// Where a script the person was asked to run waits, outside the project, until they run it:
+/// in Kerf's cache folder, by the project's folder and the script's place in it.
+fn pending(directory: &Path, script: &str) -> Option<PathBuf> {
+    let project = kerf_paths::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let key = hex::encode(&Sha256::digest(project.to_string_lossy().as_bytes())[..8]);
+    Some(
+        kerf_paths::cache_dir()?
+            .join("pending-scripts")
+            .join(key)
+            .join(script.replace(['/', '\\'], "__")),
+    )
+}
+
+/// Keep `source` as the script `shown` the person is asked to run.
+fn pend(directory: &Path, shown: &str, source: &str) -> Result<(), McpError> {
+    let failed = |error: String| McpError::new(McpCode::HandlerFailed, error);
+    let path = pending(directory, shown)
+        .ok_or_else(|| failed("no cache folder to keep the script in".into()))?;
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder).map_err(|error| failed(error.to_string()))?;
+    }
+    fs::write(&path, source)
+        .map_err(|error| failed(format!("could not keep {}: {error}", path.display())))
 }
 
 /// What a person sends in a chat to run a script themself: `/run scripts/<name>.py`.
@@ -216,9 +348,14 @@ pub fn asked_by_person(message: &str) -> Option<PersonRun<'_>> {
     file.ends_with(".py").then_some(PersonRun { file, held })
 }
 
-/// What the project's `script` holds, shortly: enough to tell that it has changed.
+/// What the project's `script` holds, shortly: enough to tell that it has changed. One the
+/// person is asked to run and has not is read where it waits.
 fn held(directory: &Path, script: &str) -> Option<String> {
-    let bytes = fs::read(inside(directory, script).ok()?).ok()?;
+    let waiting = pending(directory, script).and_then(|path| fs::read(path).ok());
+    let bytes = match waiting {
+        Some(bytes) => bytes,
+        None => fs::read(inside(directory, script).ok()?).ok()?,
+    };
     Some(hex::encode(&Sha256::digest(&bytes)[..8]))
 }
 
@@ -241,6 +378,17 @@ pub fn run_for_person(
 ) -> Result<Value, String> {
     let file = asked.file;
     let path = inside(directory, file)?;
+    // A script the person was asked to run is kept in the project now that they run it.
+    if let Some(waiting) = pending(directory, file)
+        && let Ok(source) = fs::read(&waiting)
+    {
+        let offered = hex::encode(&Sha256::digest(&source)[..8]);
+        if asked.held.is_none_or(|held| held == offered) {
+            keep(directory, &path, &source)
+                .map_err(|error| format!("could not save {file}: {error}"))?;
+            let _ = fs::remove_file(&waiting);
+        }
+    }
     if !path.is_file() {
         return Err(format!("{file} is not a script in the project"));
     }
@@ -252,17 +400,28 @@ pub fn run_for_person(
              `{PERSON_RUNS} {file}` to run it as it is now."
         ));
     }
-    execute(directory, &shown(directory, &path), &[], None, Some(stop))
-        .map_err(|error| error.message)
+    // The person's own: the `kerf` it calls acts as them.
+    execute(
+        directory,
+        &shown(directory, &path),
+        &[],
+        None,
+        Some(stop),
+        &[(super::ACTING_AS, None), (super::ACTING_IN, None)],
+    )
+    .map_err(|error| error.message)
 }
 
-/// Run the script `shown` names from `directory`, in it, and say what it did.
+/// Run the script `shown` names from `directory`, in it, and say what it did. It is started
+/// with the variables `told` names set, or removed where they have no value: who it acts as
+/// ([`super::ACTING_AS`]).
 fn execute(
     directory: &Path,
     shown: &str,
     args: &[String],
     timeout_seconds: Option<u64>,
     stop: Option<&CancellationToken>,
+    told: &[(&str, Option<String>)],
 ) -> Result<Value, McpError> {
     let timeout = Duration::from_secs(
         timeout_seconds
@@ -276,6 +435,12 @@ fn execute(
     let project = std::path::absolute(directory).unwrap_or_else(|_| directory.to_path_buf());
     let mut command = python_command(Path::new(shown), args, None, Some(&project), None);
     command.current_dir(directory);
+    for (name, value) in told {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
     // It ends when it is done, when its time is up, or when it is stopped: whichever is first.
     let ending = CancellationToken::new();
     let done = Arc::new(AtomicBool::new(false));
@@ -362,7 +527,7 @@ fn shown(directory: &Path, path: &Path) -> String {
 }
 
 /// The file `relative` names inside `directory`; a path that leaves it is refused.
-fn inside(directory: &Path, relative: &str) -> Result<PathBuf, String> {
+pub(crate) fn inside(directory: &Path, relative: &str) -> Result<PathBuf, String> {
     let path = Path::new(relative);
     let stays = !relative.trim().is_empty()
         && path

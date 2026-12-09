@@ -64,10 +64,10 @@ impl KerfMcpRouter {
         }
         shown["change"] = json!(format!(
             "a node's `line` is its step's number, as the document has the steps under `{media}` and as `text` lists them. \
-             Change one in an `edit` script: `step {media} set <n> <name>=<value>` sets a prompt, a seed, a knob, and an edge too, \
+             Change one with a `tx` op (`step-set`, or a `script` op): `step {media} set <n> <name>=<value>` sets a prompt, a seed, a knob, and an edge too, \
              since wiring a node in is the name its reader gives it (`signal=`, `ref=`, `guide=`, `moves=`; a name given more than \
              once takes every value, and `<name>=\"\"` lets it go); `step {media} add [<n>] <step>` adds one and \
-             `step {media} remove <n>` takes one out. A signal's curve is its clip's `value`. Make it with `make`."
+             `step {media} remove <n>` takes one out. A signal's curve is its clip's `value`. Make it with `produce` `make`."
         ));
         Ok(shown)
     }
@@ -89,8 +89,8 @@ impl KerfMcpRouter {
         result["media"] = json!(media);
         result["takes"] = json!(readings);
         result["choose"] = json!(
-            "have the media be a take with its `use` line, which `look` with `media` or `graph` gives; \
-             how a take's depth holds is `look` with `held`, once a model has read the depth back"
+            "have the media be a take with its `use` line, which `observe` `measure` with `media` or `graph` gives; \
+             how a take's depth holds is `observe` `measure` with `held`, once a model has read the depth back"
         );
         Ok(result)
     }

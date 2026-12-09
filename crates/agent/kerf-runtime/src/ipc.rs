@@ -449,6 +449,8 @@ impl RuntimeClient {
             source: source.map(str::to_owned),
             author: None,
             revises: None,
+            files: Vec::new(),
+            by_session: None,
         })?)
     }
 
@@ -463,6 +465,63 @@ impl RuntimeClient {
         author: &Author,
         revises: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
+        self.stage_proposal_writing(
+            request_key,
+            base_revision,
+            script,
+            source,
+            author,
+            revises,
+            &[],
+        )
+    }
+
+    /// [`stage_script_proposal_by`](Self::stage_script_proposal_by), for a proposal that also
+    /// writes `files` besides the document when it is accepted, each blob already in the
+    /// project's content store ([`crate::cas`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of one staging request"
+    )]
+    pub fn stage_proposal_writing(
+        &self,
+        request_key: &str,
+        base_revision: u64,
+        script: &str,
+        source: Option<&str>,
+        author: &Author,
+        revises: Option<&str>,
+        files: &[crate::FileChange],
+    ) -> Result<StateSnapshot, RuntimeError> {
+        self.stage_proposal_writing_by(
+            request_key,
+            base_revision,
+            script,
+            source,
+            author,
+            revises,
+            files,
+            None,
+        )
+    }
+
+    /// [`stage_proposal_writing`](Self::stage_proposal_writing), asked by the agent of the
+    /// session `by`, which kerfd holds the proposal to and lets revise only its own.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of one staging request"
+    )]
+    pub fn stage_proposal_writing_by(
+        &self,
+        request_key: &str,
+        base_revision: u64,
+        script: &str,
+        source: Option<&str>,
+        author: &Author,
+        revises: Option<&str>,
+        files: &[crate::FileChange],
+        by: Option<&str>,
+    ) -> Result<StateSnapshot, RuntimeError> {
         expect_state(self.request(RuntimeRequest::StageScriptProposal {
             request_key: request_key.to_owned(),
             base_revision,
@@ -470,6 +529,8 @@ impl RuntimeClient {
             source: source.map(str::to_owned),
             author: Some(author.clone()),
             revises: revises.map(str::to_owned),
+            files: files.to_vec(),
+            by_session: by.map(str::to_owned),
         })?)
     }
 
@@ -482,10 +543,22 @@ impl RuntimeClient {
         base_revision: u64,
         proposal_id: &str,
     ) -> Result<StateSnapshot, RuntimeError> {
+        self.forward_proposal_by(request_key, base_revision, proposal_id, None)
+    }
+
+    /// [`forward_proposal`](Self::forward_proposal), asked by the agent of the session `by`.
+    pub fn forward_proposal_by(
+        &self,
+        request_key: &str,
+        base_revision: u64,
+        proposal_id: &str,
+        by: Option<&str>,
+    ) -> Result<StateSnapshot, RuntimeError> {
         expect_state(self.request(RuntimeRequest::ForwardProposal {
             proposal_id: proposal_id.to_owned(),
             request_key: request_key.to_owned(),
             base_revision,
+            by_session: by.map(str::to_owned),
         })?)
     }
 
@@ -548,10 +621,23 @@ impl RuntimeClient {
         key: &str,
         base_revision: u64,
     ) -> Result<StateSnapshot, RuntimeError> {
+        self.undo_request_by(actor, key, base_revision, None)
+    }
+
+    /// Undo the last step, asked by the agent of the session `by`: kerfd refuses unless that
+    /// session took it.
+    pub fn undo_request_by(
+        &self,
+        actor: &str,
+        key: &str,
+        base_revision: u64,
+        by: Option<&str>,
+    ) -> Result<StateSnapshot, RuntimeError> {
         expect_state(self.request(RuntimeRequest::Undo {
             actor: actor.to_owned(),
             idempotency_key: key.to_owned(),
             base_revision,
+            by_session: by.map(str::to_owned),
         })?)
     }
 
@@ -561,10 +647,23 @@ impl RuntimeClient {
         key: &str,
         base_revision: u64,
     ) -> Result<StateSnapshot, RuntimeError> {
+        self.redo_request_by(actor, key, base_revision, None)
+    }
+
+    /// Redo the last undone step, asked by the agent of the session `by`: kerfd refuses unless
+    /// that session undid it.
+    pub fn redo_request_by(
+        &self,
+        actor: &str,
+        key: &str,
+        base_revision: u64,
+        by: Option<&str>,
+    ) -> Result<StateSnapshot, RuntimeError> {
         expect_state(self.request(RuntimeRequest::Redo {
             actor: actor.to_owned(),
             idempotency_key: key.to_owned(),
             base_revision,
+            by_session: by.map(str::to_owned),
         })?)
     }
 
@@ -740,11 +839,26 @@ impl RuntimeClient {
         key: &str,
         base_revision: u64,
     ) -> Result<StateSnapshot, RuntimeError> {
+        self.accept_proposal_by(proposal_id, actor, key, base_revision, None)
+    }
+
+    /// Accept `proposal_id`, asked by the agent of the session `by`: kerfd refuses, under its
+    /// lock, unless that session staged it, `proposal_id` is its newest version and none of
+    /// it was brought forward.
+    pub fn accept_proposal_by(
+        &self,
+        proposal_id: &str,
+        actor: &str,
+        key: &str,
+        base_revision: u64,
+        by: Option<&str>,
+    ) -> Result<StateSnapshot, RuntimeError> {
         expect_state(self.request(RuntimeRequest::AcceptProposal {
             proposal_id: proposal_id.to_owned(),
             actor: actor.to_owned(),
             idempotency_key: key.to_owned(),
             base_revision,
+            by_session: by.map(str::to_owned),
         })?)
     }
 
@@ -754,6 +868,7 @@ impl RuntimeClient {
             actor: None,
             idempotency_key: None,
             base_revision: None,
+            by_session: None,
         })?)
     }
 
@@ -764,11 +879,25 @@ impl RuntimeClient {
         key: &str,
         base_revision: u64,
     ) -> Result<StateSnapshot, RuntimeError> {
+        self.reject_proposal_request_by(proposal_id, actor, key, base_revision, None)
+    }
+
+    /// Reject `proposal_id`, asked by the agent of the session `by`: kerfd refuses, under its
+    /// lock, unless that session staged it and `proposal_id` is its newest version.
+    pub fn reject_proposal_request_by(
+        &self,
+        proposal_id: &str,
+        actor: &str,
+        key: &str,
+        base_revision: u64,
+        by: Option<&str>,
+    ) -> Result<StateSnapshot, RuntimeError> {
         expect_state(self.request(RuntimeRequest::RejectProposal {
             proposal_id: proposal_id.to_owned(),
             actor: Some(actor.to_owned()),
             idempotency_key: Some(key.to_owned()),
             base_revision: Some(base_revision),
+            by_session: by.map(str::to_owned),
         })?)
     }
 

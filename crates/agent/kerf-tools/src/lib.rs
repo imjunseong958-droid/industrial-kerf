@@ -86,6 +86,7 @@ pub enum McpCode {
     CapabilityUnavailable,
     EmptySequence,
     HandlerFailed,
+    HistoryStale,
     InvalidArguments,
     InvalidCast,
     InvalidPreset,
@@ -132,6 +133,7 @@ impl McpCode {
             Self::CapabilityUnavailable => "CAPABILITY_UNAVAILABLE",
             Self::EmptySequence => "EMPTY_SEQUENCE",
             Self::HandlerFailed => "HANDLER_FAILED",
+            Self::HistoryStale => "HISTORY_STALE",
             Self::InvalidArguments => "INVALID_ARGUMENTS",
             Self::InvalidCast => "INVALID_CAST",
             Self::InvalidPreset => "INVALID_PRESET",
@@ -227,6 +229,11 @@ impl From<RuntimeError> for McpError {
         // The refusals an agent acts on keep their own code.
         let code = match error.code {
             ErrorCode::RevisionConflict => McpCode::RevisionConflict,
+            // What kerfd leaves to the person under its lock: another's proposal, or a step of
+            // the history that is not this agent's.
+            ErrorCode::ProposalNotYours | ErrorCode::HistoryNotYours => McpCode::Permissions,
+            ErrorCode::ProposalSuperseded => McpCode::ProposalSuperseded,
+            ErrorCode::HistoryStale => McpCode::HistoryStale,
             _ => McpCode::RuntimeError,
         };
         Self::new(code, error.message).with_details(json!({
@@ -257,7 +264,9 @@ pub struct KerfMcpRouter {
     permissions: Arc<Mutex<Option<permissions::Permissions>>>,
     /// Who the proposals and notes made through this router are by,
     /// shared by every copy: Kerf for the built-in agents, or the client
-    /// `kerf_mcp::McpServer` serves once it has said who it is.
+    /// `kerf_mcp::McpServer` serves once it has said who it is. Its `session` is minted when
+    /// the router is made and never changes: kerfd holds an agent to the proposals and the
+    /// steps of the history of that session, which no client can name for itself.
     author: Arc<Mutex<Author>>,
     /// Who is asked before anything here begins, shared by every copy; see
     /// [`KerfMcpRouter::draw_through`].
@@ -324,7 +333,10 @@ impl KerfMcpRouter {
             renders: Arc::default(),
             makings: Arc::default(),
             permissions: Arc::default(),
-            author: Arc::new(Mutex::new(Author::kerf())),
+            author: Arc::new(Mutex::new(Author {
+                session: Some(kerf_runtime::author::random_id()),
+                ..Author::kerf()
+            })),
             drawing: Arc::default(),
             cancel: kerf_engine::CancellationToken::new(),
         })
@@ -395,9 +407,68 @@ impl KerfMcpRouter {
     }
 
     /// Make the proposals and notes from now on, through this router and
-    /// every copy of it, by `author`.
+    /// every copy of it, by `author`: under the name and kind it says, and in this router's
+    /// own session whatever session it names. An author of kind [`AuthorKind::Person`] is the
+    /// person's own host (the editor's controls, the command line), which decides any proposal.
     pub fn set_author(&self, author: Author) {
-        *self.author.lock().unwrap_or_else(PoisonError::into_inner) = author;
+        let mut held = self.author.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = held.session.clone();
+        *held = Author { session, ..author };
+    }
+
+    /// Act from now on, through this router and every copy of it, as the agent a program
+    /// was started by ([`acting_as`]): under its author and in its session, so that what this
+    /// router stages is that agent's, and it decides only what that agent may.
+    pub fn act_as(&self, agent: Author) {
+        *self.author.lock().unwrap_or_else(PoisonError::into_inner) = agent;
+    }
+
+    /// What a program this router starts for its agent (a `script`) is told, so that the
+    /// `kerf` it calls acts as that agent and no more ([`ACTING_AS`]): the agent's author and
+    /// session, and the mode it is in. A program the person's own router starts is told
+    /// nothing, and acts as the person. Each pair is a variable and its value; no value
+    /// removes the variable.
+    pub(crate) fn acting_env(&self) -> Result<Vec<(&'static str, Option<String>)>, McpError> {
+        // An agent with no session is refused here, never told on as the person.
+        if self.decider()?.is_none() {
+            return Ok(vec![(ACTING_AS, None), (ACTING_IN, None)]);
+        }
+        let in_project = kerf_paths::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        let mut told = vec![
+            (ACTING_AS, serde_json::to_string(&self.author()).ok()),
+            (ACTING_IN, in_project.to_str().map(str::to_owned)),
+        ];
+        if let Ok(permissions) = self.permissions() {
+            told.push((
+                permissions::MODE_VARIABLE,
+                Some(permissions.mode.name().to_owned()),
+            ));
+            told.push((
+                permissions::RUN_SCRIPTS_VARIABLE,
+                Some(permissions.runs_scripts().to_string()),
+            ));
+        }
+        Ok(told)
+    }
+
+    /// The session kerfd holds this router's agent to, or none where the router is the
+    /// person's own. None is the person's authority, so an agent with no session is refused,
+    /// never taken for them.
+    pub(crate) fn decider(&self) -> Result<Option<String>, McpError> {
+        let author = self.author();
+        if author.kind == AuthorKind::Person {
+            return Ok(None);
+        }
+        match author.session {
+            Some(session) if !session.is_empty() => Ok(Some(session)),
+            _ => Err(McpError::new(
+                McpCode::Permissions,
+                format!(
+                    "{} has no session to act in, so it decides nothing",
+                    author.name
+                ),
+            )),
+        }
     }
 
     /// What the person lets an agent do without asking, read from their own
@@ -528,9 +599,38 @@ impl KerfMcpRouter {
         std::sync::Arc::new(move || harness::context(&runtime))
     }
 
-    /// The tools for the built-in agent, named without the MCP namespace.
+    /// The tools for the built-in agent, named without the MCP namespace: the five it is
+    /// shown, and the names they had before, which a chat begun then still calls, unlisted:
+    /// each of those is an alias of the tool that does it now, with that tool's gates.
     pub fn agent_tools(&self) -> ToolMap {
         let mut tools = ToolMap::new();
+        for name in harness::FORMER_TOOL_NAMES {
+            let router = self.clone();
+            tools.insert(
+                (*name).to_owned(),
+                AgentTool::cancellable_flag(
+                    *name,
+                    format!(
+                        "Former name of a tool; see `{}`.",
+                        harness::TOOL_NAMES.join("`, `")
+                    ),
+                    json!({"type": "object"}),
+                    move |input, cancelled| {
+                        let token =
+                            kerf_engine::CancellationToken::from_flag(Arc::clone(cancelled));
+                        if token.is_cancelled() {
+                            return Err(McpError::new(McpCode::Cancelled, "operation cancelled")
+                                .to_string());
+                        }
+                        let scoped = router.with_cancellation(token);
+                        scoped
+                            .call_former(name, input)
+                            .map_err(|error| error.to_string())
+                    },
+                )
+                .unlisted(),
+            );
+        }
         for name in harness::TOOL_NAMES {
             let definition = self.definition(name);
             let router = self.clone();
@@ -558,9 +658,25 @@ impl KerfMcpRouter {
         tools
     }
 
-    /// Run a tool by the name `tools/list` presented. The document and
-    /// frames come back whole: the document is the agent's context and
-    /// frames travel as images.
+    /// Run a tool `tools/list` lists, by the name it presented, for an MCP client: one of the
+    /// five, and no other. The names the tools had before are not served; what an agent did
+    /// by them, it does by the five, through their gates.
+    pub fn call_listed(&self, presented_name: &str, arguments: Value) -> Value {
+        let name = self.base_name(presented_name);
+        let answer = if harness::TOOL_NAMES.contains(&name) {
+            self.call_base(name, arguments)
+        } else {
+            Err(unknown_tool(name))
+        };
+        match answer {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error.shape()}),
+        }
+    }
+
+    /// Run a tool by the name `tools/list` presented, or by the name it had before, for a host
+    /// in this process. The document and frames come back whole: the document is the agent's
+    /// context and frames travel as images.
     pub fn call(&self, presented_name: &str, arguments: Value) -> Value {
         match self.answer(presented_name, arguments) {
             Ok(result) => json!({"ok": true, "result": result}),
@@ -584,14 +700,28 @@ impl KerfMcpRouter {
 
     /// What the tool `tools/list` presented as `presented_name` answers, or its refusal.
     fn answer(&self, presented_name: &str, arguments: Value) -> Result<Value, McpError> {
-        let name = if self.namespace.is_empty() {
+        self.call_base(self.base_name(presented_name), arguments)
+    }
+
+    /// `presented_name` without the MCP namespace.
+    fn base_name<'a>(&self, presented_name: &'a str) -> &'a str {
+        if self.namespace.is_empty() {
             presented_name
         } else {
             presented_name
                 .strip_prefix(&format!("{}.", self.namespace))
                 .unwrap_or(presented_name)
-        };
-        self.call_base(name, arguments)
+        }
+    }
+
+    /// A tool by the name it had before the five, as the built-in agent calls it: an alias of
+    /// the one that does it now.
+    fn call_former(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
+        if self.cancel.is_cancelled() {
+            return Err(McpError::new(McpCode::Cancelled, "operation cancelled"));
+        }
+        let _drawing = self.begin_drawing(Begins::Call)?;
+        self.former(name, arguments)
     }
 
     fn definition(&self, base_name: &str) -> ToolDefinition {
@@ -604,14 +734,14 @@ impl KerfMcpRouter {
             "make" => making::metadata(),
             "run" => script::metadata(),
             _ => harness::metadata(base_name).expect(
-                "callers pass only harness::TOOL_NAMES, and harness::tools::metadata has an arm \
-                 for each of them but make and run, which are answered above",
+                "callers pass only harness::TOOL_NAMES, and harness::metadata has an arm for \
+                 each of them",
             ),
         };
         ToolDefinition {
             name,
             description: description.into(),
-            input_schema,
+            input_schema: harness::disclosed(input_schema),
             annotations,
         }
     }
@@ -626,13 +756,25 @@ impl KerfMcpRouter {
             "edit" => self.edit(arguments),
             "render" => self.render(arguments),
             "make" => self.make(arguments),
-            "run" => self.run(arguments),
-            _ => Err(McpError::new(
-                McpCode::UnknownTool,
-                format!("unknown tool: {name}"),
-            )),
+            "run" | "script" => self.run(arguments),
+            "tx" => self.tx(arguments),
+            "observe" => self.observe(arguments),
+            "solve" => self.solve(arguments),
+            "produce" => self.produce(arguments),
+            _ => Err(unknown_tool(name)),
         }
     }
+}
+
+/// The refusal of a tool by a name no tool has.
+fn unknown_tool(name: &str) -> McpError {
+    McpError::new(
+        McpCode::UnknownTool,
+        format!(
+            "unknown tool `{name}`: the tools are {}",
+            harness::TOOL_NAMES.join(", ")
+        ),
+    )
 }
 
 /// Bundled skills, then the user's (`~/.kerf/skills`), then the project's.
@@ -643,6 +785,53 @@ pub fn load_project_skills(dir: &Path) -> io::Result<Vec<Skill>> {
     }
     directories.push(dir.join(".kerf").join("skills"));
     load_skills_with_bundled(&directories)
+}
+
+/// The variable a program an agent's `script` runs is started with: that agent's author and
+/// session, as JSON, beside the agent's mode (`KERF_AGENT_PERMISSIONS`). The `kerf` such a
+/// program calls acts as that agent ([`acting_as`]): what it stages is the agent's; it
+/// decides only what the agent's own tools would let it, in that mode; it writes into the
+/// project only where those tools may; and every command of it that only the person runs (the
+/// history, the remote, a making, a direct write of the document) is refused, each command
+/// classed by name where `kerf` dispatches it.
+///
+/// What holds is that: Kerf's own tools, and the `kerf` CLI where it is started with the
+/// variables a script inherits. A script runs as the person's OS user, so one that drops the
+/// variables, or speaks to kerfd or writes the project's files itself, has the person's
+/// authority. That is why running scripts is a permission the person grants (`runs`, or
+/// `auto`).
+pub const ACTING_AS: &str = "KERF_ACTING_AS";
+
+/// The project an agent's `script` was started in, as its real path, beside [`ACTING_AS`].
+/// The `kerf` such a program calls holds every output inside it to what the agent's tools
+/// may write there, even where no `project.kerf` is found above the output.
+pub const ACTING_IN: &str = "KERF_ACTING_IN";
+
+/// The agent this program acts as, where an agent's `script` started it ([`ACTING_AS`]);
+/// none where the variable is not set, or names the person. A value that does not read as an
+/// agent with a session is refused, never taken as the person.
+pub fn acting_as() -> Result<Option<Author>, String> {
+    let Some(raw) = std::env::var_os(ACTING_AS).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let author: Author = serde_json::from_str(&raw.to_string_lossy())
+        .map_err(|error| format!("{ACTING_AS} does not read as an agent: {error}"))?;
+    if author.kind == AuthorKind::Person {
+        return Ok(None);
+    }
+    if author.session.as_deref().is_none_or(str::is_empty) {
+        return Err(format!("{ACTING_AS} names an agent with no session"));
+    }
+    author.validate().map_err(|error| error.message)?;
+    Ok(Some(author))
+}
+
+/// Where a tool may write the file `path` of the project in `dir` (from its folder, with
+/// `/`), as it checks the files an agent names it: in the cache, or where an edit may write,
+/// never through a link out of the project nor over its media. For a program an agent's
+/// script runs, which writes in the project only where the agent's tools may.
+pub fn check_output(dir: &Path, path: &str) -> Result<PathBuf, String> {
+    harness::safe_project_output(dir, "output", path).map_err(|error| error.message)
 }
 
 /// What an MCP client's proposals and notes are by: `{kind: mcp, name,

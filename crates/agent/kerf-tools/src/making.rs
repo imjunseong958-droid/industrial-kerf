@@ -247,7 +247,7 @@ impl JobState {
                     value["takes"] = json!(takes);
                     format!(
                         "{media} is take {take} now, the last of takes {}: look at each with \
-                         `look` `media` and `sheet`, say which kept the most, and have the media \
+                         `observe` `frame` `media` and `sheet`, say which kept the most, and have the media \
                          be it with its `use` line",
                         takes
                             .iter()
@@ -257,7 +257,7 @@ impl JobState {
                     )
                 } else {
                     format!(
-                        "{media} is take {take} now: look at it with `look` `media` and `sheet`, \
+                        "{media} is take {take} now: look at it with `observe` `frame` `media` and `sheet`, \
                          and say what the model kept and what it lost"
                     )
                 });
@@ -305,7 +305,7 @@ struct MakeInput {
 
 pub(super) fn metadata() -> (&'static str, Value, super::ToolAnnotations) {
     (
-        "Run a media's generation steps (or poll/cancel a `job`), or run a synchronous neural lookdev `preview` (`auto` mode). In `ask` mode asks the user (`asked`); in `auto` mode runs (`making`). Fix `look`'s `toMake.cannot` first; see `look(help=\"steps\")`.",
+        "Run a media's generation steps (or poll/cancel a `job`), or run a synchronous neural lookdev `preview` (`auto` mode). In `ask` mode asks the user (`asked`); in `auto` mode runs (`making`). Fix `observe` `state` `toMake`'s `cannot` first; see `observe` `catalog` `help: \"steps\"`.",
         super::harness::input_schema::<MakeInput>(),
         super::ToolAnnotations {
             read_only_hint: Some(false),
@@ -473,12 +473,12 @@ impl KerfMcpRouter {
             answer["make"] = json!(if rolls > 1 {
                 format!(
                     "say `ask` to the person, who makes them with `kerf make {media} --rolls \
-                     {rolls}` or Make Several; `look` `media` lists the takes once they are made"
+                     {rolls}` or Make Several; `observe` `measure` `media` lists the takes once they are made"
                 )
             } else {
                 format!(
                     "say `ask` to the person, who makes it with `kerf make {media}` or Make…; \
-                     `look` lists the take once it is made"
+                     `observe` `measure` `media` lists the take once it is made"
                 )
             });
             if permissions.mode == crate::permissions::Mode::Auto {
@@ -609,7 +609,7 @@ impl KerfMcpRouter {
                         },
                         Err(error) => Status::Failed(format!(
                             "take {} was made, and the document could not take it: {}; its `use` \
-                             line in `look` `media` has the media be it",
+                             line in `observe` `measure` `media` has the media be it",
                             made.take, error.message
                         )),
                     },

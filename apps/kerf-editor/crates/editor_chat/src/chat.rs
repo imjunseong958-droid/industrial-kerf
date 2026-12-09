@@ -69,8 +69,8 @@ pub use picture::{
 };
 pub use rim::rim_point;
 pub use script::{
-    clock_time, colour_change, describe_script_line, effect_label, media_stem, script_seconds,
-    script_summary, script_words, signed_seconds,
+    change_rows, clock_time, colour_change, describe_script_line, effect_label, file_rows,
+    media_stem, script_seconds, script_summary, script_words, signed_seconds, world_rows,
 };
 pub use spans::{spans, timecode_position, timecode_seconds, Span};
 pub use turns::{request_before, stamp_tip, work_length, worked_headline, COPIED_HOLD};

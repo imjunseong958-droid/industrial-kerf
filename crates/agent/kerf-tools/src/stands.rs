@@ -218,7 +218,7 @@ pub(crate) fn note(
         _ => "on its first, middle, and last frame",
     };
     Some(format!(
-        "in sequence `{sequence}`, {read}, {}, in frame heights: `look` with `stands` and `sequence` says on which frames, and gives the line that sets a clip down; what is meant to be off the ground is left as it is",
+        "in sequence `{sequence}`, {read}, {}, in frame heights: `observe` `measure` with `stands` and `sequence` says on which frames, and gives the line that sets a clip down; what is meant to be off the ground is left as it is",
         found.join(", ")
     ))
 }

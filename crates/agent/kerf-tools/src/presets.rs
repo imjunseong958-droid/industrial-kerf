@@ -20,7 +20,7 @@ const MAX_PRESET_BYTES: u64 = 1024 * 1024;
 /// project folder itself.
 pub const PRESET_FOLDERS: [&str; 3] = ["presets", ".kerf/presets", ""];
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct BindingInput {
     /// Imported replacement media id.

@@ -83,8 +83,8 @@ const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
 const EDITOR_GUIDE: &str = "You are Kerf's chat, working in the person's open Kerf \
 editor through the kerf tools. Edits you stage are proposals: the timeline shows them \
 as they grow and the person accepts or rejects them in Kerf. Build a longer edit in \
-steps: stage the first part with `edit`, check it, then extend the proposal. Author 3D \
-and 4D worlds as Python with the kerf `run` tool. Your own tools are there as the \
+steps: stage the first part with `tx`, check it, then extend the proposal. Author 3D \
+and 4D worlds as Python with the kerf `script` tool. Your own tools are there as the \
 chat's mode allows: reading the project's files and the web always, writing files in the \
 project once edits are accepted, the shell in Auto; one that is missing is the person's \
 to turn on beside the composer. Keep replies short: say what you changed and where.";
@@ -953,10 +953,10 @@ mod tests {
         assert_eq!(after("--tools"), "Read,Glob,Grep,WebSearch,WebFetch");
         assert_eq!(
             after("--allowedTools"),
-            "mcp__kerf,mcp__kerf__*,mcp__kerf__look,mcp__kerf__edit,mcp__kerf__render,\
-             mcp__kerf__make,mcp__kerf__run,WebSearch,WebFetch"
+            "mcp__kerf,mcp__kerf__*,mcp__kerf__observe,mcp__kerf__solve,mcp__kerf__tx,\
+             mcp__kerf__produce,mcp__kerf__script,WebSearch,WebFetch"
         );
-        assert!(after("--allowedTools").contains("mcp__kerf__run"));
+        assert!(after("--allowedTools").contains("mcp__kerf__script"));
         assert!(!arguments.contains(&"--permission-mode".to_owned()));
         // Each mode adds to the one before: edits in the project once they are accepted,
         // and a shell only in Auto.

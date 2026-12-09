@@ -231,7 +231,7 @@ impl KerfMcpRouter {
                         media.path, media.id
                     ),
                     None => format!(
-                        "unavailable: `{}` is not made yet; `make` makes it from its steps (`kerf make {}` where the person is asked)",
+                        "unavailable: `{}` is not made yet; `produce` `make` makes it from its steps (`kerf make {}` where the person is asked)",
                         media.path, media.id
                     ),
                 });

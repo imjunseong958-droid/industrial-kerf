@@ -27,7 +27,7 @@ description: Keep what has to be exact in a shot a model films, a sign's letters
   filmed clip is falls back to a straight dissolve there: pick another
   `stdlib` or `code` if its look matters.
 - The cut is where the guide's solid ends, so a take that strays from its
-  guide shows at it: hold the take to the guide (`look` with `follows`)
+  guide shows at it: hold the take to the guide (`observe` `measure` with `follows`)
   before laying the scene over it.
 - Changing what Kerf draws, a word of the sign, asks for no new take: the
   guide is as it was.

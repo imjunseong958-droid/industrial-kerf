@@ -6,15 +6,15 @@ use kerf_bridge::{Event, Focus, FocusScope};
 use kerf_editor::ask::{place, scope_choices, scope_words, GAP, HEIGHT, WIDTH};
 use kerf_editor::changes::{clip_changes, signed_frames};
 use kerf_editor::chat::{
-    access_reason, card_picture_size, card_turns, check_suggestions, clock_time, colour_change,
-    cut_frames, describe_script_line, effect_label, finishing, join_queued, length_badge,
-    media_stem, model_choices, model_label, next_permissions, permission_look, permission_words,
-    pin_order, previewing, recent_conversations, refusal, request_before, rim_point,
-    say_permissions, script_seconds, script_summary, script_words, settled_age,
-    settled_age_changes, settled_words, shown_frame, signed_seconds, spans, strays_note,
-    timecode_position, timecode_seconds, try_asking, work_clock, work_length, worked_headline,
-    ProposalBook, Queued, Span, CARD_DONE, CARD_MARKS_AFTER, CARD_PICTURE_TALLEST,
-    CARD_PICTURE_WIDEST, MODE_HOLD,
+    access_reason, card_picture_size, card_turns, change_rows, check_suggestions, clock_time,
+    colour_change, cut_frames, describe_script_line, effect_label, file_rows, finishing,
+    join_queued, length_badge, media_stem, model_choices, model_label, next_permissions,
+    permission_look, permission_words, pin_order, previewing, recent_conversations, refusal,
+    request_before, rim_point, say_permissions, script_seconds, script_summary, script_words,
+    settled_age, settled_age_changes, settled_words, shown_frame, signed_seconds, spans,
+    strays_note, timecode_position, timecode_seconds, try_asking, work_clock, work_length,
+    worked_headline, world_rows, ProposalBook, Queued, Span, CARD_DONE, CARD_MARKS_AFTER,
+    CARD_PICTURE_TALLEST, CARD_PICTURE_WIDEST, MODE_HOLD,
 };
 use kerf_editor::model::{
     timecode, ConversationSummary, Proposal, ProposalFreshness, ProposalStatus, Snapshot,
@@ -1344,4 +1344,85 @@ fn a_stale_proposal_can_be_brought_forward_and_accept_says_how() {
         "params": {},
     }));
     assert!(forward["request"].is_object(), "{forward}");
+}
+
+/// A proposal's card lists every file it writes or deletes, and a world or a clip's part in
+/// it that it changes, as rows of their own that its count of changes counts: the review shows
+/// each effect, not only the clips'.
+#[test]
+fn a_card_lists_each_file_and_each_world_change_a_proposal_makes() {
+    let diff = "--- project.kerf\n+++ project.kerf\n-    clip c1 media=m1 at=0f dur=24f\n\
++    clip c1 media=m1 at=0f dur=24f role=shell\n-    clip c2 media=m1 at=24f dur=24f role=plate\n\
++    clip c2 media=m1 at=24f dur=24f\n+  world gravity=-9.8\n+    body b1 at=0,0,0\n--- files\n\
++file assets/prop.glb new 4 bytes sha256 0123456789ab\n\
++file assets/old.png overwrite 5 bytes sha256 89abcdef0123 (was 3 bytes sha256 fedcba987654)\n\
+-file assets/gone.txt delete (was 4 bytes sha256 aaaaaaaaaaaa)\n";
+    let files = file_rows(diff);
+    assert_eq!(
+        files,
+        vec![
+            (
+                "Writes assets/prop.glb".to_owned(),
+                "new 4 bytes sha256 0123456789ab".to_owned(),
+                String::new()
+            ),
+            (
+                "Writes assets/old.png".to_owned(),
+                "overwrite 5 bytes sha256 89abcdef0123 (was 3 bytes sha256 fedcba987654)"
+                    .to_owned(),
+                String::new()
+            ),
+            (
+                "Deletes assets/gone.txt".to_owned(),
+                "(was 4 bytes sha256 aaaaaaaaaaaa)".to_owned(),
+                String::new()
+            ),
+        ]
+    );
+    let world: Vec<String> = world_rows(diff)
+        .into_iter()
+        .map(|(said, ..)| said)
+        .collect();
+    assert_eq!(
+        world,
+        ["Sets the 4D world", "Makes c1 the shell", "Takes c2's role"]
+    );
+    // A diff of clips alone has no such rows.
+    assert!(file_rows("-    clip c1 at=0f\n+    clip c1 at=1f\n").is_empty());
+    assert!(world_rows("-    clip c1 at=0f\n+    clip c1 at=1f\n").is_empty());
+}
+
+/// A card whose clips changed still counts every other effect of the proposal (a media
+/// added, a marker moved, a sequence's settings, a track) as a row of its own, and a file
+/// whose name has a space is named whole.
+#[test]
+fn a_card_counts_every_effect_beside_its_clips_and_names_a_spaced_file_whole() {
+    let diff = "--- before\n+++ after\n project name=\"p\"\n+media m2 path=\"shots/b.mov\" rate=24 dur=24f\n\
+-sequence s1 rate=24 size=320x180\n+sequence s1 rate=24 size=320x180 audio=48000\n\
+   track V1 video\n-    clip c1 media=m1 at=0f dur=24f\n+    clip c1 media=m1 at=0f dur=12f\n\
+-      set opacity=1\n+      set opacity=0.5\n+  track V2 video\n-  marker k1 at=0f\n+  marker k1 at=6f\n\
+--- files\n+file \"assets/a b.png\" new 4 bytes sha256 0123456789ab\n\
+-file \"assets/say \\\"hi\\\".txt\" delete (was 2 bytes sha256 aaaaaaaaaaaa)\n";
+    let trim = ("Trims c1".to_owned(), String::new(), String::new());
+    let rows: Vec<String> = change_rows(vec![trim], diff)
+        .into_iter()
+        .map(|(said, ..)| said)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "Trims c1",
+            "Adds media m2",
+            "Changes sequence s1",
+            "Adds track V2",
+            "Changes marker k1",
+            "Writes assets/a b.png",
+            "Deletes assets/say \"hi\".txt",
+        ]
+    );
+    assert_eq!(
+        file_rows(diff)[0].1,
+        "new 4 bytes sha256 0123456789ab",
+        "what follows a quoted name is the rest of its line"
+    );
 }

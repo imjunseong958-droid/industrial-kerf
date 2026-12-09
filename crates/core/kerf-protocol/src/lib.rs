@@ -24,8 +24,14 @@ mod state;
 mod status;
 mod view;
 
-/// The canonical agent tool names exposed by Kerf's harness and MCP server.
-pub const TOOL_NAMES: &[&str] = &["look", "edit", "render", "make", "run"];
+/// The canonical agent tool names exposed by Kerf's harness and MCP server: `observe` and
+/// `solve` read, `tx` is the one way to change the project, `produce` makes deliverables and
+/// media, `script` runs Python.
+pub const TOOL_NAMES: &[&str] = &["observe", "solve", "tx", "produce", "script"];
+
+/// Names the harness still answers to, each a view of the tools above, though it lists none
+/// of them: what an agent or a saved conversation from before them calls.
+pub const FORMER_TOOL_NAMES: &[&str] = &["look", "edit", "render", "make", "run"];
 
 pub use author::{Author, AuthorKind};
 pub use canonical::{canonical_json, canonicalize_json, to_canonical_json_string};
@@ -39,8 +45,8 @@ pub use named::Unnamed;
 pub use render::{RenderJob, RenderRange, StartRenderOptions, MAX_RENDER_RANGE_SECONDS};
 pub use request::{validate_actor, RequestEnvelope, RuntimeRequest, RuntimeResponse};
 pub use state::{
-    PendingProposal, ProposalEntry, ProposalFreshness, ProposalVersion, StateSnapshot,
-    MAX_PROPOSALS, SOURCE_VERSION,
+    FileChange, PendingProposal, Preimage, ProposalEntry, ProposalFreshness, ProposalVersion,
+    StateSnapshot, MAX_PROPOSALS, SOURCE_VERSION,
 };
 pub use status::{ProjectionStatus, ProposalStatus, RenderCodec, RenderQuality, RenderStatus};
 pub use view::{

@@ -13,6 +13,13 @@ use std::path::Path;
 /// does not go back past, and the proposals waiting, made for the project before it, are
 /// dropped.
 pub(crate) fn run_load(directory: &Path, kerfd: Option<&Path>, yes: bool) -> Result<()> {
+    if let Some(agent) = crate::acting()? {
+        return Err(not_yours(format!(
+            "loading project.kerf is the person's to do: it takes what the file says and drops \
+             the proposals that wait, and this `kerf` acts as {}, an agent",
+            agent.name
+        )));
+    }
     let runtime = runtime_for(directory, kerfd)?;
     let state = runtime.get_state().map_err(runtime_error)?;
     let file = directory.join("project.kerf");
@@ -205,8 +212,18 @@ pub(crate) enum Answer {
     Reject,
 }
 
+/// A refusal of what only the person decides, coded as a tool's is.
+fn not_yours(said: String) -> anyhow::Error {
+    crate::coded("PERMISSIONS", said)
+}
+
 /// Answer a waiting proposal as the editor's Accept and Reject do. An accept shows what the
 /// proposal would change and asks first.
+///
+/// Where an agent's script runs `kerf` ([`crate::acting`]), the answer is that agent's and
+/// held to what its `tx` would be: only a proposal its session staged, by its newest version
+/// (kerfd checks both under its lock), and an accept only where the person lets the agent's
+/// edits be accepted and nothing of it was brought forward.
 pub(crate) fn run_answer(
     directory: &Path,
     kerfd: Option<&Path>,
@@ -225,9 +242,48 @@ pub(crate) fn run_answer(
     let waiting = waiting(&state);
     let proposal = chosen(&waiting, id, state.revision, verb)?;
     let id = proposal.proposal_id.clone();
+    let agent = crate::acting()?;
+    let by = agent.as_ref().and_then(|agent| agent.session.clone());
+    let actor = if agent.is_some() { "agent" } else { "ui" };
+    if let Some(agent) = &agent {
+        let what = if answer == Answer::Reject {
+            "rejecting"
+        } else {
+            "accepting"
+        };
+        if proposal.author.session != agent.session {
+            return Err(not_yours(format!(
+                "{what} proposal {id} is the person's to decide: it is {}'s, and this `kerf` \
+                 acts as {}",
+                proposal.author.name, agent.name
+            )));
+        }
+        if answer != Answer::Reject {
+            if proposal.versions.iter().any(|version| version.forwarded) {
+                return Err(not_yours(format!(
+                    "accepting proposal {id} is the person's to decide: it was brought forward \
+                     onto a later project, so what it makes there is not what was looked at"
+                )));
+            }
+            let permissions = kerf_tools::permissions::Permissions::load().map_err(not_yours)?;
+            if !permissions.accepts_edits() {
+                return Err(not_yours(format!(
+                    "accepting proposal {id} is the person's to do: their permissions keep \
+                     {}'s edits for their review",
+                    agent.name
+                )));
+            }
+        }
+    }
     if answer == Answer::Reject {
         runtime
-            .reject_proposal_request(&id, "ui", &operation_key("reject"), state.revision)
+            .reject_proposal_request_by(
+                &id,
+                actor,
+                &operation_key("reject"),
+                state.revision,
+                by.as_deref(),
+            )
             .map_err(runtime_error)?;
         if json {
             println!(
@@ -249,7 +305,13 @@ pub(crate) fn run_answer(
         bail!("not accepted; `kerf accept {id} --yes` accepts it without asking");
     }
     let accepted = runtime
-        .accept_proposal(&id, "ui", &operation_key("accept"), state.revision)
+        .accept_proposal_by(
+            &id,
+            actor,
+            &operation_key("accept"),
+            state.revision,
+            by.as_deref(),
+        )
         .map_err(runtime_error)?;
     if json {
         println!(

@@ -19,45 +19,19 @@ use std::collections::BTreeMap;
 const GUIDE: &str = "You edit video in Kerf. A project is a `.kerf` text document \
 (annotated with clip ends and source outs). Change it with edit scripts in the language below.
 
-## Tools (built-in kernel)
-- `look`: read project state, footage index/transcript/contact sheets/frames, G-buffer passes \
-(`clay`/`depth`/`relative`/`normals`/`motion`/`ids`), numeric scopes, loudness, speech `cuts`, \
-`shows`/`stands`, `eye`, `track`, GRIC `trackCamera`, 7-DoF/4D adjoint `fit`, `sync`, `mesh`, \
-shot `graph`/`takes`/`follows`/`placed`/`held`, `proxy` (`autoBlock`), `direct`, `matchGrade`, \
-`matchSensor`, `flicker`, 4D `world` sheet, effects/fonts/presets, plus on-demand `skill` playbooks and `help` manuals.
-- `edit`: run one edit script atomically as a reviewable proposal (returns diff, check findings, \
-`snapped` edge/speech adjustments, and before/after preview sheets). Supports `extend`, `revise`, \
-`forward`, `restoreTake`, `carry`, `cast`, `scopes`, and `.kerfpreset` save/apply.
-- `make`: run a media's generation steps (or poll/cancel `job`), or run a synchronous neural \
-lookdev `preview` (`auto` mode); fix `toMake.cannot` first.
-- `render`: render draft/full video, export `.otio`/`.fcpxml` timeline `handoff`, or write a \
-lossless `.kpb` multi-pass G-buffer `bundle`.
-- `run`: run a Python authoring script with the `kerf` SDK (kept in `scripts/`); returns its \
-output and the files it wrote. Runs in `auto` mode, otherwise saved and the user is asked.
+## Tools
+`observe` and `solve` read and change nothing; `tx` is the one way to change the project (one transaction on `baseRevision`: one proposal, one undo, files included; `help: \"tx\"`); `solve` returns its edit as a `patch` of `tx` ops; `produce` renders, hands off and makes; `script` runs Python.
 
-## Dual-layer authoring & on-demand manuals
-- Use built-in tools for timeline editing, deterministic inspection/QC, Rust fitting/tracking, \
-G-buffer bundles, neural preview, and proposals. Author procedural 3D `.glb` assets, 4D \
-scenes, and math-computed filters/transitions (`Kernel`/`Transition` + NumPy) \
-in Python with the `kerf` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`) via \
-the `run` tool and stage non-destructively with `Project.stage_proposal()` / \
-`World.stage_proposal()` (`look(help=\"python\")`).
-- A shot that follows a reference video is one loop: measure the reference (`trackCamera`, \
-scene cuts, mattes, `proxy` `horizon`, `matchGrade`, `matchSensor`), author a 3D scene, render \
-its passes, compare them with the reference (`proxy` `compare`, then `fitScene` for the numbers; \
-`matte`/`fit`/`fitTrack`, `fit` with a matte), \
-refine, then a model makes the pixels (`make`). Measurements are targets to fit, never the \
-result (`look(skill=\"proxy-scene\")`).
-- Detailed field glossaries live on demand in `look(help=\"<topic>\")` (or `kerf://manual/<topic>`): \
-`cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, \
-`stability`, `edit`, `presets`, `steps`, `handoff`, `python`, `kernel`, `reference`.
-- Load matching editorial playbooks on demand via `look(skill=\"<name>\")` (or `kerf://skill/<name>`).
+## Authoring & manuals
+- Author procedural 3D `.glb` assets, 4D `World` scenes and `Kernel`/`Transition` math in Python with the `kerf` SDK via `script`, staged with `stage_proposal()` (`help: \"python\"`).
+- A shot that follows a reference video is one loop: measure it (`trackCamera`, cuts, mattes, `proxy` `horizon`, `matchGrade`, `matchSensor`), author a 3D scene, compare its passes with it (`proxy` `compare`, then `fitScene`; `fit` with a matte), refine, then a model makes the pixels (`produce` `make`). Measurements are targets, never the result (`skill: \"proxy-scene\"`, `autoBlock`).
+- Manuals: `observe` `catalog` `help: \"<topic>\"` (`\"\"` lists them; or `kerf://manual/<topic>`); playbooks: `skill: \"<name>\"` (or `kerf://skill/<name>`).
 
 ## Editorial standards
 Work like an editor. Inspect footage before choosing ranges, and verify proposals (preview, \
 check findings, `proposal` frames/transcript/cuts) before finishing. Base every time, word, \
 and frame on what you observed; never invent them. A `captions` line requires a prior \
-`look(media=..., transcript=true)`. A refused script names the line and clip that stopped it.";
+`observe` `measure` with `media` and `transcript`. A refused script names the line and clip that stopped it.";
 
 /// Fixed Turn-0 system prompt: compact guide, compact language reference, and
 /// progressive-disclosure skill index (stable prefix for KV prompt caching).
@@ -104,6 +78,15 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
                 idempotent_hint: Some(false),
             },
         ),
+        "tx" => (
+            "Change the project: one atomic transaction on `baseRevision`, staged as one proposal for review (`apply`: also accepted where the person allows). Other modes act on this agent's own proposal or last step. Returns `{proposal, status, revision, targets, detail}` (diff, checks, `snapped`, previews; `help: \"tx\"`).",
+            input_schema::<super::tx::TransactionEnvelope>(),
+            ToolAnnotations {
+                read_only_hint: Some(false),
+                destructive_hint: Some(false),
+                idempotent_hint: Some(false),
+            },
+        ),
         _ => return None,
     })
 }
@@ -135,6 +118,28 @@ fn as_written(schema: &mut Schema) {
     };
     object.remove("format");
     object.remove("default");
+    // A choice of words is an `enum`: what each means is said where the field is described,
+    // not once more per word.
+    let words: Option<Vec<Value>> = match object.get("oneOf") {
+        Some(Value::Array(variants)) if !variants.is_empty() => variants
+            .iter()
+            .map(|variant| {
+                let fields = variant.as_object()?;
+                let only_said = fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "const" | "description" | "type"));
+                only_said
+                    .then(|| fields.get("const").filter(|word| word.is_string()).cloned())
+                    .flatten()
+            })
+            .collect(),
+        _ => None,
+    };
+    if let Some(words) = words {
+        object.remove("oneOf");
+        object.insert("type".to_owned(), Value::from("string"));
+        object.insert("enum".to_owned(), Value::Array(words));
+    }
     if let Some(Value::Array(types)) = object.get_mut("type") {
         types.retain(|name| name != "null");
         if let [only] = types.as_slice() {
@@ -159,7 +164,7 @@ fn true_or_object(_: &mut SchemaGenerator) -> Schema {
 pub(super) struct LookInput {
     /// Load a full editorial playbook by exact name (or `""` to list all). Use alone.
     pub(super) skill: Option<String>,
-    /// Load a detailed tool/workflow manual (`cuts`, `eye`, `scopes`, `shows`, `stands`, `track`, `mesh`, `sync`, `takes`, `proxy`, `direct`, `stability`, `edit`, `presets`, `steps`, `handoff`, `python`, `kernel`, `reference`; `""` lists topics). Use alone.
+    /// A manual topic (`""` lists them), or a field's whole schema as `<tool>.<field>` (`solve.proxy.fitScene`). Use alone.
     pub(super) help: Option<String>,
     /// Inspect a `.kerfpreset` file (slots, `fits`, `made`). Use alone; see `help: "presets"`.
     pub(super) preset: Option<String>,
@@ -215,7 +220,7 @@ pub(super) struct LookInput {
     /// Contact sheet of N frames over `from`–`to` as one image (`media` or sequence, optional `pass`).
     #[schemars(range(min = 2, max = MAX_SHEET_FRAMES))]
     pub(super) sheet: Option<usize>,
-    #[schemars(description = format!("Range start (`transcript`, `sheet`, `contrast`, `eye`, `flicker`, `track`, `cuts`, media onsets). {TIME} {ANCHORS}"))]
+    #[schemars(description = format!("Range start. {TIME} {ANCHORS}"))]
     pub(super) from: Option<String>,
     /// Range end.
     pub(super) to: Option<String>,
@@ -275,7 +280,7 @@ pub(super) struct LookInput {
     pub(super) track_camera: Option<TrackCameraInput>,
     /// O(1) hard-edged `Pass::Ids` pixel pick at normalized `{x, y, at?}` returning the hit clip id.
     pub(super) pick: Option<PickInput>,
-    /// Read the project's compact `< 4 KB` Sovereign 4D World Matrix Sheet (`kerf.world.sheet.v1`, from `project.kerf` + `.glb` extras). Accepts optional `at` (single time), `sequence`, and `proposal`.
+    /// The compact (< 4 KB) 4D world sheet (`kerf.world.sheet.v1`), at one `at`, of `sequence` or `proposal`.
     #[serde(default)]
     pub(super) world: Option<bool>,
 }
@@ -705,9 +710,9 @@ pub(crate) struct ProxySpecInput {
 pub(crate) struct ProxyInput {
     /// Project-relative matte video or media id to compare proxies against.
     pub(crate) matte: Option<String>,
-    /// How well the authored scene reproduces a reference video, with no matte: how far the scene's region boundaries sit from the reference's edges (`edgePx`, the measure to lower) and the bits a pixel the reference costs under the scene's regions (`bitsPerPx`, which tells a scene far off from one near), frame by frame; with `weigh`, which numbers the picture does not fix; with `overlay`, a picture of the worst frame.
+    /// How well the authored scene reproduces a reference video, with no matte, frame by frame: `edgePx` (to lower), `bitsPerPx`; `weigh` says which numbers the picture does not fix, `overlay` draws the worst frame (`help: "proxy"`).
     pub(crate) compare: Option<CompareInput>,
-    /// Move the named numbers of authored clips (`x`, `y`, `z`, `scale`, `rotate_x`, `rotate_y`, `rotation`, sizes `width`/`height`/`length`, and camera `pan`/`tilt`/`roll`/`fov`; a keyed one moves every key alike) so the scene's region boundaries sit on the reference video's edges (`compare`'s `edgePx`), each held near where it is and projected off coupled Fisher nullspace directions; returns `before`/`after`, `moves`, `gaugeRank`, optional `photoBefore`/`photoAfter` (when `photoWeight > 0`), and a `script` of `set` lines (staged when `stage: true`).
+    /// Move the named numbers of authored clips (pose, sizes, camera `pan`/`tilt`/`roll`/`fov`) so the scene's region boundaries sit on the reference's edges (`compare`'s `edgePx`), off Fisher nullspace directions; returns `before`/`after`, `moves`, `gaugeRank` and a `script` of `set` lines (`help: "proxy"`).
     #[serde(rename = "fitScene")]
     pub(crate) fit_scene: Option<FitSceneInput>,
     /// Subset of 3D proxy clip ids to evaluate (default: all 3D clips).
@@ -748,9 +753,9 @@ pub(crate) struct ProxyInput {
     /// Project-relative output path for the trust map video.
     #[serde(rename = "trustOut")]
     pub(crate) trust_out: Option<String>,
-    /// Multi-frame calibrated camera projection onto an authored mesh's UV atlas (`op: "project"`), writing projected radiance, epistemic trust, residual, and optional specular/SH/intrinsic outputs inside the project folder.
+    /// Multi-frame calibrated camera projection onto an authored mesh's UV atlas, writing radiance, trust and residual maps into the project (`help: "proxy"`).
     pub(crate) project: Option<ProxySpecInput>,
-    /// UV-free render-time novel-view camera projection (`op: "vdtm"`) via BVH + Unstructured Lumigraph Rendering + depth-gated EWA, writing projected novel-view RGB and epistemic trust maps inside the project folder.
+    /// UV-free novel-view camera projection (Unstructured Lumigraph Rendering), writing RGB and trust maps into the project (`help: "proxy"`).
     pub(crate) vdtm: Option<ProxySpecInput>,
     /// Stage the generated edit script immediately as a reviewable proposal.
     #[serde(default)]
@@ -808,7 +813,7 @@ fn fields_unsaid(schema: &mut Schema) {
     schema.remove("additionalProperties");
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(extend("anyOf" = [{"required": ["script"]}, {"required": ["restoreTake"]}, {"required": ["carry"]}, {"required": ["cast"]}, {"required": ["preset"]}, {"required": ["savePreset"]}, {"required": ["forward"]}]))]
 pub(super) struct EditInput {
@@ -843,13 +848,23 @@ pub(super) struct EditInput {
     #[serde(default, deserialize_with = "one_or_many_strings")]
     #[schemars(length(min = 1))]
     pub(super) carry: Vec<String>,
-    /// New `cast`/`style` lines to append to the project cast file immediately.
+    /// New `cast`/`style` lines for the project cast file, written with the proposal.
     #[serde(default, deserialize_with = "one_or_many_strings")]
     pub(super) cast: Vec<String>,
     /// Sequence positions to read post-edit + `before` color scopes in the same call.
     #[serde(default, deserialize_with = "one_or_many_strings")]
     #[schemars(length(max = MAX_LOOK_FRAMES))]
     pub(super) scopes: Vec<String>,
+    /// Project files the proposal writes beside its script (a transaction's attachments).
+    #[serde(skip)]
+    pub(super) files: Vec<kerf_runtime::FileChange>,
+    /// Stage only: leave accepting to the transaction that asks for it, whatever the
+    /// person's permissions let an agent's edit be.
+    #[serde(skip)]
+    pub(super) stage_only: bool,
+    /// The revision a transaction was written on: refused where the project is at another.
+    #[serde(skip)]
+    pub(super) base_revision: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]

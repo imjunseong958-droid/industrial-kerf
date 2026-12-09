@@ -165,6 +165,11 @@ fn answer(line: &str) -> serde_json::Value {
             &error_json(&anyhow::anyhow!("entering {}: {error}", cwd.display())),
         );
     }
+    // Where an agent's script asks, only what that agent may, as `kerf` by itself allows; an
+    // unsupported request is answered by a `kerf` of its own, which checks it there.
+    if let Err(error) = crate::acting::may_run(&args, requested.as_deref()) {
+        return failure(1, &error_json(&error));
+    }
     // Check after entering `cwd` so relative paths resolve against the caller's directory:
     // projects with custom font directories stay isolated in a fresh process so registered
     // fonts never leak across projects in a long-lived worker.
@@ -180,8 +185,8 @@ fn answer(line: &str) -> serde_json::Value {
     }
     SAID.with(|said| *said.borrow_mut() = Some(String::new()));
     let ran = match &args.command {
-        Some(Command::Scene { spec }) => direct::run_scene(spec),
-        Some(Command::Picture { spec }) => direct::run_picture(spec),
+        Some(Command::Scene { spec }) => direct::run_scene(spec, requested.as_deref()),
+        Some(Command::Picture { spec }) => direct::run_picture(spec, requested.as_deref()),
         Some(Command::Index { media, flash_luma }) => {
             direct::run_index(media, *flash_luma, requested.as_deref())
         }

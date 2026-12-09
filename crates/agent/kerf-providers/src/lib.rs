@@ -144,6 +144,8 @@ pub struct AgentTool {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    /// Callable by its name but not shown to a model: a former name a saved chat still calls.
+    pub unlisted: bool,
     executor: Arc<ToolExecutor>,
 }
 
@@ -160,6 +162,7 @@ impl AgentTool {
             name: name.into(),
             description: description.into(),
             input_schema,
+            unlisted: false,
             executor: Arc::new(move |input, _| executor(input)),
         }
     }
@@ -174,6 +177,7 @@ impl AgentTool {
             name: name.into(),
             description: description.into(),
             input_schema,
+            unlisted: false,
             executor: Arc::new(move |input, cancelled| executor(input, cancelled)),
         }
     }
@@ -188,8 +192,15 @@ impl AgentTool {
             name: name.into(),
             description: description.into(),
             input_schema,
+            unlisted: false,
             executor: Arc::new(executor),
         }
+    }
+
+    /// This tool, callable but not shown to a model.
+    pub fn unlisted(mut self) -> Self {
+        self.unlisted = true;
+        self
     }
 
     fn execute(&self, input: Value, cancelled: &Arc<AtomicBool>) -> Result<Value, String> {
@@ -486,7 +497,7 @@ impl AgentSession {
         let mut tools = self
             .tools
             .values()
-            .filter(|tool| tool.name != "session.read")
+            .filter(|tool| tool.name != "session.read" && !tool.unlisted)
             .map(|tool| NormalizedTool {
                 name: tool.name.clone(),
                 description: tool.description.clone(),
@@ -1623,6 +1634,25 @@ mod tests {
         assert_eq!(targets.sources, vec!["source-1"]);
         assert_eq!(targets.clips, vec!["clip-1"]);
         assert_eq!(targets.tracks, vec!["track-1"]);
+        // A target named by its key alone, as a tool's input or envelope names it.
+        let targets = summarize_targets(&json!({
+            "ops": [{"op": "split", "clip": "c1"}, {"op": "delete", "clips": ["c2", "c3"]}],
+            "targets": {"clips": ["c4"], "tracks": ["V2"], "times": ["00:00:01:00"]},
+        }));
+        assert_eq!(targets.clips, vec!["c1", "c2", "c3", "c4"]);
+        assert_eq!(targets.tracks, vec!["V2"]);
+        assert_eq!(targets.times, vec!["00:00:01:00"]);
+        // What a result says at its top is read however long the rest of it is.
+        let long: Vec<Value> = (0..400).map(|index| json!({"n": index})).collect();
+        let summary = summarize_tool_result(&json!({
+            "a": long,
+            "proposal": "p-7",
+            "status": "awaiting_review",
+            "revision": 4,
+        }));
+        assert_eq!(summary.proposal.as_deref(), Some("p-7"));
+        assert_eq!(summary.status.as_deref(), Some("awaiting_review"));
+        assert_eq!(summary.revision, Some(4));
 
         let summary = summarize_tool_result(&json!({
             "revision": 9,
