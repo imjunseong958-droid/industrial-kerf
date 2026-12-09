@@ -43,8 +43,9 @@ pub use align::{
 pub use cuts::{compare_frames, segment_frames, PairMetrics, ShotSegment, ShotSegmentation};
 pub use gric::{compute_gric, solve_with, CameraRegime, RegimeSolve, SolveOptions};
 
-use kerf_geom::lie::{Quat, Se3};
+use kerf_geom::lie::Quat;
 use kerf_geom::place::Lens;
+use kerf_geom::space::{CameraPose, WorldPt};
 use math::{transposed, Matrix};
 use std::collections::BTreeMap;
 
@@ -193,6 +194,14 @@ fn angles_of(turn: &Matrix) -> [f64; 3] {
 }
 
 /// Convert a [`SolvedCamera`] into a [`Lens`] in Kerf's document coordinates.
+impl SolvedCamera {
+    /// Where it stands, from its own coordinates into the world, in frame heights on a frame
+    /// `aspect` frame heights wide.
+    pub fn pose(&self, aspect: f64) -> CameraPose {
+        CameraPose::of_lens(&camera_to_lens(self), (aspect, 1.0))
+    }
+}
+
 pub(super) fn camera_to_lens(camera: &SolvedCamera) -> Lens {
     Lens {
         at: [camera.x, camera.y, camera.z],
@@ -327,7 +336,7 @@ impl SolvedShot {
     /// The indexes of the cameras that keep the way within `tolerance` pixels of the whole, first and
     /// last among them, as far as what the solve found shows, when the rest are written between them
     /// as a camera with `geodesic=true` is drawn: on the shortest way in $SE(3)$ from one kept camera
-    /// to the next ([`Se3::interpolate`], in frame heights, `aspect` of them wide), with its lens
+    /// to the next ([`kerf_geom::lie::Se3::interpolate`], in frame heights, `aspect` of them wide), with its lens
     /// mixed between theirs. That is not the way each of its numbers takes by itself: cameras chosen
     /// by mixing the numbers stray from it once drawn, by pixels where a camera turns as it travels.
     pub fn simplified_geodesic_within(&self, tolerance: f64, aspect: f64) -> Vec<usize> {
@@ -340,10 +349,10 @@ impl SolvedShot {
         } else {
             (self.width / self.height.max(1e-9)).max(1e-9)
         };
-        let poses: Vec<Se3> = self
+        let poses: Vec<CameraPose> = self
             .cameras
             .iter()
-            .map(|camera| Se3::from_lens(&camera_to_lens(camera), (aspect, 1.0)))
+            .map(|camera| camera.pose(aspect))
             .collect();
         // What it found, a fair spread of it, is what must not stray: in frame heights, as the
         // poses are.
@@ -356,11 +365,8 @@ impl SolvedShot {
             .collect();
         // Where a point shows through a camera, in pixels of the frames read from the middle of
         // the frame: none behind it, as in `shows_at`.
-        let shows = |pose: &Se3, fov: f64, point: math::Vector| {
-            let seen = pose
-                .rot
-                .inverse()
-                .rotate_vec(math::minus(point, pose.trans));
+        let shows = |pose: &CameraPose, fov: f64, point: math::Vector| {
+            let seen = pose.untransform_point(WorldPt::from_array(point)).to_array();
             let focal = focal_of_fov(self.height, fov);
             (seen[2] * self.height > 1e-6)
                 .then(|| [focal * seen[0] / seen[2], focal * seen[1] / seen[2]])
