@@ -6,6 +6,7 @@ mod follows;
 mod footage_color;
 mod frame_cache;
 mod guide;
+mod live_mix;
 mod media_index;
 mod models;
 mod placed;

@@ -176,6 +176,36 @@ impl Program {
         media.into_iter().collect()
     }
 
+    /// Where mixing samples `[from, to)` of the sequence reads each media file: spans of the
+    /// file's samples, nested sequences' included, each widened by `margin` on both sides, as
+    /// the stretch of the sequence each is read for is. That widening is what an effect looks
+    /// ahead or a grain reaches back; a mixer reads further only where they reach further, so
+    /// these are where to have a file's sound ready, not a bound on what is read.
+    pub fn reads(&self, from: i64, to: i64, margin: i64) -> Vec<(&str, i64, i64)> {
+        fn walk<'a>(
+            plan: &'a SeqPlan,
+            (from, to): (i64, i64),
+            margin: i64,
+            into: &mut Vec<(&'a str, i64, i64)>,
+        ) {
+            for voice in plan.tracks.iter().flat_map(|track| &track.voices) {
+                let (lo, hi) = (voice.lo.max(from - margin), voice.hi.min(to + margin));
+                if lo >= hi {
+                    continue;
+                }
+                let (first, last) = voice.map.window(crate::time_of(lo), crate::time_of(hi));
+                let span = (sample_of(first) - margin, sample_of(last) + margin);
+                match &voice.source {
+                    SourcePlan::Media(path) => into.push((path, span.0, span.1)),
+                    SourcePlan::Nested(nested) => walk(nested, span, margin, into),
+                }
+            }
+        }
+        let mut reads = Vec::new();
+        walk(&self.sequence, (from, to), margin, &mut reads);
+        reads
+    }
+
     /// The ids of the tracks heard, in order.
     pub fn tracks(&self) -> impl Iterator<Item = &str> {
         self.sequence.tracks.iter().map(|track| track.id.as_str())

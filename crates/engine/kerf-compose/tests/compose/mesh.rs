@@ -663,6 +663,195 @@ fn a_file_that_is_no_mesh_is_said_when_the_sequence_is_planned() {
     assert!(from_file(folder.path(), "broken.glb", "", Pass::Picture).is_err());
 }
 
+/// A file whose accessor starts further into its buffer than any buffer goes is refused when
+/// the sequence is planned, and says so: it is not read, and it is no panic (an offset this
+/// large overflowed where the accessor's bytes were sought).
+#[test]
+fn a_file_whose_accessor_starts_past_any_buffer_is_said_when_the_sequence_is_planned() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let mut file = Writing::default();
+    let corners = [-1.0f32, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0];
+    let bytes: Vec<u8> = corners
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let points = file.accessor(&bytes, 5126, 3, ",\"byteOffset\":18446744073709551615");
+    file.glb(
+        folder.path(),
+        "far.glb",
+        &format!("{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}}}}]}}]"),
+    );
+    let refused = from_file(folder.path(), "far.glb", "", Pass::Picture)
+        .err()
+        .expect("a file whose accessor is past its bytes");
+    assert!(
+        refused.contains("clip `thing`") && refused.contains("cannot be read"),
+        "{refused}"
+    );
+}
+
+/// The sheet as a `.glb` named `name` in `folder`, with the views and accessors `change` says
+/// and the more of its primitive's JSON it gives, and what it draws, or why it does not.
+fn sheet_drawn(
+    folder: &std::path::Path,
+    name: &str,
+    change: impl FnOnce(&mut Writing) -> String,
+) -> Result<Frame, String> {
+    sheet_with(folder, name, |file| (change(file), String::new()))
+}
+
+/// [`sheet_drawn`], with the more of its mesh's JSON too.
+fn sheet_with(
+    folder: &std::path::Path,
+    name: &str,
+    change: impl FnOnce(&mut Writing) -> (String, String),
+) -> Result<Frame, String> {
+    let mut file = Writing::default();
+    let (points, indices) = file.sheet();
+    let (more, mesh) = change(&mut file);
+    file.glb(
+        folder,
+        name,
+        &format!(
+            "{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}},\"indices\":{indices}{more}}}]{mesh}}}]"
+        ),
+    );
+    posed(folder, name, "", "", Pass::Picture)
+        .map(|drawn| drawn.frame(Rate::FPS_24.time_of(3), 1.0))
+}
+
+/// A `.glb` is read by the bytes it has, as it always has been: one whose header says the
+/// wrong length or version draws as the file it is, and one whose chunks are not within its
+/// bytes, or that has no JSON, is refused.
+#[test]
+fn a_glb_is_drawn_by_the_bytes_it_has_whatever_its_header_says() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let twin = sheet_drawn(folder.path(), "sheet.glb", |_| String::new()).unwrap();
+    let whole = std::fs::read(folder.path().join("sheet.glb")).unwrap();
+    let json_end = 20 + u32::from_le_bytes(whole[12..16].try_into().unwrap());
+    let said = |at: usize, word: u32| {
+        let mut bytes = whole.clone();
+        bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        bytes
+    };
+    let drawn = |bytes: &[u8]| {
+        std::fs::write(folder.path().join("said.glb"), bytes).unwrap();
+        posed(folder.path(), "said.glb", "", "", Pass::Picture)
+            .map(|drawn| drawn.frame(Rate::FPS_24.time_of(3), 1.0))
+    };
+    for (what, bytes) in [
+        ("a length past its end", said(8, u32::MAX)),
+        (
+            "a length that ends before its buffer's chunk",
+            said(8, json_end),
+        ),
+        (
+            "a length that ends inside its buffer",
+            said(8, json_end + 12),
+        ),
+        ("a length short of its header and JSON", said(8, 4)),
+        ("version 1", said(4, 1)),
+    ] {
+        assert!(drawn(&bytes).as_ref() == Ok(&twin), "{what}");
+    }
+    for (what, bytes) in [
+        ("too short for a chunk", whole[..16].to_vec()),
+        ("its first chunk not JSON", said(16, 0)),
+        ("its JSON chunk past its end", said(12, u32::MAX)),
+        (
+            "its buffer's chunk past its end",
+            whole[..whole.len() - 1].to_vec(),
+        ),
+    ] {
+        let refused = drawn(&bytes).err().unwrap_or_else(|| panic!("{what} drew"));
+        assert!(refused.contains("cannot be read"), "{what}: {refused}");
+    }
+}
+
+/// An accessor is held to its buffer and not to its view, as it always has been: one longer
+/// than its view, of a view that runs past its buffer or says no length, or of no elements
+/// wherever it starts, draws as its conformant twin does.
+#[test]
+fn an_accessor_within_its_buffer_draws_as_its_twin_wherever_its_view_ends() {
+    let folder = tempfile::tempdir().expect("a folder");
+    // The sheet with a morph target of no corners, which moves it nowhere.
+    let none = |file: &mut Writing| {
+        let target = file.floats(3, &[]);
+        format!(",\"targets\":[{{\"POSITION\":{target}}}]")
+    };
+    let twin = sheet_drawn(folder.path(), "twin.glb", none).unwrap();
+    type Change = fn(&mut Writing) -> String;
+    let cases: [(&str, Change); 6] = [
+        ("an accessor longer than its view", |file| {
+            file.views[0] = "{\"buffer\":0,\"byteLength\":36}".into();
+            String::new()
+        }),
+        ("a view past its buffer", |file| {
+            file.views[0] = "{\"buffer\":0,\"byteLength\":4096}".into();
+            String::new()
+        }),
+        ("a view of no length", |file| {
+            file.views[0] = "{\"buffer\":0}".into();
+            String::new()
+        }),
+        ("an accessor of no elements past its view", |file| {
+            let target = file.floats(3, &[]);
+            file.accessors[target] = file.accessors[target].replace("}", ",\"byteOffset\":4096}");
+            format!(",\"targets\":[{{\"POSITION\":{target}}}]")
+        }),
+        (
+            "an accessor of no elements on a view past its buffer",
+            |file| {
+                let target = file.floats(3, &[]);
+                file.views[target] = "{\"buffer\":0,\"byteOffset\":4096,\"byteLength\":0}".into();
+                format!(",\"targets\":[{{\"POSITION\":{target}}}]")
+            },
+        ),
+        ("a conformant twin", |_| String::new()),
+    ];
+    for (what, change) in cases {
+        let drawn = sheet_drawn(folder.path(), "said.glb", change);
+        assert!(drawn.as_ref() == Ok(&twin), "{what}: {:?}", drawn.err());
+    }
+}
+
+/// Morph targets ask for no more than the file's bytes hold: a target that names no corners
+/// costs nothing however many there are, and many that name one large accessor are refused
+/// before they are read, not held in memory each.
+#[test]
+fn morph_targets_are_held_to_what_the_files_bytes_hold() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let twin = sheet_drawn(folder.path(), "twin.glb", |_| String::new()).unwrap();
+    let empty = sheet_with(folder.path(), "empty.glb", |_| {
+        let targets = vec!["{}"; 200_000].join(",");
+        let weights = vec!["1"; 200_000].join(",");
+        (
+            format!(",\"targets\":[{targets}]"),
+            format!(",\"weights\":[{weights}]"),
+        )
+    });
+    assert!(empty.as_ref() == Ok(&twin), "{:?}", empty.err());
+    // Thirty thousand corners, named by as many targets: read each, they would be 21 GB.
+    let mut file = Writing::default();
+    let corners: Vec<f32> = (0..90_000).map(|at| (at % 7) as f32).collect();
+    let points = file.floats(3, &corners);
+    let targets = vec![format!("{{\"POSITION\":{points}}}"); 30_000].join(",");
+    file.glb(
+        folder.path(),
+        "many.glb",
+        &format!(
+            "{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}},\"targets\":[{targets}]}}]}}]"
+        ),
+    );
+    let refused = posed(folder.path(), "many.glb", "", "", Pass::Picture)
+        .err()
+        .expect("thirty thousand targets of thirty thousand corners were read");
+    assert!(
+        refused.contains("its morph targets ask for more than its bytes hold"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn a_hidden_track_nesting_a_sequence_with_no_mesh_says_so_too() {
     let folder = tempfile::tempdir().expect("a folder");
