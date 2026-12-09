@@ -6,8 +6,8 @@
 //! invert over the rationals, and the frame a run of them lands on is worked out before any
 //! rounding. A clip that ramps carries its [`Speed`](crate::Speed), a clip of a nested sequence
 //! holds each of that sequence's frames for as long as it shows, and a clock a world or a model
-//! keeps in seconds runs as an `f64` runs. Composing two morphisms joins their runs, and two exact
-//! pieces that meet become one.
+//! keeps in seconds runs as an `f64` runs. Composing two morphisms joins their runs, and exact
+//! pieces that meet become one wherever that one keeps exactly.
 //!
 //! A source that ends is asked for past its end and before its start: what it plays there is
 //! [`PastEnd`]. And from one frame asked for to the next, [`continuity`] says what kind of step it
@@ -332,9 +332,18 @@ fn seconds_to_time(seconds: f64) -> Time {
 /// are ([`Affine`], clips at one speed), a clip's [`Speed`](crate::Speed) ramp where they are
 /// not, and a held frame where a nested sequence shows one.
 ///
-/// [`ClockMorphism::then`] composes two, associatively, with [`ClockMorphism::identity`] its
-/// unit. [`ClockMorphism::inverse`] is the way back over where it runs, which skips the frames a
+/// [`ClockMorphism::then`] composes two, with [`ClockMorphism::identity`] its unit.
+/// [`ClockMorphism::inverse`] is the way back over where it runs, which skips the frames a
 /// nested sequence holds and takes it as running smoothly.
+///
+/// Composing is associative as a map over the rationals: however three morphisms are bracketed,
+/// the result has the same pieces that are not exact, in the same order, and each run of exact
+/// pieces between them makes the same map. Exact pieces that meet are joined, but only where the
+/// map they make keeps within the bounds of an [`Affine`]; where it would not, they stay apart,
+/// and [`ClockMorphism::apply`] rounds to the flick once per piece. So two bracketings give the
+/// same morphism, and the same times to the flick, wherever each run of exact pieces they make
+/// joins into one; where a run stays in pieces, they may split it at different places, and their
+/// times may then differ by that rounding.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClockMorphism<'a> {
     /// Applied first to last. None is the identity, and two exact pieces are side by side only
@@ -395,29 +404,29 @@ impl<'a> ClockMorphism<'a> {
             .fold(Self::identity(), Self::push)
     }
 
-    /// This map, then `next`.
+    /// This map, then `next`: associative over the rationals, and to the flick wherever the exact
+    /// pieces that meet join into one (see [`ClockMorphism`]).
     pub fn then(self, next: Self) -> Self {
         next.pieces.into_iter().fold(self, Self::push)
     }
 
+    /// `piece` after these: an exact one joined with the exact ones before it, one after
+    /// another, for as long as what they make keeps exactly, so that two exact maps left apart
+    /// may join once a third has made them one that keeps.
     fn push(mut self, piece: Piece<'a>) -> Self {
-        let Piece::Exact(map) = piece else {
+        let Piece::Exact(mut map) = piece else {
             self.pieces.push(piece);
             return self;
         };
-        let joined = match self.pieces.last() {
-            Some(Piece::Exact(last)) => last.then(map),
-            _ => None,
-        };
-        match joined {
-            Some(joined) => {
-                self.pieces.pop();
-                if joined != Affine::IDENTITY {
-                    self.pieces.push(Piece::Exact(joined));
-                }
-            }
-            None if map == Affine::IDENTITY => {}
-            None => self.pieces.push(Piece::Exact(map)),
+        while let Some(Piece::Exact(last)) = self.pieces.last() {
+            let Some(joined) = last.then(map) else {
+                break;
+            };
+            map = joined;
+            self.pieces.pop();
+        }
+        if map != Affine::IDENTITY {
+            self.pieces.push(Piece::Exact(map));
         }
         self
     }
@@ -560,27 +569,38 @@ pub struct ClockReading {
 
 /// The clock of frame `current` of `project`, asked for after `previous`.
 ///
-/// A drag's frame is [`Continuity::DragPreview`]. The same time of the same sequence again is
-/// [`Continuity::EditDelta`]. The next frame at the sequence's rate is [`Continuity::Continuous`]
-/// within one shot ([`Sequence::shot_at`]) and [`Continuity::Cut`] across shots. Anything else
-/// is [`Continuity::Seek`]: another sequence, another time, the first frame asked for, or one
-/// after a drag's, of which nothing was kept.
+/// A drag's frame is [`Continuity::DragPreview`], and the frame after a drag's is
+/// [`Continuity::Seek`] whatever its time, since nothing was kept of the drag's. Otherwise, of the
+/// same sequence: the same time again is [`Continuity::EditDelta`], whether the document's
+/// revision changed or not, since a frame asked for again of the same revision is taken as a redo
+/// of it. The next frame at the sequence's rate, of the same revision, is
+/// [`Continuity::Continuous`] within one shot ([`Sequence::shot_at`]) and [`Continuity::Cut`]
+/// across shots; of another revision it is [`Continuity::Seek`], since what was kept from the
+/// frame before the edit may no longer hold. Anything else is [`Continuity::Seek`]: another
+/// sequence, another time, or the first frame asked for.
+///
+/// The shot is named by the first clip of its run, and its speed read on the clip that plays at
+/// the frame's time.
 pub fn continuity(
     previous: Option<&FrameAsk>,
     current: &FrameAsk,
     project: &Project,
 ) -> ClockReading {
     let sequence = project.sequence(current.sequence.as_str());
-    let shot = sequence.and_then(|sequence| sequence.shot_at(current.time));
-    let speed_ratio = shot
+    let (playing, shot) = sequence
+        .and_then(|sequence| sequence.shot_and_clip_at(current.time))
+        .unzip();
+    let speed_ratio = playing
         .and_then(Clip::time_map)
         .map_or(1.0, |map| ClockMorphism::clip(map).rate_at(current.time));
     let kind = match previous {
         _ if current.drag => Continuity::DragPreview,
         Some(previous) if previous.sequence == current.sequence => {
-            if previous.time == current.time {
+            if previous.drag {
+                Continuity::Seek
+            } else if previous.time == current.time {
                 Continuity::EditDelta
-            } else if previous.drag {
+            } else if previous.revision != current.revision {
                 Continuity::Seek
             } else {
                 match sequence {
@@ -615,6 +635,11 @@ impl Sequence {
     /// that play on from one another without a cut ([`Clip::plays_on_into`]); where that track
     /// has none there, the topmost camera there. None where neither has a clip at `at`.
     pub fn shot_at(&self, at: Time) -> Option<&Clip> {
+        self.shot_and_clip_at(at).map(|(_, shot)| shot)
+    }
+
+    /// The clip that plays at `at`, and the clip its shot is ([`Sequence::shot_at`]).
+    fn shot_and_clip_at(&self, at: Time) -> Option<(&Clip, &Clip)> {
         let covers = |clip: &&Clip| clip.enabled && clip.start <= at && at < clip.end();
         let footage = self.tracks.iter().find(|track| {
             track.kind == TrackKind::Video
@@ -629,11 +654,12 @@ impl Sequence {
         });
         let filmed = footage.and_then(|track| {
             let clips: Vec<&Clip> = track.clips.iter().filter(|clip| clip.enabled).collect();
-            let mut index = clips.iter().position(covers)?;
-            while index > 0 && clips[index - 1].plays_on_into(clips[index]) {
-                index -= 1;
+            let playing = clips.iter().position(covers)?;
+            let mut first = playing;
+            while first > 0 && clips[first - 1].plays_on_into(clips[first]) {
+                first -= 1;
             }
-            Some(clips[index])
+            Some((clips[playing], clips[first]))
         });
         filmed.or_else(|| {
             self.tracks
@@ -645,6 +671,7 @@ impl Sequence {
                     covers(clip)
                         && matches!(&clip.content, Content::Generator { fx, .. } if fx == "camera")
                 })
+                .map(|clip| (clip, clip))
         })
     }
 }

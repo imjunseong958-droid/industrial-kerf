@@ -167,12 +167,32 @@ fn affine() -> impl Strategy<Value = Affine> {
         })
 }
 
+/// An exact map whose speed is a small ratio times a power of two up to `2^±40`, so that two of
+/// them may make one too fine to keep, and a third make it one that keeps again.
+fn fine_affine() -> impl Strategy<Value = Affine> {
+    let power = prop::sample::select(vec![-40i32, -30, -20, 0, 20, 30, 40]);
+    let fine = (any::<bool>(), 1i64..=3, 1i64..=3, power).prop_map(|(back, num, den, power)| {
+        let num = num << power.max(0);
+        (if back { -num } else { num }, den << (-power).max(0))
+    });
+    let place = || {
+        prop_oneof![
+            3 => Just(0i64),
+            1 => -2_000_000_000_000i64..2_000_000_000_000,
+        ]
+    };
+    (place(), place(), fine).prop_filter_map("a slope", |(from, to, (num, den))| {
+        Affine::new(Time::from_flicks(from), Time::from_flicks(to), num, den)
+    })
+}
+
 /// A morphism of up to four pieces: exact ones, clips and nested sequences.
 fn morphism() -> impl Strategy<Value = ClockMorphism<'static>> {
     let piece = prop_oneof![
-        affine().prop_map(ClockMorphism::exact),
-        time_map().prop_map(ClockMorphism::clip),
-        (time_map(), rate()).prop_map(|(map, rate)| ClockMorphism::nested(map, rate)),
+        1 => affine().prop_map(ClockMorphism::exact),
+        4 => fine_affine().prop_map(ClockMorphism::exact),
+        1 => time_map().prop_map(ClockMorphism::clip),
+        1 => (time_map(), rate()).prop_map(|(map, rate)| ClockMorphism::nested(map, rate)),
     ];
     prop::collection::vec(piece, 0..4).prop_map(|pieces| {
         pieces
@@ -183,6 +203,37 @@ fn morphism() -> impl Strategy<Value = ClockMorphism<'static>> {
 
 fn time() -> impl Strategy<Value = Time> {
     (-3_000_000_000_000i64..3_000_000_000_000).prop_map(Time::from_flicks)
+}
+
+/// A morphism's pieces as runs of exact ones, each with the piece that is not exact after it.
+fn runs<'a>(morphism: &ClockMorphism<'a>) -> Vec<(Vec<Affine>, Option<Piece<'a>>)> {
+    let mut runs = vec![(Vec::new(), None)];
+    for piece in &morphism.pieces {
+        match piece {
+            Piece::Exact(map) => runs.last_mut().unwrap().0.push(*map),
+            other => {
+                runs.last_mut().unwrap().1 = Some(other.clone());
+                runs.push((Vec::new(), None));
+            }
+        }
+    }
+    runs
+}
+
+/// The one map a run of exact maps makes, reduced, with no bound on its size: `None` where it
+/// does not fit an `i128`.
+fn over_rationals(run: &[Affine]) -> Option<(i128, i128, i128)> {
+    run.iter()
+        .try_fold((1i128, 0i128, 1i128), |(a, b, d), next| {
+            let joined_a = next.a.checked_mul(a)?;
+            let joined_b = next.a.checked_mul(b)?.checked_add(next.b.checked_mul(d)?)?;
+            let joined_d = next.d.checked_mul(d)?;
+            let divisor = gcd(
+                gcd(joined_a.unsigned_abs(), joined_b.unsigned_abs()),
+                joined_d.unsigned_abs(),
+            ) as i128;
+            Some((joined_a / divisor, joined_b / divisor, joined_d / divisor))
+        })
 }
 
 proptest! {
@@ -219,11 +270,6 @@ proptest! {
     fn the_identity_is_a_unit(f in morphism()) {
         prop_assert_eq!(f.clone().then(ClockMorphism::identity()), f.clone());
         prop_assert_eq!(ClockMorphism::identity().then(f.clone()), f);
-    }
-
-    #[test]
-    fn composing_is_associative(f in morphism(), g in morphism(), h in morphism()) {
-        prop_assert_eq!(f.clone().then(g.clone()).then(h.clone()), f.then(g.then(h)));
     }
 
     #[test]
@@ -348,6 +394,44 @@ proptest! {
     }
 }
 
+proptest! {
+    // Enough cases to reach runs of exact maps that two of them leave apart and a third joins.
+    #![proptest_config(ProptestConfig::with_cases(2048))]
+
+    #[test]
+    fn composing_is_associative(f in morphism(), g in morphism(), h in morphism()) {
+        let left = f.clone().then(g.clone()).then(h.clone());
+        let right = f.then(g.then(h));
+        // Over the rationals: the same pieces that are not exact, and between them runs of exact
+        // ones that make the same map.
+        let (left_runs, right_runs) = (runs(&left), runs(&right));
+        prop_assert_eq!(left_runs.len(), right_runs.len());
+        for ((left_run, left_after), (right_run, right_after)) in left_runs.iter().zip(&right_runs) {
+            prop_assert_eq!(left_after, right_after);
+            if let (Some(left_map), Some(right_map)) =
+                (over_rationals(left_run), over_rationals(right_run))
+            {
+                prop_assert_eq!(left_map, right_map);
+            }
+        }
+        // Exact pieces stay apart only where joining them would not keep.
+        for kept in [&left, &right] {
+            for pair in kept.pieces.windows(2) {
+                if let [Piece::Exact(first), Piece::Exact(then)] = pair {
+                    prop_assert_eq!(first.then(*then), None);
+                }
+            }
+        }
+        // Where every run joins into one, both are the same morphism, so the same to the flick.
+        let joined = |runs: &[(Vec<Affine>, Option<Piece<'_>>)]| {
+            runs.iter().all(|(run, _)| run.len() <= 1)
+        };
+        if joined(&left_runs) && joined(&right_runs) {
+            prop_assert_eq!(left, right);
+        }
+    }
+}
+
 #[test]
 fn an_ntsc_conform_chain_lands_on_the_frames_it_did() {
     // A 29.97 sequence holds a 23.976 one, which holds 59.94 footage played at 24 for 23.976,
@@ -379,6 +463,24 @@ fn an_ntsc_conform_chain_lands_on_the_frames_it_did() {
             );
         }
     }
+}
+
+#[test]
+fn exact_maps_too_fine_to_join_join_once_a_third_makes_them_one_that_keeps() {
+    let slope = |num, den| Affine::new(Time::ZERO, Time::ZERO, num, den).unwrap();
+    let (a, b, c) = (slope(1, 1 << 40), slope(1, 1 << 30), slope(1 << 29, 1));
+    // t/2^70 is too fine to keep, but t/2^41 is not.
+    assert_eq!(a.then(b), None);
+    let [a, b, c] = [a, b, c].map(ClockMorphism::exact);
+    let left = a.clone().then(b.clone()).then(c.clone());
+    let right = a.then(b.then(c));
+    let one = ClockMorphism::exact(slope(1, 1 << 41));
+    assert_eq!(left, one);
+    assert_eq!(right, one);
+    // Rounded once: 1.25 flicks is 1, where rounding after t/2^40 made 2.5 into 3 and then 2.
+    let at = Time::from_flicks(5 << 39);
+    assert_eq!(left.apply(at), Time::from_flicks(1));
+    assert_eq!(right.apply(at), Time::from_flicks(1));
 }
 
 fn id(text: &str) -> Id {
@@ -469,13 +571,24 @@ fn each_step_between_frames_is_named() {
         step(Some(ask(3, 1, false)), ask(3, 2, false)),
         Continuity::EditDelta
     );
+    // The same frame of the same revision again is a redo.
+    assert_eq!(play(3, 3), Continuity::EditDelta);
+    // What was kept from before an edit may not hold after it.
+    assert_eq!(
+        step(Some(ask(3, 1, false)), ask(4, 2, false)),
+        Continuity::Seek
+    );
     assert_eq!(
         step(Some(ask(3, 1, false)), ask(9, 2, true)),
         Continuity::DragPreview
     );
-    // Nothing of a drag's frame is kept: the frame after it is a seek.
+    // Nothing of a drag's frame is kept: the frame after it is a seek, at its time too.
     assert_eq!(
         step(Some(ask(9, 2, true)), ask(10, 2, false)),
+        Continuity::Seek
+    );
+    assert_eq!(
+        step(Some(ask(9, 2, true)), ask(9, 2, false)),
         Continuity::Seek
     );
     let elsewhere = FrameAsk {
@@ -505,4 +618,47 @@ fn a_frames_clock_names_its_shot_and_how_fast_it_plays() {
     assert_eq!(reading.continuity, Continuity::Cut);
     assert_eq!(reading.speed_ratio, 1.0);
     assert_eq!(continuity(None, &ask(200, 1, false), &project).shot, None);
+}
+
+#[test]
+fn a_shot_cut_in_two_plays_at_the_speed_of_the_clip_playing() {
+    // One ramp from half speed to twice it, on both halves of a clip cut in two.
+    let frames = Rate::FPS_24;
+    let ramp = Speed::ramp(vec![
+        RampKey {
+            at: Time::ZERO,
+            speed: Ratio::new(1, 2).unwrap(),
+            interp: Interp::Linear,
+        },
+        RampKey {
+            at: frames.time_of(48),
+            speed: Ratio::new(2, 1).unwrap(),
+            interp: Interp::Linear,
+        },
+    ])
+    .unwrap();
+    let mut first = footage("x", "m1", 0, 24, 0);
+    let mut second = footage("y", "m1", 24, 24, 0);
+    for clip in [&mut first, &mut second] {
+        if let Content::Media { speed, .. } = &mut clip.content {
+            *speed = ramp.clone();
+        }
+    }
+    let (_, out) = first.source_range().unwrap();
+    if let Content::Media { source_in, .. } = &mut second.content {
+        *source_in = out;
+    }
+    assert!(first.plays_on_into(&second));
+    let mut project = edited();
+    project.sequences[0].tracks = vec![{
+        let mut track = Track::new(id("V1"), TrackKind::Video);
+        track.clips = vec![first, second];
+        track
+    }];
+    let reading = continuity(Some(&ask(29, 1, false)), &ask(30, 1, false), &project);
+    assert_eq!(reading.continuity, Continuity::Continuous);
+    assert_eq!(reading.shot, Some(id("x")));
+    // Six frames into the second clip's ramp, not thirty into the first's.
+    assert_eq!(reading.speed_ratio, ramp.at(frames.time_of(6)));
+    assert_ne!(reading.speed_ratio, ramp.at(frames.time_of(30)));
 }
