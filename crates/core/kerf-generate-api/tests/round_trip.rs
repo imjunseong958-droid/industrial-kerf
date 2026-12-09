@@ -220,7 +220,7 @@ mod posterior_v2 {
 
     use kerf_generate_api::kpb2::{
         self, Container, CrossTimeHoldout, Data, HoldoutTarget, Kind, Kpb2Error, Kpb2Manifest,
-        PartialExposure, RequestManifest, TensorOut, ALIGN,
+        PartialExposure, RequestManifest, ResponseManifest, TensorOut, ALIGN,
     };
     use kerf_generate_api::posterior::{
         f16_from_f32, f32_from_f16, merge_diff, merge_patch, tensor_spec, Camera, Clock,
@@ -446,12 +446,207 @@ mod posterior_v2 {
         }
 
         #[test]
-        fn any_bytes_are_read_or_refused_and_never_panic(
-            bytes in proptest::collection::vec(any::<u8>(), 0..400),
+        fn a_changed_container_is_read_or_refused_and_never_panics(
+            which in 0usize..3,
+            leaf in any::<prop::sample::Index>(),
+            value in leaf_value(),
+            change_manifest in any::<bool>(),
+            header in proptest::option::of((0usize..HEADER_FIELDS.len(), any::<u64>())),
+            flips in proptest::collection::vec((any::<prop::sample::Index>(), 1u8..=255), 0..4),
+            cut in proptest::option::of(any::<prop::sample::Index>()),
         ) {
-            for kind in [Kind::File, Kind::Request, Kind::Response] {
-                let _ = Container::parse(&bytes, kind);
-                let _ = kpb2::split(&bytes, kind);
+            let (kind, written) = written().swap_remove(which);
+            let mut bytes = if change_manifest {
+                with_manifest_leaf(&written, kind, &leaf, value)
+            } else {
+                written
+            };
+            if let Some((field, said)) = header {
+                let (at, width) = HEADER_FIELDS[field];
+                bytes[at..at + width].copy_from_slice(&said.to_le_bytes()[..width]);
+            }
+            for (at, flip) in &flips {
+                let at = at.index(bytes.len());
+                bytes[at] ^= flip;
+            }
+            if let Some(cut) = cut {
+                bytes.truncate(cut.index(bytes.len() + 1));
+            }
+            read_every_way(&bytes, kind);
+        }
+    }
+
+    /// Where the header's fields are, and how many bytes each is.
+    const HEADER_FIELDS: [(usize, usize); 9] = [
+        (4, 4),
+        (8, 8),
+        (16, 8),
+        (24, 8),
+        (32, 8),
+        (40, 8),
+        (48, 8),
+        (56, 1),
+        (60, 4),
+    ];
+
+    /// A value a manifest might be changed to hold.
+    fn leaf_value() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            any::<u64>().prop_map(Value::from),
+            any::<i64>().prop_map(Value::from),
+            (-2i64..80).prop_map(Value::from),
+            any::<f64>().prop_map(
+                |value| serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number)
+            ),
+            "[a-z_0-9]{0,10}".prop_map(Value::from),
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::from),
+            Just(serde_json::json!([0, 1, 2, 3])),
+            Just(serde_json::json!([u32::MAX, u32::MAX, u32::MAX, u32::MAX])),
+            Just(serde_json::json!([])),
+            Just(serde_json::json!({})),
+        ]
+    }
+
+    /// One container of each kind as Kerf writes it: a training file with a holdout, a request
+    /// frame naming a slab, and a response frame.
+    fn written() -> Vec<(Kind, Vec<u8>)> {
+        let mut source: Vec<i32> = vec![-1; 3 * 8];
+        source[8..16].copy_from_slice(&[0, 2, 0, 2, -1, 0, -1, 2]);
+        let file = holdout_file(&source, vec![0, 2]);
+        let radiance: Vec<u8> = (0..24u8).collect();
+        let slab = kpb2::sha256(b"a plate");
+        let request = kpb2::encode(
+            Kind::Request,
+            3,
+            Continuity::Cut,
+            kpb2::manifest_object(&RequestManifest {
+                stream_c: serde_json::to_value(stream_c(3, Continuity::Cut)).unwrap(),
+                tensors: Vec::new(),
+                extra: Map::new(),
+            })
+            .unwrap(),
+            &[
+                TensorOut {
+                    name: "direct_radiance",
+                    dtype: Dtype::F16,
+                    shape: [1, 1, 4, 3],
+                    data: Data::Inline(&radiance),
+                },
+                TensorOut {
+                    name: "footage_rgb",
+                    dtype: Dtype::F16,
+                    shape: [1, 1, 4, 3],
+                    data: Data::Slab(&slab),
+                },
+            ],
+            false,
+        )
+        .unwrap();
+        let response = kpb2::encode(
+            Kind::Response,
+            3,
+            Continuity::Cut,
+            kpb2::manifest_object(&ResponseManifest {
+                elapsed_ms: 1.5,
+                observed_consistency_rms: Some(0.0),
+                error: None,
+                surface_memory_delta: None,
+                tensors: Vec::new(),
+                extra: Map::new(),
+            })
+            .unwrap(),
+            &[TensorOut {
+                name: "hdr_linear_rgb",
+                dtype: Dtype::F16,
+                shape: [1, 1, 4, 3],
+                data: Data::Inline(&radiance),
+            }],
+            true,
+        )
+        .unwrap();
+        vec![
+            (Kind::File, file),
+            (Kind::Request, request),
+            (Kind::Response, response),
+        ]
+    }
+
+    /// Every place in `value` a leaf is, as a JSON pointer.
+    fn leaves(value: &Value, at: String, found: &mut Vec<String>) {
+        match value {
+            Value::Object(members) => {
+                for (key, member) in members {
+                    leaves(member, format!("{at}/{key}"), found);
+                }
+            }
+            Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    leaves(item, format!("{at}/{index}"), found);
+                }
+            }
+            _ => {}
+        }
+        found.push(at);
+    }
+
+    /// `written` with one place of its manifest (its tensor entries too) holding `value`, the
+    /// header and the data moved to fit, as a writer that wrote it so would have.
+    fn with_manifest_leaf(
+        written: &[u8],
+        kind: Kind,
+        leaf: &prop::sample::Index,
+        value: Value,
+    ) -> Vec<u8> {
+        let read = Container::parse(written, kind).unwrap();
+        let mut manifest: Value = read.manifest_as().unwrap();
+        let mut found = Vec::new();
+        leaves(&manifest, String::new(), &mut found);
+        let at = &found[leaf.index(found.len())];
+        match manifest.pointer_mut(at) {
+            Some(place) => *place = value,
+            None => manifest = value,
+        }
+        let text = serde_json::to_vec(&manifest).unwrap();
+        let data = &written[read.header.data_offset as usize..];
+        let data_offset = (64 + text.len() as u64).div_ceil(ALIGN) * ALIGN;
+        let mut bytes = written[..64].to_vec();
+        bytes.extend_from_slice(&text);
+        bytes.resize(data_offset as usize, 0);
+        bytes.extend_from_slice(data);
+        let total = bytes.len() as u64;
+        bytes[8..16].copy_from_slice(&total.to_le_bytes());
+        bytes[24..32].copy_from_slice(&(text.len() as u64).to_le_bytes());
+        bytes[32..40].copy_from_slice(&data_offset.to_le_bytes());
+        bytes
+    }
+
+    /// Everything Kerf reads of a container of `kind`, done to `bytes`: each is an answer or a
+    /// refusal, never a panic.
+    fn read_every_way(bytes: &[u8], kind: Kind) {
+        let _ = kpb2::split(bytes, kind);
+        let Ok(read) = Container::parse(bytes, kind) else {
+            return;
+        };
+        let _ = read.verify_hashes();
+        for view in read.tensors() {
+            for index in 0..view.entry.length as usize + 2 {
+                let _ = view.float(index);
+                let _ = view.integer(index);
+            }
+            let _ = view.frame_len();
+        }
+        match kind {
+            Kind::File => {
+                let _ = read.manifest_as::<Kpb2Manifest>();
+                let _ = kpb2::verify_cross_time_holdout(&read);
+            }
+            Kind::Request => {
+                let _ = read.manifest_as::<RequestManifest>();
+            }
+            Kind::Response => {
+                let _ = read.manifest_as::<ResponseManifest>();
+                let _ = kpb2::decode_responses(bytes);
             }
         }
     }

@@ -138,6 +138,27 @@ class PosteriorV2ContractTest(unittest.TestCase):
         with self.assertRaisesRegex(kpb2.Kpb2Error, "SHA-256"):
             kpb2.parse(bytes(changed), "file").verify_hashes()
 
+    def test_a_holdout_is_judged_here_as_kerf_judges_it(self):
+        for case in CONTRACT_V2["holdout_cases"]:
+            with self.subTest(case["name"]):
+                container = kpb2.parse(bytes.fromhex(case["file"]), "file")
+                if case["verdict"] == "refused":
+                    with self.assertRaises(kpb2.Kpb2Error):
+                        kpb2.verify_cross_time_holdout(container)
+                else:
+                    self.assertEqual(kpb2.verify_cross_time_holdout(container), case["verdict"])
+
+    def test_a_number_is_written_here_as_kerf_writes_it(self):
+        self.assertEqual(kpb2.canonical(CONTRACT_V2["numbers"]).decode(), CONTRACT_V2["numbers_written"])
+        for unsaid in (float("nan"), float("inf"), -float("inf")):
+            with self.assertRaises(ValueError):
+                kpb2.canonical({"rms": unsaid})
+        with self.assertRaises(kpb2.Kpb2Error):
+            written = bytearray(kpb2.encode("response", {"elapsed_ms": 1.0}, []))
+            at = bytes(written).index(b"1.0")
+            written[at:at + 3] = b"NaN"
+            kpb2.parse(bytes(written), "response")
+
     def test_frames_kerf_sends_read_here_with_their_stream_c_deltas(self):
         body = bytes.fromhex(CONTRACT_V2["request_frames"])
         frames = kpb2.split(body, "request")

@@ -735,7 +735,9 @@ pub struct HoldoutReport {
 /// Check that a training file holds to its holdout: every target frame `t` has anchors, none
 /// of them `t`, and every pixel of `t` observed from a frame was observed from one of its
 /// anchors, never from `t` itself; where an exposure mask hides a pixel, it carries no
-/// observation; and the target tensor is there, the size of the frames. What is wrong is the
+/// observation; and the target tensor is there, the size of the frames. The file's own word is
+/// not taken for it: where a pixel of `t` has no observation, or is hidden, its footage, its
+/// footage's alpha and its precision are each 0 where the file has them. What is wrong is the
 /// first pixel that is.
 pub fn verify_cross_time_holdout(
     file: &Container<'_>,
@@ -770,15 +772,37 @@ pub fn verify_cross_time_holdout(
             let mask = file
                 .tensor(name)
                 .ok_or_else(|| format!("it has no exposure mask `{name}`"))?;
-            if mask.entry.shape != [frames, height, width, 1] {
+            if mask.entry.dtype != Dtype::U8 || mask.entry.shape != [frames, height, width, 1] {
                 return Err(format!(
-                    "exposure mask `{name}` is not one channel of {frames} frames of {width}×{height}"
+                    "exposure mask `{name}` is not u8×1 of {frames} frames of {width}×{height}"
                 ));
             }
             Some(mask)
         }
         None => None,
     };
+    if holdout.targets.is_empty() {
+        return Err("the holdout names no target frames".to_owned());
+    }
+    // What carries an observation into a frame, by the catalog's names: none of it may be
+    // where a target frame's pixel has no observation, whatever the source tensor says.
+    let mut carriers = Vec::new();
+    for name in ["footage_rgb", "footage_alpha", "precision"] {
+        let Some(view) = file.tensor(name) else {
+            continue;
+        };
+        let spec = crate::posterior::tensor_spec(name).expect("a tensor of the catalog");
+        if view.entry.dtype != spec.dtype
+            || view.entry.shape != [frames, height, width, spec.channels]
+        {
+            return Err(format!(
+                "`{name}` is not {}×{} of {frames} frames of {width}×{height}",
+                spec.dtype.name(),
+                spec.channels
+            ));
+        }
+        carriers.push((name, spec.channels as usize, view));
+    }
     let pixels = height as usize * width as usize;
     let mut report = HoldoutReport::default();
     let mut seen = Vec::new();
@@ -811,6 +835,28 @@ pub fn verify_cross_time_holdout(
                 .integer(at)
                 .ok_or("the source tensor has no bytes here")?;
             let (row, column) = (pixel / width as usize, pixel % width as usize);
+            let hidden = match &mask {
+                Some(mask) => {
+                    mask.integer(at)
+                        .ok_or("the exposure mask has no bytes here")?
+                        == 0
+                }
+                None => false,
+            };
+            if from < 0 || hidden {
+                for (name, channels, view) in &carriers {
+                    for channel in 0..*channels {
+                        let value = view
+                            .float(at * channels + channel)
+                            .ok_or_else(|| format!("`{name}` has no bytes here"))?;
+                        if value != 0.0 {
+                            return Err(format!(
+                                "pixel ({column}, {row}) of target frame {t} has no observation, and its `{name}` is {value}, not 0"
+                            ));
+                        }
+                    }
+                }
+            }
             if from < 0 {
                 report.unobserved += 1;
                 continue;
@@ -829,9 +875,7 @@ pub fn verify_cross_time_holdout(
                     "pixel ({column}, {row}) of target frame {t} is observed from frame {from}, which is none of its anchors"
                 ));
             }
-            if let Some(mask) = &mask
-                && mask.integer(at) == Some(0)
-            {
+            if hidden {
                 return Err(format!(
                     "pixel ({column}, {row}) of target frame {t} is hidden and still carries an observation"
                 ));

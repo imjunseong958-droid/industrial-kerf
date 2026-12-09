@@ -248,7 +248,13 @@ mod posterior_v2 {
                 preserve_observed_min_precision: Some(4.0),
                 use_metric_nyquist_gating: true,
                 structure_switch_ratio: Some(0.5),
-                extra: Map::from_iter([("guidance".to_owned(), json!(2.5))]),
+                // Numbers serde_json and Python's json write differently, written the same.
+                extra: Map::from_iter([
+                    ("guidance".to_owned(), json!(2.5)),
+                    ("tolerance".to_owned(), json!(1e-5)),
+                    ("blur".to_owned(), json!(1.5e-7)),
+                    ("far_m".to_owned(), json!(1e16)),
+                ]),
             },
             extra: Map::new(),
         }
@@ -333,6 +339,272 @@ mod posterior_v2 {
             "holdout_report": report,
         });
         (bytes, values)
+    }
+
+    /// A training file of three 4×2 frames whose frame 1 is held out from frames 0 and 2, as a
+    /// case of [`holdout_cases`] changes it.
+    #[derive(Clone)]
+    struct Holdout {
+        targets: Value,
+        source: Vec<i32>,
+        mask: Vec<u8>,
+        /// The mask's name: one outside the catalog is of whatever dtype the file says.
+        mask_name: &'static str,
+        mask_dtype: Dtype,
+        mask_channels: u32,
+        precision: Vec<f32>,
+        alpha: Vec<f32>,
+        footage: Vec<f32>,
+        target: Vec<f32>,
+    }
+
+    const PIXELS: usize = 8;
+
+    impl Holdout {
+        /// Frame 1 observed from frames 0 and 2 at six pixels, with its pixel 6, which has no
+        /// observation, hidden as well; where it has none, it has no footage, alpha or precision.
+        fn held_out() -> Self {
+            let mut source = vec![-1i32; 3 * PIXELS];
+            source[PIXELS..2 * PIXELS].copy_from_slice(&[0, 2, 0, 2, -1, 0, -1, 2]);
+            let mut mask = vec![255u8; 3 * PIXELS];
+            mask[PIXELS + 6] = 0;
+            let carries = |at: usize| source[at] >= 0 || !(PIXELS..2 * PIXELS).contains(&at);
+            let precision = (0..3 * PIXELS)
+                .map(|at| if carries(at) { 8.0 } else { 0.0 })
+                .collect();
+            let alpha = (0..3 * PIXELS)
+                .map(|at| if carries(at) { 1.0 } else { 0.0 })
+                .collect();
+            let footage = (0..3 * PIXELS * 3)
+                .map(|at| {
+                    if carries(at / 3) {
+                        0.25 * (at % 4 + 1) as f32
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            Self {
+                targets: json!([{"frame": 1, "anchors": [0, 2]}]),
+                source,
+                mask,
+                mask_name: "exposure_mask",
+                mask_dtype: Dtype::U8,
+                mask_channels: 1,
+                precision,
+                alpha,
+                footage,
+                target: (0..3 * PIXELS * 3).map(|at| at as f32 / 16.0).collect(),
+            }
+        }
+
+        fn changed(mut self, change: impl FnOnce(&mut Self)) -> Self {
+            change(&mut self);
+            self
+        }
+
+        fn file(&self) -> Vec<u8> {
+            let manifest = Kpb2Manifest {
+                frames: 3,
+                size: [4, 2],
+                tensors: Vec::new(),
+                stream_c: Vec::new(),
+                cross_time_holdout: Some(CrossTimeHoldout {
+                    targets: Vec::new(),
+                    target_tensor: "target_rgb".into(),
+                    source_tensor: "obs_source_frame".into(),
+                    exposure: PartialExposure {
+                        method: "patches".into(),
+                        keep_ratio: 0.75,
+                        seed: 7,
+                        mask_tensor: Some(self.mask_name.into()),
+                    },
+                }),
+                extra: Map::new(),
+            };
+            let mut manifest = kpb2::manifest_object(&manifest).unwrap();
+            manifest["cross_time_holdout"]["targets"] = self.targets.clone();
+            let mask: Vec<u8> = self
+                .mask
+                .iter()
+                .flat_map(|value| std::iter::repeat_n(*value, self.mask_channels as usize))
+                .flat_map(|value| match self.mask_dtype {
+                    Dtype::U8 => vec![value],
+                    _ => f16_from_f32(f32::from(value)).to_le_bytes().to_vec(),
+                })
+                .collect();
+            let source: Vec<u8> = self.source.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let precision: Vec<u8> = self
+                .precision
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let alpha = halves(self.alpha.iter().copied());
+            let footage = halves(self.footage.iter().copied());
+            let target = halves(self.target.iter().copied());
+            let tensor = |name, dtype, channels, data| TensorOut {
+                name,
+                dtype,
+                shape: [3, 2, 4, channels],
+                data: Data::Inline(data),
+            };
+            kpb2::encode(
+                Kind::File,
+                0,
+                Continuity::Continuous,
+                manifest,
+                &[
+                    tensor("footage_rgb", Dtype::F16, 3, &footage),
+                    tensor("footage_alpha", Dtype::F16, 1, &alpha),
+                    tensor("precision", Dtype::F32, 1, &precision),
+                    tensor("target_rgb", Dtype::F16, 3, &target),
+                    tensor("obs_source_frame", Dtype::I32, 1, &source),
+                    tensor(self.mask_name, self.mask_dtype, self.mask_channels, &mask),
+                ],
+                true,
+            )
+            .unwrap()
+        }
+    }
+
+    /// Training files with what Kerf says of each: what it counted, or `refused`. The first
+    /// holds to its holdout; each other leaks frame 1 into itself, or says its holdout wrongly.
+    fn holdout_cases() -> Vec<Value> {
+        let held_out = Holdout::held_out;
+        let cases = [
+            ("held_out", held_out(), Some([1, 6, 2])),
+            (
+                "observed_from_itself",
+                held_out().changed(|it| it.source[PIXELS + 3] = 1),
+                None,
+            ),
+            (
+                "hidden_but_observed",
+                held_out().changed(|it| it.source[PIXELS + 6] = 2),
+                None,
+            ),
+            (
+                "labelled_unobserved_but_its_footage_is_the_target",
+                held_out().changed(|it| {
+                    for pixel in PIXELS..2 * PIXELS {
+                        it.source[pixel] = -1;
+                        it.mask[pixel] = 255;
+                        it.precision[pixel] = 8.0;
+                        it.alpha[pixel] = 1.0;
+                        for channel in pixel * 3..pixel * 3 + 3 {
+                            it.footage[channel] = it.target[channel];
+                        }
+                    }
+                }),
+                None,
+            ),
+            (
+                "hidden_with_precision",
+                held_out().changed(|it| it.precision[PIXELS + 6] = 8.0),
+                None,
+            ),
+            (
+                "hidden_with_alpha",
+                held_out().changed(|it| it.alpha[PIXELS + 6] = 1.0),
+                None,
+            ),
+            (
+                "unobserved_with_footage",
+                held_out().changed(|it| it.footage[(PIXELS + 4) * 3] = 0.5),
+                None,
+            ),
+            (
+                "no_targets",
+                held_out().changed(|it| it.targets = json!([])),
+                None,
+            ),
+            (
+                "negative_target",
+                held_out().changed(|it| it.targets = json!([{"frame": -1, "anchors": [0]}])),
+                None,
+            ),
+            (
+                "mask_not_u8",
+                held_out().changed(|it| {
+                    it.mask_name = "x_exposure_mask";
+                    it.mask_dtype = Dtype::F16;
+                }),
+                None,
+            ),
+            (
+                "mask_of_two_channels",
+                held_out().changed(|it| {
+                    it.mask_name = "x_exposure_mask";
+                    it.mask_channels = 2;
+                }),
+                None,
+            ),
+        ];
+        cases
+            .into_iter()
+            .map(|(name, case, counted)| {
+                let file = case.file();
+                let said =
+                    kpb2::verify_cross_time_holdout(&Container::parse(&file, Kind::File).unwrap());
+                let verdict = match (said, counted) {
+                    (Ok(report), Some(counted)) => {
+                        assert_eq!(
+                            [
+                                u64::from(report.targets),
+                                report.observed,
+                                report.unobserved
+                            ],
+                            counted,
+                            "{name}"
+                        );
+                        json!(report)
+                    }
+                    (Err(_), None) => json!("refused"),
+                    (said, _) => panic!("{name}: Kerf said {said:?}"),
+                };
+                json!({"name": name, "file": hex::encode(&file), "verdict": verdict})
+            })
+            .collect()
+    }
+
+    /// Numbers of every size, and how serde_json writes them in a manifest.
+    fn numbers() -> (Vec<f64>, String) {
+        let mut numbers = vec![
+            1e-5,
+            0.000_012_34,
+            1.5e-7,
+            1e16,
+            1.234_567_890_123_456_8e17,
+            1e15,
+            0.0001,
+            -0.0,
+            0.0,
+            5e-324,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            123.456,
+            -2.5e-300,
+            0.1,
+            1.0 / 3.0,
+            100.0,
+            9_007_199_254_740_992.0,
+            1e21,
+            1e22,
+        ];
+        numbers.extend((-30..30).map(|power| 1.2345 * 10f64.powi(power)));
+        numbers.extend((-30..30).map(|power| -(10f64.powi(power))));
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        while numbers.len() < 240 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let number = f64::from_bits(state);
+            if number.is_finite() {
+                numbers.push(number);
+            }
+        }
+        let written = serde_json::to_string(&numbers).unwrap();
+        (numbers, written)
     }
 
     /// Three request frames of a session, the second a cut, each Stream C a delta, and a
@@ -449,6 +721,7 @@ mod posterior_v2 {
         };
         let (file, values) = file();
         let (request_frames, stream_cs, response_frame) = frames();
+        let numbers = numbers();
         let f16: Vec<Value> = [0.0f32, -0.0, 1.0, 0.1, 65504.0, 1e-7, 70000.0, -2.5]
             .into_iter()
             .map(|value| json!([value, f16_from_f32(value)]))
@@ -510,6 +783,9 @@ mod posterior_v2 {
             "request_frames": hex::encode(&request_frames),
             "request_stream_c": stream_cs,
             "response_frame": hex::encode(&response_frame),
+            "holdout_cases": holdout_cases(),
+            "numbers": numbers.0,
+            "numbers_written": numbers.1,
         })
     }
 }

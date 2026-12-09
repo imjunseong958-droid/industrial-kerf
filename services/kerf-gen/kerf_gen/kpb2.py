@@ -104,8 +104,66 @@ def round_up(value):
 
 
 def canonical(manifest):
-    """The manifest's bytes as Kerf writes them: keys sorted, no spaces, UTF-8."""
-    return json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    """The manifest's bytes as Kerf writes them: keys sorted, no spaces, UTF-8, and each number as
+    serde_json writes it. A number JSON cannot say (NaN, an infinity) is refused."""
+    return _canonical(manifest).encode("utf-8")
+
+
+def _canonical(value):
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return number(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_canonical(item) for item in value) + "]"
+    if isinstance(value, dict):
+        if not all(isinstance(key, str) for key in value):
+            raise TypeError("a JSON object's keys are text")
+        return "{" + ",".join(
+            json.dumps(key, ensure_ascii=False) + ":" + _canonical(value[key]) for key in sorted(value)
+        ) + "}"
+    raise TypeError(f"{type(value).__name__} is not JSON")
+
+
+def number(value):
+    """`value` as serde_json writes an f64 (by zmij, as of serde_json 1.0.157): its shortest
+    digits, plainly from 1e-5 up to below 1e16 (`0.00001`, `1000.0`) and otherwise as `1e+16`,
+    `1.5e-7`. The contract test holds the two to it, number for number."""
+    if not math.isfinite(value):
+        raise ValueError(f"{value} is not a number JSON can say")
+    if value == 0:
+        return "-0.0" if math.copysign(1.0, value) < 0 else "0.0"
+    sign = "-" if value < 0 else ""
+    # repr gives the shortest digits that read back as `value`, as serde_json does.
+    mantissa, _, power = repr(abs(value)).partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    digits = (whole + fraction).lstrip("0")
+    exponent = int(power or 0) - len(fraction)
+    kept = digits.rstrip("0")
+    exponent += len(digits) - len(kept)
+    digits, length = kept, len(kept)
+    point = length + exponent  # 10^(point-1) <= value < 10^point
+    if 0 <= exponent and point <= 16:
+        return sign + digits + "0" * exponent + ".0"
+    if 0 < point <= 16:
+        return sign + digits[:point] + "." + digits[point:]
+    if -5 < point <= 0:
+        return sign + "0." + "0" * -point + digits
+    if length == 1:
+        return f"{sign}{digits}e{point - 1:+d}"
+    return f"{sign}{digits[0]}.{digits[1:]}e{point - 1:+d}"
+
+
+def _no_constant(name):
+    raise ValueError(f"{name} is not a number JSON can say")
 
 
 def f16_bits(value):
@@ -299,7 +357,7 @@ def parse(buffer, kind):
         raise Kpb2Error(f"the container is cut short: it needs {total} bytes and has {len(view)}")
     view = view[:total]
     try:
-        manifest = json.loads(bytes(view[HEADER_LEN:HEADER_LEN + manifest_len]))
+        manifest = json.loads(bytes(view[HEADER_LEN:HEADER_LEN + manifest_len]), parse_constant=_no_constant)
     except ValueError as error:
         raise Kpb2Error(f"the container's manifest is not JSON: {error}") from None
     if not isinstance(manifest, dict) or not isinstance(manifest.get("tensors"), list):
@@ -345,6 +403,11 @@ def split(buffer, kind):
     return found
 
 
+def _whole(value):
+    """Whether `value` is a whole number of JSON, not `true` or `false`."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def verify_cross_time_holdout(container):
     """Check a training file holds to its holdout, as Kerf checks it: every target frame `t` has
     anchors, none of them `t`, every pixel of `t` with an observation took it from an anchor and
@@ -354,8 +417,17 @@ def verify_cross_time_holdout(container):
     holdout = manifest.get("cross_time_holdout")
     if not holdout:
         raise Kpb2Error("the file says no cross-time holdout")
-    frames = manifest["frames"]
-    width, height = manifest["size"]
+    frames, size = manifest.get("frames"), manifest.get("size")
+    if not _whole(frames) or not (isinstance(size, list) and len(size) == 2 and all(_whole(side) for side in size)):
+        raise Kpb2Error("the file does not say how many frames it has and their size")
+    width, height = size
+    if not (
+        isinstance(holdout, dict)
+        and isinstance(holdout.get("target_tensor"), str)
+        and isinstance(holdout.get("source_tensor"), str)
+        and isinstance(holdout.get("exposure"), dict)
+    ):
+        raise Kpb2Error("the holdout does not name its target and source tensors and its exposure")
     target = container.entry(holdout["target_tensor"])
     if target is None or target["shape"][:3] != [frames, height, width]:
         raise Kpb2Error(f"the target tensor `{holdout['target_tensor']}` is not the size of the frames")
@@ -364,25 +436,56 @@ def verify_cross_time_holdout(container):
         raise Kpb2Error(f"the source tensor `{holdout['source_tensor']}` is not i32×1 of the frames")
     source = container.values(holdout["source_tensor"])
     mask_name = holdout["exposure"].get("mask_tensor")
-    mask = container.values(mask_name) if mask_name else None
+    mask = None
+    if mask_name:
+        mask_entry = container.entry(mask_name)
+        if mask_entry is None or mask_entry["dtype"] != "u8" or mask_entry["shape"] != [frames, height, width, 1]:
+            raise Kpb2Error(f"the exposure mask `{mask_name}` is not u8×1 of the frames")
+        mask = container.values(mask_name)
+    targets = holdout.get("targets")
+    if not isinstance(targets, list) or not targets:
+        raise Kpb2Error("the holdout names no target frames")
+    # What carries an observation into a frame: none of it may be where a target frame's pixel
+    # has no observation, whatever the source tensor says.
+    carriers = []
+    for name in ("footage_rgb", "footage_alpha", "precision"):
+        entry = container.entry(name)
+        if entry is None:
+            continue
+        spec = SPEC[name]
+        if entry["dtype"] != spec["dtype"] or entry["shape"] != [frames, height, width, spec["channels"]]:
+            raise Kpb2Error(f"`{name}` is not {spec['dtype']}×{spec['channels']} of the frames")
+        carriers.append((name, spec["channels"], container.values(name)))
     pixels = width * height
     report = {"targets": 0, "observed": 0, "unobserved": 0}
     seen = set()
-    for target_frame in holdout["targets"]:
-        t = target_frame["frame"]
-        anchors = target_frame["anchors"]
-        if t >= frames or t in seen:
+    for target_frame in targets:
+        t = target_frame.get("frame") if isinstance(target_frame, dict) else None
+        anchors = target_frame.get("anchors") if isinstance(target_frame, dict) else None
+        if not _whole(t) or not isinstance(anchors, list) or not all(_whole(anchor) for anchor in anchors):
+            raise Kpb2Error("a target is a frame and its anchor frames, each a whole number")
+        if not 0 <= t < frames or t in seen:
             raise Kpb2Error(f"target frame {t} is past the file's frames or listed twice")
         seen.add(t)
         if not anchors:
             raise Kpb2Error(f"target frame {t} has no anchor frames")
         for anchor in anchors:
-            if anchor == t or anchor >= frames:
+            if anchor == t or not 0 <= anchor < frames:
                 raise Kpb2Error(f"target frame {t} names anchor {anchor}: an anchor is another frame of the file")
         for pixel in range(pixels):
             at = t * pixels + pixel
             came = source[at]
             row, column = divmod(pixel, width)
+            hidden = mask is not None and mask[at] == 0
+            if came < 0 or hidden:
+                for name, channels, values in carriers:
+                    for channel in range(channels):
+                        value = values[at * channels + channel]
+                        if value != 0:
+                            raise Kpb2Error(
+                                f"pixel ({column}, {row}) of target frame {t} has no observation, "
+                                f"and its `{name}` is {value}, not 0"
+                            )
             if came < 0:
                 report["unobserved"] += 1
                 continue
@@ -392,7 +495,7 @@ def verify_cross_time_holdout(container):
                 raise Kpb2Error(
                     f"pixel ({column}, {row}) of target frame {t} is observed from frame {came}, which is none of its anchors"
                 )
-            if mask is not None and mask[at] == 0:
+            if hidden:
                 raise Kpb2Error(f"pixel ({column}, {row}) of target frame {t} is hidden and still carries an observation")
             report["observed"] += 1
         report["targets"] += 1
