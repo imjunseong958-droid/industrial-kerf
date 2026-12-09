@@ -26,11 +26,16 @@ Default resource limits:
 `KERF_WHISPER_THREADS`, `KERF_EXTRACT_JOBS`, `KERF_PRESET`, `KERF_CRF`, `KERF_PROBE_TIMEOUT_MS`.
 
 A render encodes its picture a stretch of about four seconds at a time and keeps the stretches,
-and its sound beside them (each clip's decoded, and the AAC in pieces of 22 seconds), so rendering
-again after an edit encodes only what the edit touched and joins the rest (`../kerf-render/src/sections.rs`,
-`../kerf-render/src/kept_sound.rs`). `KERF_SECTION_CACHE` names their folder, or `off` encodes every render
-whole; `KERF_SECTION_CACHE_GB` is how much they may take, 10 unless told. `cargo run --release
---example export_bench` says where a render's time goes.
+and its sound beside them (each media file's decoded ten seconds at a time, and the AAC in pieces of
+22 seconds), so rendering again after an edit encodes only what the edit touched and joins the rest
+(`../kerf-render/src/sections.rs`, `../kerf-render/src/kept_sound.rs`). `KERF_SECTION_CACHE` names their
+folder, or `off` encodes every render whole; `KERF_SECTION_CACHE_GB` is how much they may take, 10 unless
+told. `cargo run --release --example export_bench` says where a render's time goes.
+
+A render's sound, and the loudness and peaks QC measures, are mixed by `kerf-audio`, the mixer playback
+plays. `KERF_SOUND=ffmpeg` mixes them with FFmpeg running the graph the program compiles instead, as
+renders did before; it cannot animate an effect's parameters, and it seeks into AAC media up to a
+frame (about 20 ms) off where a clip starts past the file's start.
 
 ffmpeg/ffprobe paths, encoder listings, and hwaccel flags are resolved once per
 process. Multi-frame `probe frames` seeks in bounded parallel. Exact frame,

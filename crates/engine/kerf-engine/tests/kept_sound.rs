@@ -1,5 +1,5 @@
-//! A render's sound made from what is kept of it: each clip's sound decoded, and the encoded
-//! sound in pieces. Held to the same project rendered whole, with nothing kept, at 29.97
+//! A render's sound made from what is kept of it: the media's sound decoded, ten seconds at a
+//! time, and the encoded sound in pieces. Held to the same project rendered whole, with nothing kept, at 29.97
 //! frames a second.
 //!
 //! - Where the same samples are encoded by one encoder from the start, or not encoded at all
@@ -28,6 +28,9 @@ const PIECE: usize = 1024;
 const CLIP_FRAMES: usize = 90;
 const CLIP: usize = 144_144;
 const CLIPS: usize = 30;
+/// The ten seconds of the source the clips read, which are decoded and kept once each however
+/// many clips read them: the clips read from the start of the source to 96.8 seconds into it.
+const BLOCKS: u64 = 10;
 
 /// `project` rendered to `out` as `options` say, with no frames kept.
 fn render_as(project: &Project, out: &Path, options: RenderOptions) {
@@ -285,7 +288,7 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
     };
     let kept_in = dir.path().join("sections");
 
-    // ---- Not encoded: the master's PCM, mixed from the clips' kept sound. ----
+    // ---- Not encoded: the master's PCM, mixed from the media's kept sound. ----
     // Eleven seconds on two tracks, at frames that are no whole number of samples, one clip
     // over two others and quieter.
     let mut short =
@@ -339,7 +342,7 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
         sound(&file("master.mov")) == whole,
         "the master's sound differs"
     );
-    // A clip made quieter is mixed again from the same kept clips, and is that render whole.
+    // A clip made quieter is mixed again from the same kept sound, and is that render whole.
     let quieter = edited(&short, "set a1 gain=-6");
     render_whole(&quieter, &file("quieter-whole.mov"), master());
     let before = section_stats();
@@ -373,7 +376,8 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
             ));
         }
     }
-    let long = parse(&long);
+    let long_document = long;
+    let long = parse(&long_document);
     let standard = RenderOptions::default;
     let silent = || RenderOptions {
         sound: false,
@@ -384,18 +388,20 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
     assert_eq!(whole.len(), 2 * CLIPS * CLIP);
 
     // The first time, the picture is all to draw, so one encoder makes the sound from its
-    // start as a whole render's does: the same sound, kept as four pieces.
+    // start as a whole render's does: the same sound, kept as four pieces. Of the source's
+    // ten seconds it reads, the four the master read are kept already.
     let before = section_stats();
     render(&long, &file("first.mp4"), &kept_in, standard());
     let did = since(before);
     assert_eq!(
         (
             did.sound_mixed,
+            did.sound_clips_kept,
             did.sound_clips_decoded,
             did.sound_whole,
             did.sound_pieces_encoded
         ),
-        (1, CLIPS as u64, 1, 4),
+        (1, 4, BLOCKS - 4, 1, 4),
         "{did:?}"
     );
     assert_eq!((did.sound_unjoined, did.whole), (0, 0), "{did:?}");
@@ -425,7 +431,7 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
                 did.sound_clips_kept,
                 did.sound_clips_decoded
             ),
-            (1, CLIPS as u64 - 1, 0),
+            (1, BLOCKS, 0),
             "{name}: {did:?}"
         );
         assert_eq!(
@@ -523,7 +529,7 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
             did.sound_pieces_kept,
             did.sound_pieces_encoded
         ),
-        (CLIPS as u64, 0, 2, 2),
+        (BLOCKS, 0, 2, 2),
         "{did:?}"
     );
     assert_eq!(
@@ -622,5 +628,55 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
     assert!(
         ours <= level * 0.05,
         "the review copy is {ours:.5} from the whole render's {level:.5}"
+    );
+
+    // A bus with an effect, carrying one clip from 67 seconds in, which is in the last piece.
+    // An edit to the bus's effect is heard there and nowhere else: the last piece is encoded
+    // again, the ones before it are kept as the first render made them, and nothing is decoded
+    // again.
+    let bussed = |low: i32| {
+        parse(&format!(
+            "{long_document}  bus b\n    fx audio.eq3 low={low} mid=0 high=0\n  \
+             track A2 audio bus=b\n    clip b0 media=m src=0f at=2010f dur=60f\n"
+        ))
+    };
+    let mut heard = Vec::new();
+    for low in [0, 9] {
+        let out = file(&format!("bus-{low}.mp4"));
+        render(&bussed(low), &out, &kept_in, silent());
+        let before = section_stats();
+        render(&bussed(low), &out, &kept_in, standard());
+        let did = since(before);
+        assert_eq!(
+            (
+                did.sound_kept,
+                did.sound_mixed,
+                did.sound_clips_kept,
+                did.sound_clips_decoded
+            ),
+            (0, 1, BLOCKS, 0),
+            "bus low={low}: {did:?}"
+        );
+        assert_eq!(
+            (did.sound_pieces_kept, did.sound_pieces_encoded),
+            (3, 1),
+            "bus low={low}: {did:?}"
+        );
+        assert_eq!(
+            (did.sound_whole, did.sound_unjoined, did.whole),
+            (0, 0, 0),
+            "bus low={low}: {did:?}"
+        );
+        heard.push(sound(&out));
+    }
+    let same = (3 * PIECE - 20) * FRAME * 2;
+    assert!(
+        heard[0][..same] == whole[..same] && heard[1][..same] == whole[..same],
+        "the pieces before the bus's clip differ from the first render's"
+    );
+    let bus = 3_219_216 * 2..3_315_312 * 2;
+    assert!(
+        heard[0][bus.clone()] != heard[1][bus],
+        "the bus's effect is not heard"
     );
 }

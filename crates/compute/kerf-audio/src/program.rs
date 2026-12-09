@@ -159,6 +159,23 @@ impl Program {
         self.sequence.duration
     }
 
+    /// The media files the sound reads, nested sequences' included, each once, in order.
+    pub fn media(&self) -> Vec<&str> {
+        fn walk<'a>(plan: &'a SeqPlan, into: &mut std::collections::BTreeSet<&'a str>) {
+            for voice in plan.tracks.iter().flat_map(|track| &track.voices) {
+                match &voice.source {
+                    SourcePlan::Media(path) => {
+                        into.insert(path);
+                    }
+                    SourcePlan::Nested(nested) => walk(nested, into),
+                }
+            }
+        }
+        let mut media = std::collections::BTreeSet::new();
+        walk(&self.sequence, &mut media);
+        media.into_iter().collect()
+    }
+
     /// The ids of the tracks heard, in order.
     pub fn tracks(&self) -> impl Iterator<Item = &str> {
         self.sequence.tracks.iter().map(|track| track.id.as_str())

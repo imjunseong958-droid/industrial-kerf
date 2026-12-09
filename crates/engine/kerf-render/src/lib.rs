@@ -23,6 +23,7 @@ pub use kerf_media::ffmpeg_encode::{
     run_ffmpeg_with_progress, spawn_cancel_file_watcher, stderr_progress_callback,
 };
 mod kept_sound;
+mod mixed;
 pub mod ramps;
 pub mod sections;
 pub mod still;
@@ -997,16 +998,34 @@ pub fn render_sound_with_catalog(
         return Err(EngineError::Cancelled);
     }
     let mut command = kerf_media::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
-    command.args(sound_args(
-        project,
-        catalog,
-        sequence,
-        range,
-        sample_rate,
-        output,
-        cancellation,
-    )?);
+    // Held until FFmpeg has read it.
+    let mut mixed = None;
+    if mixer_sound() {
+        let (pcm, duration) = mix_sound(project, catalog, sequence, range, cancellation)?;
+        command.args(["-hide_banner", "-nostats", "-y"]);
+        command.args(crate::kept_sound::raw_input()).arg(pcm.path());
+        command.args(["-ac", "1", "-ar", &sample_rate.to_string()]);
+        command.args([
+            "-c:a",
+            "pcm_s16le",
+            "-t",
+            &kerf_core::program::secs(duration),
+        ]);
+        command.args(["-f", "wav"]).arg(output);
+        mixed = Some(pcm);
+    } else {
+        command.args(sound_args(
+            project,
+            catalog,
+            sequence,
+            range,
+            sample_rate,
+            output,
+            cancellation,
+        )?);
+    }
     let finished = sidecar::run(command, cancellation, |_| {})?;
+    drop(mixed);
     if !finished.status.success() {
         return Err(EngineError::Ffmpeg {
             code: finished.status.code().unwrap_or(-1),
@@ -1014,6 +1033,116 @@ pub fn render_sound_with_catalog(
         });
     }
     Ok(())
+}
+
+/// The sound of `[from, to)` of a sequence (all of it when no range) as the mixer makes it, in a
+/// file of stereo floats at the mix's rate that goes when it is dropped, and how long it is:
+/// what a render's sound is encoded from, for whatever else reads the sound.
+pub fn mix_sound(
+    project: &kerf_model::Project,
+    catalog: &kerf_model::Catalog,
+    sequence: Option<&str>,
+    range: Option<(Time, Time)>,
+    cancellation: &CancellationToken,
+) -> Result<(tempfile::NamedTempFile, Time)> {
+    let program = kerf_audio::Program::new(project, catalog, sequence)
+        .map_err(|error| EngineError::msg(format!("the sound cannot be mixed: {error}")))?;
+    let (duration, _) = picture_span(project, sequence, range)?;
+    let from = range.map_or(0, |(from, _)| kerf_core::program::samples(from));
+    let file = tempfile::Builder::new()
+        .prefix("kerf-sound-")
+        .suffix(".f32")
+        .tempfile()?;
+    let decodes = crate::mixed::Decodes::new(None, cancellation);
+    let frames = kerf_core::program::samples(duration).max(0) as u64;
+    crate::mixed::write(&program, &decodes, from, frames, file.path(), cancellation)?;
+    Ok((file, duration))
+}
+
+/// A sequence's sound as a render makes it, for FFmpeg to measure: what a QC pass reads.
+#[derive(Debug)]
+pub struct ProgramSound {
+    /// FFmpeg's command (its name first) for the sound: its inputs, then `-filter_complex`
+    /// with a graph whose output is the sound, then `-map` and that output's label, to which
+    /// filters and an output follow.
+    pub argv: Vec<String>,
+    /// How long the sound is.
+    pub duration: Time,
+    /// The same as `argv` whenever the sound is: the mixer's file, which is another each time,
+    /// is named by what is mixed into it.
+    pub key: Vec<String>,
+    whole: Option<WholeSound>,
+}
+
+impl ProgramSound {
+    /// Make what `argv` reads, before it is run: the mixer's sound, where it makes it.
+    pub fn ready(&self, cancellation: &CancellationToken) -> Result<()> {
+        match &self.whole {
+            Some(whole) => whole.mix(cancellation),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The sound of `sequence` (the first when `None`) as a render makes it, mixed or compiled as
+/// a render's is ([`mixer_sound`]).
+pub fn program_sound(
+    project: &kerf_model::Project,
+    catalog: &kerf_model::Catalog,
+    sequence: Option<&str>,
+    cancellation: &CancellationToken,
+) -> Result<ProgramSound> {
+    if !mixer_sound() {
+        let heard = crate::ramps::with_sound_with_catalog(project, catalog, cancellation);
+        // A cancel during a nested mix leaves that sound out: what is kept for that is not it.
+        if cancellation.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let compiled = compile_program(
+            &heard,
+            catalog,
+            &ProgramOptions {
+                sequence: sequence.map(str::to_owned),
+                ..ProgramOptions::default()
+            },
+        )?;
+        return Ok(ProgramSound {
+            key: compiled.argv.clone(),
+            argv: compiled.argv,
+            duration: compiled.duration,
+            whole: None,
+        });
+    }
+    let program = kerf_audio::Program::new(project, catalog, sequence)
+        .map_err(|error| EngineError::msg(format!("the sound cannot be mixed: {error}")))?;
+    let (duration, _) = picture_span(project, sequence, None)?;
+    let frames = kerf_core::program::samples(duration).max(0) as u64;
+    let file = tempfile::Builder::new()
+        .prefix("kerf-sound-")
+        .suffix(".f32")
+        .tempfile()?;
+    let name = crate::mixed::name(&program, 0, frames, &[])
+        .ok_or_else(|| EngineError::msg("a file the sound reads cannot be read"))?;
+    let mut argv = vec![resolve_ffmpeg_bin().to_owned()];
+    argv.extend(crate::kept_sound::raw_input());
+    let path = argv.len();
+    argv.push(file.path().to_string_lossy().into_owned());
+    argv.extend(["-filter_complex", "[0:a]anull[mixed]", "-map", "[mixed]"].map(String::from));
+    let mut key = argv.clone();
+    key[path] = name;
+    Ok(ProgramSound {
+        argv,
+        duration,
+        key,
+        whole: Some(WholeSound {
+            program,
+            from: 0,
+            frames,
+            kept: None,
+            file,
+            mixed: Mutex::new(false),
+        }),
+    })
 }
 
 /// Frames drawn at once for a render.
@@ -1037,6 +1166,61 @@ struct CompositedRender {
     rate: Rate,
     /// How many frames it draws at once.
     drawers: usize,
+    /// The sound the mixer makes for it, which its FFmpeg reads as a file.
+    whole: Option<WholeSound>,
+}
+
+impl CompositedRender {
+    /// FFmpeg's arguments to encode the render whole, with its sound mixed for them to read.
+    fn whole_args(&self, cancellation: &CancellationToken) -> Result<&[String]> {
+        if let Some(whole) = &self.whole {
+            whole.mix(cancellation)?;
+        }
+        Ok(&self.args)
+    }
+}
+
+/// Whether a render's sound is mixed as playback plays it (`kerf_audio`) or by FFmpeg running
+/// the graph the program compiles, which `KERF_SOUND=ffmpeg` asks for (and `mixer` the other).
+fn mixer_sound() -> bool {
+    std::env::var("KERF_SOUND").map_or(MIXER_SOUND, |value| value != "ffmpeg")
+}
+
+/// Whether a render's sound is the mixer's when nothing says. FFmpeg's graph stays as what
+/// `KERF_SOUND=ffmpeg` falls back to, and what the mixer is held to in its parity tests.
+const MIXER_SOUND: bool = true;
+
+/// A render's sound as the mixer makes it, into a file FFmpeg reads: mixed once, when it is
+/// first read.
+#[derive(Debug)]
+struct WholeSound {
+    program: kerf_audio::Program,
+    /// The sample of the sequence it starts at, and how many it is.
+    from: i64,
+    frames: u64,
+    /// Where decoded media are kept, when they are.
+    kept: Option<crate::sections::Kept>,
+    file: tempfile::NamedTempFile,
+    mixed: Mutex<bool>,
+}
+
+impl WholeSound {
+    fn mix(&self, cancellation: &CancellationToken) -> Result<()> {
+        let mut mixed = self.mixed.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*mixed {
+            let decodes = crate::mixed::Decodes::new(self.kept.clone(), cancellation);
+            crate::mixed::write(
+                &self.program,
+                &decodes,
+                self.from,
+                self.frames,
+                self.file.path(),
+                cancellation,
+            )?;
+            *mixed = true;
+        }
+        Ok(())
+    }
 }
 
 /// FFmpeg's arguments for a render whose picture is encoded a stretch at a time
@@ -1051,6 +1235,9 @@ struct SectionArgs {
     /// The same sound as what it is mixed from and how it is encoded, to make from what is
     /// kept of it ([`crate::kept_sound`]).
     mix: Option<crate::kept_sound::Mix>,
+    /// The name the sound's file is kept by: the same whenever what is mixed and how it is
+    /// encoded are. None where it cannot be told.
+    sound_name: Option<String>,
     /// To copy the stretches and the sound into the render's file: what follows the inputs,
     /// which are the sound's file, when there is one, and then the list of stretches.
     join: Vec<String>,
@@ -1110,9 +1297,32 @@ fn composited_render(
     canvas: (u32, u32),
     cancellation: &CancellationToken,
 ) -> Result<CompositedRender> {
-    // The graph mixes the sound; the picture comes from stdin.
+    // The graph mixes the sound, or reads the mixer's; the picture comes from stdin.
     let mut mixed = None;
-    let (mut args, duration, own_rate) = if opts.sound {
+    let mut whole = None;
+    let (mut args, duration, own_rate) = if opts.sound && mixer_sound() {
+        let catalog = opts.resolved_catalog();
+        let program = kerf_audio::Program::new(project, &catalog, sequence)
+            .map_err(|error| EngineError::msg(format!("the sound cannot be mixed: {error}")))?;
+        let (duration, rate) = picture_span(project, sequence, range)?;
+        let from = range.map_or(0, |(from, _)| kerf_core::program::samples(from));
+        let file = tempfile::Builder::new()
+            .prefix("kerf-sound-")
+            .suffix(".f32")
+            .tempfile()?;
+        let mut args = vec!["-y".to_owned()];
+        args.extend(crate::kept_sound::raw_input());
+        args.push(file.path().to_string_lossy().into_owned());
+        whole = Some(WholeSound {
+            program,
+            from,
+            frames: kerf_core::program::samples(duration).max(0) as u64,
+            kept: crate::sections::Kept::open(&opts.section_cache),
+            file,
+            mixed: Mutex::new(false),
+        });
+        (args, duration, rate)
+    } else if opts.sound {
         let catalog = opts.resolved_catalog();
         let heard = crate::ramps::with_sound_with_catalog(project, &catalog, cancellation);
         let sound = compile_program(
@@ -1200,14 +1410,39 @@ fn composited_render(
         sound.extend(lasts.iter().cloned());
         sound
     });
-    let mix = mixed.map(|sound| crate::kept_sound::Mix {
-        graph: vec![
-            "-filter_complex".to_owned(),
-            sound.decoded_filter,
-            "-map".to_owned(),
-            format!("[{}]", sound.mixed),
-        ],
-        inputs: sound.inputs,
+    let sound_name = match (&whole, &sound) {
+        (Some(whole), _) => {
+            let mut encoded = vec![opts
+                .output
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .to_owned()];
+            encoded.extend(codec.iter().cloned());
+            encoded.extend(wrap.iter().cloned());
+            crate::mixed::name(&whole.program, whole.from, whole.frames, &encoded)
+        }
+        (None, Some(args)) => sound_name(args),
+        (None, None) => None,
+    };
+    let source = match (mixed, &whole) {
+        (Some(sound), _) => Some(crate::kept_sound::Source::Graph {
+            graph: vec![
+                "-filter_complex".to_owned(),
+                sound.decoded_filter,
+                "-map".to_owned(),
+                format!("[{}]", sound.mixed),
+            ],
+            inputs: sound.inputs,
+        }),
+        (None, Some(whole)) => Some(crate::kept_sound::Source::Mixer {
+            program: whole.program.clone(),
+            from: whole.from,
+        }),
+        (None, None) => None,
+    };
+    let mix = source.map(|source| crate::kept_sound::Mix {
+        source,
         codec,
         wrap,
         duration,
@@ -1226,6 +1461,10 @@ fn composited_render(
     encode.extend(encoding.video.iter().cloned());
     args.splice(at..at, frames_in);
     args.extend(["-map".to_owned(), format!("{picture}:v")]);
+    if whole.is_some() {
+        // The mixer's sound, the first input.
+        args.extend(["-map".to_owned(), "0:a".to_owned()]);
+    }
     if !opts.sound {
         args.push("-an".to_owned());
     }
@@ -1287,6 +1526,7 @@ fn composited_render(
         encode,
         sound,
         mix,
+        sound_name,
         join,
         extension,
     });
@@ -1299,6 +1539,7 @@ fn composited_render(
         sections,
         rate,
         drawers: RENDER_DRAWERS,
+        whole,
     })
 }
 
@@ -1717,7 +1958,7 @@ fn consume_pass_frames(
                     compositor,
                     render,
                     0..total,
-                    &render.args,
+                    render.whole_args(cancellation)?,
                     || {
                         written += 1;
                         on_frames(written);
@@ -1729,7 +1970,7 @@ fn consume_pass_frames(
         }
     }
     let mut written = 0;
-    pipe_frames_to_ffmpeg(render.size, &render.args, |write| {
+    pipe_frames_to_ffmpeg(render.size, render.whole_args(cancellation)?, |write| {
         for _ in 0..total {
             let frame = recv_frame(&rx, cancellation)?;
             write(frame)?;
@@ -1759,7 +2000,7 @@ fn consume_in_sections(
         .map(|(frames, ..)| frames.len())
         .sum();
     let busy = drawn * 8 > total;
-    let sound_name = sections.sound.as_deref().and_then(sound_name);
+    let sound_name = sections.sound_name.clone();
     let sound_kept = sound_name
         .as_deref()
         .and_then(|name| kept.find(name, &sections.extension));
@@ -1780,6 +2021,9 @@ fn consume_in_sections(
                 match from_kept {
                     Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
                     Err(_) => {
+                        if let Some(whole) = &render.whole {
+                            whole.mix(cancellation)?;
+                        }
                         let file = kept.making(&sections.extension);
                         let mut command =
                             kerf_media::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
@@ -2020,7 +2264,7 @@ where
         compositor,
         &render,
         0..total,
-        &render.args,
+        render.whole_args(cancellation)?,
         || {
             written += 1;
             if let Some(callback) = on_progress.as_mut() {
@@ -2195,7 +2439,7 @@ fn render_in_sections(
     let busy = drawn * 8 > total;
     // The sound is the same file for as long as what is mixed and how it is encoded are the
     // same: a clip drawn another way leaves it as it was.
-    let sound_name = sections.sound.as_deref().and_then(sound_name);
+    let sound_name = sections.sound_name.clone();
     let sound_kept = sound_name
         .as_deref()
         .and_then(|name| kept.find(name, &sections.extension));
@@ -2216,6 +2460,9 @@ fn render_in_sections(
                 match from_kept {
                     Err(EngineError::Cancelled) => Err(EngineError::Cancelled),
                     Err(_) => {
+                        if let Some(whole) = &render.whole {
+                            whole.mix(cancellation)?;
+                        }
                         let file = kept.making(&sections.extension);
                         let mut command =
                             kerf_media::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
