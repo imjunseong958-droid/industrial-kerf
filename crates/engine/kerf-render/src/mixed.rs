@@ -288,6 +288,10 @@ impl Decodes {
             // Asked again, a probe that was stopped is tried again.
             Err(EngineError::Cancelled) => None,
             Err(error) => {
+                // The one try at decoding the file, counted as a decode tried is.
+                if self.kept.is_some() {
+                    sections::count_sound_clips(0, 1);
+                }
                 self.fail(format!("decoding the sound of {path}: {error}"));
                 lock(&self.decodings).insert(identity.to_owned(), None);
                 None
