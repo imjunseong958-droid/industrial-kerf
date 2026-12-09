@@ -4,6 +4,7 @@
 use kerf_audio::{Decoded, Library, Mixer, Program, Reader, RATE};
 use kerf_model::{Catalog, Param, Project, Time};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Media by path: each a signal made here.
@@ -445,4 +446,57 @@ sequence s1 rate=24 size=64x36 audio=48000
     // The tone comes back where it was, and less of the noise with it.
     let off = rms(under.iter().zip(&tone).map(|(made, tone)| made - tone));
     assert!(off < noise * 0.5, "{off} off the tone, the noise {noise}");
+}
+
+/// A library that counts the files it opens.
+struct Counted {
+    library: Arc<dyn Library>,
+    opened: AtomicUsize,
+}
+
+impl Library for Counted {
+    fn open(&self, path: &str) -> Option<Box<dyn Reader>> {
+        self.opened.fetch_add(1, Ordering::Relaxed);
+        self.library.open(path)
+    }
+}
+
+/// A clip that plays a nested sequence backward is heard from the end of its mix, so all of it is
+/// mixed before its first sample: mixers of the same program that each start anew (a picture
+/// drawing the sound about each of its frames, playback seeking) mix it once between them, and
+/// each hears what it would alone.
+#[test]
+fn a_nested_sequence_played_backward_is_mixed_once_for_every_mixer_of_its_program() {
+    let project = project(
+        "\
+sequence s1 rate=24 size=64x36 audio=48000
+  track A1 audio
+    clip n1 seq=inner src=0s at=0s dur=3s speed=-1
+sequence inner rate=24 size=64x36 audio=48000
+  bus squash
+    fx audio.compressor threshold_db=-24 ratio=6 attack_ms=2 release_ms=150 makeup_db=6
+  track B1 audio bus=squash
+    clip i1 media=b src=0s at=0s dur=3s
+",
+    );
+    let shared = program(&project);
+    let counted = Arc::new(Counted {
+        library: sources(),
+        opened: AtomicUsize::new(0),
+    });
+    let library: Arc<dyn Library> = counted.clone();
+    let rate = i64::from(RATE);
+    // Later and then earlier, so that the mix is read further along than it was first mixed.
+    for at in [2 * rate, rate / 2, 0, rate] {
+        let heard = shared.render(library.clone(), at, 4800);
+        assert!(heard.iter().any(|sample| sample.abs() > 0.01), "it sounds");
+        // A program planned afresh keeps nothing another mixer made.
+        let alone = program(&project).render(sources(), at, 4800);
+        assert!(heard == alone, "from {at}, as a mixer alone hears it");
+    }
+    assert_eq!(
+        counted.opened.load(Ordering::Relaxed),
+        1,
+        "the nested sequence's media is read by one mix"
+    );
 }

@@ -16,18 +16,23 @@ use crate::source::{Library, Reader};
 use crate::stretch::{Input, Stretch, HOP, WINDOW};
 use crate::{sample_of, time_of, CHANNELS, RATE};
 use kerf_model::{Param, Time, Value};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// A program's sound from some sample on, block by block.
 pub struct Mixer {
     root: SeqNode,
+    /// What the program keeps, kept while this plays though the program may not be.
+    _held: Arc<Held>,
 }
 
 impl Mixer {
     /// `program` mixed from sample `at` of its sequence on, media read from `library`.
     pub fn new(program: &Program, library: Arc<dyn Library>, at: i64) -> Self {
+        let held = Arc::downgrade(&program.held);
         Self {
-            root: SeqNode::new(program.sequence.clone(), library, at),
+            root: SeqNode::new(program.sequence.clone(), library, at, &held),
+            _held: program.held.clone(),
         }
     }
 
@@ -74,6 +79,7 @@ fn feeding(
     to: Option<usize>,
     at: i64,
     seen: &mut Vec<usize>,
+    held: &Weak<Held>,
 ) -> Vec<Node> {
     let mut nodes = Vec::new();
     for (index, track) in plan.tracks.iter().enumerate() {
@@ -83,6 +89,7 @@ fn feeding(
                 index,
                 library.clone(),
                 at,
+                held.clone(),
             )));
         }
     }
@@ -90,7 +97,7 @@ fn feeding(
         // A bus fed by one it feeds is heard by neither.
         if bus.to == to && !seen.contains(&index) {
             seen.push(index);
-            let children = feeding(plan, library, Some(index), at, seen);
+            let children = feeding(plan, library, Some(index), at, seen, held);
             nodes.push(Node::Bus(BusNode::new(plan.clone(), index, children, at)));
         }
     }
@@ -105,9 +112,9 @@ struct SeqNode {
 }
 
 impl SeqNode {
-    fn new(plan: Arc<SeqPlan>, library: Arc<dyn Library>, at: i64) -> Self {
+    fn new(plan: Arc<SeqPlan>, library: Arc<dyn Library>, at: i64, held: &Weak<Held>) -> Self {
         Self {
-            inputs: feeding(&plan, &library, None, at, &mut Vec::new()),
+            inputs: feeding(&plan, &library, None, at, &mut Vec::new(), held),
             cursor: at,
             scratch: Vec::new(),
         }
@@ -235,10 +242,17 @@ struct TrackNode {
     next: usize,
     voices: Vec<VoiceNode>,
     cursor: i64,
+    held: Weak<Held>,
 }
 
 impl TrackNode {
-    fn new(plan: Arc<SeqPlan>, index: usize, library: Arc<dyn Library>, at: i64) -> Self {
+    fn new(
+        plan: Arc<SeqPlan>,
+        index: usize,
+        library: Arc<dyn Library>,
+        at: i64,
+        held: Weak<Held>,
+    ) -> Self {
         Self {
             plan,
             index,
@@ -246,6 +260,7 @@ impl TrackNode {
             next: 0,
             voices: Vec::new(),
             cursor: at,
+            held,
         }
     }
 
@@ -264,6 +279,7 @@ impl TrackNode {
                     (self.index, self.next),
                     &self.library,
                     voice.lo.max(self.cursor),
+                    &self.held,
                 ));
             }
             self.next += 1;
@@ -311,7 +327,13 @@ impl Reader for Silence {
 }
 
 impl VoiceNode {
-    fn new(plan: Arc<SeqPlan>, at: (usize, usize), library: &Arc<dyn Library>, open: i64) -> Self {
+    fn new(
+        plan: Arc<SeqPlan>,
+        at: (usize, usize),
+        library: &Arc<dyn Library>,
+        open: i64,
+        held: &Weak<Held>,
+    ) -> Self {
         let voice = &plan.tracks[at.0].voices[at.1];
         let anchor = sample_of(voice.from);
         let origin = sample_of(voice.map.source(voice.from));
@@ -348,7 +370,7 @@ impl VoiceNode {
                     };
                     origin + near - margin
                 };
-                Box::new(Nested::new(nested.clone(), library.clone(), floor, reverse))
+                Box::new(Nested::new(nested, library, floor, reverse, held))
             }
         };
         let chain = Chain::new(&voice.effects, voice.start);
@@ -453,63 +475,113 @@ fn position(voice: &VoicePlan, k: i64) -> f64 {
     (speed.played_seconds(at) - speed.played_seconds(zero)) * f64::from(RATE)
 }
 
-/// A nested sequence's mix, read as a clip reads media: rendered forward from `floor` as far as
-/// it is read. A clip that reads it forward lets go of what it has passed; one that reads it
-/// backward has had all of it rendered by its first read, and keeps it.
-struct Nested {
+/// The mixes of nested sequences played backward that a program keeps, by the plan mixed, the
+/// library it reads, and the sample it is mixed from: each the same whichever mixer made it.
+/// Each holds its plan and library, so no other takes their place while it is kept.
+#[derive(Default)]
+pub(crate) struct Held(Mutex<HashMap<(usize, usize, i64), Arc<Mutex<Mix>>>>);
+
+/// A nested sequence's mix, rendered forward from `floor` as far as it is read.
+struct Mix {
     plan: Arc<SeqPlan>,
     library: Arc<dyn Library>,
+    held: Weak<Held>,
     floor: i64,
-    reverse: bool,
     mixer: Option<SeqNode>,
-    /// Frames `[base, base + held.len() / 2)` of the mix.
+    /// Frames `[base, base + frames.len() / 2)` of the mix.
     base: i64,
-    held: Vec<f32>,
+    frames: Vec<f32>,
 }
 
 /// How much of a nested mix is rendered at once, and kept behind what is read.
 const NESTED_CHUNK: i64 = 8192;
 
-impl Nested {
-    fn new(plan: Arc<SeqPlan>, library: Arc<dyn Library>, floor: i64, reverse: bool) -> Self {
-        Self {
-            plan,
-            library,
-            floor,
-            reverse,
-            mixer: None,
-            base: floor,
-            held: Vec::new(),
-        }
+impl Mix {
+    fn end(&self) -> i64 {
+        self.base + (self.frames.len() / CHANNELS) as i64
     }
 
-    fn end(&self) -> i64 {
-        self.base + (self.held.len() / CHANNELS) as i64
+    /// Frames `[first, first + out.len() / 2)` of the mix; letting go of what is well behind
+    /// them when `forget`.
+    fn read(&mut self, first: i64, out: &mut [f32], forget: bool) {
+        let last = first + (out.len() / CHANNELS) as i64;
+        if self.mixer.is_none() || first < self.base {
+            // Read before where it started: start again from there.
+            let start = self.floor.min(first);
+            let mixer = SeqNode::new(self.plan.clone(), self.library.clone(), start, &self.held);
+            self.mixer = Some(mixer);
+            self.base = start;
+            self.frames.clear();
+        }
+        while self.end() < last {
+            let from = self.frames.len();
+            self.frames
+                .resize(from + NESTED_CHUNK as usize * CHANNELS, 0.0);
+            if let Some(mixer) = &mut self.mixer {
+                mixer.pull(&mut self.frames[from..]);
+            }
+        }
+        crate::source::copy_from(&self.frames, first - self.base, out);
+        // Let go of a chunk at a time, so that what is kept moves seldom.
+        if forget && first - 2 * NESTED_CHUNK > self.base {
+            let drop = first - NESTED_CHUNK - self.base;
+            self.frames.drain(..drop as usize * CHANNELS);
+            self.base += drop;
+        }
+    }
+}
+
+/// A nested sequence's mix, read as a clip reads media. A clip that reads it forward mixes it as
+/// it goes and lets go of what it has passed. One that reads it backward has had all of it
+/// rendered by its first read, which the program keeps for every mixer of it to read: one that
+/// starts anew (a picture drawing the sound about each of its frames, playback seeking) reads
+/// what the first made.
+struct Nested {
+    mix: Arc<Mutex<Mix>>,
+    reverse: bool,
+}
+
+impl Nested {
+    fn new(
+        plan: &Arc<SeqPlan>,
+        library: &Arc<dyn Library>,
+        floor: i64,
+        reverse: bool,
+        held: &Weak<Held>,
+    ) -> Self {
+        let mix = || {
+            Arc::new(Mutex::new(Mix {
+                plan: plan.clone(),
+                library: library.clone(),
+                held: held.clone(),
+                floor,
+                mixer: None,
+                base: floor,
+                frames: Vec::new(),
+            }))
+        };
+        let kept = held.upgrade().filter(|_| reverse);
+        let mix = match kept {
+            Some(kept) => {
+                let key = (
+                    Arc::as_ptr(plan) as usize,
+                    Arc::as_ptr(library).cast::<()>() as usize,
+                    floor,
+                );
+                let mut kept = kept.0.lock().unwrap_or_else(PoisonError::into_inner);
+                kept.entry(key).or_insert_with(mix).clone()
+            }
+            None => mix(),
+        };
+        Self { mix, reverse }
     }
 }
 
 impl Reader for Nested {
     fn read(&mut self, first: i64, out: &mut [f32]) {
-        let last = first + (out.len() / CHANNELS) as i64;
-        if self.mixer.is_none() || first < self.base {
-            // Read before where it started: start again from there.
-            let start = self.floor.min(first);
-            self.mixer = Some(SeqNode::new(self.plan.clone(), self.library.clone(), start));
-            self.base = start;
-            self.held.clear();
-        }
-        while self.end() < last {
-            let mut chunk = vec![0.0; NESTED_CHUNK as usize * CHANNELS];
-            if let Some(mixer) = &mut self.mixer {
-                mixer.pull(&mut chunk);
-            }
-            self.held.extend(chunk);
-        }
-        crate::source::copy_from(&self.held, first - self.base, out);
-        if !self.reverse && first - NESTED_CHUNK > self.base {
-            let drop = first - NESTED_CHUNK - self.base;
-            self.held.drain(..drop as usize * CHANNELS);
-            self.base += drop;
-        }
+        self.mix
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .read(first, out, !self.reverse);
     }
 }

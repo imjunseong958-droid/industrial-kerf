@@ -49,9 +49,21 @@ fn unsupported(entity: &Id, what: impl Into<String>) -> PlanError {
 }
 
 /// A sequence's sound, ready to mix.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Program {
     pub(crate) sequence: Arc<SeqPlan>,
+    /// The mixes of nested sequences played backward, made by the mixers of this program and
+    /// kept for the others while it is.
+    pub(crate) held: Arc<crate::mixer::Held>,
+}
+
+impl std::fmt::Debug for Program {
+    /// The plan alone: what it holds is what any mixer of it would make again.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Program")
+            .field("sequence", &self.sequence)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A sequence's sound: its tracks heard and its buses.
@@ -117,9 +129,14 @@ impl Program {
     ) -> Result<Self, PlanError> {
         let sequence = first_or(project, sequence)?;
         let mut planner = Planner::new(project, catalog, None);
-        Ok(Self {
-            sequence: planner.sequence(sequence, None)?.0,
-        })
+        Ok(Self::of(planner.sequence(sequence, None)?.0))
+    }
+
+    fn of(sequence: Arc<SeqPlan>) -> Self {
+        Self {
+            sequence,
+            held: Arc::default(),
+        }
     }
 
     /// The sound of `sequence` as far as it can be mixed, and what could not be and was left
@@ -134,7 +151,7 @@ impl Program {
         let sequence = first_or(project, sequence)?;
         let mut planner = Planner::new(project, catalog, Some(Vec::new()));
         let (sequence, _) = planner.sequence(sequence, None)?;
-        Ok((Self { sequence }, planner.left.unwrap_or_default()))
+        Ok((Self::of(sequence), planner.left.unwrap_or_default()))
     }
 
     /// How long the sequence is.
@@ -148,7 +165,8 @@ impl Program {
     }
 
     /// Track `track` alone, as it feeds its bus: its clips with all they do to their sound, and
-    /// none of the buses. `None` for a track that is not heard.
+    /// none of the buses. `None` for a track that is not heard. It shares the mixes this
+    /// program keeps.
     pub fn track(&self, track: &str) -> Option<Self> {
         let plan = self.sequence.tracks.iter().find(|plan| plan.id == track)?;
         Some(Self {
@@ -160,6 +178,7 @@ impl Program {
                 buses: Vec::new(),
                 duration: self.sequence.duration,
             }),
+            held: self.held.clone(),
         })
     }
 }
