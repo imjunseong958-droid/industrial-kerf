@@ -3703,6 +3703,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerf-audio"
+version = "0.1.8"
+dependencies = [
+ "kerf-lang",
+ "kerf-model",
+]
+
+[[package]]
 name = "kerf-bridge"
 version = "0.1.8"
 dependencies = [
