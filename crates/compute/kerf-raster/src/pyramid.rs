@@ -725,3 +725,84 @@ pub fn anamorphic_bloom(img: &Image, spec: BloomSpec) -> Image {
     });
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash_noise;
+
+    fn picture(w: usize, h: usize, seed: u32) -> Image {
+        let mut img = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let n = |k: u32| hash_noise(x as u32, y as u32, seed * 8 + k);
+                let a = 0.2 + 0.8 * n(3);
+                let i = (y * w + x) * 4;
+                img.px[i..i + 4].copy_from_slice(&[3.0 * n(0) * a, n(1) * a, 0.5 * n(2) * a, a]);
+            }
+        }
+        img
+    }
+
+    /// FNV-1a over the bits of `values`.
+    fn digest(values: impl IntoIterator<Item = f32>) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for v in values {
+            for b in v.to_bits().to_le_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    /// The passes give, bit for bit, what kerf-compose's CPU copies gave before they were
+    /// replaced by these (a picture drawn without a GPU stays the picture it was, and the GPU
+    /// passes are checked against these). The inputs use no `sin`/`cos`, whose last bit differs
+    /// between platforms' maths libraries.
+    #[test]
+    fn the_passes_give_what_the_compositor_drew_before() {
+        let img = picture(160, 120, 77);
+        for (sigma, repeat_edge, want) in [
+            (3.0f32, true, 0x1a16_160c_12ac_31b3u64),
+            (12.0, false, 0xfdfc_1515_8f78_9386),
+            (40.0, true, 0x718d_a15d_f1c4_b1d7),
+        ] {
+            let out = dual_kawase_blur(&img, sigma, repeat_edge);
+            assert_eq!(digest(out.px), want, "kawase sigma={sigma} {repeat_edge}");
+        }
+        // Square, as every kernel the compositor decomposes is: its copy always diagonalised
+        // the width's Gram matrix, where this one takes the smaller of the two.
+        let kernel: Vec<f32> = (0..9u32 * 9)
+            .map(|i| hash_noise(i % 9, i / 9, 3) + 0.05)
+            .collect();
+        let Some(psf) = LowRankPsf::decompose(&kernel, 9, 9, 3) else {
+            panic!("a 9 × 9 kernel decomposes");
+        };
+        let components = psf.components.iter().flat_map(|(s, u, v)| {
+            std::iter::once(*s)
+                .chain(u.iter().copied())
+                .chain(v.iter().copied())
+        });
+        assert_eq!(digest(components), 0x271b_ed7a_3d1e_fd42);
+        for (repeat_edge, want) in [
+            (true, 0x0a65_0dfc_3f37_9a61u64),
+            (false, 0x3b4a_618e_b957_3c4c),
+        ] {
+            let out = convolve_low_rank_psf(&img, &psf, repeat_edge);
+            assert_eq!(digest(out.px), want, "psf {repeat_edge}");
+        }
+        let spec = BloomSpec {
+            threshold: 0.6,
+            knee: 0.3,
+            intensity: 0.9,
+            radius: 20.0,
+            scatter: 0.5,
+            anamorphic: 0.4,
+            tint: [1.0, 0.9, 0.7],
+        };
+        assert_eq!(
+            digest(anamorphic_bloom(&img, spec).px),
+            0x19f5_731c_83d4_a37f
+        );
+    }
+}

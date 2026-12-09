@@ -5871,7 +5871,7 @@ mod tests {
         //    variance scaling with target sigma across large radii (16, 32, 64 px).
         let img = test_picture(160, 120, 0.17);
         for &sigma in &[12.0f32, 28.0] {
-            let cpu = pyramid::dual_kawase_blur_cpu(&img, sigma, true);
+            let cpu = kerf_raster::pyramid::dual_kawase_blur(&img, sigma, true);
             let mut f = gpu.frame();
             let p = f.image(&img);
             let blurred = f.dual_kawase_blur(p, sigma, true).expect("kawase blur");
@@ -5932,14 +5932,15 @@ mod tests {
         //      dense O(r^2) 2D PSF ground truth
         //    - Preserves constant premultiplied color identically (< 1e-5)
         let (anamo_k, aw, ah) = pyramid::anamorphic_bokeh_psf(9.0, 4.0, 0.45, 0.35);
-        let psf_anamo = pyramid::LowRankPsf::decompose(&anamo_k, aw, ah, 3).expect("svd anamo");
+        let psf_anamo =
+            kerf_raster::pyramid::LowRankPsf::decompose(&anamo_k, aw, ah, 3).expect("svd anamo");
         assert!((psf_anamo.dc_sum() - 1.0).abs() < 1e-5);
         assert!(
             psf_anamo.energy_captured > 0.92,
             "low energy capture: {}",
             psf_anamo.energy_captured
         );
-        let cpu_lr = pyramid::convolve_low_rank_psf_cpu(&img, &psf_anamo, true);
+        let cpu_lr = kerf_raster::pyramid::convolve_low_rank_psf(&img, &psf_anamo, true);
         let cpu_2d = pyramid::convolve_2d_psf_cpu(&img, &anamo_k, aw, ah, true);
         let mut fp = gpu.frame();
         let pp = fp.image(&img);
@@ -5950,8 +5951,9 @@ mod tests {
         assert_close(&gpu_psf, &cpu_lr.px, 2e-4, "svd psf gpu vs cpu low-rank");
         assert_close(&gpu_psf, &cpu_2d.px, 2.5e-2, "svd psf gpu vs dense 2d");
 
-        let (hex_k, hw, hh) = pyramid::polygonal_bokeh_psf(7.0, 6, 0.25);
-        let psf_hex = pyramid::LowRankPsf::decompose(&hex_k, hw, hh, 3).expect("svd hex");
+        let (hex_k, hw, hh) = kerf_raster::pyramid::polygonal_bokeh_psf(7.0, 6, 0.25);
+        let psf_hex =
+            kerf_raster::pyramid::LowRankPsf::decompose(&hex_k, hw, hh, 3).expect("svd hex");
         assert!((psf_hex.dc_sum() - 1.0).abs() < 1e-5);
         assert!(psf_hex.energy_captured > 0.95);
         let mut fh = gpu.frame();
