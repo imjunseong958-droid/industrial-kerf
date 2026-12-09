@@ -845,12 +845,13 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), Runtim
     result
 }
 
+/// The name a file is written under before it is moved to `path`, beside it. It is one of
+/// kerfd's own `.kerf-runtime.*` names, which a project keeps out of Git, and no longer than
+/// the longest of them was: the name of the file with an id after it ran past what Windows
+/// lets a path be, in a project folder deep enough, and kerfd could not start there.
 fn atomic_temp_path(path: &Path) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state");
-    path.with_file_name(format!("{file_name}.tmp-{}", crate::author::random_id()))
+    let id = crate::author::random_id();
+    path.with_file_name(format!(".kerf-runtime.tmp-{}", &id[..12]))
 }
 
 #[cfg(not(windows))]

@@ -187,13 +187,35 @@ pub fn put(directory: &Path, bytes: &[u8]) -> Result<String, RuntimeError> {
         let _ = fs::remove_file(&staged);
         return Err(error);
     }
-    if let Err(error) = crate::store::replace_file(&staged, &folder.join(&name)) {
-        let _ = fs::remove_file(&staged);
-        return Err(error);
-    }
-    // Its name in the folder is kept as the blob is, before anything names it.
-    crate::store::sync_parent_dir(&folder);
+    place(&folder, &staged, &name)?;
     Ok(name)
+}
+
+/// Move the blob staged at `staged` into place under `name`, and drop the staged file where
+/// that cannot be done. Another put of the same bytes may be placing its own at the same
+/// moment, or reading the one it has just placed, and Windows will not replace a file someone
+/// holds open: the store holds the blob either way, so once it is there, whole, this put has
+/// done what it was asked. It is tried a few times, for the other may be half-way.
+fn place(folder: &Path, staged: &Path, name: &str) -> Result<(), RuntimeError> {
+    const TRIES: u64 = 5;
+    let mut tried = 0;
+    loop {
+        let Err(error) = crate::store::replace_file(staged, &folder.join(name)) else {
+            // Its name in the folder is kept as the blob is, before anything names it.
+            crate::store::sync_parent_dir(folder);
+            return Ok(());
+        };
+        if holds_whole(folder, name) {
+            let _ = fs::remove_file(staged);
+            return Ok(());
+        }
+        tried += 1;
+        if tried == TRIES {
+            let _ = fs::remove_file(staged);
+            return Err(error);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10 * tried));
+    }
 }
 
 /// Keep what the file at `source` holds in the store of the project in `directory`, read a
@@ -221,11 +243,8 @@ pub fn put_file(directory: &Path, source: &Path) -> Result<(String, u64), Runtim
     };
     if holds_whole(&folder, &name) {
         let _ = fs::remove_file(&staged);
-    } else if let Err(error) = crate::store::replace_file(&staged, &folder.join(&name)) {
-        let _ = fs::remove_file(&staged);
-        return Err(error);
     } else {
-        crate::store::sync_parent_dir(&folder);
+        place(&folder, &staged, &name)?;
     }
     Ok((name, length))
 }
