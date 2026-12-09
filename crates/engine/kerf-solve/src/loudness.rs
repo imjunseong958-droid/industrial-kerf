@@ -13,7 +13,6 @@ use std::path::Path;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use kerf_core::program::{compile_program, ProgramOptions};
 use kerf_media::error::{EngineError, Result};
 use kerf_media::process::ffmpeg::{resolve_ffmpeg_bin, tail};
 use kerf_media::process::sidecar::{self, CancellationToken};
@@ -157,24 +156,18 @@ pub fn measure_program_with_progress(
         return Err(EngineError::Cancelled);
     }
     let catalog = kerf_model::Catalog::builtin();
-    let heard = kerf_render::ramps::with_sound_with_catalog(project, catalog, cancellation);
-    // A cancel during a nested mix leaves that sound out: what is kept for that is not the answer.
-    if cancellation.is_cancelled() {
-        return Err(EngineError::Cancelled);
+    // The mixer reads media where they are: a path the project keeps relative is found in
+    // its folder, as FFmpeg run there finds it.
+    let mut project = project.clone();
+    if dir.is_dir() {
+        project.resolve_paths(catalog, dir);
     }
-    let compiled = compile_program(
-        &heard,
-        catalog,
-        &ProgramOptions {
-            sequence: sequence.map(str::to_owned),
-            ..ProgramOptions::default()
-        },
-    )?;
-    let duration = compiled.duration.seconds();
-    let args = measure_args(&compiled.argv)?;
-    // The same command over the same files hears the same: what an earlier
+    let sound = kerf_render::program_sound(&project, catalog, sequence, cancellation)?;
+    let duration = sound.duration.seconds();
+    let args = measure_args(&sound.argv)?;
+    // The same command over the same sound hears the same: what an earlier
     // pass kept of it in the project is the measurement.
-    let kept = crate::qc::kept::sound_file(dir, &args);
+    let kept = crate::qc::kept::sound_file(dir, &measure_args(&sound.key)?);
     let known = kept
         .as_deref()
         .and_then(|file| std::fs::read_to_string(file).ok())
@@ -183,6 +176,7 @@ pub fn measure_program_with_progress(
         on_progress(1.0);
         return Ok(loudness);
     }
+    sound.ready(cancellation)?;
     let mut command = kerf_media::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
     if dir.is_dir() {
         command.current_dir(dir);
