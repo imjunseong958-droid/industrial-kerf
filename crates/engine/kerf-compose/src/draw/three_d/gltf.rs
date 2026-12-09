@@ -1630,13 +1630,17 @@ struct File<'a> {
     pictures: std::cell::RefCell<Vec<((usize, bool), usize)>>,
     /// How many more corners' morph deltas the file's bytes justify ([`MORPHS_PER_BYTE`]).
     morphs_left: std::cell::Cell<usize>,
+    /// The primitives whose morph targets are charged to it: each once, however many nodes
+    /// show it.
+    morphs_charged: std::cell::RefCell<std::collections::HashSet<*const json::Primitive>>,
 }
 
 /// How many corners' morph deltas (24 bytes each) a byte the reader holds (the file and its
 /// buffers) justifies, past [`MORPHS_FREE`]: what reading a target takes (the corners it is
 /// drawn at, or its accessor's, where that has more) is charged before it is read, and past it
-/// the file is refused. A target names its deltas in a few bytes of JSON, and many can name one
-/// accessor, so what they ask for is held to the bytes. Targets that each have bytes of their
+/// the file is refused. A primitive is charged once, however many nodes show it, as its
+/// corners are read for each without a charge. A target names its deltas in a few bytes of
+/// JSON, and many can name one accessor, so what they ask for is held to the bytes. Targets that each have bytes of their
 /// own ask for less: floats take 12 bytes a corner, so a twelfth of a delta a byte, and with no
 /// normals, where each triangle's corners are its own, about six times that, a half.
 const MORPHS_PER_BYTE: usize = 1;
@@ -2113,6 +2117,10 @@ impl File<'_> {
         } else {
             corners.len().saturating_mul(3)
         };
+        let charged = !self
+            .morphs_charged
+            .borrow_mut()
+            .insert(std::ptr::from_ref(primitive));
         let targets: Vec<Option<Vec<Vector>>> = primitive
             .targets
             .iter()
@@ -2121,11 +2129,12 @@ impl File<'_> {
                 Some(told) => {
                     // What reading it takes, too, where its accessor has more points.
                     let read = self.json.doc.accessor(told).map_or(0, |told| told.count);
-                    let left =
-                        self.morphs_left.get().checked_sub(drawn.max(read)).ok_or(
+                    if !charged {
+                        let left = self.morphs_left.get().checked_sub(drawn.max(read)).ok_or(
                             "its morph targets ask for more than its bytes hold".to_owned(),
                         )?;
-                    self.morphs_left.set(left);
+                        self.morphs_left.set(left);
+                    }
                     self.threes(told)
                         .map(|moved| (moved.len() == points.len()).then_some(moved))
                 }
@@ -2367,6 +2376,7 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
         folder,
         pictures: std::cell::RefCell::new(Vec::new()),
         morphs_left: std::cell::Cell::new(0),
+        morphs_charged: std::cell::RefCell::new(std::collections::HashSet::new()),
     };
     for (index, buffer) in json.doc.buffers.iter().enumerate() {
         let bytes = match &buffer.uri {
