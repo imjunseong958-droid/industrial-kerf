@@ -10072,3 +10072,288 @@ fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
         "expected `proxy.stage: true` to stage `fitScene` proposal: {widened_resp}"
     );
 }
+
+#[test]
+fn proxy_vdtm_project_and_bundle_projected_trust_mcp_roundtrip() {
+    use kerf_engine::render::still::read_multipass_bundle;
+    use kerf_engine::world::scene_glb::textures::png_of;
+
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../../target/debug/kerfd{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let dir = TempDir::new().unwrap();
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"proj_bundle_mcp\"\n",
+        "sequence s1 rate=16 size=160x96 audio=48000\n",
+        "  track V1 video\n",
+        "    clip card gen=mesh@1 at=0f dur=4f\n",
+        "      set kind=box width=0.8 height=0.8 length=0.1 x=0 y=0 z=2.0\n",
+    );
+    std::fs::write(dir.path().join("project.kerf"), doc).unwrap();
+
+    // Write a solid vermilion reference observation PNG (`[220, 60, 40]`) in pure Rust.
+    let obs_w = 64u32;
+    let obs_h = 64u32;
+    let mut obs_rgb = Vec::with_capacity((obs_w * obs_h * 3) as usize);
+    for _ in 0..(obs_w * obs_h) {
+        obs_rgb.extend_from_slice(&[220, 60, 40]);
+    }
+    let obs_png = png_of(&obs_rgb, obs_w, obs_h).unwrap();
+    std::fs::write(dir.path().join("obs.png"), &obs_png).unwrap();
+
+    let router = router_on(dir.path(), Some(&kerfd));
+
+    // 1. `look(proxy={vdtm: {spec: ...}})` renders novel view RGB + epistemic trust inside project.
+    let quad_positions = json!([
+        [-0.4, -0.4, 0.4],
+        [0.4, -0.4, 0.4],
+        [0.4, 0.4, 0.4],
+        [-0.4, 0.4, 0.4]
+    ]);
+    let quad_uvs = json!([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+    let quad_tris = json!([[0, 1, 2], [0, 2, 3]]);
+
+    let vdtm_resp = ok(
+        &router,
+        "look",
+        json!({
+            "proxy": {
+                "vdtm": {
+                    "spec": {
+                        "positions": quad_positions,
+                        "triangles": quad_tris,
+                        "observations": [
+                            {
+                                "png_path": "obs.png",
+                                "camera": { "fov": 45.0, "x": -0.05, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0 }
+                            },
+                            {
+                                "png_path": "obs.png",
+                                "camera": { "fov": 45.0, "x": 0.05, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0 }
+                            }
+                        ],
+                        "novel_camera": { "fov": 45.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0 },
+                        "width": 64,
+                        "height": 64,
+                        "out": "proj/vdtm.png",
+                        "trust_out": "proj/vdtm_trust.png"
+                    }
+                }
+            }
+        }),
+    );
+    assert_eq!(vdtm_resp["vdtm"]["out"], "proj/vdtm.png");
+    assert_eq!(vdtm_resp["vdtm"]["trustOut"], "proj/vdtm_trust.png");
+    assert!(
+        vdtm_resp["vdtm"]["observedRatio"].as_f64().unwrap_or(0.0) > 0.5,
+        "vdtm must observe mesh pixels: {vdtm_resp}"
+    );
+    assert!(dir.path().join("proj/vdtm.png").is_file());
+    assert!(dir.path().join("proj/vdtm_trust.png").is_file());
+
+    // 2. `look(proxy={project: {specPath: ...}})` accepts a `kerf scene`-compatible JSON file (`"op": "project"`).
+    std::fs::create_dir_all(dir.path().join("specs")).unwrap();
+    std::fs::write(
+        dir.path().join("specs/atlas.json"),
+        serde_json::to_string_pretty(&json!({
+            "op": "project",
+            "positions": quad_positions,
+            "uvs": quad_uvs,
+            "triangles": quad_tris,
+            "observations": [{
+                "png_path": "obs_sub.png",
+                "camera": { "fov": 45.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0 }
+            }],
+            "width": 32,
+            "height": 32,
+            "out": "atlas.png",
+            "trust_out": "atlas_trust.png"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::copy(
+        dir.path().join("obs.png"),
+        dir.path().join("specs/obs_sub.png"),
+    )
+    .unwrap();
+    let proj_resp = ok(
+        &router,
+        "look",
+        json!({ "proxy": { "project": { "specPath": "specs/atlas.json" } } }),
+    );
+    assert_eq!(proj_resp["project"]["out"], "specs/atlas.png");
+    assert_eq!(proj_resp["project"]["trustOut"], "specs/atlas_trust.png");
+    assert!(
+        proj_resp["project"]["observedRatio"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.8,
+        "UV atlas projection must observe quad texels: {proj_resp}"
+    );
+
+    // 3. `render(bundle={..., projected, trust})` packs `"projected"` (RGB8) + `"trust"` (L8) into KPB1.
+    let bundle_resp = ok(
+        &router,
+        "render",
+        json!({
+            "bundle": {
+                "out": "passes/vdtm_bundle.kpb",
+                "passes": [" Clay ", "DEPTH"],
+                "width": 64,
+                "height": 64,
+                "at": "0f",
+                "projected": "proj/vdtm.png",
+                "trust": "proj/vdtm_trust.png"
+            }
+        }),
+    );
+    assert_eq!(
+        bundle_resp["bundle"]["passes"],
+        json!(["clay", "depth", "projected", "trust"])
+    );
+    let kpb = read_multipass_bundle(&dir.path().join("passes/vdtm_bundle.kpb")).unwrap();
+    let p_pass = kpb.passes.iter().find(|p| p.name == "projected").unwrap();
+    let t_pass = kpb.passes.iter().find(|p| p.name == "trust").unwrap();
+    assert_eq!((p_pass.channels, p_pass.bytes_per_channel), (3, 1));
+    assert_eq!((t_pass.channels, t_pass.bytes_per_channel), (1, 1));
+    // Center pixel hits the vermilion projected quad with strong red dominance & corroborated trust.
+    let c_idx = 32 * 64 + 32;
+    let rgb = &p_pass.data[c_idx * 3..c_idx * 3 + 3];
+    assert!(
+        rgb[0] > 180 && rgb[1] < 90 && rgb[2] < 80,
+        "center projected RGB must match vermilion observation, got {rgb:?}"
+    );
+    assert!(
+        t_pass.data[c_idx] > 120,
+        "center corroborated multi-view trust must be high, got {}",
+        t_pass.data[c_idx]
+    );
+    // Corner pixel misses the quad -> unobserved trust == 0.
+    assert_eq!(t_pass.data[0], 0, "background corner trust must be 0");
+
+    // 4. Security: path escapes (`..`, absolute, `project.kerf` / hidden runtime overwrite,
+    //    dangling symlink, and staged external `media add` bypass) are all rejected cleanly.
+    let outside = TempDir::new().unwrap();
+    let outside_png = outside.path().join("secret.png");
+    std::fs::write(&outside_png, &obs_png).unwrap();
+
+    for bad_out in [
+        "../escape.png",
+        "/tmp/escape.png",
+        "project.kerf",
+        ".kerf/evil.png",
+    ] {
+        let esc_vdtm = error(
+            &router,
+            "look",
+            json!({
+                "proxy": {
+                    "vdtm": {
+                        "spec": {
+                            "positions": quad_positions,
+                            "triangles": quad_tris,
+                            "observations": [{ "png_path": "obs.png" }],
+                            "width": 16,
+                            "height": 16,
+                            "out": bad_out
+                        }
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            esc_vdtm["code"], "INVALID_ARGUMENTS",
+            "bad_out `{bad_out}` must be rejected: {esc_vdtm}"
+        );
+    }
+
+    let esc_spec = error(
+        &router,
+        "look",
+        json!({ "proxy": { "project": { "specPath": "../escape.json" } } }),
+    );
+    assert_eq!(esc_spec["code"], "INVALID_ARGUMENTS", "{esc_spec}");
+
+    for bad_proj in ["../escape.png", outside_png.to_str().unwrap()] {
+        let esc_bundle = error(
+            &router,
+            "render",
+            json!({
+                "bundle": {
+                    "out": "passes/bad.kpb",
+                    "passes": ["clay"],
+                    "at": "0f",
+                    "projected": bad_proj
+                }
+            }),
+        );
+        assert_eq!(esc_bundle["code"], "INVALID_ARGUMENTS", "{esc_bundle}");
+    }
+
+    // Staged `media add` pointing outside the project cannot exfiltrate via `bundle.projected`.
+    let staged = ok(
+        &router,
+        "edit",
+        json!({
+            "script": format!(
+                "media add leak path={:?} rate=16 dur=1f video=64x64",
+                outside_png.to_string_lossy()
+            )
+        }),
+    );
+    let prop_id = staged["proposal"].as_str().unwrap();
+    let esc_media = error(
+        &router,
+        "render",
+        json!({
+            "proposal": prop_id,
+            "bundle": {
+                "out": "passes/leak.kpb",
+                "passes": ["clay"],
+                "at": "0f",
+                "projected": "leak"
+            }
+        }),
+    );
+    assert_eq!(
+        esc_media["code"], "INVALID_ARGUMENTS",
+        "external media-id bypass must be rejected: {esc_media}"
+    );
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("esc_link")).unwrap();
+        let esc_sym = error(
+            &router,
+            "render",
+            json!({
+                "bundle": {
+                    "out": "passes/sym.kpb",
+                    "passes": ["clay"],
+                    "at": "0f",
+                    "projected": "esc_link/secret.png"
+                }
+            }),
+        );
+        assert_eq!(esc_sym["code"], "INVALID_ARGUMENTS", "{esc_sym}");
+    }
+
+    // Invalid zero / huge bundle dimensions are rejected cleanly.
+    let bad_dims = error(
+        &router,
+        "render",
+        json!({
+            "bundle": {
+                "out": "passes/huge.kpb",
+                "passes": ["clay"],
+                "width": 100000,
+                "height": 64,
+                "at": "0f"
+            }
+        }),
+    );
+    assert_eq!(bad_dims["code"], "INVALID_ARGUMENTS", "{bad_dims}");
+}

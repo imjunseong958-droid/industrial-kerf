@@ -8,7 +8,7 @@ use kerf_engine::render::still::{write_multipass_bundle_with_catalog, MultipassB
 use kerf_model::Time;
 use kerf_runtime::{ErrorCode, RenderJob, RenderQuality, RenderRange, RenderStatus};
 use serde_json::{json, Value};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 impl KerfMcpRouter {
     /// Start a render job of the project, or of a pending proposal, in the
@@ -161,18 +161,35 @@ impl KerfMcpRouter {
                 "`render.bundle.out` must be a project-relative `.kpb` path",
             ));
         }
-        let rel_path = Path::new(rel);
-        if rel_path.is_absolute()
-            || rel_path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-        {
+        let out_path = super::projection::validate_safe_output_path(
+            &self.dir,
+            &self.dir,
+            "bundle.out",
+            Path::new(rel),
+            &["kpb"],
+        )?;
+        let width = b.width.unwrap_or(320);
+        let height = b.height.unwrap_or(192);
+        let fps = b.fps.unwrap_or(16);
+        let frame_count = b.frames.unwrap_or(9);
+        if width == 0 || width > 8192 || height == 0 || height > 8192 {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                format!("`bundle.out` must be a relative path inside the project folder: `{rel}`"),
+                format!("`bundle` dimensions {width}x{height} must be within 1..=8192"),
             ));
         }
-        let out_path = self.dir.join(rel_path);
+        if fps == 0 || fps > 240 {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!("`bundle.fps` ({fps}) must be within 1..=240"),
+            ));
+        }
+        if frame_count == 0 || frame_count > 4096 {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!("`bundle.frames` ({frame_count}) must be within 1..=4096"),
+            ));
+        }
         let catalog = self.catalog();
         let (revision, project) = self.project_at(proposal)?;
         let mut resolved = project.clone();
@@ -203,7 +220,8 @@ impl KerfMcpRouter {
         } else {
             b.passes.clone()
         };
-        let mut pass_specs: Vec<(&str, kerf_compose::Pass)> = Vec::with_capacity(names.len());
+        let mut pass_specs: Vec<(&'static str, kerf_compose::Pass)> =
+            Vec::with_capacity(names.len());
         for name in &names {
             let p =
                 kerf_compose::Pass::parse(&name.trim().to_ascii_lowercase()).ok_or_else(|| {
@@ -212,20 +230,61 @@ impl KerfMcpRouter {
                         format!("unknown bundle pass `{}`", name.trim()),
                     )
                 })?;
-            pass_specs.push((name.as_str(), p));
+            pass_specs.push((p.name(), p));
         }
+        let size = (width, height);
+        let mut owned_extras = Vec::new();
+        if let Some(projected) = b.projected.as_deref() {
+            owned_extras.push(super::projection::load_bundle_extra_pass(
+                &project,
+                &self.dir,
+                "bundle.projected",
+                projected,
+                &kerf_engine::KpbExtraLoadOptions {
+                    name: "projected",
+                    target_size: size,
+                    fps,
+                    frame_count,
+                    still_at,
+                    channels: 3,
+                    nearest: false,
+                },
+            )?);
+        }
+        if let Some(trust) = b.trust.as_deref() {
+            owned_extras.push(super::projection::load_bundle_extra_pass(
+                &project,
+                &self.dir,
+                "bundle.trust",
+                trust,
+                &kerf_engine::KpbExtraLoadOptions {
+                    name: "trust",
+                    target_size: size,
+                    fps,
+                    frame_count,
+                    still_at,
+                    channels: 1,
+                    nearest: false,
+                },
+            )?);
+        }
+        let extra_passes: Vec<_> = owned_extras
+            .iter()
+            .map(kerf_engine::OwnedKpbExtraPass::as_kpb)
+            .collect();
         let rep = write_multipass_bundle_with_catalog(
             &resolved,
             &catalog,
             &MultipassBundleSpec {
                 sequence: Some(seq_id),
                 passes: &pass_specs,
-                size: (b.width.unwrap_or(320), b.height.unwrap_or(192)),
-                fps: b.fps.unwrap_or(16),
-                frame_count: b.frames.unwrap_or(9),
+                size,
+                fps,
+                frame_count,
                 still_at,
                 include_clean_bg: b.include_bg.unwrap_or(false),
                 clean_plate: b.clean_plate.unwrap_or(false),
+                extra_passes: &extra_passes,
             },
             &out_path,
         )

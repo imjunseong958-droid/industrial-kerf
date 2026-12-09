@@ -1957,6 +1957,251 @@ class ProxyVfxTest(unittest.TestCase):
                     self.assertIsNone(call_g_f["bg_frames"])
                     self.assertEqual(spy_read.call_count, 0)
 
+    def test_projected_epistemic_gating_and_kpb_unpacking_in_wan_vace(self):
+        """`wan_vace` unpacks `"projected"` + `"trust"` from KPB1 (or standalone guides) and
+        applies $C^1$ Hermite epistemic gating so high-trust projected appearance overrides the
+        structural clay guide while unobserved pixels fall back to clay for diffusion inpainting."""
+        self.assertIn("guide_projected", wan_vace.SPEC["reads"])
+        self.assertIn("projected_weight", wan_vace.SPEC["more"])
+        self.assertIn("projected_trust_threshold", wan_vace.SPEC["more"])
+        self.assertIn("projected_weight", solar_renderer.SPEC["more"])
+        self.assertIn("projected_trust_threshold", solar_renderer.SPEC["more"])
+        solar_payload = solar_renderer.build_payload(
+            {
+                "guide": "clay.mp4",
+                "guides": {"projected": "vdtm.png", "trust": "trust.png"},
+                "more": {"projected_weight": 0.75, "projected_trust_threshold": 0.2},
+            },
+            "out.mp4",
+        )
+        self.assertAlmostEqual(solar_payload["projected_weight"], 0.75)
+        self.assertAlmostEqual(solar_payload["projected_trust_threshold"], 0.2)
+
+        try:
+            import struct
+            import numpy as np
+            from PIL import Image
+            from unittest import mock
+        except ImportError:
+            self.skipTest("PIL/numpy not installed in this Python environment")
+
+        # 1. Pure mathematical invariants of `apply_projected_epistemic_gating`.
+        f0 = Image.new("RGB", (6, 2), (10, 20, 30))
+        clay = Image.new("RGB", (6, 2), (100, 100, 100))
+        proj_arr = np.zeros((2, 6, 3), dtype=np.uint8)
+        proj_arr[:, 0:2, :] = (240, 40, 20)   # unobserved (trust=0)
+        proj_arr[:, 2:4, :] = (200, 200, 200) # midpoint trust
+        proj_arr[:, 4:6, :] = (0, 0, 0)       # genuinely black observed surface (trust=255)
+        proj = Image.fromarray(proj_arr, mode="RGB")
+
+        trust_arr = np.zeros((2, 6), dtype=np.uint8)
+        trust_arr[:, 0:2] = 25   # t ≈ 0.098 <= tau=0.20 -> gate = 0
+        trust_arr[:, 2:4] = 153  # t = 0.60 = (0.20 + 1.0)/2 -> u = 0.5 -> Hermite = 0.5
+        trust_arr[:, 4:6] = 255  # t = 1.0 -> gate = 1.0
+        trust = Image.fromarray(trust_arr, mode="L")
+
+        gated = wan_vace.apply_projected_epistemic_gating(
+            [f0, clay],
+            [proj, proj],
+            trust_frames=[trust, trust],
+            keep_first=True,
+            trust_threshold=0.20,
+            weight=1.0,
+        )
+        self.assertTrue(np.array_equal(np.asarray(gated[0]), np.asarray(f0)))
+        arr = np.asarray(gated[1])
+        # Low-trust pixels stay verbatim clay (100, 100, 100).
+        self.assertTrue(np.all(arr[:, 0:2, :] == 100), arr[:, 0:2])
+        # Midpoint trust blends 50% between clay=100 and proj=200 -> 150.
+        self.assertTrue(np.all(np.abs(arr[:, 2:4, :].astype(int) - 150) <= 1), arr[:, 2:4])
+        # High-trust genuinely black projected pixel overrides clay -> (0, 0, 0).
+        self.assertTrue(np.all(arr[:, 4:6, :] == 0), arr[:, 4:6])
+
+        # Without trust_frames: non-black support fallback keeps black pixels as clay.
+        gated_no_trust = wan_vace.apply_projected_epistemic_gating(
+            [clay],
+            [proj],
+            trust_frames=None,
+            keep_first=False,
+            weight=1.0,
+        )
+        arr_nt = np.asarray(gated_no_trust[0])
+        self.assertTrue(np.all(arr_nt[:, 0:2, :] == (240, 40, 20)), arr_nt[:, 0:2])
+        self.assertTrue(np.all(arr_nt[:, 4:6, :] == 100), arr_nt[:, 4:6])
+
+        # 2. Full `wan_vace.generate` integration reading `projected` + `trust` directly from KPB1.
+        with tempfile.TemporaryDirectory() as tmp:
+            bw, bh, bf = 32, 16, 1
+            clay_bytes = np.full((bf, bh, bw, 3), 120, dtype=np.uint8).tobytes()
+            proj_kpb = np.zeros((bf, bh, bw, 3), dtype=np.uint8)
+            proj_kpb[:, :, :16, :] = (230, 50, 40)   # left: observed red
+            proj_kpb[:, :, 16:, :] = (40, 50, 230)   # right: unobserved blue
+            trust_kpb = np.zeros((bf, bh, bw, 1), dtype=np.uint8)
+            trust_kpb[:, :, :16, :] = 255            # left: trusted
+            trust_kpb[:, :, 16:, :] = 0              # right: untrusted
+
+            def pack_kpb(path, entries):
+                hdr = bytearray(b"KPB1" + struct.pack("<IIIII", bw, bh, bf, 16, len(entries)))
+                body = bytearray()
+                for name, ch, bpc, raw in entries:
+                    nb = name.encode("utf-8")
+                    hdr.append(len(nb))
+                    hdr.extend(nb)
+                    hdr.extend(bytes([ch, bpc]))
+                    hdr.extend(struct.pack("<Q", len(raw)))
+                    body.extend(raw)
+                with open(path, "wb") as f:
+                    f.write(hdr)
+                    f.write(body)
+
+            kpb_path = os.path.join(tmp, "proj.kpb")
+            pack_kpb(
+                kpb_path,
+                [
+                    ("clay", 3, 1, clay_bytes),
+                    ("projected", 3, 1, proj_kpb.tobytes()),
+                    ("trust", 1, 1, trust_kpb.tobytes()),
+                ],
+            )
+            decoded = wan_vace.read_kpb_bundle(kpb_path, bw, bh, bf)
+            self.assertIn("projected", decoded)
+            self.assertIn("trust", decoded)
+            self.assertEqual(decoded["projected"][0].mode, "RGB")
+            self.assertEqual(decoded["trust"][0].mode, "L")
+
+            class _Cfg:
+                patch_size = (1, 2, 2)
+                vace_layers = (0,)
+
+            class _Tr:
+                config = _Cfg()
+
+                def register_forward_pre_hook(self, fn, with_kwargs=True):
+                    class _H:
+                        def remove(self):
+                            pass
+
+                    return _H()
+
+            class _Pipe:
+                transformer = _Tr()
+
+            captured = []
+
+            def fake_run_vace_cached(pipe, **kw):
+                captured.append(kw)
+                return (
+                    np.full((kw["count"], kw["height"], kw["width"], 3), 0.5, dtype=np.float32),
+                    {"warm_started": False, "decode_mode": kw["decode_mode"]},
+                )
+
+            out_png = os.path.join(tmp, "out.png")
+            with (
+                mock.patch.object(wan_vace, "prepare", return_value=_Pipe()),
+                mock.patch.object(wan_vace, "_encode_prompt_cached", return_value=("pe", "npe")),
+                mock.patch.object(wan_vace, "_run_vace_cached", side_effect=fake_run_vace_cached),
+            ):
+                wan_vace.generate(
+                    {
+                        "guide": kpb_path,
+                        "guides": {"bundle": kpb_path},
+                        "prompt": "camera projection test",
+                        "size": [bw, bh],
+                        "seed": 7,
+                        "more": {
+                            "preview": "true",
+                            "trust_mode": "pixel",
+                            "trust_floor": 0.5,
+                            "projected_weight": 1.0,
+                            "projected_trust_threshold": 0.15,
+                        },
+                    },
+                    out_png,
+                    lambda *_: None,
+                    lambda: False,
+                )
+            self.assertEqual(len(captured), 1)
+            vid_arr = np.asarray(captured[0]["video"][0], dtype=np.uint8)
+            # Left half (trust=255) carries calibrated projected red (230, 50, 40) verbatim.
+            self.assertEqual(tuple(vid_arr[4, 4].tolist()), (230, 50, 40))
+            # Right half (trust=0) rejected projected blue, stayed clay=120, then pixel trust_floor=0.5
+            # blended 127 + 0.5 * (120 - 127) = 123.5 -> 124 (not blue!).
+            self.assertLess(int(vid_arr[4, 24, 2]), 135)
+            self.assertGreater(int(vid_arr[4, 24, 0]), 115)
+
+            # 3. Clay-less KPB1 (`projected` + `trust` only, string-valued `more`) must fall back
+            #    to neutral gray (127) rather than aliasing `projected` or mutating `bundle_passes`.
+            kpb_clayless = os.path.join(tmp, "clayless.kpb")
+            pack_kpb(
+                kpb_clayless,
+                [
+                    ("projected", 3, 1, proj_kpb.tobytes()),
+                    ("trust", 1, 1, trust_kpb.tobytes()),
+                ],
+            )
+            captured.clear()
+            with (
+                mock.patch.object(wan_vace, "prepare", return_value=_Pipe()),
+                mock.patch.object(wan_vace, "_encode_prompt_cached", return_value=("pe", "npe")),
+                mock.patch.object(wan_vace, "_run_vace_cached", side_effect=fake_run_vace_cached),
+            ):
+                wan_vace.generate(
+                    {
+                        "guide": kpb_clayless,
+                        "guides": {"bundle": kpb_clayless},
+                        "prompt": "clayless projection test",
+                        "size": [bw, bh],
+                        "seed": 7,
+                        "more": {
+                            "preview": "true",
+                            "projected_weight": "1.0",
+                            "projected_trust_threshold": "0.15",
+                        },
+                    },
+                    out_png,
+                    lambda *_: None,
+                    lambda: False,
+                )
+            cl_arr = np.asarray(captured[0]["video"][0], dtype=np.uint8)
+            self.assertEqual(tuple(cl_arr[4, 4].tolist()), (230, 50, 40))
+            self.assertEqual(tuple(cl_arr[4, 24].tolist()), (127, 127, 127))
+
+            # 4. Edge-case guards: threshold >= 1.0 disables projection, NaN raises ValueError,
+            #    occ_list preserves neutral-gray halo outside foreground, and lock_slices locks all
+            #    overlap causal VAE slices.
+            gated_t1 = wan_vace.apply_projected_epistemic_gating(
+                [clay], [proj], trust_frames=[trust], trust_threshold=1.0, weight=1.0
+            )
+            self.assertTrue(np.array_equal(np.asarray(gated_t1[0]), np.asarray(clay)))
+            with self.assertRaises(ValueError):
+                wan_vace.apply_projected_epistemic_gating([clay], [proj], weight=float("nan"))
+            with self.assertRaises(ValueError):
+                wan_vace.apply_projected_epistemic_gating([clay], [proj], trust_threshold=float("nan"))
+            occ = np.zeros((2, 6), dtype=bool)
+            occ[:, 4:6] = True
+            gated_occ = wan_vace.apply_projected_epistemic_gating(
+                [clay], [proj], trust_frames=[Image.new("L", (6, 2), 255)], occ_list=[occ]
+            )
+            occ_arr = np.asarray(gated_occ[0])
+            self.assertTrue(np.all(occ_arr[:, 0:4, :] == 100), "outside occ_list must remain untouched")
+            self.assertTrue(np.all(occ_arr[:, 4:6, :] == 0), "inside occ_list receives projection")
+
+            _, boundary = wan_vace.build_latent_spatial_grid(
+                [Image.new("L", (16, 16), 0)] * 9, 9, 1, 4, 4, 4, keep_first=True, lock_slices=2
+            )
+            # 1 ref + 2 locked overlap slices = 3 boundary slices pinned True; slice 3 is generated.
+            self.assertTrue(bool(boundary[:3].all()))
+            self.assertFalse(bool(boundary[3].any()))
+
+            # 5. `solar_renderer.build_payload` rejects NaN/non-numeric options and detects KPB1 in guide.
+            with self.assertRaises(RuntimeError):
+                solar_renderer.build_payload({"more": {"projected_weight": "nan"}}, "out.mp4")
+            with self.assertRaises(RuntimeError):
+                solar_renderer.build_payload({"more": {"projected_trust_threshold": "abc"}}, "out.mp4")
+            kpb_payload = solar_renderer.build_payload({"guide": kpb_path}, "out.mp4")
+            self.assertEqual(kpb_payload["guide_bundle"], kpb_path)
+            self.assertIsNone(kpb_payload["guide_clay"])
+
 
 if __name__ == "__main__":
     unittest.main()

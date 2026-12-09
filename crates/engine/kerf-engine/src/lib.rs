@@ -12,7 +12,11 @@ pub use kerf_media::{error, media, process};
 pub use kerf_oracle as oracle;
 pub use kerf_recipe as recipe;
 pub use kerf_render as render;
+pub use kerf_world as world;
 pub mod analysis;
+pub mod bundle_io;
+
+pub use bundle_io::{load_kpb_extra_pass, KpbExtraLoadOptions, OwnedKpbExtraPass};
 
 pub use analysis::loudness::{measure_file, measure_program, Loudness};
 pub use analysis::qc::{picture_qc, PictureCheck, PictureQc, QcRange};

@@ -129,6 +129,12 @@ pub(crate) struct BundleArgs {
     /// Run zero-model PGL(3) clean-plate reconstruction + harmonic PDE fill on `"bg"` and pack foreground erasure `"mask"`.
     #[arg(long)]
     pub(crate) clean_plate: bool,
+    /// Optional projected-appearance PNG or video (e.g. from `kerf scene` `op: "vdtm"`) packed as `"projected"` (RGB8).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) projected: Option<PathBuf>,
+    /// Optional epistemic trust PNG or video (continuous `0` = unobserved .. `255` = observed, e.g. from `kerf scene` `op: "vdtm"`/`"project"`) packed as `"trust"` (L8).
+    #[arg(long, value_name = "PATH")]
+    pub(crate) trust: Option<PathBuf>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -456,6 +462,54 @@ pub(crate) fn run_bundle(args: &BundleArgs, requested_dir: Option<&Path>) -> Res
     {
         std::fs::create_dir_all(parent)?;
     }
+    let proj_dir = project_folder(&path);
+    let resolve_extra = |p: &Path| -> PathBuf {
+        if p.is_file() || p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let under_proj = proj_dir.join(p);
+            if under_proj.is_file() {
+                under_proj
+            } else {
+                p.to_path_buf()
+            }
+        }
+    };
+    let mut owned_extras = Vec::new();
+    if let Some(projected) = args.projected.as_deref() {
+        let src = resolve_extra(projected);
+        owned_extras.push(kerf_engine::load_kpb_extra_pass(
+            &src,
+            &kerf_engine::KpbExtraLoadOptions {
+                name: "projected",
+                target_size: size,
+                fps,
+                frame_count,
+                still_at,
+                channels: 3,
+                nearest: false,
+            },
+        )?);
+    }
+    if let Some(trust) = args.trust.as_deref() {
+        let src = resolve_extra(trust);
+        owned_extras.push(kerf_engine::load_kpb_extra_pass(
+            &src,
+            &kerf_engine::KpbExtraLoadOptions {
+                name: "trust",
+                target_size: size,
+                fps,
+                frame_count,
+                still_at,
+                channels: 1,
+                nearest: false,
+            },
+        )?);
+    }
+    let extra_passes: Vec<_> = owned_extras
+        .iter()
+        .map(kerf_engine::OwnedKpbExtraPass::as_kpb)
+        .collect();
     let report = write_multipass_bundle_with_catalog(
         &project,
         &catalog,
@@ -468,6 +522,7 @@ pub(crate) fn run_bundle(args: &BundleArgs, requested_dir: Option<&Path>) -> Res
             still_at,
             include_clean_bg: args.include_bg,
             clean_plate: args.clean_plate,
+            extra_passes: &extra_passes,
         },
         &args.out,
     )?;

@@ -18,6 +18,7 @@ mod mesh;
 mod neural_preview;
 mod preview;
 mod project;
+mod projection;
 mod proxy;
 mod readings;
 mod render;

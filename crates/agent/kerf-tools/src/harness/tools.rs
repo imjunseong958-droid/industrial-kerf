@@ -256,7 +256,7 @@ pub(super) struct LookInput {
     pub(super) takes: Option<String>,
     /// Physics/camera/avoidance solver (`clip`+`target`+`at`, `follow`, `cameraPath`, or `separate`). See `help: "direct"`.
     pub(super) direct: Option<DirectInput>,
-    /// Fit an authored 3D proxy to the reference and check it (`compare`, `fitScene`, `autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`/`fitTrack`, `refs`, `trustOut`). See `help: "proxy"`.
+    /// Fit an authored 3D proxy to the reference and check it (`compare`, `fitScene`, `autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`/`fitTrack`, `refs`, `trustOut`, `project`, `vdtm`). See `help: "proxy"`.
     pub(super) proxy: Option<ProxyInput>,
     /// Differentiable ASC CDL auto-grade solver (`clip`, `targetAt`/`targetMedia`) → `fx kernel.fx@1 stdlib="grade.cdl"` script.
     #[serde(rename = "matchGrade")]
@@ -685,6 +685,20 @@ pub(crate) struct FitNumbersInput {
     pub(crate) stand: bool,
 }
 
+/// Input for sandboxed multi-frame camera projection (`proxy.project`) or UV-free novel-view VDTM
+/// rendering (`proxy.vdtm`). Provide either inline `spec` JSON or a project-relative `specPath`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct ProxySpecInput {
+    /// Inline JSON specification matching `kerf scene` `op: "project"` / `op: "vdtm"` (every input
+    /// and output path must stay relative inside the project folder).
+    pub(crate) spec: Option<Value>,
+    /// Project-relative path to a JSON spec file on disk (compatible with `kerf scene <spec.json>`).
+    #[serde(rename = "specPath")]
+    pub(crate) spec_path: Option<String>,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
@@ -734,6 +748,10 @@ pub(crate) struct ProxyInput {
     /// Project-relative output path for the trust map video.
     #[serde(rename = "trustOut")]
     pub(crate) trust_out: Option<String>,
+    /// Multi-frame calibrated camera projection onto an authored mesh's UV atlas (`op: "project"`), writing projected radiance, epistemic trust, residual, and optional specular/SH/intrinsic outputs inside the project folder.
+    pub(crate) project: Option<ProxySpecInput>,
+    /// UV-free render-time novel-view camera projection (`op: "vdtm"`) via BVH + Unstructured Lumigraph Rendering + depth-gated EWA, writing projected novel-view RGB and epistemic trust maps inside the project folder.
+    pub(crate) vdtm: Option<ProxySpecInput>,
     /// Stage the generated edit script immediately as a reviewable proposal.
     #[serde(default)]
     pub(crate) stage: bool,
@@ -856,7 +874,7 @@ pub(super) struct RenderInput {
     /// Export timeline file (`otio` or `fcpxml`) to `deliveries/` instead of rendering; report `notCarried`.
     #[schemars(extend("enum" = kerf_interchange::Format::ALL.map(kerf_interchange::Format::name)))]
     pub(super) handoff: Option<String>,
-    /// Single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `includeBg`, `cleanPlate`) instead of video rendering.
+    /// Single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `includeBg`, `cleanPlate`, `projected`, `trust`) instead of video rendering.
     pub(super) bundle: Option<BundleInput>,
 }
 
@@ -930,6 +948,10 @@ pub(crate) struct BundleInput {
     /// Synthesize a ghost-free inpainted clean plate behind moving foreground meshes.
     #[serde(rename = "cleanPlate")]
     pub(crate) clean_plate: Option<bool>,
+    /// Optional project-relative PNG/video path or media id for projected appearance packed as `"projected"` (RGB8).
+    pub(crate) projected: Option<String>,
+    /// Optional project-relative PNG/video path or media id for epistemic trust packed as `"trust"` (L8).
+    pub(crate) trust: Option<String>,
 }
 
 // Zero-model GRIC SO(3)/SE(3) camera tracking -> `gen=camera@1` keyframes.

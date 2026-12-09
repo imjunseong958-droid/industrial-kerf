@@ -26,7 +26,7 @@ import threading
 # minutes for the VAE's; FAST takes the first that works.
 os.environ.setdefault("MIOPEN_FIND_MODE", "FAST")
 
-from . import BG, BUNDLE, MASK, TRUST, Stopped  # noqa: E402
+from . import BG, BUNDLE, MASK, PROJECTED, TRUST, Stopped  # noqa: E402
 
 NAME = "wan-vace"
 WIDTH, HEIGHT = 832, 480
@@ -44,7 +44,7 @@ NEGATIVE = (
 )
 
 SPEC = {
-    "about": "Wan 2.1 VACE 1.3B: multi-pass 3D guide (clay + depth + normals + motion + ids) with Lagrangian homotopy preview",
+    "about": "Wan 2.1 VACE 1.3B: multi-pass 3D guide (clay + depth + normals + motion + ids + optional projected appearance) with Lagrangian homotopy preview",
     "size": [WIDTH, HEIGHT],
     "rate": RATE,
     "seconds": SECONDS,
@@ -58,6 +58,7 @@ SPEC = {
         "guide_motion",
         "guide_ids",
         f"guide_{TRUST}",
+        f"guide_{PROJECTED}",
         "first",
         "ref",
         # Of a region only what it says it is, which the prompt ends with (`prompt_of`): where
@@ -70,6 +71,8 @@ SPEC = {
         "strength": 1.0,
         "trust_floor": 0.35,
         "trust_mode": "latent",
+        "projected_weight": 1.0,
+        "projected_trust_threshold": 0.15,
         "coarse_cutoff": 0.0,
         "coarse_tail": 1.0,
         "multipass_fusion": 0.15,
@@ -251,15 +254,17 @@ def prompt_of(request):
     return ". ".join(part.strip().rstrip(".") for part in said if part.strip())
 
 
-def fit(image, width, height):
+def fit(image, width, height, resample=None):
     """`image` filling `width` x `height`, what is over cut off evenly."""
     from PIL import Image
 
+    if resample is None:
+        resample = Image.LANCZOS
     image = image.convert("RGB")
     scale = max(width / image.width, height / image.height)
     resized = image.resize(
         (max(width, round(image.width * scale)), max(height, round(image.height * scale))),
-        Image.LANCZOS,
+        resample,
     )
     left = (resized.width - width) // 2
     top = (resized.height - height) // 2
@@ -296,14 +301,14 @@ def _is_kpb_bundle(path):
         return False
 
 
-def read_frames(path, width, height, count):
+def read_frames(path, width, height, count, resample=None):
     """The first `count` frames of the video (or still image) at `path`, filling `width` x `height`
     at the model's rate; the last is held where it is shorter."""
     import numpy as np
     from PIL import Image
 
     if _is_still_image(path):
-        img = fit(Image.open(path), width, height)
+        img = fit(Image.open(path), width, height, resample=resample)
         return [img] * max(1, int(count))
 
     picture = (
@@ -363,6 +368,80 @@ def apply_epistemic_trust(video, trust_frames, keep_first=False, floor=0.35):
     return weighted
 
 
+def apply_projected_epistemic_gating(
+    video,
+    projected_frames,
+    trust_frames=None,
+    keep_first=False,
+    trust_threshold=0.15,
+    weight=1.0,
+    occ_list=None,
+):
+    """Blend calibrated camera-projected RGB radiance (`projected_frames`) into the structural
+    guide (`video`) using a $C^1$ Hermite smoothstep gate driven by continuous epistemic trust.
+
+    - Pixels with trust `t <= trust_threshold` (unobserved / occluded / background regions) retain
+      the structural clay/neutral guide verbatim (`gate = 0`) so diffusion inpaints them cleanly.
+    - Pixels with trust `t = 1` receive `weight * projected + (1 - weight) * guide` (100%
+      calibrated projected appearance when `weight = 1.0`, unless `trust_threshold >= 1.0`).
+    - When `occ_list` is provided (from `use_bg_preserve=True`), gating is restricted strictly to
+      occupied 3D foreground pixels so the neutral-gray edit halo and shadow apron remain clean.
+    - When `trust_frames` is `None`, falls back to a smooth noise-tolerant support ramp over
+      `max(RGB) in [2, 8]` so lossy H.264/JPEG black background noise does not bleed through.
+    - Frame 0 is preserved untouched (in RGB mode) when `keep_first=True`.
+    """
+    import numpy as np
+    from PIL import Image
+
+    w_raw = float(weight)
+    tau_raw = float(trust_threshold)
+    if not math.isfinite(w_raw):
+        raise ValueError(f"projected weight must be finite, got {weight!r}")
+    if not math.isfinite(tau_raw):
+        raise ValueError(f"projected trust_threshold must be finite, got {trust_threshold!r}")
+    if not projected_frames:
+        return [im.convert("RGB") for im in video]
+    w = max(0.0, min(1.0, w_raw))
+    has_trust = bool(trust_frames)
+    if w <= 1e-6 or (has_trust and tau_raw >= 1.0):
+        return [im.convert("RGB") for im in video]
+    tau = max(0.0, tau_raw)
+    inv_span = 1.0 / max(1.0 - tau, 1e-6)
+
+    gated = []
+    for idx, frame in enumerate(video):
+        if keep_first and idx == 0:
+            gated.append(frame.convert("RGB"))
+            continue
+        proj = projected_frames[min(idx, len(projected_frames) - 1)].convert("RGB")
+        if proj.size != frame.size:
+            proj = proj.resize(frame.size, Image.BILINEAR)
+        p = np.asarray(proj, dtype=np.float32)
+        g = np.asarray(frame.convert("RGB"), dtype=np.float32)
+        if has_trust:
+            tr = trust_frames[min(idx, len(trust_frames) - 1)].convert("L")
+            if tr.size != frame.size:
+                tr = tr.resize(frame.size, Image.BILINEAR)
+            t = np.asarray(tr, dtype=np.float32) / 255.0
+            u = np.clip((t - tau) * inv_span, 0.0, 1.0)
+            gate = w * (u * u * (3.0 - 2.0 * u))
+        else:
+            support = np.clip((p.max(axis=-1) - 2.0) / 6.0, 0.0, 1.0)
+            gate = w * support
+        if occ_list:
+            occ = np.asarray(occ_list[min(idx, len(occ_list) - 1)], dtype=bool)
+            if occ.shape != (g.shape[0], g.shape[1]):
+                occ_im = Image.fromarray(occ.astype(np.uint8) * 255, mode="L").resize(
+                    (g.shape[1], g.shape[0]), Image.NEAREST
+                )
+                occ = np.asarray(occ_im, dtype=np.uint8) > 127
+            gate = gate * occ.astype(np.float32)
+        gate3 = gate[..., None]
+        blended = np.clip((1.0 - gate3) * g + gate3 * p, 0.0, 255.0).round().astype(np.uint8)
+        gated.append(Image.fromarray(blended, mode="RGB"))
+    return gated
+
+
 def spectral_gate(sigma, cutoff=0.45, tail=0.25):
     """Smooth C^1 coarse-to-fine frequency gate g(sigma) for rectified-flow timesteps.
 
@@ -389,14 +468,16 @@ def build_latent_spatial_grid(
     w_patches,
     keep_first=True,
     floor=0.35,
+    lock_slices=None,
 ):
     """Build exact `(t_patches, h_patches, w_patches)` spatial epistemic weights and Dirichlet
     boundary mask directly on the DiT post-patch token grid.
 
-    - All `num_refs` reference slices and the Frame-0 slice (`t_p == num_refs` when `keep_first`)
-      are marked `boundary_mask = True` and held strictly at `1.0` so causal 3D VAE encoding and
-      DiT injection preserve Frame 0 with zero leakage.
-    - Generated slices `t_p > num_refs` pool the corresponding 4-frame causal VAE chunk of
+    - All `num_refs` reference slices and the locked prefix video slices (`lock_slices` if given,
+      else `1 if keep_first else 0`) are marked `boundary_mask = True` and held strictly at `1.0`
+      so causal 3D VAE encoding and DiT injection preserve Frame 0 and multi-window overlap tails
+      with zero leakage.
+    - Generated slices `t_p >= lock_end` pool the corresponding 4-frame causal VAE chunk of
       `trust_frames` onto `(h_patches, w_patches)` mapped into `[floor, 1.0]`.
     """
     import numpy as np
@@ -406,7 +487,8 @@ def build_latent_spatial_grid(
     spatial = np.ones((t_patches, h_patches, w_patches), dtype=np.float32)
     boundary = np.zeros((t_patches, h_patches, w_patches), dtype=bool)
 
-    lock_end = min(t_patches, int(num_refs) + (1 if keep_first else 0))
+    n_lock = (1 if keep_first else 0) if lock_slices is None else max(0, int(lock_slices))
+    lock_end = min(t_patches, int(num_refs) + n_lock)
     if lock_end > 0:
         boundary[:lock_end, :, :] = True
 
@@ -448,6 +530,7 @@ class LatentPrecisionController:
         trust_floor=0.35,
         coarse_cutoff=0.0,
         coarse_tail=1.0,
+        lock_slices=None,
     ):
         self.num_layers = int(num_layers)
         self.patch_size = tuple(patch_size)
@@ -455,6 +538,7 @@ class LatentPrecisionController:
         self.num_refs = int(num_refs)
         self.trust_frames = trust_frames
         self.keep_first = bool(keep_first)
+        self.lock_slices = lock_slices
         self.base_strength = float(base_strength)
         self.trust_floor = float(trust_floor)
         self.coarse_cutoff = float(coarse_cutoff)
@@ -477,6 +561,7 @@ class LatentPrecisionController:
             w_p,
             keep_first=self.keep_first,
             floor=self.trust_floor,
+            lock_slices=self.lock_slices,
         )
         spatial_t = torch.from_numpy(spatial_np.reshape(-1)).to(device=device, dtype=dtype)
         boundary_t = torch.from_numpy(boundary_np.reshape(-1)).to(device=device)
@@ -536,6 +621,7 @@ class SpectralSplitVACEController:
         lf_floor=0.85,
         energy_match=False,
         bandwidth_frames=None,
+        lock_slices=None,
     ):
         self.patch_size = tuple(patch_size)
         self.num_frames = int(num_frames)
@@ -543,6 +629,7 @@ class SpectralSplitVACEController:
         self.trust_frames = trust_frames
         self.bandwidth_frames = bandwidth_frames
         self.keep_first = bool(keep_first)
+        self.lock_slices = lock_slices
         self.trust_floor = float(trust_floor)
         self.coarse_cutoff = float(coarse_cutoff)
         self.coarse_tail = float(coarse_tail)
@@ -569,6 +656,7 @@ class SpectralSplitVACEController:
             w_p,
             keep_first=self.keep_first,
             floor=self.trust_floor,
+            lock_slices=self.lock_slices,
         )
         if self.bandwidth_frames:
             # MDL continuous-bandwidth modulation: boost HF preservation where deterministic 3D
@@ -810,28 +898,46 @@ def read_kpb_bundle(path, width, height, count):
             raise ValueError(f"truncated KPB1 payload for pass `{name}`: {path}")
         buf = memoryview(raw)[pos : pos + byte_len]
         pos += byte_len
-        if bpc == 2 and channels == 1:
-            arr16 = np.frombuffer(buf, dtype="<u2").reshape(t_avail, bh, bw).astype(np.float32) / 65535.0
-            # Auto-stretch across occupied depth pixels [p2..p98] across the whole clip so depth
-            # stays temporally consistent while utilizing full 8-bit dynamic range [0.25..1.0].
-            occ = arr16 > 1e-4
-            if occ.any():
-                vals = arr16[occ]
-                lo = float(np.percentile(vals, 2))
-                hi = float(np.percentile(vals, 98))
-                span = max(hi - lo, 1e-3)
-                stretched = np.where(occ, 0.25 + 0.75 * np.clip((arr16 - lo) / span, 0.0, 1.0), 0.0)
+        if bpc == 2:
+            arr16 = np.frombuffer(buf, dtype="<u2").reshape(t_avail, bh, bw, channels).astype(np.float32) / 65535.0
+            resample = Image.NEAREST if name in ("ids", MASK) else Image.BILINEAR
+            if channels == 1 and name in ("depth", "relative"):
+                # Auto-stretch across occupied depth pixels [p2..p98] across the whole clip so depth
+                # stays temporally consistent while utilizing full 8-bit dynamic range [0.25..1.0].
+                ch0 = arr16[:, :, :, 0]
+                occ = ch0 > 1e-4
+                if occ.any():
+                    vals = ch0[occ]
+                    lo = float(np.percentile(vals, 2))
+                    hi = float(np.percentile(vals, 98))
+                    span = max(hi - lo, 1e-3)
+                    stretched = np.where(occ, 0.25 + 0.75 * np.clip((ch0 - lo) / span, 0.0, 1.0), 0.0)
+                else:
+                    stretched = ch0
+                frames = []
+                for i in range(want):
+                    sl = stretched[min(i, t_avail - 1)]
+                    u8 = np.clip(sl * 255.0, 0.0, 255.0).round().astype(np.uint8)
+                    im = Image.fromarray(u8, mode="L")
+                    if im.size != (width, height):
+                        im = _fit_pass(im, width, height, resample)
+                    frames.append(im)
+                out[name] = frames
             else:
-                stretched = arr16
-            frames = []
-            for i in range(want):
-                sl = stretched[min(i, t_avail - 1)]
-                u8 = np.clip(sl * 255.0, 0.0, 255.0).round().astype(np.uint8)
-                im = Image.fromarray(u8, mode="L")
-                if im.size != (width, height):
-                    im = _fit_pass(im, width, height, Image.BILINEAR)
-                frames.append(im)
-            out[name] = frames
+                frames = []
+                for i in range(want):
+                    sl = arr16[min(i, t_avail - 1)]
+                    u8 = np.clip(sl * 255.0, 0.0, 255.0).round().astype(np.uint8)
+                    if channels == 3:
+                        im = Image.fromarray(u8, mode="RGB")
+                    elif channels == 4:
+                        im = Image.fromarray(u8[:, :, :3], mode="RGB")
+                    else:
+                        im = Image.fromarray(u8[:, :, 0], mode="L")
+                    if im.size != (width, height):
+                        im = _fit_pass(im, width, height, resample)
+                    frames.append(im)
+                out[name] = frames
         else:
             arr8 = np.frombuffer(buf, dtype=np.uint8).reshape(t_avail, bh, bw, channels)
             resample = Image.NEAREST if name in ("ids", MASK) else Image.BILINEAR
@@ -3684,6 +3790,8 @@ def generate(request, out, report, stopped):
     strength = number(more, "strength", 1.0)
     trust_floor = number(more, "trust_floor", 0.35)
     trust_mode = str(more.get("trust_mode") or "latent").strip().lower()
+    projected_weight = number(more, "projected_weight", 1.0)
+    projected_trust_threshold = number(more, "projected_trust_threshold", 0.15)
     coarse_cutoff = number(more, "coarse_cutoff", 0.25 if preview else 0.0)
     coarse_tail = number(more, "coarse_tail", 0.35 if preview else 1.0)
     warm_start = _flag(more, "warm_start", preview)
@@ -3702,17 +3810,29 @@ def generate(request, out, report, stopped):
     if not bundle_path and guide_is_kpb:
         bundle_path = guide
     bundle_passes = read_kpb_bundle(bundle_path, width, height, count) if bundle_path else {}
-    has_guide = bool(guide) or bool(bundle_passes)
+    has_projected_input = (
+        bool(guides.get(PROJECTED)) or bool(bundle_passes.get(PROJECTED))
+    ) and projected_weight > 1e-6
+    has_guide = bool(guide) or bool(bundle_passes) or has_projected_input
 
+    # Copy lists from `bundle_passes` so Frame-0 replacement (`video[0] = ...`) never mutates a
+    # shared pass list in place, and only select structural base passes (`clay`, `depth`, `normals`,
+    # `relative`) — never `projected`, `trust`, `ids`, `mask`, `motion`, or `bg`.
     if "clay" in bundle_passes and (not guide or guide_is_kpb):
-        video = bundle_passes["clay"]
+        video = [im.convert("RGB") for im in bundle_passes["clay"]]
     elif guide and not guide_is_kpb:
         video = read_frames(guide, width, height, count)
-    elif bundle_passes:
-        video = next(iter(bundle_passes.values()))
     else:
-        # Grey, the colour VACE reads as no guide.
-        video = [Image.new("RGB", (width, height), (127, 127, 127)) for _ in range(count)]
+        base_pass = None
+        for cand in ("clay", "depth", "normals", "relative"):
+            if cand in bundle_passes:
+                base_pass = bundle_passes[cand]
+                break
+        if base_pass is not None:
+            video = [im.convert("RGB") for im in base_pass]
+        else:
+            # Grey, the colour VACE reads as no guide.
+            video = [Image.new("RGB", (width, height), (127, 127, 127)) for _ in range(count)]
     # White where it makes the picture; black where it keeps what it is handed.
     mask = [Image.new("L", (width, height), 255) for _ in range(count)]
     first_path = request.get("first")
@@ -3730,15 +3850,22 @@ def generate(request, out, report, stopped):
         mask[0] = Image.new("L", (width, height), 0)
 
     trust_frames = None
-    if has_guide and guides.get(TRUST):
-        trust_frames = read_frames(guides[TRUST], width, height, count)
-        if trust_mode == "pixel":
-            video = apply_epistemic_trust(
-                video,
-                trust_frames,
-                keep_first=has_first,
-                floor=trust_floor,
-            )
+    if has_guide:
+        if guides.get(TRUST):
+            trust_frames = read_frames(guides[TRUST], width, height, count, resample=Image.BILINEAR)
+        elif bundle_passes.get(TRUST):
+            trust_frames = bundle_passes.get(TRUST)
+    projected_frames = (
+        read_frames(guides[PROJECTED], width, height, count, resample=Image.BILINEAR)
+        if guides.get(PROJECTED)
+        else bundle_passes.get(PROJECTED)
+    )
+    projected_active = (
+        has_guide
+        and projected_frames is not None
+        and projected_weight > 1e-6
+        and not (bool(trust_frames) and projected_trust_threshold >= 1.0)
+    )
 
     depth_frames = (
         read_frames(guides["depth"], width, height, count)
@@ -3787,7 +3914,9 @@ def generate(request, out, report, stopped):
         and bg_frames is not None
         and ids_frames is not None
     )
-    rg_handoff = _flag(more, "rg_handoff", True)
+    # When calibrated projected RGB is active, default RG fine-step handoff off (unless explicitly
+    # requested) so projected surface appearance is not zeroed out at `sigma_raw <= 0.35`.
+    rg_handoff = _flag(more, "rg_handoff", not projected_active)
     halo_px = int(number(more, "halo_px", 12))
     shadow_px = int(number(more, "shadow_px", 14))
 
@@ -3849,6 +3978,23 @@ def generate(request, out, report, stopped):
                 keep_first=has_first,
                 light_dir=lighting["light_dir"] if lighting else None,
             )
+    if projected_active:
+        video = apply_projected_epistemic_gating(
+            video,
+            projected_frames,
+            trust_frames=trust_frames,
+            keep_first=has_first,
+            trust_threshold=projected_trust_threshold,
+            weight=projected_weight,
+            occ_list=occ_list if use_bg_preserve else None,
+        )
+    if has_guide and trust_frames is not None and trust_mode == "pixel":
+        video = apply_epistemic_trust(
+            video,
+            trust_frames,
+            keep_first=has_first,
+            floor=trust_floor,
+        )
     bandwidth_frames = build_mdl_bandwidth_frames(depth_frames, normal_frames, ids_frames, count)
 
     references = [fit(Image.open(path), width, height) for path in ref_paths]
@@ -3862,7 +4008,9 @@ def generate(request, out, report, stopped):
         or (coarse_cutoff > 1e-6 and coarse_tail < 1.0 - 1e-6)
     )
 
-    def _install_controller(win_count, win_num_refs, win_trust, win_bw, win_keep_first):
+    def _install_controller(
+        win_count, win_num_refs, win_trust, win_bw, win_keep_first, win_lock_slices=None
+    ):
         if not use_ctrl:
             return None, None
         if trust_mode in ("spectral", "spectral_rms"):
@@ -3877,6 +4025,7 @@ def generate(request, out, report, stopped):
                 coarse_tail=coarse_tail,
                 energy_match=(trust_mode == "spectral_rms"),
                 bandwidth_frames=win_bw,
+                lock_slices=win_lock_slices,
             )
             ctrl.install(pipe.transformer)
             return None, ctrl
@@ -3891,6 +4040,7 @@ def generate(request, out, report, stopped):
             trust_floor=trust_floor,
             coarse_cutoff=coarse_cutoff,
             coarse_tail=coarse_tail,
+            lock_slices=win_lock_slices,
         )
         return pipe.transformer.register_forward_pre_hook(ctrl.pre_hook, with_kwargs=True), None
 
@@ -4094,8 +4244,18 @@ def generate(request, out, report, stopped):
             w_eff_refs, w_eff_ref_fps = _augment_refs_with_memory(
                 memory_bank, w_ids, w_refs, w_ref_fps, max_total=3
             )
+            win_lock_slices = (
+                1 + max(0, (ov - 1) // 4)
+                if (w_idx > 0 and ov > 0)
+                else (1 if has_first else 0)
+            )
             hook_handle, spectral_ctrl = _install_controller(
-                w_cnt, len(w_eff_refs), w_trust, w_bw, has_first or (w_idx > 0 and ov > 0)
+                w_cnt,
+                len(w_eff_refs),
+                w_trust,
+                w_bw,
+                has_first or (w_idx > 0 and ov > 0),
+                win_lock_slices=win_lock_slices,
             )
             keep_win_homotopy = bool(
                 explicit_session or edit_lambda > 0.0 or region_lambdas or checkpoint_steps or fork_branch
