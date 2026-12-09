@@ -41,6 +41,7 @@ import secrets
 import struct
 import tempfile
 import warnings
+import weakref
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
@@ -1352,26 +1353,38 @@ class WorldObject:
             _FITS[key] = known
         return known  # type: ignore[return-value]
 
+    def _drawn_pose(self, t: float) -> SE3:
+        """Where the engine has this object at `t` seconds: what its world writes of it, read as
+        the engine reads it (`World._pose_at`)."""
+        world = self._world() if getattr(self, "_world", None) is not None else None
+        if world is None or world._objects.get(self.id) is not self:
+            raise ValueError(f"object `{self.id}` is in no world, whose clip would say where it is drawn")
+        return world._pose_at(self, t)
+
     def to_world(self, point: Sequence[float], *, t: float = 0.0) -> Vec3:
         """Where a point of this object's own model is in the world at `t` seconds, in world
-        units. `point` is said as its `Scene3D` or `.glb` file says it: glTF's axes (`+Y` up,
-        `+Z` toward the viewer) in the file's units.
+        units. `point` is said as its `Scene3D` or `.glb` file says it at rest: glTF's axes
+        (`+Y` up, `+Z` toward the viewer) in the file's units, after the file's own nodes.
 
         The engine stands the middle of the file's rest box (`GlbDocument.rest_bounds`) at the
         object's place, scales the file so the box is `tall_world * scale` frame heights tall,
         turns glTF's axes into the world's (`kerf.glb.gltf_to_world`) and then turns and moves
-        it by the object's pose: `pose(t) · (s · C · (point − middle))`."""
+        it by the object's pose: `pose(t) · (s · C · (point − middle))`. The pose is the one the
+        engine draws: the clip this object's world writes, its keys on whole frames, followed
+        between them on the path the engine takes (a geodesic, or a cubic through three keys
+        or more, eased as each key says). The object must be in a world and on no parent
+        (`ValueError` otherwise)."""
         middle, tall = self._fit()
         s = self.tall_world * self.scale / tall
         local = gltf_to_world([(float(point[a]) - middle[a]) * s for a in range(3)])
-        return self.effective_pose_at(t).transform_point(local)
+        return self._drawn_pose(t).transform_point(local)
 
     def from_world(self, point: Sequence[float], *, t: float = 0.0) -> Vec3:
         """The point of this object's own model (glTF's axes, the file's units) that is at
         `point` of the world (world units) at `t` seconds: the inverse of [`to_world`]."""
         middle, tall = self._fit()
         s = self.tall_world * self.scale / tall
-        local = self.effective_pose_at(t).inverse().transform_point(point)
+        local = self._drawn_pose(t).inverse().transform_point(point)
         model = world_to_gltf(local)
         return (model[0] / s + middle[0], model[1] / s + middle[1], model[2] / s + middle[2])
 
@@ -1486,6 +1499,8 @@ class World:
         if obj.id not in self._objects:
             self._object_order.append(obj.id)
         self._objects[obj.id] = obj
+        # The world whose clip says where the object is (`WorldObject.to_world`).
+        obj._world = weakref.ref(self)
         return obj
 
     def add_light(
@@ -1857,6 +1872,55 @@ class World:
         if cache is not None:
             cache[obj.id] = rec
         return rec
+
+    def _keyed_at(self, obj: WorldObject, frame: float) -> tuple[int, float, Any] | None:
+        """`(key, how far on, easing)` of the stretch between two of the keys `_emit` writes for
+        `obj` that `frame` falls in: the index of the key it leaves, how far across in time it
+        is, and the easing that key says. None before the first key or from the last on."""
+        frames = self._emit(obj)["frames"]
+        if len(frames) < 2 or frame <= frames[0] or frame >= frames[-1]:
+            return None
+        i = max(k for k, f in enumerate(frames) if f <= frame)
+        across = (frame - frames[i]) / (frames[i + 1] - frames[i])
+        return i, across, obj._pose_easing.get(int(frames[i]), {})
+
+    def _written_pose(self, nums: Sequence[float]) -> SE3:
+        """The pose a clip's six written numbers `x y z rotate_x rotate_y rotation` say."""
+        return SE3.from_kerf_euler_deg(nums[3], nums[4], nums[5], place_in_world(nums[:3], self.aspect))
+
+    def _clip_pose_at(self, obj: WorldObject, frame: float) -> SE3:
+        """Where `obj`'s mesh clip puts it at `frame` (fractional between frames), in its
+        composed parent's frame, as the engine reads the numbers `_emit` writes: a still pose,
+        or the geodesic between the keys on either side, or, with three keys or more, the
+        cubic path through them all (`geodesic=true`, `cubic=true`), eased as the key it leaves
+        says (`geodesic_mesh_plane`)."""
+        rec = self._emit(obj)
+        keys = [(float(f), self._written_pose(nums)) for f, nums in zip(rec["frames"], rec["local"])]
+        between = self._keyed_at(obj, frame)
+        if between is None:
+            return keys[0][1] if len(keys) == 1 or frame <= keys[0][0] else keys[-1][1]
+        i, across, eased = between
+        easing = next((eased[n] for n in _OBJECT_PATH_KEYS if n in eased), None)
+        alpha = _eased(easing, across)
+        if len(keys) >= 3:
+            (f0, _), (f1, _) = keys[i], keys[i + 1]
+            return _se3_cubic(keys, frame if easing in (None, "linear") else f0 + alpha * (f1 - f0))
+        return _geodesic(keys[i][1], keys[i + 1][1], alpha)
+
+    def _pose_at(self, obj: WorldObject, t: float) -> SE3:
+        """Where the engine has `obj` in the world at `t` seconds: its clip's pose as the engine
+        reads what this world writes.
+
+        An object on a parent is refused: the engine carries a clip by its parents as layers
+        are carried (across the frame, then held in depth about each parent's middle:
+        `kerf_geom::place::Taken`), which is not the turn-and-move composition this world
+        writes a child's numbers against, so no pose here would be where it is drawn."""
+        if self._composed_parent(obj) is not None:
+            raise ValueError(
+                f"object `{obj.id}` is on a parent, which the engine carries it by as layers are carried: "
+                "where its points are drawn is not worked out here"
+            )
+        return self._clip_pose_at(obj, float(t) * self.fps)
 
     def _pose_props(self, obj: WorldObject, cache: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
         """The six pose parameters of `obj`'s clip: numbers for a still object, `{frame: number}`
@@ -3481,6 +3545,104 @@ def _easing_at_frame(val: Any, frame: int, fps: float) -> str | None:
         if max(0, _frame_of(kt, fps)) == frame:
             said = easing
     return None if said in (None, "linear") else said
+
+
+def _eased(easing: Any, t: float) -> float:
+    """How far a number has gone from its key toward the next, `t` of the way across in time,
+    as the engine eases it (`kerf_model::Interp::curve`): straight on, held, one of the named
+    easings, or a curve's four numbers `"x1,y1,x2,y2"`, which the engine keeps to 1/10000."""
+    if easing is None or easing == "linear":
+        return t
+    if easing == "hold":
+        return 0.0
+    if easing == "ease-in":
+        return t * t
+    if easing == "ease-out":
+        return 1.0 - (1.0 - t) * (1.0 - t)
+    if easing == "ease":
+        return t * t * (3.0 - 2.0 * t)
+    try:
+        x1, y1, x2, y2 = (math.copysign(math.floor(abs(float(v)) * 10_000.0 + 0.5), float(v)) / 10_000.0 for v in str(easing).split(","))
+    except ValueError:
+        return t
+
+    def cubic(a: float, b: float, s: float) -> float:
+        r = 1.0 - s
+        return 3.0 * r * r * s * a + 3.0 * r * s * s * b + s * s * s
+
+    # Where along the curve it is `t` across: it only goes forward, so halving finds it.
+    low, high = 0.0, 1.0
+    for _ in range(40):
+        middle = (low + high) / 2.0
+        if cubic(x1, x2, middle) < t:
+            low = middle
+        else:
+            high = middle
+    return cubic(y1, y2, (low + high) / 2.0)
+
+
+def _geodesic(a: SE3, b: SE3, alpha: float) -> SE3:
+    """`a · exp(alpha · log(a⁻¹ b))`, with `alpha` as it is: a curve that overshoots goes past
+    `b` (`kerf_geom::lie::Se3::interpolate`)."""
+    omega, v = a.inverse().compose(b).log()
+    return a.compose(SE3.exp(tuple(w * alpha for w in omega), tuple(x * alpha for x in v)))
+
+
+def _se3_cubic(keys: Sequence[tuple[float, SE3]], t: float) -> SE3:
+    """The cumulative cubic Hermite path on SE(3) through `keys` (time, pose) at `t`, its
+    tangents the time-weighted average of the chords on either side (each end's its chord's):
+    `kerf_geom::lie::Se3::eval_cubic_spline`, which a moving mesh with three keys or more is
+    drawn on."""
+    first_t, first = keys[0]
+    last_t, last = keys[-1]
+    if len(keys) == 1 or not math.isfinite(t) or t <= first_t:
+        return first
+    if t >= last_t:
+        return last
+    if len(keys) == 2:
+        span = last_t - first_t
+        return first if span <= 1e-12 else _geodesic(first, last, (t - first_t) / span)
+    after = next((i for i, (kt, _) in enumerate(keys) if kt > t), len(keys))
+    seg = min(max(after - 1, 0), len(keys) - 2)
+    (t0, p0), (t1, p1) = keys[seg], keys[seg + 1]
+    dt = t1 - t0
+    if dt <= 1e-12:
+        return p0
+
+    def chord(a: int, b: int) -> tuple[float, tuple[Vec3, Vec3]] | None:
+        span = keys[b][0] - keys[a][0]
+        if span <= 1e-12:
+            return None
+        omega, v = keys[a][1].inverse().compose(keys[b][1]).log()
+        return span, (tuple(w / span for w in omega), tuple(x / span for x in v))
+
+    def tangent(k: int) -> tuple[Vec3, Vec3]:
+        zero = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        if k == 0 or k == len(keys) - 1:
+            found = chord(0, 1) if k == 0 else chord(k - 1, k)
+            return found[1] if found is not None else zero
+        left, right = chord(k - 1, k), chord(k, k + 1)
+        if left is not None and right is not None:
+            (dl, xl), (dr, xr) = left, right
+            inv = 1.0 / (dl + dr)
+            return tuple(  # type: ignore[return-value]
+                tuple(a * dr * inv + b * dl * inv for a, b in zip(xl[part], xr[part])) for part in range(2)
+            )
+        found = left or right
+        return found[1] if found is not None else zero
+
+    def scaled(twist: tuple[Vec3, Vec3], k: float) -> tuple[Vec3, Vec3]:
+        return (tuple(w * k for w in twist[0]), tuple(x * k for x in twist[1]))  # type: ignore[return-value]
+
+    w1 = scaled(tangent(seg), dt / 3.0)
+    w3 = scaled(tangent(seg + 1), dt / 3.0)
+    rel = p0.inverse().compose(p1)
+    w2 = SE3.exp(*scaled(w1, -1.0)).compose(rel).compose(SE3.exp(*scaled(w3, -1.0))).log()
+    u = (t - t0) / dt
+    b1 = 1.0 - (1.0 - u) ** 3
+    b2 = 3.0 * u * u - 2.0 * u ** 3
+    b3 = u ** 3
+    return p0.compose(SE3.exp(*scaled(w1, b1))).compose(SE3.exp(*scaled(w2, b2))).compose(SE3.exp(*scaled(w3, b3)))
 
 
 def _kf_at_frame(val: Any, frame: int, fps: float, default: float) -> float:
