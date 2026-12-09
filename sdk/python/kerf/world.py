@@ -1363,7 +1363,8 @@ class WorldObject:
         if t >= track[-1][0]:
             return track[-1][1]
         # The first stretch that holds `t`, found by halving in a track in time order (every
-        # one the SDK makes is), and by looking at each in turn in one that is not.
+        # one the SDK makes is). In one that is not, halving may find another stretch that holds
+        # `t`, which is then taken; only where it finds none is each looked at in turn.
         i = bisect.bisect_left(track, t, key=lambda key: key[0]) - 1
         if i >= 0 and track[i][0] <= t <= track[i + 1][0]:
             t0, p0 = track[i]
@@ -3480,6 +3481,10 @@ class World:
             _visit(cid)
 
         poses_by_cid: dict[str, list[tuple[int, SE3]]] = {}
+        # The poses each clip says, in its parent's frame as the engine reads them there.
+        local_by_cid: dict[str, list[tuple[int, SE3]]] = {}
+        # What an object new to this world that the anchor holds no base of was settled with.
+        placed_by_cid: dict[str, tuple[set[int], set[int]]] = {}
         said_by_cid: dict[str, dict[int, tuple[float, ...]]] = {}
         for cid in ordered_cids:
             obj = self._objects[cid]
@@ -3634,6 +3639,7 @@ class World:
                     world_poses.append(
                         (frame, (took_w @ _local_of_said(local_pose, across, roll)) if took_w is not None else local_pose)
                     )
+                    local_by_cid.setdefault(cid, []).append((frame, local_pose))
                 poses_by_cid[cid] = world_poses
                 # The six numbers the document says on each key: where a clip says only some
                 # of them on the keys the world wrote, the rest are still the ones it wrote.
@@ -3648,10 +3654,7 @@ class World:
 
                 if cid in new_obj_ids:
                     # Nothing holds a base for this object: where the document puts it is its base.
-                    obj.base_track = [
-                        ((frame / fps) * obj.time_scale + obj.time_offset, w_pose) for frame, w_pose in world_poses
-                    ]
-                    obj.delta_track = [(0.0, SE3.identity())]
+                    self._place_where_said(obj, world_poses, fps)
                     p0 = world_poses[0][1].t
                     obj.mid_world = p0
                     if obj.kind == "title_3d":
@@ -3664,10 +3667,13 @@ class World:
                         obj.bbox_max = (p0[0] + half, p0[1] + half, p0[2] + half)
                 anchored = cid in new_obj_ids and isinstance(meta_objs.get(cid), dict) and "base_track" in meta_objs[cid]
                 if (cid not in new_obj_ids or all(k in oprops for k in _POSE_KEYS)) and not anchored:
-                    # (One the anchor holds the base of is settled once that base is in.)
-                    between = set(before.get("between", [])) if same_keys else set()
-                    straight = set(before.get("straight", [])) if same_keys else set()
+                    # (One the anchor holds the base of is settled once that base is in.) What a
+                    # world new to the object would write is no word of its document's.
+                    wrote_it = same_keys and cid not in new_obj_ids
+                    between = set(before.get("between", [])) if wrote_it else set()
+                    straight = set(before.get("straight", [])) if wrote_it else set()
                     self._settle_carried(obj, world_poses, between, straight, said_by_cid[cid], oprops)
+                    placed_by_cid[cid] = (between, straight)
 
         if not fresh:
             return
@@ -3722,12 +3728,26 @@ class World:
                 now = {str(f): dict(e) for f, e in sorted(obj._pose_easing.items())}
                 if "doc" not in rec or was == now:
                     obj._pose_easing = {int(f): dict(e) for f, e in said_easing.items() if isinstance(e, dict)}
-            if isinstance(rec, dict) and "base_track" in rec and cid in new_obj_ids and cid in poses_by_cid:
+            if cid not in new_obj_ids or cid not in poses_by_cid:
+                continue
+            # What its clip says is said in its parents' frame: it is placed in the world by its
+            # parents as they are now, each settled before it from its anchor, as a save carries
+            # it. (Above, a parent the anchor holds the base of was where its clip alone put it,
+            # which the five decimals of its text leave a little off.)
+            pid = composed.get(cid)
+            parent_obj = self._objects.get(pid) if pid else None
+            poses = self._said_in_world(obj, parent_obj, local_by_cid[cid]) if parent_obj is not None else poses_by_cid[cid]
+            if isinstance(rec, dict) and "base_track" in rec:
                 obj.base_track = _track_from_canon(rec["base_track"])
                 between = {int(f) for f in rec.get("between") or []}
                 said = said_by_cid.get(cid, {})
                 straight = {int(f) for f in rec.get("straight") or []}
-                self._settle_carried(obj, poses_by_cid[cid], between, straight, said, clips[cid]["props"])
+                self._settle_carried(obj, poses, between, straight, said, clips[cid]["props"])
+            elif cid in placed_by_cid and poses != poses_by_cid[cid]:
+                # Settled above against its parents as they were then: again, where they have
+                # moved since.
+                self._place_where_said(obj, poses, fps)
+                self._settle_carried(obj, poses, *placed_by_cid[cid], said_by_cid[cid], clips[cid]["props"])
         in_doc = [cid for cid in clip_order if cid in self._objects]
         self._object_order = in_doc + [oid for oid in self._object_order if oid not in in_doc]
         if fresh:
@@ -3747,6 +3767,25 @@ class World:
             ):
                 self._lights.clear()
                 self._light_order.clear()
+
+    @staticmethod
+    def _place_where_said(obj: WorldObject, world_poses: Sequence[tuple[int, SE3]], fps: float) -> None:
+        """Make where the document puts `obj` (`(frame, pose)`) its base, with no edit."""
+        obj.base_track = [((frame / fps) * obj.time_scale + obj.time_offset, w_pose) for frame, w_pose in world_poses]
+        obj.delta_track = [(0.0, SE3.identity())]
+
+    def _said_in_world(
+        self, obj: WorldObject, parent: WorldObject | None, said: Sequence[tuple[int, SE3]]
+    ) -> list[tuple[int, SE3]]:
+        """Where the poses `obj`'s clip says (`(frame, pose)`, in its composed parent's frame)
+        put it in the world, carried by `parent` as it is now ([`_carry_frame`])."""
+        carried: dict[str, dict[str, Any]] = {}
+        out: list[tuple[int, SE3]] = []
+        for frame, local_pose in said:
+            roll = self._carry_roll(parent, float(frame), carried) if obj.kind == "title_3d" else 0.0
+            took_w, across = self._carry_frame(obj, parent, None, float(frame), carried)
+            out.append((frame, (took_w @ _local_of_said(local_pose, across, roll)) if took_w is not None else local_pose))
+        return out
 
     def _settle_carried(
         self,
@@ -4316,15 +4355,21 @@ def _easing_of_text(text: Any) -> dict[str, dict[str, str]] | None:
     return out
 
 
+# A number as the engine reads one (Rust's `f64` from text, which takes no spaces and no `_`).
+_ENGINE_NUMBER = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
 def _is_easing(text: str) -> bool:
-    """Whether `text` is an easing the engine names, or a curve's four finite numbers."""
+    """Whether the engine reads `text` as an easing (`kerf_model::Interp::parse`): one it names,
+    or a curve's four finite numbers `x1,y1,x2,y2` with `x1` and `x2` in [0, 1] and `y1` and
+    `y2` in [-5, 5] (`Bezier::new`)."""
     if text in ("linear", "hold", "ease-in", "ease-out", "ease"):
         return True
-    try:
-        numbers = [float(v) for v in text.split(",")]
-    except ValueError:
+    parts = text.split(",")
+    if len(parts) != 4 or not all(_ENGINE_NUMBER.fullmatch(part) for part in parts):
         return False
-    return len(numbers) == 4 and all(math.isfinite(n) for n in numbers)
+    x1, y1, x2, y2 = (float(part) for part in parts)
+    return 0.0 <= x1 <= 1.0 and 0.0 <= x2 <= 1.0 and -5.0 <= y1 <= 5.0 and -5.0 <= y2 <= 5.0
 
 
 def _frames_of_text(text: Any) -> list[int] | None:
