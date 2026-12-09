@@ -1430,25 +1430,64 @@ class WithKerf(WorldCase):
     def test_an_environment_shell_is_a_mesh_whose_role_says_so(self):
         """A mesh's role is the world's word for what it is, kept by its clip whatever its id:
         a shell or a plate is written `role=`, comes back after a load, and an edit to it
-        writes the role, not an id."""
+        writes the role, not an id. A mesh given no role and named as a shell was before roles
+        (`bg_shell...`) is one still, as it was for a script of before."""
         self.need_kerf()
         w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         w.add_scene3d("sky", triangle(5), pos=(0.0, 0.0, 3.0), height=3.0).role = "shell"
         w.add_scene3d("far", triangle(3), pos=(0.0, 0.0, 2.0), height=1.0).role = "plate"
-        w.add_scene3d("bg_shell_actor", triangle(2), pos=(0.0, 0.0, 0.5), height=0.5)
+        w.add_scene3d("bg_shell_room", triangle(4), pos=(0.0, 0.0, 2.5), height=2.0)
+        w.add_scene3d("bg_shell_actor", triangle(2), pos=(0.0, 0.0, 0.5), height=0.5).role = "foreground"
         w.save()
         doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
         self.assertIn("role=shell", clip_line(doc, "sky"))
         self.assertIn("role=plate", clip_line(doc, "far"))
+        self.assertIn("role=shell", clip_line(doc, "bg_shell_room"))
         # Named as a shell was before roles, but a thing in front: the document says so.
         self.assertIn("role=foreground", clip_line(doc, "bg_shell_actor"))
         b = World.load(self.tmp)
-        self.assertEqual([b.obj(i).role for i in ("sky", "far", "bg_shell_actor")], ["shell", "plate", "foreground"])
+        ids = ("sky", "far", "bg_shell_room", "bg_shell_actor")
+        self.assertEqual([b.obj(i).role for i in ids], ["shell", "plate", "shell", "foreground"])
         b.obj("far").role = "foreground"
         script = b.to_edit_script(self.tmp / "project.kerf")
         self.assertIn("set far role=foreground", script)
         with self.assertRaisesRegex(ValueError, "role"):
             WorldObject(id="x", kind="python_3d", role="backdrop")
+
+    def test_a_project_reads_back_with_the_same_roles_written_whole_or_as_an_edit(self):
+        """A `Project`'s clips have one role whichever way it is written: as a whole document
+        (`to_kerf`) or as an edit of one already there (`to_edit_script`). A mesh given no role
+        and named `bg_shell...` is a shell either way, as before roles."""
+        self.need_kerf()
+
+        def build(folder: Path) -> kerf.Project:
+            proj = kerf.Project("roles", dir=folder, size=(320, 180))
+            seq = proj.sequence("main")
+            seq.mesh("bg_shell_room", kind="room", height=4.0, z=2.0, track="V1")
+            seq.mesh("prop", kind="box", height=0.5, z=1.0, track="V2")
+            seq.mesh("far", kind="box", height=1.0, z=3.0, track="V3", role="plate")
+            seq.mesh("bg_shell_actor", kind="box", height=0.5, z=0.5, track="V4", role="foreground")
+            return proj
+
+        def roles(doc: Path) -> dict[str, str]:
+            view = kerf.read_project(doc)
+            return {
+                clip["id"]: clip.get("role", "foreground")
+                for seq in view["sequences"]
+                for track in seq["tracks"]
+                for clip in track["clips"]
+            }
+
+        whole = self.tmp / "whole"
+        build(whole).save()
+        edited = self.tmp / "edited"
+        edited.mkdir()
+        (edited / "project.kerf").write_text('kerf 1\nproject name="roles"\n', encoding="utf-8")
+        script = build(edited).to_edit_script(edited / "project.kerf")
+        self.kerf("edit", str(edited / "project.kerf"), "--script", "-", input_text=script)
+        want = {"bg_shell_room": "shell", "prop": "foreground", "far": "plate", "bg_shell_actor": "foreground"}
+        self.assertEqual(roles(whole / "project.kerf"), want)
+        self.assertEqual(roles(edited / "project.kerf"), want)
 
     def test_the_engine_reads_a_title_of_any_characters(self):
         """The document of such titles is one the engine takes, which ends a line at a newline

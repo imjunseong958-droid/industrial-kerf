@@ -88,6 +88,7 @@ from .project import (
     _read_document_lenient,
     _scan_kerf_ids,
     _coerce_role,
+    _role_unsaid,
     world_lines,
 )
 
@@ -1028,8 +1029,9 @@ class WorldObject:
     title_size: float = 0.08
     # What a mesh is to the world: a thing in front (`foreground`), or part of its
     # environment, a `shell` around the scene or a backdrop `plate`, which `--clean-bg` stills
-    # keep. Its clip says it (`role=`).
-    role: str = "foreground"
+    # keep. Its clip says it (`role=`). Given none, a mesh named as a shell was before roles
+    # (`bg_shell...`) is one, as a clip of that name is.
+    role: str | None = None
     base_track: list[tuple[float, SE3]] = field(default_factory=list)
     delta_track: list[tuple[float, SE3]] = field(default_factory=list)
     # The `handles` its mesh clip holds (moving the joints of a skinned `.glb`), plain or keyed,
@@ -1043,7 +1045,11 @@ class WorldObject:
 
     def __post_init__(self) -> None:
         _validate_object_id(self.id)
-        self.role = _coerce_role(self.role)
+        self.role = (
+            _role_unsaid(self.id, "gen=mesh@1" if self.kind == "python_3d" else "")
+            if self.role is None
+            else _coerce_role(self.role)
+        )
         if not self.base_track:
             self.base_track = [(0.0, SE3.from_translation(*self.mid_world))]
         if not self.delta_track:

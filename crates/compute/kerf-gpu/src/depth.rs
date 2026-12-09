@@ -738,14 +738,26 @@ thread_local! {
 /// binding holds and a buffer may be.
 fn band_bytes(gpu: &Gpu) -> u64 {
     let limits = gpu.device.limits();
-    let most = limits
-        .max_storage_buffer_binding_size
-        .min(limits.max_buffer_size);
+    let most = whole_steps(
+        limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size),
+    );
     #[cfg(test)]
     let most = BAND_BYTES
         .with(|cell| cell.get())
         .map_or(most, |b| b.min(most));
     most
+}
+
+/// `most` bytes in whole buffer steps. A working buffer is made a whole number of steps long and
+/// bound whole, so a band filled to a limit that is not one (Vulkan and DX12 give `2^31 - 1`)
+/// would be bound a step past it, which the device refuses.
+fn whole_steps(most: u64) -> u64 {
+    if most < BUFFER_STEP {
+        return most;
+    }
+    most / BUFFER_STEP * BUFFER_STEP
 }
 
 /// How many rows of `w` pixels of `per_pixel` bytes a band of at most `most` bytes holds: all
@@ -2906,6 +2918,32 @@ impl Gpu {
             .sum();
         if held > POOL_BUFFER_BYTES {
             pool.buffers.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod band_tests {
+    use super::{band_rows, whole_steps, BUFFER_STEP};
+
+    #[test]
+    fn a_band_made_a_whole_buffer_long_still_fits_the_binding() {
+        // What Vulkan and DX12 give (`2^31 - 1`), a software driver (`2^27`), and ones between.
+        let limits = [(1u64 << 31) - 1, 1 << 27, (1 << 28) - 1, (1 << 30) + 12_345];
+        for limit in limits {
+            for w in [1u32, 640, 1920, 4096, 7680, 11_520] {
+                for per_pixel in [16u64, 64] {
+                    let Some(rows) = band_rows((w, u32::MAX), per_pixel, whole_steps(limit)) else {
+                        continue;
+                    };
+                    let bound =
+                        (u64::from(w) * u64::from(rows) * per_pixel).next_multiple_of(BUFFER_STEP);
+                    assert!(
+                        bound <= limit,
+                        "{rows} rows of {w} at {per_pixel} B are bound {bound} B long, past {limit}"
+                    );
+                }
+            }
         }
     }
 }

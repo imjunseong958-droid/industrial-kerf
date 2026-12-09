@@ -234,6 +234,9 @@ pub(crate) fn read_header(line: &Line, from: usize) -> Step<World> {
 pub(crate) struct Body {
     /// The object the lines two levels down are of.
     object: Option<usize>,
+    /// Whether that object's `has` and its `said` line have been read: each is one line.
+    has: bool,
+    said: bool,
 }
 
 impl Body {
@@ -255,6 +258,7 @@ impl Body {
             (1, "object") => {
                 world.entities.push(read_object(fields)?);
                 self.object = Some(world.entities.len() - 1);
+                (self.has, self.said) = (false, false);
                 Ok(())
             }
             (1, other) => Err(line.error(
@@ -267,8 +271,28 @@ impl Body {
                 };
                 match word {
                     "key" => entity.base.push(read_key(fields)?),
-                    "has" => entity.has = read_saids(line)?,
-                    "said" => entity.said = read_saids(line)?,
+                    "has" | "said" => {
+                        let read = if word == "has" {
+                            &mut self.has
+                        } else {
+                            &mut self.said
+                        };
+                        if std::mem::replace(read, true) {
+                            return Err(line.error(
+                                1,
+                                format!(
+                                    "`{}` has one `{word}` line: write all its values on it",
+                                    entity.id
+                                ),
+                            ));
+                        }
+                        let values = read_saids(line)?;
+                        if word == "has" {
+                            entity.has = values;
+                        } else {
+                            entity.said = values;
+                        }
+                    }
                     other => {
                         return Err(line.error(
                             1,

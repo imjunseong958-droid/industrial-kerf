@@ -1318,6 +1318,9 @@ fn a_place_on_a_mesh_at_rest_stays_with_its_surface_where_a_skin_moves_it() {
             let width = c.w as f32;
             let near = |g: f32, c: f32, size: f32| (g - c).abs() <= 1e-5 * size.max(c.abs());
             let mut on_edges = 0;
+            // Of those, how many differ in which subsamples are covered, which one the pixel
+            // stands for, and its triangle: said where there are too many.
+            let mut differ = [0; 3];
             for (x, y) in (0..c.h).flat_map(|y| (0..c.w).map(move |x| (x, y))) {
                 let (g, c) = (g.at(x, y), c.at(x, y));
                 let which = |p: &SurfacePixel| {
@@ -1333,6 +1336,9 @@ fn a_place_on_a_mesh_at_rest_stays_with_its_surface_where_a_skin_moves_it() {
                 };
                 if which(&g) != which(&c) {
                     on_edges += 1;
+                    differ[0] += usize::from(g.covered != c.covered);
+                    differ[1] += usize::from(g.sample != c.sample);
+                    differ[2] += usize::from(g.triangle != c.triangle);
                     continue;
                 }
                 let numbers = |p: &SurfacePixel| {
@@ -1357,7 +1363,8 @@ fn a_place_on_a_mesh_at_rest_stays_with_its_surface_where_a_skin_moves_it() {
             }
             assert!(
                 on_edges <= c.w * c.h / 1000,
-                "frame {frame}: {on_edges} pixels stand for other surfaces than the CPU's"
+                "frame {frame}: {on_edges} pixels stand for other surfaces than the CPU's \
+                 (covered, subsample, triangle: {differ:?})"
             );
         }
     }

@@ -203,8 +203,9 @@ pub(super) fn merge_sequence(
         start: pick("start", &base.start, &ours.start, &theirs.start, clashes),
         // Buses merge as one, since what one feeds depends on the others.
         buses: pick("buses", &base.buses, &ours.buses, &theirs.buses, clashes),
-        // A world merges as one, since what it keeps of one object depends on the others.
-        world: pick("world", &base.world, &ours.world, &theirs.world, clashes),
+        // A world merges entry by entry once the clips are merged, which it must agree with
+        // (`worlds::merge_worlds`).
+        world: ours.world.clone(),
         tracks: Vec::new(),
         markers: Vec::new(),
     }
