@@ -1,10 +1,11 @@
-//! Differentiable Auto-Grade Solver built on [`crate::dual::Dual`] forward-mode AD.
+//! Differentiable Auto-Grade Solver built on [`crate::dual::Jet`] forward-mode AD.
 //!
 //! Solves for the 10-parameter ASC CDL grade (`slope`, `offset`, `power`, `saturation`) that
 //! maps a source frame's color distribution onto a reference target using exact analytical
-//! Jacobians (`∂cdl_srgb / ∂θ`) and damped Levenberg-Marquardt nonlinear least squares.
+//! Jacobians (`∂cdl_srgb / ∂θ`, all ten columns in one jet pass) and damped
+//! Levenberg-Marquardt nonlinear least squares.
 
-use crate::dual::Dual;
+use crate::dual::Jet;
 use crate::Num;
 
 /// Number of optimizable CDL parameters: `slope[3], offset[3], power[3], saturation`.
@@ -77,7 +78,7 @@ fn luma709<N: Num>(c: [N; 3]) -> N {
 }
 
 /// Core ASC CDL transfer in sRGB-encoded space (`[0, 1]³`), generic over [`Num`] so CPU (`f32`),
-/// GPU SSA (`Sym`), and forward-mode AD (`Dual`) execute identical arithmetic.
+/// GPU SSA (`Sym`), and forward-mode AD (`Dual`, `Jet`) execute identical arithmetic.
 #[inline(always)]
 pub fn asc_cdl_srgb<N: Num>(
     e: [N; 3],
@@ -98,19 +99,30 @@ pub fn asc_cdl_srgb<N: Num>(
 /// so forward-mode AD never divides by zero at exact black while preserving exact gradients on
 /// all interior samples.
 #[inline(always)]
-fn eval_cdl_dual(e: [f32; 3], p: [Dual; PARAMS]) -> [Dual; 3] {
+fn eval_cdl_ad<N: Num>(e: [f32; 3], p: [N; PARAMS]) -> [N; 3] {
     let slope = [p[0], p[1], p[2]];
     let offset = [p[3], p[4], p[5]];
     let power = [p[6], p[7], p[8]];
     let sat = p[9];
-    let eps = Dual::constant(1e-5);
-    let one = Dual::constant(1.0);
-    let v: [Dual; 3] = std::array::from_fn(|k| {
-        let base = (Dual::constant(e[k]) * slope[k] + offset[k]).clamp(eps, one);
-        base.powf(power[k].max(Dual::constant(0.05)))
+    let eps = N::lit(1e-5);
+    let one = N::lit(1.0);
+    let v: [N; 3] = std::array::from_fn(|k| {
+        let base = (N::lit(e[k]) * slope[k] + offset[k]).clamp(eps, one);
+        base.powf(power[k].max(N::lit(0.05)))
     });
     let l = luma709(v);
-    [0, 1, 2].map(|k| (l + sat * (v[k] - l)).clamp(Dual::constant(0.0), one))
+    [0, 1, 2].map(|k| (l + sat * (v[k] - l)).clamp(N::lit(0.0), one))
+}
+
+/// The three channels of [`eval_cdl_ad`] at `e` and their derivatives with respect to each of
+/// the ten parameters at `p` (`jac_t[param][channel]`), in one pass of a ten-lane [`Jet`]. Lane
+/// `j` does what a [`crate::dual::Dual`] seeded on parameter `j` does, so this is bit for bit the
+/// ten single-direction passes it stands for.
+pub(crate) fn cdl_jacobian(e: [f32; 3], p: [f32; PARAMS]) -> ([f64; 3], [[f64; 3]; PARAMS]) {
+    let out = eval_cdl_ad(e, std::array::from_fn(|j| Jet::<PARAMS>::variable(p[j], j)));
+    let val = out.map(|c| f64::from(c.value));
+    let jac_t = std::array::from_fn(|j| out.map(|c| f64::from(c.grad[j])));
+    (val, jac_t)
 }
 
 fn clamp_params(mut p: [f32; PARAMS]) -> [f32; PARAMS] {
@@ -118,50 +130,6 @@ fn clamp_params(mut p: [f32; PARAMS]) -> [f32; PARAMS] {
         *slot = slot.clamp(lo, hi);
     }
     p
-}
-
-/// Solve `A x = b` for a small symmetric/general dense system via Gaussian elimination with
-/// partial pivoting. Returns `None` if singular.
-fn solve_linear<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option<[f64; N]> {
-    for col in 0..N {
-        let mut pivot = col;
-        let mut best = a[col][col].abs();
-        for (row, r_vals) in a.iter().enumerate().skip(col + 1) {
-            let v = r_vals[col].abs();
-            if v > best {
-                best = v;
-                pivot = row;
-            }
-        }
-        if best < 1e-14 || !best.is_finite() {
-            return None;
-        }
-        if pivot != col {
-            a.swap(col, pivot);
-            b.swap(col, pivot);
-        }
-        let diag = a[col][col];
-        for row in (col + 1)..N {
-            let factor = a[row][col] / diag;
-            a[row][col] = 0.0;
-            for k in (col + 1)..N {
-                a[row][k] -= factor * a[col][k];
-            }
-            b[row] -= factor * b[col];
-        }
-    }
-    let mut x = [0.0f64; N];
-    for row in (0..N).rev() {
-        let mut sum = b[row];
-        for k in (row + 1)..N {
-            sum -= a[row][k] * x[k];
-        }
-        x[row] = sum / a[row][row];
-        if !x[row].is_finite() {
-            return None;
-        }
-    }
-    Some(x)
 }
 
 /// Seven deterministic unit projection directions spanning `[0, 1]³` for 3D Sliced Wasserstein
@@ -237,7 +205,7 @@ fn sorted_quantiles<const Q: usize>(vals: &mut [f64]) -> [f64; Q] {
 
 /// Solve for the optimal 10-parameter [`CdlGrade`] aligning two **unpaired** 3D sRGB color clouds
 /// (`source_srgb`, `target_srgb` in `[0, 1]³`) by minimizing the 3D **Sliced Wasserstein-2**
-/// optimal transport distance across 7 luma + RGB + opponent chromatic axes using exact [`Dual`]
+/// optimal transport distance across 7 luma + RGB + opponent chromatic axes using exact [`Jet`]
 /// forward-mode AD Jacobians and Levenberg-Marquardt.
 ///
 /// Unlike 1D luma-band palette averaging, Sliced Wasserstein OT preserves 3D chromatic variance,
@@ -364,32 +332,13 @@ pub fn solve_cdl_match_sliced_ot(
         let grade = CdlGrade::from_vec(p);
         let mapped: Vec<[f32; 3]> = src.iter().map(|&c| grade.apply_srgb(c)).collect();
         type SampleJac = ([f64; 3], [[f64; 3]; PARAMS]);
-        // Lazy per-sample exact 3x10 Dual Jacobian cache for this iteration.
+        // Lazy per-sample exact 3x10 Jacobian cache for this iteration.
         let mut jac_cache: Vec<Option<SampleJac>> = vec![None; n_src];
         let mut ensure_jac = |idx: usize| -> SampleJac {
             if let Some(cached) = jac_cache[idx] {
                 return cached;
             }
-            let s = src[idx];
-            let mut val = [0.0f64; 3];
-            let mut jac_t = [[0.0f64; 3]; PARAMS];
-            for (col, j_col) in jac_t.iter_mut().enumerate() {
-                let dual_p = std::array::from_fn(|j| {
-                    if j == col {
-                        Dual::variable(p[j])
-                    } else {
-                        Dual::constant(p[j])
-                    }
-                });
-                let out = eval_cdl_dual(s, dual_p);
-                for ch in 0..3 {
-                    if col == 0 {
-                        val[ch] = f64::from(out[ch].value);
-                    }
-                    j_col[ch] = f64::from(out[ch].deriv);
-                }
-            }
-            let entry = (val, jac_t);
+            let entry = cdl_jacobian(src[idx], p);
             jac_cache[idx] = Some(entry);
             entry
         };
@@ -461,7 +410,7 @@ pub fn solve_cdl_match_sliced_ot(
                 row[a] += lambda * row[a].max(1e-3);
             }
             let rhs = g.map(|v| -v);
-            if let Some(step) = solve_linear(damped, rhs) {
+            if let Some(step) = kerf_geom::linalg::solve_gepp(damped, rhs, 1e-14) {
                 let mut cand = [0.0f32; PARAMS];
                 let mut step_sq = 0.0f64;
                 for j in 0..PARAMS {

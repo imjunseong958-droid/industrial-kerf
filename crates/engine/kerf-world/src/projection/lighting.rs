@@ -6,7 +6,8 @@ use std::f64::consts::FRAC_1_SQRT_2;
 
 use serde::{Deserialize, Serialize};
 
-use super::math::{norm3, solve_linear, unit3};
+use super::math::{norm3, unit3, PIVOT_FLOOR};
+use kerf_geom::linalg::solve_gepp;
 
 /// Unnormalized real Order-2 SH basis:
 /// `B(n) = [1.0, ny, nz, nx, nx*ny, ny*nz, 3.0*nz*nz - 1.0, nx*nz, nx*nx - ny*ny]`,
@@ -164,7 +165,7 @@ pub fn estimate_sh_lighting_weighted(samples: &[([f64; 3], [f32; 3], f64)]) -> S
     }
 
     // Normalize normal equations by `weight_sum` so uniform scaling of weights is exact invariant
-    // and small-weight systems stay well above `solve_linear`'s pivot threshold.
+    // and small-weight systems stay well above `solve_gepp`'s pivot floor.
     let inv_w = 1.0 / weight_sum;
     for row in &mut ata4 {
         for v in row {
@@ -214,8 +215,8 @@ pub fn estimate_sh_lighting_weighted(samples: &[([f64; 3], [f32; 3], f64)]) -> S
     let mut sh_rgb = [[0.0f64; 4]; 3];
     let mut sh9_rgb = [[0.0f64; 9]; 3];
     for ch in 0..3 {
-        sh_rgb[ch] = solve_linear::<4>(ata4, aty4[ch]).unwrap_or([0.5, 0.0, 0.0, 0.0]);
-        sh9_rgb[ch] = solve_linear::<9>(ata9, aty9[ch]).unwrap_or([
+        sh_rgb[ch] = solve_gepp(ata4, aty4[ch], PIVOT_FLOOR).unwrap_or([0.5, 0.0, 0.0, 0.0]);
+        sh9_rgb[ch] = solve_gepp(ata9, aty9[ch], PIVOT_FLOOR).unwrap_or([
             sh_rgb[ch][0],
             sh_rgb[ch][2],
             sh_rgb[ch][3],
