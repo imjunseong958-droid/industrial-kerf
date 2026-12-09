@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import socket
 import threading
 import time
 import urllib.parse
@@ -419,6 +420,11 @@ def _body(handler, most):
 
 def handle(handler, service):
     """Answer a request under `/v2`, its key already taken."""
+    # An answer's head and body go out as they are written: a frame waits on no ACK.
+    try:
+        handler.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (AttributeError, OSError):
+        pass
     said = handler.headers.get(VERSION_HEADER)
     if said != str(POSTERIOR_VERSION):
         handler.drain()
