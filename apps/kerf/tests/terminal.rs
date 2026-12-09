@@ -3248,6 +3248,11 @@ fn kerf_worker_answers_commands_as_they_answer_by_themselves() {
     // started by itself.
     for words in [&["check", "-"][..], &["contract"]] {
         assert_eq!(ask(words, None), serde_json::json!({ "unsupported": true }));
+        // Before any folder it names is entered, so one that is not there is no failure.
+        assert_eq!(
+            ask(words, Some(&dir.path().join("no-such-folder"))),
+            serde_json::json!({ "unsupported": true })
+        );
     }
 
     // A path that is not whole is from the folder the request names.

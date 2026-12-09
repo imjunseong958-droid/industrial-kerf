@@ -7,8 +7,10 @@
 //! - one that checks the agent itself runs too: it decides, stages or edits through kerfd in
 //!   the agent's session and mode, or through the agent's own tools, or it starts a script
 //!   that inherits the same variables;
-//! - one that writes the files it is named writes one inside the project only where a tool
-//!   may write it ([`kerf_tools::check_output`]);
+//! - one that writes files writes one inside a project only where a tool may write it
+//!   ([`kerf_tools::check_output`]): the project the file lies in, by where it really is, the
+//!   project the command works on, and the one the script was started in; and never a link,
+//!   nor a file with another name, wherever it is;
 //! - and what only the person does (a direct write of the document, the history, the remote,
 //!   a making that may spend their money, a session or the editor of their own) is refused
 //!   with `PERMISSIONS`.
@@ -21,22 +23,47 @@ use crate::direct::WorldAction;
 use crate::posterior::PosteriorAction;
 use crate::{Args, CacheAction, Command, ContractPart, PresetAction};
 use anyhow::Result;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+/// The most label maps `world segment` writes (`kerf-solve`'s `MOST_FRAMES`).
+const MOST_LABEL_MAPS: usize = 24;
 
 /// How a command is let run where an agent's script runs it.
-enum Class<'a> {
+enum Class {
     /// Changes nothing: it reads and prints.
     Reads,
     /// Checks the agent itself, as the agent's tool does.
     Gated,
-    /// Writes the files it is named, and nothing kerfd keeps.
-    Writes(Vec<&'a Path>),
+    /// Writes these files and folders, and nothing kerfd keeps; `of` is the project the
+    /// command works on, where it names one.
+    Writes {
+        outputs: Vec<PathBuf>,
+        of: Vec<PathBuf>,
+    },
     /// What only the person does.
     Refused(&'static str),
 }
 
-fn class(command: Option<&Command>) -> Class<'_> {
-    use Class::{Gated, Reads, Refused, Writes};
+/// Writes `outputs`, for the project named by `of`.
+fn writes<'a>(
+    outputs: impl IntoIterator<Item = &'a Path>,
+    of: impl IntoIterator<Item = &'a Path>,
+) -> Class {
+    Class::Writes {
+        outputs: outputs.into_iter().map(Path::to_path_buf).collect(),
+        of: of.into_iter().map(Path::to_path_buf).collect(),
+    }
+}
+
+/// `requested` is the project folder named (`--dir`, `KERF_PROJECT_DIR`), where one is.
+fn class(command: Option<&Command>, requested: Option<&Path>) -> Class {
+    use Class::{Gated, Reads, Refused};
+    let here = || {
+        requested
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
     let Some(command) = command else {
         return Refused(
             "starts a session, the editor or a media import of the person's own, which only \
@@ -72,32 +99,72 @@ fn class(command: Option<&Command>) -> Class<'_> {
             Refused("takes the file on disk as the project, which only the person does")
         }
         Command::Accept { .. } | Command::Reject { .. } => Gated,
-        Command::Export { target, out, .. } => {
-            Writes(out.as_deref().or(target.as_deref()).into_iter().collect())
-        }
-        Command::Frame(frame) => Writes(vec![&frame.out]),
-        Command::Render(render) => Writes(vec![&render.out]),
-        Command::Bundle(bundle) => Writes(vec![&bundle.out]),
+        Command::Export { target, out, .. } => match out {
+            Some(out) => writes(
+                [out.as_path()],
+                target.as_deref().into_iter().chain(requested),
+            ),
+            None => writes(target.as_deref(), requested),
+        },
+        Command::Frame(frame) => writes(
+            [frame.out.as_path()],
+            frame.project.as_deref().into_iter().chain(requested),
+        ),
+        Command::Render(render) => writes(
+            [render.out.as_path()],
+            render.project.as_deref().into_iter().chain(requested),
+        ),
+        Command::Bundle(bundle) => writes(
+            [bundle.out.as_path()],
+            bundle.project.as_deref().into_iter().chain(requested),
+        ),
         Command::Check { fix: true, .. } => {
             Refused("`--fix` writes the document directly; an agent proposes a change with `tx`")
         }
         Command::Check { fix: false, .. }
         | Command::Inspect(_)
         | Command::Loudness { .. }
-        | Command::Index { .. }
         | Command::Qc { .. }
         | Command::Catalog(_) => Reads,
+        // Into the derived cache of the project `--dir` names, else Kerf's own.
+        Command::Index { .. } => match requested {
+            Some(dir) => Class::Writes {
+                outputs: vec![dir.join(".kerf/cache/derived")],
+                of: vec![dir.to_path_buf()],
+            },
+            None => Reads,
+        },
         Command::Edit(edit) if edit.propose => Gated,
         Command::Edit(edit) if edit.dry_run => Reads,
         Command::Edit(_) => {
             Refused("writes the document directly; `--propose` stages it as the agent's proposal")
         }
         // The files a spec names are the script's own to name; a spec is not read here.
-        Command::Picture { .. } | Command::Scene { .. } => Writes(Vec::new()),
+        Command::Picture { .. } | Command::Scene { .. } => writes([], requested),
         Command::World(world) => match &world.action {
             WorldAction::Track { .. } | WorldAction::Sheet { .. } => Reads,
-            WorldAction::Segment { out_dir, .. } => {
-                Writes(out_dir.as_deref().into_iter().collect())
+            // Its folder as the command finds it (`kerf-solve`'s `segment_video_layers`), and
+            // every label map it may write there.
+            WorldAction::Segment { video, out_dir, .. } => {
+                let base = here();
+                let folder = match out_dir {
+                    Some(folder) if folder.is_absolute() => folder.clone(),
+                    Some(folder) => base.join(folder),
+                    None => base.join(format!(
+                        "{}_segment",
+                        video.file_stem().unwrap_or_default().to_string_lossy()
+                    )),
+                };
+                let mut outputs = vec![folder.clone()];
+                for index in 0..MOST_LABEL_MAPS {
+                    let map = folder.join(format!("labels_{index:04}.u8"));
+                    outputs.push(map.with_extension("png"));
+                    outputs.push(map);
+                }
+                Class::Writes {
+                    outputs,
+                    of: vec![base],
+                }
             }
         },
         // Through the agent's own tools.
@@ -106,7 +173,7 @@ fn class(command: Option<&Command>) -> Class<'_> {
         Command::Run(_) => Gated,
         Command::Contract { part } => match part {
             None | Some(ContractPart::Kernel { out: None, .. }) => Reads,
-            Some(ContractPart::Kernel { out: Some(out), .. }) => Writes(vec![out]),
+            Some(ContractPart::Kernel { out: Some(out), .. }) => writes([out.as_path()], requested),
         },
         // Each command it answers is classed as this one is.
         Command::Worker => Gated,
@@ -115,7 +182,10 @@ fn class(command: Option<&Command>) -> Class<'_> {
         } => Refused("clears Kerf's caches, which are the person's"),
         Command::Posterior { action } => match action {
             PosteriorAction::Contract | PosteriorAction::Inspect { .. } => Reads,
-            PosteriorAction::Pack { out, .. } => Writes(vec![out]),
+            PosteriorAction::Pack { out, project, .. } => writes(
+                [out.as_path()],
+                [project.as_path()].into_iter().chain(requested),
+            ),
             PosteriorAction::Check { .. } | PosteriorAction::Probe { .. } => Refused(
                 "asks a render model's provider with the person's credentials, which only the \
                  person does",
@@ -126,12 +196,12 @@ fn class(command: Option<&Command>) -> Class<'_> {
 
 /// Whether this command may run as `KERF_ACTING_AS` tells: always where the person runs it;
 /// where an agent's script does, as [`class`] says. `requested` is the project folder named
-/// (`--dir`), else the current folder is.
+/// (`--dir`, `KERF_PROJECT_DIR`), where one is.
 pub(crate) fn may_run(args: &Args, requested: Option<&Path>) -> Result<()> {
     let Some(agent) = crate::acting()? else {
         return Ok(());
     };
-    match class(args.command.as_ref()) {
+    match class(args.command.as_ref(), requested) {
         Class::Reads | Class::Gated => Ok(()),
         Class::Refused(why) => Err(crate::coded(
             "PERMISSIONS",
@@ -141,12 +211,28 @@ pub(crate) fn may_run(args: &Args, requested: Option<&Path>) -> Result<()> {
                 agent.name
             ),
         )),
-        Class::Writes(paths) => {
-            let folder = requested
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            for path in paths {
-                written_where_a_tool_may(&folder, path)?;
+        Class::Writes { outputs, of } => {
+            // The projects a file it writes is checked against, besides the one it lies in:
+            // the one the command works on, and the one the script was started in.
+            let mut projects: Vec<PathBuf> = of
+                .iter()
+                .map(|named| {
+                    if named.is_dir() {
+                        named.as_path()
+                    } else {
+                        named.parent().unwrap_or(named)
+                    }
+                })
+                .filter_map(|folder| kerf_paths::canonicalize(folder).ok())
+                .filter(|folder| folder.join("project.kerf").is_file())
+                .collect();
+            if let Some(started_in) = std::env::var_os(kerf_tools::ACTING_IN)
+                .and_then(|folder| kerf_paths::canonicalize(PathBuf::from(folder)).ok())
+            {
+                projects.push(started_in);
+            }
+            for output in outputs {
+                written_where_a_tool_may(&output, &projects)?;
             }
             Ok(())
         }
@@ -168,49 +254,89 @@ fn said(args: &Args) -> String {
     }
 }
 
-/// Refuse a file `path` that lies inside the project in `folder` where no tool may write.
-/// A file outside the project, or a folder with no project in it, is the script's own.
-fn written_where_a_tool_may(folder: &Path, path: &Path) -> Result<()> {
-    let Ok(project) = kerf_paths::canonicalize(folder) else {
-        return Ok(());
-    };
-    if !project.join("project.kerf").is_file() {
-        return Ok(());
+fn refused(why: String) -> anyhow::Error {
+    crate::coded(
+        "PERMISSIONS",
+        format!("{why}; a script an agent runs writes in a project only where its tools may"),
+    )
+}
+
+/// Refuse a file or folder `path` a command writes where no tool of the agent may: one that is
+/// a link, or a file with another name (a hard link), wherever it is, since what is written
+/// there lands where it leads; and, inside a project (the nearest folders above it, as the
+/// system finds them, that hold a `project.kerf`, and each of `projects`), one that is no place
+/// a tool may write in that project. Only a file in no project is the script's own. A name
+/// that is not UTF-8, or that climbs out of a folder (`..`), is refused: neither can be told.
+fn written_where_a_tool_may(path: &Path, projects: &[PathBuf]) -> Result<()> {
+    let shown = path.display();
+    if path.to_str().is_none() {
+        return Err(refused(format!("`{shown}` is no name written in UTF-8")));
+    }
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err(refused(format!(
+            "`{shown}` climbs out of a folder with `..`"
+        )));
     }
     let named = std::path::absolute(path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&named) {
+        if meta.file_type().is_symlink() {
+            return Err(refused(format!("`{shown}` is a link")));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.file_type().is_file() && meta.nlink() > 1 {
+                return Err(refused(format!(
+                    "`{shown}` has another name as well (a hard link)"
+                )));
+            }
+        }
+    }
     let (Some(parent), Some(name)) = (named.parent(), named.file_name()) else {
         return Ok(());
     };
     // The deepest folder of it that is there, as the system reads it, and the rest of it.
     let mut there = parent.to_path_buf();
     let mut rest = vec![name.to_owned()];
-    let real = loop {
+    let real_there = loop {
         if let Ok(real) = kerf_paths::canonicalize(&there) {
             break real;
+        }
+        // A link that leads nowhere yet: what is made through it lands where it leads.
+        if std::fs::symlink_metadata(&there).is_ok() {
+            return Err(refused(format!(
+                "`{shown}` goes through `{}`, a link that leads nowhere",
+                there.display()
+            )));
         }
         match (there.file_name(), there.parent()) {
             (Some(part), Some(up)) => {
                 rest.push(part.to_owned());
                 there = up.to_path_buf();
             }
-            _ => return Ok(()),
+            _ => return Err(refused(format!("`{shown}` cannot be told where it is"))),
         }
     };
-    let Ok(inside) = real.strip_prefix(&project) else {
-        return Ok(());
-    };
-    let mut relative = inside.to_path_buf();
+    let mut real = real_there.clone();
     for part in rest.iter().rev() {
-        relative.push(part);
+        real.push(part);
     }
-    let relative = relative.to_string_lossy().replace('\\', "/");
-    kerf_tools::check_output(&project, &relative).map_err(|error| {
-        crate::coded(
-            "PERMISSIONS",
-            format!(
-                "{error}; a script an agent runs writes in the project only where its tools may"
-            ),
-        )
-    })?;
+    // Every folder above it that holds a project, and the projects named.
+    let mut within: Vec<PathBuf> = real_there
+        .ancestors()
+        .filter(|folder| folder.join("project.kerf").is_file())
+        .map(Path::to_path_buf)
+        .collect();
+    within.extend(projects.iter().cloned());
+    for project in &within {
+        let Ok(inside) = real.strip_prefix(project) else {
+            continue;
+        };
+        let Some(relative) = inside.to_str() else {
+            return Err(refused(format!("`{shown}` is no name written in UTF-8")));
+        };
+        let relative = relative.replace('\\', "/");
+        kerf_tools::check_output(project, &relative).map_err(refused)?;
+    }
     Ok(())
 }

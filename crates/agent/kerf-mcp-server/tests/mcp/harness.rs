@@ -9643,6 +9643,26 @@ fn python_available() -> bool {
         .is_ok()
 }
 
+/// The `kerf` this workspace builds, for a script an agent runs to call, with the Python that
+/// runs the script: a test of what such a script may do never passes for want of either.
+/// `cargo test` and `cargo nextest run` build it with the workspace; one package's tests alone
+/// do not (`cargo build -p kerf-cli --bin kerf`).
+fn kerf_a_script_calls() -> PathBuf {
+    assert!(
+        python_available(),
+        "a script is run with Python 3: install it, as `python3` on the PATH"
+    );
+    let kerf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../target/debug")
+        .join(format!("kerf{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        kerf.is_file(),
+        "build kerf first: cargo build -p kerf-cli --bin kerf (no {})",
+        kerf.display()
+    );
+    kerf
+}
+
 /// An agent with no shell of its own authors 3D by code: `run` keeps its Python script in the
 /// project and runs it with the `kerf` SDK, but only where the person lets an agent act on
 /// its own.
@@ -11869,17 +11889,7 @@ fn an_overlong_message_is_refused_and_the_next_is_answered() {
 #[test]
 fn a_script_an_agent_runs_has_that_agents_authority_and_no_more() {
     use kerf_mcp::permissions::{Mode, Permissions};
-    if !python_available() {
-        eprintln!("skipping: no Python to run scripts with");
-        return;
-    }
-    let kerf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/debug")
-        .join(format!("kerf{}", std::env::consts::EXE_SUFFIX));
-    if !kerf.is_file() {
-        eprintln!("skipping: no kerf at {}", kerf.display());
-        return;
-    }
+    let kerf = kerf_a_script_calls();
     let dir = TempDir::new().unwrap();
     let agent = scene_router(dir.path());
     agent.set_permissions(Some(Permissions {
@@ -12146,17 +12156,7 @@ fn a_link_inside_the_project_never_lets_a_tool_write_where_it_may_not() {
 )]
 fn every_kerf_command_a_script_runs_is_held_to_what_its_agent_may() {
     use kerf_mcp::permissions::{Mode, Permissions};
-    if !python_available() {
-        eprintln!("skipping: no Python to run scripts with");
-        return;
-    }
-    let kerf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/debug")
-        .join(format!("kerf{}", std::env::consts::EXE_SUFFIX));
-    if !kerf.is_file() {
-        eprintln!("skipping: no kerf at {}", kerf.display());
-        return;
-    }
+    let kerf = kerf_a_script_calls();
     let dir = TempDir::new().unwrap();
     let agent = scene_router(dir.path());
     agent.set_permissions(Some(Permissions {
@@ -12275,6 +12275,127 @@ print(json.dumps(said))
     if shared {
         assert_eq!(pushed(), pushed_was, "nothing was pushed");
     }
+}
+
+/// Where a script an agent runs has `kerf` write a file is decided by where the file really
+/// is, never by the folder the command is told is the project (`--dir`): a file inside a
+/// project, whichever it names, is written only where the agent's tools may write there. The
+/// document and a media of the project are not written over through a `--dir` elsewhere, nor
+/// through `..`; the project's cache, and a folder in no project, are the script's to write.
+#[test]
+fn a_script_writes_into_a_project_only_where_a_tool_may_whatever_it_names_the_project() {
+    use kerf_mcp::permissions::{Mode, Permissions};
+    let kerf = kerf_a_script_calls();
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("media")).unwrap();
+    std::fs::write(dir.path().join("media/clip.mp4"), b"the person's footage").unwrap();
+    let document = scene_document(0.0).replacen(
+        "project name=\"match\"\n",
+        "project name=\"match\"\nmedia m1 path=\"media/clip.mp4\" rate=12 dur=12f video=320x180\n",
+        1,
+    );
+    std::fs::write(dir.path().join("project.kerf"), &document).unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let agent = router_on(dir.path(), Some(&kerfd));
+    agent.set_permissions(Some(Permissions {
+        mode: Mode::Auto,
+        runs: Some(true),
+        ..Permissions::default()
+    }));
+    std::fs::create_dir_all(dir.path().join(".kerf/cache")).unwrap();
+    let document = std::fs::read(dir.path().join("project.kerf")).unwrap();
+    let outside = TempDir::new().unwrap();
+    let project = kerf_paths::canonicalize(dir.path()).unwrap();
+    let elsewhere = outside.path().to_str().unwrap().to_owned();
+    let script = r#"
+import json, subprocess, sys
+kerf, project, elsewhere = sys.argv[1], sys.argv[2], sys.argv[3]
+def run(*words):
+    done = subprocess.run([kerf, "--errors", "json", *words], capture_output=True, text=True)
+    return {"ok": done.returncode == 0, "said": (done.stdout + done.stderr)[-600:]}
+said = {
+    "document": run("--dir", elsewhere + "/no-such-folder", "contract", "kernel",
+                    "--out", "project.kerf"),
+    "media": run("--dir", elsewhere, "render", project, "--out", project + "/media/clip.mp4"),
+    "climbing": run("--dir", elsewhere, "contract", "kernel",
+                    "--out", ".kerf/cache/../../project.kerf"),
+    "cache": run("--dir", elsewhere, "contract", "kernel",
+                 "--out", project + "/.kerf/cache/x.png"),
+    "no_project": run("contract", "kernel", "--out", elsewhere + "/kernel.json"),
+}
+print(json.dumps(said))
+"#;
+    let ran = ok(
+        &agent,
+        "script",
+        json!({
+            "script": script,
+            "name": "where",
+            "args": [kerf.to_str().unwrap(), project.to_str().unwrap(), elsewhere],
+        }),
+    );
+    assert_eq!(ran["status"], "ran", "{ran}");
+    let said: Value = serde_json::from_str(ran["stdout"].as_str().unwrap().trim())
+        .unwrap_or_else(|error| panic!("{error}: {ran}"));
+    for refused in ["document", "media", "climbing"] {
+        assert_eq!(said[refused]["ok"], false, "{refused}: {said}");
+        assert!(
+            said[refused]["said"]
+                .as_str()
+                .unwrap()
+                .contains("PERMISSIONS"),
+            "{refused}: {said}"
+        );
+    }
+    assert_eq!(
+        std::fs::read(dir.path().join("project.kerf")).unwrap(),
+        document
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("media/clip.mp4")).unwrap(),
+        b"the person's footage"
+    );
+    for works in ["cache", "no_project"] {
+        assert_eq!(said[works]["ok"], true, "{works}: {said}");
+    }
+    assert!(dir.path().join(".kerf/cache/x.png").is_file());
+    assert!(outside.path().join("kernel.json").is_file());
+}
+
+/// The script `script` keeps in the project is never written through a file with another name
+/// (a hard link) at `scripts/<name>.py`: the file that name shares, here the document, is left
+/// as it was, and the script is kept by a name of its own.
+#[cfg(unix)]
+#[test]
+fn a_script_is_never_kept_through_a_second_name_of_a_kept_file() {
+    use kerf_mcp::permissions::{Mode, Permissions};
+    let dir = TempDir::new().unwrap();
+    let agent = scene_router(dir.path());
+    agent.set_permissions(Some(Permissions {
+        mode: Mode::Auto,
+        runs: Some(true),
+        ..Permissions::default()
+    }));
+    let document = std::fs::read(dir.path().join("project.kerf")).unwrap();
+    std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+    std::fs::hard_link(
+        dir.path().join("project.kerf"),
+        dir.path().join("scripts/twin.py"),
+    )
+    .unwrap();
+    let refused = error(
+        &agent,
+        "script",
+        json!({"script": "print('over the document')", "name": "twin"}),
+    );
+    assert!(
+        refused["message"].as_str().unwrap().contains("hard link"),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("project.kerf")).unwrap(),
+        document
+    );
 }
 
 /// An agent with no session to act in decides nothing: it is never taken for the person,

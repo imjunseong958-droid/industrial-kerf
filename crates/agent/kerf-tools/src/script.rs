@@ -128,12 +128,7 @@ impl KerfMcpRouter {
                     pend(&self.dir, &shown, source)?;
                     return Ok(asked(&shown));
                 }
-                if let Some(folder) = path.parent() {
-                    fs::create_dir_all(folder).map_err(|error| {
-                        McpError::new(McpCode::HandlerFailed, error.to_string())
-                    })?;
-                }
-                fs::write(&path, source).map_err(|error| {
+                keep(&self.dir, &path, source.as_bytes()).map_err(|error| {
                     McpError::new(
                         McpCode::HandlerFailed,
                         format!("could not save {}: {error}", path.display()),
@@ -223,6 +218,64 @@ impl KerfMcpRouter {
         }
         Ok(path)
     }
+}
+
+/// Keep `source` as the project's file `path` (in `directory`), as a tool's output is kept:
+/// never through a link on its way or at it, nor into a file with another name as well (a
+/// hard link), which may be the document or a file outside the project. It is written whole
+/// to a name of its own beside and moved into place, so a file there by another name is left
+/// as it was even where one is made between the check and the write.
+fn keep(directory: &Path, path: &Path, source: &[u8]) -> Result<(), String> {
+    let relative = path
+        .strip_prefix(directory)
+        .ok()
+        .and_then(|inside| {
+            inside
+                .components()
+                .filter(|part| !matches!(part, Component::CurDir))
+                .map(|part| part.as_os_str().to_str())
+                .collect::<Option<Vec<_>>>()
+        })
+        .map(|parts| parts.join("/"))
+        .ok_or_else(|| format!("{} is no file named in the project", path.display()))?;
+    let checked = || -> Result<(), String> {
+        kerf_runtime::cas::check_one_name(directory, &relative).map_err(|error| error.message)?;
+        match kerf_runtime::cas::real_path(directory, &relative) {
+            Ok(real) if real == relative => Ok(()),
+            Ok(real) => Err(format!(
+                "`{relative}` is `{real}` through a link; a script is kept by its own name"
+            )),
+            Err(error) => Err(error.message),
+        }
+    };
+    checked()?;
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!("{} is no file", path.display()));
+    };
+    fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+    checked()?;
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let staged = folder.join(format!(
+        ".{}.{}-{stamp:x}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let written = (|| {
+        use std::io::Write;
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        out.write_all(source)?;
+        out.sync_all()?;
+        fs::rename(&staged, path)
+    })();
+    written.map_err(|error| {
+        let _ = fs::remove_file(&staged);
+        error.to_string()
+    })
 }
 
 /// What `run` answers where the person has not let a script run: what they send to run it.
@@ -331,10 +384,8 @@ pub fn run_for_person(
     {
         let offered = hex::encode(&Sha256::digest(&source)[..8]);
         if asked.held.is_none_or(|held| held == offered) {
-            if let Some(folder) = path.parent() {
-                fs::create_dir_all(folder).map_err(|error| error.to_string())?;
-            }
-            fs::write(&path, &source).map_err(|error| format!("could not save {file}: {error}"))?;
+            keep(directory, &path, &source)
+                .map_err(|error| format!("could not save {file}: {error}"))?;
             let _ = fs::remove_file(&waiting);
         }
     }
@@ -356,7 +407,7 @@ pub fn run_for_person(
         &[],
         None,
         Some(stop),
-        &[(super::ACTING_AS, None)],
+        &[(super::ACTING_AS, None), (super::ACTING_IN, None)],
     )
     .map_err(|error| error.message)
 }

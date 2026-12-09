@@ -77,10 +77,10 @@ fn a_script_the_agent_runs_is_given_no_provider_key() {
     let python = ["python3", "python"]
         .into_iter()
         .find(|python| Command::new(python).arg("--version").output().is_ok());
-    if python.is_none() {
-        eprintln!("skipping: no Python to run scripts with");
-        return;
-    }
+    assert!(
+        python.is_some(),
+        "a script is run with Python 3: install it, as `python3` on the PATH"
+    );
     let directory = tempfile::TempDir::new().unwrap();
     std::fs::write(
         directory.path().join("project.kerf"),

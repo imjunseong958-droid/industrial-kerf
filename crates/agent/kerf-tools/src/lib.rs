@@ -431,9 +431,13 @@ impl KerfMcpRouter {
     pub(crate) fn acting_env(&self) -> Result<Vec<(&'static str, Option<String>)>, McpError> {
         // An agent with no session is refused here, never told on as the person.
         if self.decider()?.is_none() {
-            return Ok(vec![(ACTING_AS, None)]);
+            return Ok(vec![(ACTING_AS, None), (ACTING_IN, None)]);
         }
-        let mut told = vec![(ACTING_AS, serde_json::to_string(&self.author()).ok())];
+        let in_project = kerf_paths::canonicalize(&self.dir).unwrap_or_else(|_| self.dir.clone());
+        let mut told = vec![
+            (ACTING_AS, serde_json::to_string(&self.author()).ok()),
+            (ACTING_IN, in_project.to_str().map(str::to_owned)),
+        ];
         if let Ok(permissions) = self.permissions() {
             told.push((
                 permissions::MODE_VARIABLE,
@@ -797,6 +801,11 @@ pub fn load_project_skills(dir: &Path) -> io::Result<Vec<Skill>> {
 /// authority. That is why running scripts is a permission the person grants (`runs`, or
 /// `auto`).
 pub const ACTING_AS: &str = "KERF_ACTING_AS";
+
+/// The project an agent's `script` was started in, as its real path, beside [`ACTING_AS`].
+/// The `kerf` such a program calls holds every output inside it to what the agent's tools
+/// may write there, even where no `project.kerf` is found above the output.
+pub const ACTING_IN: &str = "KERF_ACTING_IN";
 
 /// The agent this program acts as, where an agent's `script` started it ([`ACTING_AS`]);
 /// none where the variable is not set, or names the person. A value that does not read as an

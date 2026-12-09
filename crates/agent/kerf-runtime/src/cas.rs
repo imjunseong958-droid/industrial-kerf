@@ -191,6 +191,8 @@ pub fn put(directory: &Path, bytes: &[u8]) -> Result<String, RuntimeError> {
         let _ = fs::remove_file(&staged);
         return Err(error);
     }
+    // Its name in the folder is kept as the blob is, before anything names it.
+    crate::store::sync_parent_dir(&folder);
     Ok(name)
 }
 
@@ -222,6 +224,8 @@ pub fn put_file(directory: &Path, source: &Path) -> Result<(String, u64), Runtim
     } else if let Err(error) = crate::store::replace_file(&staged, &folder.join(&name)) {
         let _ = fs::remove_file(&staged);
         return Err(error);
+    } else {
+        crate::store::sync_parent_dir(&folder);
     }
     Ok((name, length))
 }
@@ -1120,13 +1124,16 @@ pub fn materialize(directory: &Path, files: &[FileChange]) -> Result<(), Runtime
 /// - none there: nothing;
 /// - one that matches no change kerfd could have left (not a plain file, not read as a note,
 ///   of a record neither the journal's last nor its next, or naming a file an edit may not
-///   write or a blob the store does not hold): set aside by a name of its own, never followed
-///   nor deleted, with a warning that names it, and the project opens as its journal says;
+///   write): set aside by a name of its own, never followed nor deleted, with a warning that
+///   names it, and the project opens as its journal says;
 /// - the note of the change the journal keeps (its last record): its files stay as they are;
 /// - the note of the next record, which the journal does not keep: each file is put back as it
 ///   was before, checked as an edit's file is and never over a media of `project`. One that
-///   cannot be is refused with what the person can do, and the note stays: nothing is written
-///   until a later try puts them back.
+///   cannot be (its blob gone from the store, or not read now) is refused with what the person
+///   can do, and the note stays: nothing is written until a later try puts them back. A note
+///   kerfd wrote names only blobs it kept first, so one whose blob is gone is still taken as
+///   kerfd's: setting it aside would keep files half written by a change the journal does not
+///   hold.
 ///
 /// Its files written on their way are taken away, through no link. A note whose journal append
 /// may have landed (`unsure`) is decided only by a start, which reads the journal.
@@ -1146,7 +1153,7 @@ pub(crate) fn settle_intent(
         .then(|| fs::read(&path).ok())
         .flatten()
         .and_then(|bytes| serde_json::from_slice::<Intent>(&bytes).ok());
-    let Some(intent) = read.filter(|intent| of_this_journal(directory, intent, journaled)) else {
+    let Some(intent) = read.filter(|intent| of_this_journal(intent, journaled)) else {
         set_aside(directory, &path);
         return Ok(());
     };
@@ -1195,17 +1202,17 @@ pub(crate) fn settle_intent(
 }
 
 /// Whether `intent` could be the note of a change kerfd left, with the journal holding
-/// records to `journaled`: of its last record or its next, naming only files an edit writes
-/// and blobs the store holds (a change keeps in the store what its files held before it
-/// notes them).
-fn of_this_journal(directory: &Path, intent: &Intent, journaled: u64) -> bool {
+/// records to `journaled`: of its last record or its next, naming only files an edit writes,
+/// by blobs' names. Whether the store holds those blobs is not asked here: a store that cannot
+/// be read now, or has lost one, is no sign the note is not kerfd's.
+fn of_this_journal(intent: &Intent, journaled: u64) -> bool {
     (intent.sequence == journaled || intent.sequence == journaled.saturating_add(1))
         && intent.before.iter().all(|change| {
             check_path(&change.path).is_ok()
                 && change
                     .sha256
                     .as_deref()
-                    .is_none_or(|name| check_name(name).is_ok() && has(directory, name))
+                    .is_none_or(|name| check_name(name).is_ok())
         })
 }
 
