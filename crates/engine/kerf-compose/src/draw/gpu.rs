@@ -815,7 +815,7 @@ impl Drawing {
         results
     }
 
-    fn gpu(&self) -> Option<&'static Gpu> {
+    pub(super) fn gpu(&self) -> Option<&'static Gpu> {
         match self.accel {
             Accel::Never => None,
             // Built here if they are not yet, with whoever else asks meanwhile waiting too.
@@ -2119,6 +2119,7 @@ impl Drawing {
                         canvas_usize,
                         next_scene_ref.zip(next_placements.as_deref()),
                         include_surface,
+                        false,
                     )
                 };
                 let packed = if use_shared {
