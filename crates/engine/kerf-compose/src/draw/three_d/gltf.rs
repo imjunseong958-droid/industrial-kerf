@@ -17,6 +17,7 @@ use std::path::Path;
 
 use kerf_draw::Affine3;
 use kerf_geom::lie::Motor;
+use kerf_model::{ClockMorphism, PastEnd};
 use rayon::prelude::*;
 use serde::Deserialize;
 use serde_json::Value as Json;
@@ -24,18 +25,6 @@ use serde_json::Value as Json;
 use super::texture::{Texture, Wrap};
 
 type Vector = [f64; 3];
-
-/// How a glTF animation behaves once clip time passes its recorded length.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum PastEndMode {
-    #[default]
-    Loop,
-    Hold,
-    /// Extrapolate root translation/yaw along final velocity/heading while cycling limbs.
-    Extrapolate,
-    /// Exponentially decelerate root motion to a smooth rest past the recorded end.
-    Rest,
-}
 
 /// Declarative skin/cage handle override applied to a matching skin joint before Dual-Quaternion
 /// Skinning (`Spin(3) ⋉ R³`).
@@ -50,11 +39,14 @@ pub(super) struct HandleOverride {
 }
 
 /// 4D animation & deformation overrides evaluated on a glTF rig at one moment.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct PoseControl {
     /// Active animation index and unclamped elapsed seconds.
     pub animation: Option<(usize, f64)>,
-    pub past_end: PastEndMode,
+    /// What the animation does once clip time passes its recorded length: its limbs cycle or
+    /// hold ([`PastEnd::within`]), and its root goes round, holds, or runs on
+    /// ([`PastEnd::travel`]).
+    pub past_end: PastEnd,
     /// Per-part / per-bone-group clock multipliers (`arms=0.5`, `legs=1.5`, `turn=0`, or node name).
     pub parts: Vec<(String, f64)>,
     /// Morph target weight overrides (`squash=0.8` or `0=0.5`), already scaled by `morph_weight`.
@@ -196,16 +188,11 @@ fn is_rigid_se3(a: &Affine3) -> bool {
         && dot3(a.x, cross3(a.y, a.z)) > 0.99
 }
 
-fn wrap_time(seconds: f64, length: f64, mode: PastEndMode) -> f64 {
+fn wrap_time(seconds: f64, length: f64, mode: PastEnd) -> f64 {
     if length <= 0.0 {
         return 0.0;
     }
-    match mode {
-        PastEndMode::Loop | PastEndMode::Extrapolate => {
-            kerf_model::PastEnd::Again.within(seconds, length)
-        }
-        PastEndMode::Hold | PastEndMode::Rest => kerf_model::PastEnd::Held.within(seconds, length),
-    }
+    mode.within(seconds, length)
 }
 
 /// A file's triangles, in Kerf's axes and the file's own units.
@@ -409,7 +396,7 @@ impl Read {
     pub(super) fn posed(&self, animation: Option<(usize, f64)>) -> (Vec<Vector>, Vec<Vector>) {
         self.posed_controlled(&PoseControl {
             animation,
-            past_end: PastEndMode::Hold,
+            past_end: PastEnd::Held,
             parts: Vec::new(),
             morphs: Vec::new(),
             handles: Vec::new(),
@@ -1052,7 +1039,7 @@ struct Rig {
 impl Rig {
     /// Where each node is in the file's world: at rest, or with an animation some seconds in.
     fn places(&self, animation: Option<(&Animation, f64)>) -> Vec<Affine3> {
-        self.places_controlled(animation, PastEndMode::Hold, &[], &[])
+        self.places_controlled(animation, PastEnd::Held, &[], &[])
     }
 
     /// Evaluate all node world transforms under per-part time-warping, $SE(3)$ mechanical-
@@ -1062,7 +1049,7 @@ impl Rig {
     fn places_controlled(
         &self,
         animation: Option<(&Animation, f64)>,
-        past_end: PastEndMode,
+        past_end: PastEnd,
         parts: &[(String, f64)],
         handles: &[HandleOverride],
     ) -> Vec<Affine3> {
@@ -1149,8 +1136,9 @@ impl Rig {
                     // Handled below via SE(3) mechanical connection + extrapolation.
                     continue;
                 }
-                let node_speed = speed_for_node(channel.node);
-                let t_node = wrap_time(raw_seconds * node_speed, len, past_end);
+                // The clip's clock on to the part's own.
+                let part = ClockMorphism::scaled(speed_for_node(channel.node));
+                let t_node = wrap_time(part.apply_seconds(raw_seconds), len, past_end);
                 let value = channel.at(t_node);
                 let three = [value[0], value[1], value[2]];
                 moved[channel.node] = true;
@@ -1181,26 +1169,12 @@ impl Rig {
                 };
                 let sample_rot = |t: f64| -> [f64; 4] { rot_ch.map_or(base_rot, |c| c.at(t)) };
 
-                // Map raw_seconds * leg_speed with exact past_end handling.
-                let u_raw = raw_seconds * leg_speed;
-                let w_raw = raw_seconds * turn_speed;
-                let (u_clamped, extra_dt) = if len > 0.0 && u_raw > len {
-                    match past_end {
-                        PastEndMode::Loop => (u_raw.rem_euclid(len), 0.0),
-                        PastEndMode::Hold => (len, 0.0),
-                        PastEndMode::Extrapolate | PastEndMode::Rest => (len, u_raw - len),
-                    }
-                } else {
-                    (u_raw.max(0.0), 0.0)
-                };
-                let w_clamped = if len > 0.0 && w_raw > len {
-                    match past_end {
-                        PastEndMode::Loop => w_raw.rem_euclid(len),
-                        PastEndMode::Hold | PastEndMode::Extrapolate | PastEndMode::Rest => len,
-                    }
-                } else {
-                    w_raw.max(0.0)
-                };
+                // The root walks on the legs' clock and turns on its own: how far each has
+                // travelled, and how far past the end the walk runs on.
+                let u_raw = ClockMorphism::scaled(leg_speed).apply_seconds(raw_seconds);
+                let w_raw = ClockMorphism::scaled(turn_speed).apply_seconds(raw_seconds);
+                let (u_clamped, extra_dt) = past_end.travel(u_raw, len);
+                let (w_clamped, _) = past_end.travel(w_raw, len);
 
                 // Compute root pose up to `u_clamped` via mechanical connection integration when
                 // `turn_speed != leg_speed` (keeps body-frame foot push aligned with new heading!).
@@ -1275,7 +1249,7 @@ impl Rig {
                     let omega_y = (dyaw / actual_dt) * yaw_ratio;
 
                     match past_end {
-                        PastEndMode::Extrapolate => {
+                        PastEnd::Extrapolate => {
                             // Exact SE(2) arc integration along constant body-frame velocity & yaw rate.
                             let total_yaw = omega_y * extra_dt;
                             if total_yaw.abs() < 1e-4 {
@@ -1301,7 +1275,7 @@ impl Rig {
                                 q_eff = quat_mul(quat_from_yaw_y(total_yaw), q_eff);
                             }
                         }
-                        PastEndMode::Rest => {
+                        PastEnd::Rest => {
                             // Smooth exponential deceleration (tau = 0.25 s) to a full stop.
                             let tau = 0.25f64;
                             let eff_time = tau * (1.0 - (-extra_dt / tau).exp());
@@ -1314,7 +1288,7 @@ impl Rig {
                                 q_eff = quat_mul(quat_from_yaw_y(omega_y * eff_time), q_eff);
                             }
                         }
-                        PastEndMode::Loop | PastEndMode::Hold => {}
+                        PastEnd::Again | PastEnd::Held => {}
                     }
                 }
 

@@ -1628,13 +1628,13 @@ fn pose_control(
         _ => clip.time_at(at).seconds(),
     };
     let past_end = match generated(def, clip, "past_end", at) {
-        Some(Value::Enum(mode)) if mode == "loop" => super::gltf::PastEndMode::Loop,
-        Some(Value::Enum(mode)) if mode == "hold" => super::gltf::PastEndMode::Hold,
-        Some(Value::Enum(mode)) if mode == "extrapolate" => super::gltf::PastEndMode::Extrapolate,
-        Some(Value::Enum(mode)) if mode == "rest" => super::gltf::PastEndMode::Rest,
+        Some(Value::Enum(mode)) if mode == "loop" => PastEnd::Again,
+        Some(Value::Enum(mode)) if mode == "hold" => PastEnd::Held,
+        Some(Value::Enum(mode)) if mode == "extrapolate" => PastEnd::Extrapolate,
+        Some(Value::Enum(mode)) if mode == "rest" => PastEnd::Rest,
         _ => match generated(def, clip, "loop", at) {
-            Some(Value::Bool(false)) => super::gltf::PastEndMode::Hold,
-            _ => super::gltf::PastEndMode::Loop,
+            Some(Value::Bool(false)) => PastEnd::Held,
+            _ => PastEnd::Again,
         },
     };
     Some(super::gltf::PoseControl {

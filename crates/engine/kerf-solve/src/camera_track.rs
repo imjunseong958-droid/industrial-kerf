@@ -1133,30 +1133,6 @@ fn is_control_or_overlay_clip(clip: &Clip) -> bool {
     }
 }
 
-/// Whether `next` plays on continuously from where `prev` ended (e.g. a split of the same media).
-fn clips_play_continuously(prev: &Clip, next: &Clip) -> bool {
-    if prev.end() != next.start || prev.speed() != next.speed() {
-        return false;
-    }
-    match (&prev.content, &next.content) {
-        (Content::Media { media: m1, .. }, Content::Media { media: m2, .. }) if m1 == m2 => {
-            match (prev.source_range(), next.source_range()) {
-                (Some((_, prev_out)), Some((next_in, _))) => prev_out == next_in,
-                _ => false,
-            }
-        }
-        (Content::Sequence { sequence: s1, .. }, Content::Sequence { sequence: s2, .. })
-            if s1 == s2 =>
-        {
-            match (prev.source_range(), next.source_range()) {
-                (Some((_, prev_out)), Some((next_in, _))) => prev_out == next_in,
-                _ => false,
-            }
-        }
-        _ => false,
-    }
-}
-
 fn pick_base_visual_track(seq: &Sequence) -> Option<&Track> {
     let video_tracks: Vec<&Track> = seq
         .tracks
@@ -1217,7 +1193,7 @@ fn collect_editorial_and_cached_cuts(
             if start_f > from_f && start_f < to_f {
                 let continuous = i
                     .checked_sub(1)
-                    .is_some_and(|pi| clips_play_continuously(clips[pi], clip));
+                    .is_some_and(|pi| clips[pi].plays_on_into(clip));
                 if !continuous {
                     confirmed.insert(start_f);
                 }
@@ -1225,7 +1201,7 @@ fn collect_editorial_and_cached_cuts(
             if end_f > from_f && end_f < to_f {
                 let continuous = clips
                     .get(i + 1)
-                    .is_some_and(|next| clips_play_continuously(clip, next));
+                    .is_some_and(|next| clip.plays_on_into(next));
                 if !continuous {
                     confirmed.insert(end_f);
                 }

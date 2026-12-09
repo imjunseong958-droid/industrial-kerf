@@ -14,10 +14,14 @@
 //!
 //! A source that ends is asked for past its end where a clip runs longer than it, and before its
 //! start. What it plays there is one more step of the map ([`PastEnd`]): the animation of a mesh's
-//! file goes round again, or holds at its end.
+//! file goes round again, or holds at its end, and a nested sequence holds its last frame.
+//!
+//! A chain of these maps, and the other maps of one clock onto another, is a
+//! [`ClockMorphism`](crate::clock::ClockMorphism).
 
+use crate::clock::{Affine, PastEnd};
 use crate::speed::Speed;
-use crate::time::{Rate, Time, FLICKS_PER_SECOND};
+use crate::time::{Rate, Time};
 use std::borrow::Cow;
 
 /// How a clip of media or of a nested sequence maps the time of its sequence onto its source.
@@ -131,26 +135,19 @@ impl<'a> TimeMap<'a> {
     /// flick, a fraction of one off where the speed's ratio does not divide the clip's length,
     /// and a position that is exactly a frame's start would come out just past it.
     pub fn frame(&self, at: Time, rate: Rate) -> i64 {
+        if let Some(exact) = self.exact() {
+            return exact.frame(at, rate);
+        }
         let units = |time: Time| i128::from(time.flicks());
         let time = self.time(at);
-        // Source flicks past the source in, as a fraction over the speed's denominator: one
-        // ratio stays exact, and a ramp is exact to the flick.
-        let (playing, den) = match (self.speed.constant(), self.is_reverse()) {
-            (Some(ratio), reverse) => {
-                let span = if reverse { self.duration - time } else { time };
-                (
-                    units(span) * i128::from(ratio.num().unsigned_abs()),
-                    i128::from(ratio.den()),
-                )
-            }
-            (None, true) => (
-                units(self.speed.played(self.duration) - self.speed.played(time)),
-                1,
-            ),
-            (None, false) => (units(self.speed.played(time)), 1),
+        // A ramp is exact to the flick: source flicks past the source in.
+        let playing = if self.is_reverse() {
+            units(self.speed.played(self.duration) - self.speed.played(time))
+        } else {
+            units(self.speed.played(time))
         };
-        let position = (units(self.source_in) * den + playing) * i128::from(rate.num());
-        let per = i128::from(FLICKS_PER_SECOND) * i128::from(rate.den()) * den;
+        let position = units(self.source_in) + playing;
+        let per = i128::from(rate.frame_duration().flicks());
         let frame = if self.is_reverse() {
             -(-position).div_euclid(per) - 1
         } else {
@@ -159,32 +156,48 @@ impl<'a> TimeMap<'a> {
         frame.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
     }
 
+    /// The map as one exact map of time, where its speed is one ratio: from the time of its
+    /// sequence to the source position, counted on from the source in by what has played, or,
+    /// backwards, by what is left to play. Not rounded to the flick, as [`Self::source`] is.
+    pub fn exact(&self) -> Option<Affine> {
+        let ratio = self.speed.constant()?;
+        let (num, den) = (
+            i64::from(ratio.num().unsigned_abs()),
+            i64::from(ratio.den()),
+        );
+        if self.is_reverse() {
+            Affine::new(self.start + self.duration, self.source_in, -num, den)
+        } else {
+            Affine::new(self.start, self.source_in, num, den)
+        }
+    }
+
     /// The time of the nested sequence the clip shows at `at` of its own: the start of the frame
     /// of it, at its `rate`, showing at the source position ([`Self::source`]), which is the time
     /// that sequence's own clips map on from. Before its first frame the clip shows what it
     /// starts on, and nothing before the nested sequence's own start.
     pub fn nested(&self, at: Time, rate: Rate) -> Time {
+        rate.time_of(self.nested_frame(at, rate).max(0))
+    }
+
+    /// The frame of the nested sequence [`Self::nested`] starts, before its start held at its
+    /// first.
+    fn nested_frame(&self, at: Time, rate: Rate) -> i64 {
         let source = self.source(at.max(self.start)).flicks();
         let frame = rate.frame_duration().flicks().max(1);
-        let index = if self.is_reverse() {
+        if self.is_reverse() {
             -(-source).div_euclid(frame) - 1
         } else {
             source.div_euclid(frame)
-        };
-        rate.time_of(index.max(0))
+        }
     }
 
-    /// Like [`Self::nested`], clamping past the nested sequence's `duration` to its last frame so
-    /// auto-expanded transition handles hold boundary frames cleanly without black flashes.
+    /// Like [`Self::nested`], with the nested sequence `duration` long held at its last frame
+    /// past its end ([`PastEnd::Held`]), so auto-expanded transition handles hold boundary frames
+    /// cleanly without black flashes.
     pub fn nested_clamped(&self, at: Time, rate: Rate, duration: Time) -> Time {
-        let raw = self.nested(at, rate);
-        let last = (rate.frames_floor(duration) - 1).max(0);
-        let limit = rate.time_of(last);
-        if raw > limit {
-            limit
-        } else {
-            raw
-        }
+        let frames = rate.frames_floor(duration);
+        rate.time_of(PastEnd::Held.frame(self.nested_frame(at, rate), frames))
     }
 
     /// [`Self::source`] in seconds, from seconds of the clip's own time, for what asks at every
@@ -198,82 +211,5 @@ impl<'a> TimeMap<'a> {
         } else {
             self.source_in.seconds() + played
         }
-    }
-}
-
-/// What a source that ends plays where it is asked for past its end, or before its start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PastEnd {
-    /// The end it is past, for as long as it is asked.
-    Held,
-    /// Itself again, from its start, as often as it is asked.
-    Again,
-}
-
-impl PastEnd {
-    /// Where in a source `length` seconds long the second `seconds` of it is: where it is,
-    /// within the source, and past either end at that end, or as far into another round. A
-    /// source of no length has its start alone.
-    pub fn within(self, seconds: f64, length: f64) -> f64 {
-        match self {
-            Self::Again if length > 0.0 && !(0.0..=length).contains(&seconds) => {
-                seconds.rem_euclid(length)
-            }
-            Self::Held | Self::Again => seconds.clamp(0.0, length),
-        }
-    }
-}
-
-/// A clip's map from the time of a sequence above its own: down the clips that hold, one in the
-/// next, the sequence the clip is in. Each holder takes the time to a frame of the sequence it
-/// holds ([`TimeMap::nested`]), and the clip maps on from there.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TimeChain<'a> {
-    /// The holders from the outermost in, each with the rate of the sequence it holds.
-    holders: Vec<(TimeMap<'a>, Rate)>,
-    clip: TimeMap<'a>,
-}
-
-impl<'a> TimeChain<'a> {
-    /// The map of `clip` from the time of the sequence the first of `holders` is in. `holders`
-    /// run from the outermost in, each with the rate of the sequence it holds; with none it is
-    /// the clip's own map.
-    pub fn new(holders: Vec<(TimeMap<'a>, Rate)>, clip: TimeMap<'a>) -> Self {
-        Self { holders, clip }
-    }
-
-    /// The clip's own map, from the time of the sequence it is in.
-    pub fn clip(&self) -> &TimeMap<'a> {
-        &self.clip
-    }
-
-    /// The time of the clip's own sequence showing at `at` of the outermost.
-    pub fn own(&self, at: Time) -> Time {
-        self.holders
-            .iter()
-            .fold(at, |at, (holder, rate)| holder.nested(at, *rate))
-    }
-
-    /// What the clip plays at `at` of the outermost sequence ([`TimeMap::source`]).
-    pub fn source(&self, at: Time) -> Time {
-        self.clip.source(self.own(at))
-    }
-
-    /// The frame of a source at `rate` the clip shows at `at` of the outermost sequence
-    /// ([`TimeMap::frame`]).
-    pub fn frame(&self, at: Time, rate: Rate) -> i64 {
-        self.clip.frame(self.own(at), rate)
-    }
-
-    /// Where on the outermost sequence the clip plays `source`, were each holder to play the
-    /// sequence it holds at any moment and not frame by frame: the way back from
-    /// [`Self::source`], to within a frame of each sequence on the way.
-    pub fn played_at(&self, source: Time) -> Time {
-        self.holders
-            .iter()
-            .rev()
-            .fold(self.clip.played_at(source), |at, (holder, _)| {
-                holder.played_at(at)
-            })
     }
 }

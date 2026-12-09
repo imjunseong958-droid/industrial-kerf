@@ -23,7 +23,7 @@ use ffmpeg_next::{decoder, filter, frame, media};
 use kerf_color::{ColorPipeline, ColorSpace, InputTransform, Range};
 use kerf_draw::Image as Picture;
 use kerf_model::time::FLICKS_PER_SECOND;
-use kerf_model::{Rate, Retime, Time, TimeMap};
+use kerf_model::{PastEnd, Rate, Retime, Time, TimeMap};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -104,12 +104,10 @@ impl ClipSource {
         }
     }
 
-    /// The media frame shown at clip time `at`: the one the clip's map names, kept within the
-    /// media's frames.
+    /// The media frame shown at clip time `at`: the one the clip's map names, and past either
+    /// end of the media the frame at that end ([`PastEnd::Held`]).
     pub fn frame_at_time(&self, at: Time) -> i64 {
-        self.map
-            .frame(at, self.rate)
-            .clamp(0, self.frames.max(1) - 1)
+        PastEnd::Held.frame(self.map.frame(at, self.rate), self.frames)
     }
 
     /// The media frame clip time `at` lies after and how far on toward the next, in 64ths, when
