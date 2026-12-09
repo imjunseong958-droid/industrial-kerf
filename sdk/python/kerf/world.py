@@ -1707,8 +1707,10 @@ class World:
 
     def _drawn_local(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> SE3:
         """The pose `obj`'s clip says at `frame`, in its composed parent's frame, as the engine
-        draws it and so carries its children: a mesh along the geodesic between the keys on
-        either side, a title each number on its own, straight on."""
+        draws it and so carries its children, taken straight from key to key: a mesh along the
+        geodesic between the keys on either side, a title each number on its own. The engine
+        eases each stretch as its key says, and takes a mesh of three keys or more on a cubic
+        path: between keys, a parent so moved carries its children elsewhere than this says."""
         rec = self._emit(obj, cache)
         frames, nums = rec["frames"], rec["local"]
         if len(frames) == 1 or frame <= frames[0]:
@@ -3175,6 +3177,8 @@ class World:
                 # A mesh is saved on one path, where one easing takes all of its pose on: a
                 # whole clip that eases each number on its own has none to give it.
                 on_one_path = obj.kind == "title_3d" or not is_full_clip or oprops.get("geodesic") is True
+                # Its parents are read already: what they write is worked out once for all its keys.
+                carried: dict[str, dict[str, Any]] = {}
                 for frame in frames:
                     eased = {k: e for k, e in obj._pose_easing.get(frame, {}).items() if k not in oprops}
                     for k in _POSE_KEYS if on_one_path else ():
@@ -3188,8 +3192,8 @@ class World:
                     parent_w = WorldObject._eval_track(parent_track, float(frame)) if parent_track is not None else None
                     cur_w = WorldObject._eval_track(cur_track, float(frame))
                     # What the clip says, and so what it does not say keeps (`_said_of_local`).
-                    roll = self._carry_roll(parent_obj, float(frame)) if obj.kind == "title_3d" else 0.0
-                    took_w, across = self._carry_frame(obj, parent_obj, parent_w, float(frame))
+                    roll = self._carry_roll(parent_obj, float(frame), carried) if obj.kind == "title_3d" else 0.0
+                    took_w, across = self._carry_frame(obj, parent_obj, parent_w, float(frame), carried)
                     cur_local = _said_of_local(took_w.inverse() @ cur_w, across, roll) if took_w is not None else cur_w
                     cur_rx, cur_ry, cur_rz = cur_local.to_kerf_euler_deg()
 
