@@ -50,6 +50,7 @@ use kerf_geom::place::lifted;
 mod gltf;
 mod handles_query;
 pub(super) mod mesh;
+mod mesh_aovs;
 pub(super) mod physics;
 mod seen;
 pub(super) mod surface;
