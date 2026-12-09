@@ -2028,7 +2028,7 @@ impl<'a> Frame<'a> {
 
     /// `from` on the way to `to`, a picture of its size, `along` of the way: two frames of
     /// footage cross-faded, as a moment between them shows them
-    /// (`kerf_raster::flow::mix`).
+    /// (`kerf_raster::flow::mix_rgba_slices`).
     pub fn between(&mut self, from: Picture, to: &Picture, along: f32) -> Picture {
         let gpu = self.gpu;
         let uniforms = Uniforms {

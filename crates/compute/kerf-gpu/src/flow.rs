@@ -1,12 +1,12 @@
 //! GPU coarse-to-fine pyramidal Lucas-Kanade optical flow + Baker et al. deterministic forward
 //! splatting + hole filling + motion-compensated warp/blend (`flow.wgsl` + `flow_splat.wgsl`).
-//! Mirrors `kerf_fx::transitions::flow::interpolate` on the GPU with zero CPU readback.
+//! Mirrors `kerf_raster::flow::interpolate` on the GPU with zero CPU readback.
 //! Packs both directions (`luma_a/b` in `.rg`, `f01/f10` in `.xyzw`), fuses horizontal/vertical
 //! box sums with gradient and solver passes, and reuses uniform buffers and ping-pong bind groups.
 
 use super::*;
 
-/// Maximum working width for optical flow estimation (matching `kerf_fx::transitions::flow::WORK_W`).
+/// Maximum working width for optical flow estimation (matching `kerf_raster::flow::WORK_W`).
 const WORK_W: u32 = 640;
 /// Pyramid stops once either dimension drops below `2 * MIN_LEVEL`.
 const MIN_LEVEL: u32 = 12;
@@ -697,7 +697,7 @@ impl Frame<'_> {
     }
 
     /// Synthesize the motion-compensated in-between frame at `t` in `[0, 1]` between `a` and `b`
-    /// directly on the GPU (`kerf_fx::transitions::flow::interpolate`), returning `None` only if
+    /// directly on the GPU (`kerf_raster::flow::interpolate`), returning `None` only if
     /// the flow kernels fail to build.
     pub fn optical_flow(&mut self, a: &Picture, b: &Picture, t: f32) -> Option<Picture> {
         let t = if t.is_finite() {
