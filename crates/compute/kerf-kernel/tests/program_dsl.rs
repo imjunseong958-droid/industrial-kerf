@@ -34,7 +34,63 @@ fn all_stdlib_kernels_compile_emit_wgsl_and_evaluate_finitely() {
     });
     let velocity = synthetic_plane(w, h, |u, _| [0.5 + 0.1 * u, 0.52, 1.0, 1.0]);
 
+    let surface_pts = vec![
+        kerf_kernel::program::SurfacePoint {
+            uv: [0.25, 0.75],
+            world_pos: [0.1, -0.2, 0.5],
+            normal: [0.0, 0.6, 0.8],
+            view_dir: [0.0, 0.0, 1.0],
+            base_color: [0.6, 0.4, 0.3, 1.0],
+            roughness: 0.4,
+            metallic: 0.2,
+            curvature: 1.5,
+        },
+        kerf_kernel::program::SurfacePoint {
+            uv: [0.75, 0.25],
+            world_pos: [-0.3, 0.1, 0.4],
+            normal: [0.8, 0.0, 0.6],
+            view_dir: [0.0, 0.0, 1.0],
+            base_color: [0.2, 0.5, 0.8, 1.0],
+            roughness: 0.7,
+            metallic: 0.0,
+            curvature: -1.2,
+        },
+    ];
+
     for k in stdlib::ALL {
+        let stage = StageParams {
+            p: k.defaults,
+            c0: [0.9, 0.7, 0.5, 1.0],
+            c1: [0.1, 0.15, 0.25, 1.0],
+        };
+        let uniforms = ProgramUniforms {
+            time: 1.25,
+            progress: 0.45,
+            onset: 0.3,
+            mix: 1.0,
+            audio: [0.4, 0.6, 0.3, 0.2],
+            stages: vec![stage],
+        };
+        if k.kind == stdlib::StdlibKind::Surface {
+            let compiled = CompiledProgram::compile_surface(k.code)
+                .unwrap_or_else(|e| panic!("surface stdlib `{}` failed to compile: {e}", k.id));
+            let shader = compiled
+                .emit_surface_wgsl()
+                .unwrap_or_else(|e| panic!("surface stdlib `{}` WGSL emit failed: {e}", k.id));
+            assert!(
+                shader.wgsl.contains("fn fused_surface("),
+                "surface stdlib `{}` missing fused_surface entry point",
+                k.id
+            );
+            let out = compiled.eval_surface_slice(&surface_pts, &uniforms);
+            assert_eq!(out.len(), surface_pts.len());
+            assert!(
+                out.iter().flatten().all(|v| v.is_finite()),
+                "surface stdlib `{}` produced non-finite output",
+                k.id
+            );
+            continue;
+        }
         let compiled = CompiledProgram::compile(k.code)
             .unwrap_or_else(|e| panic!("stdlib kernel `{}` failed to compile: {e}", k.id));
         let shader = compiled.emit_wgsl();
@@ -51,19 +107,6 @@ fn all_stdlib_kernels_compile_emit_wgsl_and_evaluate_finitely() {
             );
         }
 
-        let stage = StageParams {
-            p: k.defaults,
-            c0: [0.9, 0.7, 0.5, 1.0],
-            c1: [0.1, 0.15, 0.25, 1.0],
-        };
-        let uniforms = ProgramUniforms {
-            time: 1.25,
-            progress: 0.45,
-            onset: 0.3,
-            mix: 1.0,
-            audio: [0.4, 0.6, 0.3, 0.2],
-            stages: vec![stage],
-        };
         let ctx = EvalContext {
             color: ImageView::new(&color, w, h),
             aux: Some(ImageView::new(&aux, w, h)),

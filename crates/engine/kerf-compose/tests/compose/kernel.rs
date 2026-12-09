@@ -401,8 +401,8 @@ sequence main rate=24 size=160x90
 fn all_stdlib_kernels_compile_valid_gpu_compute_pipelines() {
     assert_eq!(
         kerf_kernel::stdlib::ALL.len(),
-        32,
-        "expected all 32 stdlib kernels"
+        35,
+        "expected all 35 stdlib kernels"
     );
     assert_eq!(
         kerf_model::kernel_stdlib::ALL.len(),
@@ -434,6 +434,9 @@ fn all_stdlib_kernels_compile_valid_gpu_compute_pipelines() {
             kerf_kernel::stdlib::StdlibKind::Transition => {
                 kerf_model::kernel_stdlib::KernelStdlibKind::Transition
             }
+            kerf_kernel::stdlib::StdlibKind::Surface => {
+                kerf_model::kernel_stdlib::KernelStdlibKind::Surface
+            }
         };
         assert_eq!(
             meta.kind, expected_kind,
@@ -445,12 +448,19 @@ fn all_stdlib_kernels_compile_valid_gpu_compute_pipelines() {
         return;
     };
     for entry in kerf_kernel::stdlib::ALL {
-        let prog = kerf_kernel::program::CompiledProgram::compile(entry.code)
-            .unwrap_or_else(|e| panic!("stdlib `{}` failed to compile: {e}", entry.id));
+        let is_surface = entry.kind == kerf_kernel::stdlib::StdlibKind::Surface;
+        let prog = if is_surface {
+            kerf_kernel::program::CompiledProgram::compile_surface(entry.code)
+        } else {
+            kerf_kernel::program::CompiledProgram::compile(entry.code)
+        }
+        .unwrap_or_else(|e| panic!("stdlib `{}` failed to compile: {e}", entry.id));
         let shader = prog.emit_wgsl();
         let aov = shader.inputs.needs_aov_layout();
         gpu.build(|device| {
-            let layout = if aov {
+            let layout = if is_surface {
+                kerf_gpu::surface_kernel_layout(device)
+            } else if aov {
                 kerf_gpu::aov_kernel_layout(device)
             } else {
                 kerf_gpu::kernel_layout(device)
@@ -469,7 +479,7 @@ fn all_stdlib_kernels_compile_valid_gpu_compute_pipelines() {
                     label: Some(entry.id),
                     layout: Some(&pl),
                     module: &module,
-                    entry_point: Some("fused"),
+                    entry_point: Some(shader.entry_point),
                     compilation_options: Default::default(),
                     cache: None,
                 });
@@ -836,4 +846,192 @@ fn dec_icosphere_surface_kernel_opencl_and_vulkan_gpu_parity() {
             SURFACE_WORKGROUP_SIZE,
         )
         .is_none());
+}
+
+#[test]
+fn mesh_surface_kernel_dec_curvature_fuses_and_matches_cpu_gpu_and_resolution_invariance() {
+    let base_scene = |size: &str, effects: &str| {
+        format!(
+            r#"kerf 1
+project name="SurfaceKernelMesh"
+sequence main rate=24 size={size}
+  track V1 video
+    clip orb gen=mesh@1 at=0f dur=24f
+      set kind=ball width=0.72 height=0.72 length=0.72 color=#887766 roughness=0.55 z=0.45 rotate_y=25
+{effects}  track V2 video
+    clip cube gen=mesh@1 at=0f dur=24f
+      set kind=box width=0.40 height=0.40 length=0.40 color=#5588aa x=0.42 z=0.60 rotate_x=22 rotate_y=-30
+      fx kernel.fx@1 op=surface stdlib="surface.rim_fresnel" p0=2.5 p1=0.9 c0=#55ddff
+  track V3 video
+    clip key_light gen=light@1 at=0f dur=24f
+      set kind=directional x=0.4 y=-0.5 z=0.8 intensity=1.3
+  track V4 video
+    clip cam gen=camera@1 at=0f dur=24f
+      set fov=40
+"#
+        )
+    };
+
+    let plain = render(&base_scene("160x90", ""), Accel::Never, 6);
+    let curved_fx = r#"      fx kernel.fx@1 op=surface stdlib="surface.curvature_cavity" p0=1.2 p1=0.35 c0=#ff4422 c1=#112233
+      fx kernel.fx@1 op=surface code="let s = lin_to_srgb(base_color.xyz); let w = clamp(s + vec3(0.0, 0.05 * sin(world_pos.y * 6.0 + time), 0.08 * clamp(curvature, 0.0, 3.0)), vec3(0.0), vec3(1.0)); vec4(srgb_to_lin(w), base_color.w)"
+"#;
+    let doc_160 = base_scene("160x90", curved_fx);
+    let doc_320 = base_scene("320x180", curved_fx);
+
+    let cpu_160 = render(&doc_160, Accel::Never, 6);
+    let center_plain = pixel(&plain, 80, 45);
+    let center_curved = pixel(&cpu_160, 80, 45);
+    assert!(
+        center_curved[0] > center_plain[0] + 15 || center_curved[2] > center_plain[2] + 10,
+        "DEC curvature + surface shader must visibly modulate rendered mesh center: plain={center_plain:?} curved={center_curved:?}"
+    );
+
+    // Resolution invariance: world_pos and DEC curvature are evaluated in frame-height units, so
+    // the same screen-space point at 160x90 and 320x180 must agree tightly.
+    let cpu_320 = render(&doc_320, Accel::Never, 6);
+    let center_320 = pixel(&cpu_320, 160, 90);
+    for ch in 0..3 {
+        assert!(
+            center_curved[ch].abs_diff(center_320[ch]) <= 4,
+            "surface kernel curvature/world_pos must be resolution-invariant (160x90={center_curved:?} vs 320x180={center_320:?})"
+        );
+    }
+
+    // Also smoke-test the third Surface stdlib shader (`surface.iridescent`).
+    let irid_doc = base_scene(
+        "160x90",
+        "      fx kernel.fx@1 op=surface stdlib=\"surface.iridescent\" p0=0.8 p1=2.0 p2=0.2\n",
+    );
+    let irid_cpu = render(&irid_doc, Accel::Never, 6);
+    assert!(
+        mean_channel_diff(&plain, &irid_cpu) > 2.0,
+        "surface.iridescent must modulate mesh appearance"
+    );
+
+    // HDR surface albedo (> 1.0) on a partially metallic lit mesh must stay energy-conserving
+    // (never negative/dark bands from unclamped F0 > 1.0) and match CPU vs GPU.
+    let hdr_metallic_doc = r#"kerf 1
+project name="HdrMetallicSurface"
+sequence main rate=24 size=160x90
+  track V1 video
+    clip orb gen=mesh@1 at=0f dur=24f
+      set kind=ball width=0.72 height=0.72 length=0.72 color=#aa9988 roughness=0.5 metallic=0.5 z=0.45
+      fx kernel.fx@1 op=surface code="vec4(base_color.xyz * 4.0, 1.0)"
+  track V2 video
+    clip key_light gen=light@1 at=0f dur=24f
+      set kind=directional x=0.3 y=-0.3 z=0.9 intensity=1.2
+  track V3 video
+    clip cam gen=camera@1 at=0f dur=24f
+      set fov=40
+"#;
+    let hdr_cpu = render(hdr_metallic_doc, Accel::Never, 6);
+    let hdr_center = pixel(&hdr_cpu, 80, 45);
+    assert!(
+        hdr_center[0] > 180 && hdr_center[1] > 150 && hdr_center[2] > 120,
+        "HDR op=surface on metallic=0.5 mesh must remain bright (not dark/inverted): {hdr_center:?}"
+    );
+    if kerf_gpu::shared().is_some() {
+        let hdr_gpu = render(hdr_metallic_doc, Accel::Always, 6);
+        assert!(
+            mean_channel_diff(&hdr_cpu, &hdr_gpu) < 1.0,
+            "HDR metallic surface CPU vs GPU parity failed"
+        );
+    }
+
+    if kerf_gpu::shared().is_some() {
+        let gpu_160 = render(&doc_160, Accel::Always, 6);
+        let mean_diff = mean_channel_diff(&cpu_160, &gpu_160);
+        let max_diff = max_channel_diff(&cpu_160, &gpu_160);
+        assert!(
+            mean_diff < 1.0 && max_diff <= 16,
+            "CPU vs GPU parity diverged on 3D mesh op=surface: mean_diff={mean_diff} max_diff={max_diff}"
+        );
+    }
+}
+
+#[test]
+fn validate_kernels_and_warnings_enforce_surface_domain_contracts() {
+    // Valid Surface inline shader on a mesh produces zero compile errors and zero warnings.
+    let ok_doc = r#"kerf 1
+project name="ValidSurface"
+sequence main rate=24 size=160x90
+  track V1 video
+    clip orb gen=mesh@1 at=0f dur=24f
+      set kind=ball color=#cccccc
+      fx kernel.fx@1 op=surface code="vec4(base_color.xyz * (0.5 + 0.2 * curvature), 1.0)"
+"#;
+    let ok_proj = parse_document(ok_doc, Catalog::builtin())
+        .expect("valid surface parses")
+        .project;
+    assert!(kerf_compose::validate_kernels(&ok_proj).is_empty());
+    assert!(kerf_compose::kernel_scene_warnings(&ok_proj).is_empty());
+
+    // Inline `code` overrides `stdlib` (matching catalog docs and runtime resolution).
+    let override_doc = r#"kerf 1
+project name="CodeOverridesStdlib"
+sequence main rate=24 size=160x90
+  track V1 video
+    clip orb gen=mesh@1 at=0f dur=24f
+      set kind=ball color=#cccccc
+      fx kernel.fx@1 op=surface code="vec4(base_color.xyz, 1.0)" stdlib="grade.filmic"
+"#;
+    let override_proj = parse_document(override_doc, Catalog::builtin())
+        .expect("inline code overrides stdlib cleanly")
+        .project;
+    assert!(kerf_compose::validate_kernels(&override_proj).is_empty());
+
+    // 2D-only `sample(color, uv)` inside `op=surface` must be caught by `validate_kernels`.
+    let bad_dsl_doc = r#"kerf 1
+project name="BadSurfaceDsl"
+sequence main rate=24 size=160x90
+  track V1 video
+    clip orb gen=mesh@1 at=0f dur=24f
+      set kind=ball
+      fx kernel.fx@1 op=surface code="sample(color, uv)"
+"#;
+    let bad_dsl_proj = parse_document(bad_dsl_doc, Catalog::builtin())
+        .expect("syntax parses before DSL compile")
+        .project;
+    let errs = kerf_compose::validate_kernels(&bad_dsl_proj);
+    assert_eq!(errs.len(), 1, "expected 1 surface DSL error, got {errs:?}");
+
+    // `op=surface` on a non-mesh clip (`gen=solid@1`) must emit a scene warning.
+    let wrong_clip_doc = r#"kerf 1
+project name="SurfaceOnSolid"
+sequence main rate=24 size=160x90
+  track V1 video
+    clip bg gen=solid@1 at=0f dur=24f
+      fx kernel.fx@1 op=surface stdlib="surface.rim_fresnel"
+"#;
+    let wrong_clip_proj = parse_document(wrong_clip_doc, Catalog::builtin())
+        .expect("parses")
+        .project;
+    assert!(kerf_compose::validate_kernels(&wrong_clip_proj).is_empty());
+    let warns = kerf_compose::kernel_scene_warnings(&wrong_clip_proj);
+    assert_eq!(
+        warns.len(),
+        1,
+        "expected warning for op=surface on solid clip, got {warns:?}"
+    );
+    assert!(warns[0].message.contains("gen=mesh@1"));
+
+    // Cross-domain stdlib misuse (`surface.*` on `op=map`, or `grade.*` on `op=surface`) must be
+    // rejected by `kerf_model::validate` at parse time.
+    let bad_map_stdlib = r#"kerf 1
+project name="SurfaceStdlibOnMap"
+sequence main rate=24 size=160x90
+  track V1 video
+    clip bg gen=solid@1 at=0f dur=24f
+      fx kernel.fx@1 op=map stdlib="surface.rim_fresnel"
+"#;
+    assert!(parse_document(bad_map_stdlib, Catalog::builtin()).is_err());
+    let bad_surface_stdlib = r#"kerf 1
+project name="GradeStdlibOnSurface"
+sequence main rate=24 size=160x90
+  track V1 video
+    clip orb gen=mesh@1 at=0f dur=24f
+      fx kernel.fx@1 op=surface stdlib="grade.filmic"
+"#;
+    assert!(parse_document(bad_surface_stdlib, Catalog::builtin()).is_err());
 }

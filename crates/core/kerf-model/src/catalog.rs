@@ -803,21 +803,29 @@ fn builtin_catalog() -> Catalog {
                 "kernel.fx",
                 FxKind::Effect,
                 Domain::Video,
-                "Programmable unified kernel (CPU/GPU/AD E-Graph fused). Pick an operator with `op` (`map`, `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`) and write Kerf Kernel DSL in `code` or pick a standard-library kernel in `stdlib` (e.g. `optics.depth_fog`, `optics.chromatic`, `optics.velocity_blur`, `grade.filmic`). On a `gen=camera` clip, reads 3D scene `depth`, `normal`, `velocity`, and `ids` AOVs directly.",
+                "Programmable unified kernel (CPU/GPU/AD E-Graph fused). Pick an operator with `op` (`map`, `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, `surface`) and write Kerf Kernel DSL in `code` or pick a standard-library kernel in `stdlib` (e.g. `optics.depth_fog`, `grade.filmic`, `surface.curvature_cavity`). On `gen=camera`, `op=map` reads 3D AOVs (`depth`, `normal`, `velocity`, `ids`); on `gen=mesh`, `op=surface` evaluates 3D manifold shaders reading `world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, and DEC mean `curvature`.",
             )
             .category("Kernel")
             .param(
                 P::choice(
                     "op",
-                    &["map", "blur", "unsharp", "bloom", "bokeh", "sdf_outline"],
+                    &[
+                        "map",
+                        "blur",
+                        "unsharp",
+                        "bloom",
+                        "bokeh",
+                        "sdf_outline",
+                        "surface",
+                    ],
                 )
                 .doc(
-                    "Unified 6-operator basis: `map` (E-Graph-fused pure Kernel DSL reading color+depth+normal+velocity+ids), `blur` (multiscale Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (multiscale HDR anamorphic bloom), `bokeh` (SVD low-rank polygonal optical bokeh), `sdf_outline` (JFA distance-field outline).",
+                    "Unified 7-operator basis: `map` (2D E-Graph-fused Kernel DSL reading color+depth+normal+velocity+ids), `blur` (Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (HDR anamorphic bloom), `bokeh` (SVD polygonal bokeh), `sdf_outline` (JFA distance-field outline), `surface` (3D manifold Kernel DSL on `gen=mesh` reading `world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, DEC `curvature`).",
                 ),
             )
             .param(
                 P::text("stdlib", "")
-                    .doc("Standard-library kernel id (e.g. `optics.depth_fog`, `optics.chromatic`, `grade.filmic`). Ignored when `code` is non-empty."),
+                    .doc("Standard-library kernel id (e.g. `optics.depth_fog`, `grade.filmic`, `surface.curvature_cavity`). Used when `op=map` or `op=surface`; ignored when `code` is non-empty."),
             )
             .param(
                 P::text("code", "")
@@ -1659,6 +1667,7 @@ mod tests {
                 "bloom".into(),
                 "bokeh".into(),
                 "sdf_outline".into(),
+                "surface".into(),
             ])
         );
         assert!(catalog.fx("kernel.transition").is_some());

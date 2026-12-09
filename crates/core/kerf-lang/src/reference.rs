@@ -170,7 +170,7 @@ pub fn reference_compact(catalog: &Catalog) -> String {
     writeln!(
         out,
         "\n## Unified programmable kernels (DSL guide: `look(help=\"kernel\")`)\n\
-         - `kernel.fx@1` (video): `op=map|blur|unsharp|bloom|bokeh|sdf_outline`, `stdlib`, `code`, `p0..p7`, `c0`, `c1`, `mix`. E-Graph-fused DSL (`map`) reads 3D scene AOVs `depth`, `normal`, `velocity`, `ids` on `gen=camera@1`.\n\
+         - `kernel.fx@1` (video): `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface`, `stdlib`, `code`, `p0..p7`, `c0`, `c1`, `mix`. `map` reads 3D AOVs (`depth`, `normal`, `velocity`, `ids`) on `gen=camera@1`; `surface` shades `gen=mesh@1` vertices (`world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, DEC `curvature`).\n\
          - `kernel.transition@1` (video): `stdlib=transition.dissolve`, `code`, `p0..p7`, `c0`, `c1` mixing `a`, `b`, and progress `u`."
     )
     .expect("writing to a String cannot fail");
@@ -268,6 +268,10 @@ pub fn reference(catalog: &Catalog) -> String {
             kerf_model::kernel_stdlib::KernelStdlibKind::Effect,
         ),
         (
+            "Surface (`kernel.fx@1 op=surface` on `gen=mesh@1`)",
+            kerf_model::kernel_stdlib::KernelStdlibKind::Surface,
+        ),
+        (
             "Transitions (`kernel.transition@1`)",
             kerf_model::kernel_stdlib::KernelStdlibKind::Transition,
         ),
@@ -292,7 +296,7 @@ pub fn reference(catalog: &Catalog) -> String {
 
 const UNIFIED_KERNELS: &str = "## Unified programmable kernels
 All visual effects and video transitions run through `kernel.fx@1` and `kernel.transition@1`:
-- `kernel.fx@1` provides the 6-operator basis via `op`: `map` (E-Graph-fused pure Kernel DSL reading color plus 3D scene `depth`, `normal`, `velocity`, and `ids` AOVs on `gen=camera@1`), `blur` (multiscale Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (multiscale HDR anamorphic bloom), `bokeh` (SVD low-rank polygonal optical bokeh), and `sdf_outline` (JFA distance-field outline).
+- `kernel.fx@1` provides the 7-operator basis via `op`: `map` (E-Graph-fused 2D Kernel DSL reading color plus 3D `depth`, `normal`, `velocity`, `ids` AOVs on `gen=camera@1`), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, and `surface` (3D manifold Kernel DSL on `gen=mesh@1` reading `world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, and DEC `curvature`).
 - `kernel.transition@1` mixes outgoing `a` and incoming `b` by progress `u` (0..1) using `stdlib` (default `transition.dissolve`) or inline `code`.";
 
 /// Secondary 3D physics, PBR material, and outline-border properties summarized on one line in
@@ -477,7 +481,7 @@ mod tests {
         assert!(text.contains("`gain=0` (-96..24, dB, animatable)"));
         assert!(text.contains("`kernel.fx@1`"));
         assert!(text.contains("`kernel.transition@1`"));
-        assert!(text.contains("map|blur|unsharp|bloom|bokeh|sdf_outline"));
+        assert!(text.contains("map|blur|unsharp|bloom|bokeh|sdf_outline|surface"));
         for aov in ["`depth`", "`normal`", "`velocity`", "`ids`"] {
             assert!(text.contains(aov), "missing AOV {aov}");
         }

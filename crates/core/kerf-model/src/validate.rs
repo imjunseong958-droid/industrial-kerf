@@ -1089,22 +1089,44 @@ impl Validator<'_> {
                 }
             }
         }
-        if matches!(fx.as_str(), "kernel.fx" | "kernel.transition")
+        let has_inline_code = matches!(
+            params.get("code"),
+            Some(Param::Static(Value::Text(s))) if !s.trim().is_empty()
+        );
+        let wants_transition = fx.as_str() == "kernel.transition";
+        let op_name = match params.get("op") {
+            Some(Param::Static(Value::Enum(s) | Value::Text(s))) => s.as_str(),
+            _ => "map",
+        };
+        let wants_surface = fx.as_str() == "kernel.fx" && op_name == "surface";
+        let is_dsl_op = wants_transition
+            || (fx.as_str() == "kernel.fx" && matches!(op_name, "map" | "surface"));
+        if is_dsl_op
+            && !has_inline_code
             && let Some(Param::Static(Value::Text(stdlib_id))) = params.get("stdlib")
         {
             let trimmed = stdlib_id.trim();
             if !trimmed.is_empty() {
                 match crate::kernel_stdlib::get(trimmed) {
                     None => {
-                        let wants_transition = fx.as_str() == "kernel.transition";
                         let hint = crate::catalog::nearest(
                             trimmed,
                             crate::kernel_stdlib::ALL
                                 .iter()
                                 .filter(|entry| {
-                                    (entry.kind
-                                        == crate::kernel_stdlib::KernelStdlibKind::Transition)
-                                        == wants_transition
+                                    if wants_transition {
+                                        entry.kind
+                                            == crate::kernel_stdlib::KernelStdlibKind::Transition
+                                    } else if wants_surface {
+                                        entry.kind
+                                            == crate::kernel_stdlib::KernelStdlibKind::Surface
+                                    } else {
+                                        matches!(
+                                            entry.kind,
+                                            crate::kernel_stdlib::KernelStdlibKind::Optics
+                                                | crate::kernel_stdlib::KernelStdlibKind::Effect
+                                        )
+                                    }
                                 })
                                 .map(|entry| entry.id),
                         )
@@ -1119,7 +1141,9 @@ impl Validator<'_> {
                     Some(entry) => {
                         let is_transition_kernel =
                             entry.kind == crate::kernel_stdlib::KernelStdlibKind::Transition;
-                        if fx.as_str() == "kernel.transition" && !is_transition_kernel {
+                        let is_surface_kernel =
+                            entry.kind == crate::kernel_stdlib::KernelStdlibKind::Surface;
+                        if wants_transition && !is_transition_kernel {
                             self.error(
                                 "kernel.stdlib_kind",
                                 owner,
@@ -1134,6 +1158,24 @@ impl Validator<'_> {
                                 owner,
                                 format!(
                                     "`{owner}` `kernel.fx` cannot use transition stdlib `{trimmed}`; use `kernel.transition@1` instead",
+                                ),
+                            );
+                        } else if fx.as_str() == "kernel.fx" && is_surface_kernel && !wants_surface
+                        {
+                            self.error(
+                                "kernel.stdlib_kind",
+                                owner,
+                                format!(
+                                    "`{owner}` `kernel.fx` surface stdlib `{trimmed}` requires `op=surface` on a `gen=mesh` clip",
+                                ),
+                            );
+                        } else if wants_surface && !is_surface_kernel {
+                            self.error(
+                                "kernel.stdlib_kind",
+                                owner,
+                                format!(
+                                    "`{owner}` `kernel.fx` with `op=surface` cannot use {} stdlib `{trimmed}`; use a `surface.*` stdlib or inline Surface DSL `code`",
+                                    entry.kind.name()
                                 ),
                             );
                         }

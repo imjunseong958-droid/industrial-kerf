@@ -52,6 +52,7 @@ mod handles_query;
 pub(super) mod mesh;
 pub(super) mod physics;
 mod seen;
+pub(super) mod surface;
 mod texture;
 pub(super) mod world;
 
@@ -710,6 +711,10 @@ pub(super) struct Scene {
     pub(super) simulated: HashMap<Id, (kerf_geom::lie::Se3, kerf_geom::lie::Twist)>,
     /// Per-clip PBR surface materials for 3D clips with non-default roughness/metallic/emissive.
     materials: HashMap<Id, Material>,
+    /// Sequence audio bands `[rms, bass, mid, high]` at the scene moment, for `op=surface`.
+    audio: [f32; 4],
+    /// Sequence percussive audio onset at the scene moment, for `op=surface`.
+    onset: f32,
 }
 
 impl Scene {
@@ -1073,6 +1078,7 @@ impl Scene {
         } else {
             dot(minus([0.0, 0.0, sharp], eye), forward)
         };
+        let (audio, onset) = kernel::sequence_audio_at(sequence, at);
         Self {
             camera: seen_by,
             lights,
@@ -1083,7 +1089,19 @@ impl Scene {
             carried,
             simulated,
             materials,
+            audio,
+            onset,
         }
+    }
+
+    /// Sequence audio bands `[rms, bass, mid, high]` at the scene moment.
+    pub(super) fn audio(&self) -> [f32; 4] {
+        self.audio
+    }
+
+    /// Sequence percussive onset at the scene moment.
+    pub(super) fn onset(&self) -> f32 {
+        self.onset
     }
 
     /// World position of the camera eye in output pixels.
@@ -1176,6 +1194,8 @@ impl Scene {
             carried: self.carried.clone(),
             simulated: self.simulated.clone(),
             materials: self.materials.clone(),
+            audio: self.audio,
+            onset: self.onset,
         }
     }
 
@@ -1527,7 +1547,7 @@ impl Scene {
         };
         let n_dot_v = (dot(n, v) as f32).max(1e-4);
         let alpha = roughness * roughness;
-        let f0 = [0, 1, 2].map(|c| 0.04 + (albedo[c] - 0.04) * metallic);
+        let f0 = [0, 1, 2].map(|c| (0.04 + (albedo[c] - 0.04) * metallic).clamp(0.0, 1.0));
         let diffuse_albedo = [0, 1, 2].map(|c| albedo[c] * (1.0 - metallic));
         let [ab_x, ab_y] = env_brdf_approx(roughness, n_dot_v);
         let e_ss = (ab_x + ab_y).clamp(0.05, 1.0);
@@ -3016,7 +3036,7 @@ fn add_direct_pbr(
     for c in 0..3 {
         let fresnel = f0[c] + (1.0 - f0[c]) * f_pow;
         let spec = spec_factor * fresnel * f_ms[c];
-        let diff = diffuse_albedo[c] * (1.0 - fresnel);
+        let diff = diffuse_albedo[c] * (1.0 - fresnel).max(0.0);
         sum[c] += (diff + spec) * color[c] * scale;
     }
 }

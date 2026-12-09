@@ -99,7 +99,15 @@ fn kernel_fx_params_are_validated_against_catalog() {
 
 #[test]
 fn all_kernel_fx_operators_and_animated_params_round_trip() {
-    for op in ["map", "blur", "unsharp", "bloom", "bokeh", "sdf_outline"] {
+    for op in [
+        "map",
+        "blur",
+        "unsharp",
+        "bloom",
+        "bokeh",
+        "sdf_outline",
+        "surface",
+    ] {
         let fx = format!("fx kernel.fx@1 op={op} p0={{0f:0 24f:1:ease}} mix=0.8");
         let project = read(&fx);
         let text = printed(&project);
