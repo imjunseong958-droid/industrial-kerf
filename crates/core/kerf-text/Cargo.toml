@@ -3,7 +3,7 @@ name = "kerf-text"
 description = "Kerf's text engine (from FilmCraft): font database (bundled + system), shaping, bidi, line breaking, paragraph layout and anti-aliased glyph/path rasterisation"
 version.workspace = true
 edition.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
 publish.workspace = true
 
 [lints]

@@ -3,7 +3,7 @@ name = "kerf-geom"
 description = "Kerf's geometry: vectors, rectangles, affine transforms on the frame and in depth, and projective matrices (the 2D from FilmCraft and EffectCraft)"
 version.workspace = true
 edition.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
 publish.workspace = true
 
 [lints]
