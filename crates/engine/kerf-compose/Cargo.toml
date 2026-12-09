@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Kerf's compositor: a sequence drawn frame by frame in linear light, with footage decoded by libav"
 
 [dependencies]
+kerf-audio = { path = "../../compute/kerf-audio" }
 kerf-color = { path = "../../core/kerf-color" }
 kerf-core = { path = "../../core/kerf-core" }
 kerf-decode = { path = "../kerf-decode" }

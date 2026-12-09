@@ -71,11 +71,9 @@ fn an_expression_stays_inside_what_its_parameter_allows() {
     assert_eq!(frame(&over, 24).rgba, frame(&full, 24).rgba);
 }
 
-#[test]
-fn muted_audio_track_silences_audio_reactive_expression() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let wav_path = dir.path().join("tone.wav");
-    // Write 1.0 s of loud 440 Hz stereo 16-bit PCM WAV at 48 kHz.
+/// One second of a loud 440 Hz tone, as a 16-bit stereo WAV file at 48 kHz in `dir`.
+fn tone(dir: &std::path::Path) -> std::path::PathBuf {
+    let wav_path = dir.join("tone.wav");
     let rate = 48_000u32;
     let frames_n = rate as usize;
     let data_bytes = (frames_n * 4) as u32;
@@ -99,27 +97,36 @@ fn muted_audio_track_silences_audio_reactive_expression() {
         wav.extend_from_slice(&pcm.to_le_bytes());
     }
     std::fs::write(&wav_path, wav).expect("write wav");
+    wav_path
+}
 
-    let build = |muted: bool| {
-        let flag = if muted { " muted=true" } else { "" };
-        let doc = format!(
-            "kerf 1\nproject name=\"mute_rx\"\n\
-             media a path=\"{}\" rate=24 dur=24f audio=2ch@48000\n\
-             sequence s1 rate=24 size=64x64 audio=48000\n\
-             \x20 track V1 video\n\
-             \x20   clip bg gen=solid@1 at=0f dur=24f\n\
-             \x20     set color=#000000\n\
-             \x20 track V2 video\n\
-             \x20   clip fg gen=solid@1 at=0f dur=24f\n\
-             \x20     set color=#ffffff opacity=(audio(A1))\n\
-             \x20 track A1 audio{flag}\n\
-             \x20   clip ac media=a src=0f at=0f dur=24f\n",
-            wav_path.display()
-        );
-        parse_document(&doc, Catalog::builtin())
-            .unwrap_or_else(|e| panic!("{e:?}"))
-            .project
-    };
+/// A white solid as opaque as `audio(A1)` over black, with the tone on A1: `track` is what
+/// follows `track A1 audio`, and `sound` what is set on its clip.
+fn reacting(wav_path: &std::path::Path, track: &str, sound: &str) -> Project {
+    let doc = format!(
+        "kerf 1\nproject name=\"mute_rx\"\n\
+         media a path=\"{}\" rate=24 dur=24f audio=2ch@48000\n\
+         sequence s1 rate=24 size=64x64 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip bg gen=solid@1 at=0f dur=24f\n\
+         \x20     set color=#000000\n\
+         \x20 track V2 video\n\
+         \x20   clip fg gen=solid@1 at=0f dur=24f\n\
+         \x20     set color=#ffffff opacity=(audio(A1))\n\
+         \x20 track A1 audio{track}\n\
+         \x20   clip ac media=a src=0f at=0f dur=24f\n{sound}",
+        wav_path.display()
+    );
+    parse_document(&doc, Catalog::builtin())
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .project
+}
+
+#[test]
+fn muted_audio_track_silences_audio_reactive_expression() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wav_path = tone(dir.path());
+    let build = |muted: bool| reacting(&wav_path, if muted { " muted=true" } else { "" }, "");
 
     let active_px = frame(&build(false), 12).rgba[0];
     let muted_px = frame(&build(true), 12).rgba[0];
@@ -130,5 +137,19 @@ fn muted_audio_track_silences_audio_reactive_expression() {
     assert_eq!(
         muted_px, 0,
         "muted audio track must produce zero audio(A1) amplitude, got luma={muted_px}"
+    );
+}
+
+#[test]
+fn an_audio_reactive_expression_hears_the_track_as_it_is_mixed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wav_path = tone(dir.path());
+    let loud = frame(&reacting(&wav_path, "", ""), 12).rgba[0];
+    // The clip's own gain is heard: turned all the way down it moves nothing.
+    let down = frame(&reacting(&wav_path, "", "      set gain=-90\n"), 12).rgba[0];
+    assert!(loud > 100, "{loud}");
+    assert_eq!(
+        down, 0,
+        "a clip turned down is silent to what reacts to its track"
     );
 }

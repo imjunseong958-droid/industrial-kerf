@@ -43,9 +43,25 @@ impl<'a> Builder<'a> {
         let mut tracks = Vec::new();
         let mut captions = Vec::new();
         let mut sounds = Vec::new();
+        // The sequence's sound as the mixer plans it, which each sound track's stem is taken
+        // from. A sequence whose sound cannot be planned is silent to the effects that draw it.
+        let heard =
+            kerf_audio::Program::new(self.project, self.catalog, Some(sequence.id.as_str()))
+                .inspect_err(|error| {
+                    log::warn!(
+                        "sequence `{}`'s sound is silent to effects that draw it: {error}",
+                        sequence.id
+                    );
+                })
+                .ok();
         for track in &sequence.tracks {
             match track.kind {
-                TrackKind::Audio => sounds.push(self.sound(track)),
+                TrackKind::Audio => sounds.push(SoundPlan {
+                    id: track.id.to_string(),
+                    stem: heard
+                        .as_ref()
+                        .and_then(|heard| heard.track(track.id.as_str())),
+                }),
                 TrackKind::Video if track.enabled => tracks.push(self.track(sequence, track)?),
                 // Effects read hidden tracks too; one that cannot be drawn
                 // reads as empty, unless a sequence it holds could not be
@@ -96,35 +112,6 @@ impl<'a> Builder<'a> {
             sounds,
             captions,
         })
-    }
-
-    /// A sound track's enabled media clips that have sound, for the effects that draw it.
-    /// Muted or disabled sound tracks produce silence so audio-reactive expressions match the mix.
-    fn sound(&self, track: &Track) -> SoundPlan {
-        let clips = if track.muted || !track.enabled {
-            Vec::new()
-        } else {
-            track
-                .clips
-                .iter()
-                .filter(|clip| clip.enabled)
-                .filter_map(|clip| {
-                    let Content::Media { media, .. } = &clip.content else {
-                        return None;
-                    };
-                    let media = self.project.media(media.as_str())?;
-                    media.audio.as_ref()?;
-                    Some(SoundClip {
-                        path: media.path.clone(),
-                        map: clip.time_map()?.into_owned(),
-                    })
-                })
-                .collect()
-        };
-        SoundPlan {
-            id: track.id.to_string(),
-            clips,
-        }
     }
 
     fn track(&mut self, sequence: &'a Sequence, track: &'a Track) -> Result<TrackPlan> {
