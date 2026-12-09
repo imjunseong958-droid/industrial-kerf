@@ -89,6 +89,8 @@ pub enum Source {
     Mixer {
         program: kerf_audio::Program,
         from: i64,
+        /// The media decoded for the render, kept with its stretches.
+        decodes: std::sync::Arc<crate::mixed::Decodes>,
     },
 }
 
@@ -291,10 +293,13 @@ pub fn make(
             let clips = clips(inputs, kept, cancellation)?;
             (mix_args(graph, &clips), clips, None)
         }
-        Source::Mixer { program, from } => {
+        Source::Mixer {
+            program,
+            from,
+            decodes,
+        } => {
             let pcm = scratch.file(kept, "f32");
-            let decodes = crate::mixed::Decodes::new(Some(kept.clone()), cancellation);
-            crate::mixed::write(program, &decodes, *from, samples, &pcm, cancellation)?;
+            crate::mixed::write(program, decodes, *from, samples, &pcm, cancellation)?;
             let mut args = raw_input();
             args.push(pcm.to_string_lossy().into_owned());
             args.push("-vn".to_owned());

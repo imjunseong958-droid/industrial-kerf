@@ -679,4 +679,38 @@ fn a_sound_made_of_kept_pieces_is_the_whole_renders_within_what_aac_differs_from
         heard[0][bus.clone()] != heard[1][bus],
         "the bus's effect is not heard"
     );
+
+    // A file whose sound cannot be decoded fails the render the first time it is read, saying
+    // which file: it is tried once, not once for each stretch of the mix that reads it.
+    let broken = dir.path().join("broken.wav");
+    std::fs::write(&broken, b"RIFF this is not a sound at all").expect("a file");
+    let document = format!(
+        "{media}media b path=\"{}\" rate=29.97 dur=600f audio=2ch@48000\n\
+         sequence s1 rate=29.97 size=64x36 audio=48000\n\
+         \x20 track V1 video\n    clip v0 media=m src=0f at=0f dur=600f\n\
+         \x20 track A1 audio\n    clip b0 media=b src=0f at=0f dur=600f\n",
+        broken.display()
+    );
+    let before = section_stats();
+    let failed = render_program::<fn(f64)>(
+        &parse(&document),
+        None,
+        None,
+        &RenderOptions {
+            output: file("broken.mp4").to_string_lossy().into_owned(),
+            force_software: true,
+            frame_cache: CacheFolder::Off,
+            section_cache: CacheFolder::At(kept_in.clone()),
+            ..standard()
+        },
+        None,
+    )
+    .expect_err("a sound that cannot be decoded fails the render");
+    let said = failed.to_string();
+    assert!(
+        said.contains("decoding the sound of") && said.contains("broken.wav"),
+        "{said}"
+    );
+    let did = since(before);
+    assert_eq!(did.sound_clips_decoded, 1, "{did:?}");
 }
