@@ -413,6 +413,17 @@ impl Rigged {
         let roll = self.moved.b.atan2(self.moved.a);
         self.carried.apply_vec(rolled(of, roll))
     }
+
+    /// Where a side of a picture is turned to: as [`Self::way`] turns a way, and flipped where
+    /// its parents flip a picture across or down the frame (a `scale_x` or a `scale_y` below
+    /// nothing), as [`Self::point`] flips where it is.
+    pub fn side(&self, of: Vector) -> Vector {
+        if self.moved.determinant() < 0.0 {
+            self.way([of[0], -of[1], of[2]])
+        } else {
+            self.way(of)
+        }
+    }
 }
 
 /// How a chain of parents moves a thing that holds a rigid pose of its own, a mesh on one path:
@@ -450,6 +461,11 @@ impl Rigid {
     /// Where a way is turned to, its parents having turned it.
     pub fn way(&self, of: Vector) -> Vector {
         self.0.iter().fold(of, |of, rigged| rigged.way(of))
+    }
+
+    /// Where a side of a picture is turned to, its parents having turned and flipped it.
+    pub fn side(&self, of: Vector) -> Vector {
+        self.0.iter().fold(of, |of, rigged| rigged.side(of))
     }
 }
 

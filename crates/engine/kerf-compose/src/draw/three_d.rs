@@ -392,10 +392,11 @@ fn geodesic_mesh_plane(
     // move it as they move any clip, not only in depth, so a parent's `x`, `y` and `rotation`
     // move it as much as its `z`, `rotate_x` and `rotate_y` do; for parents at their own size
     // that is `outermost · … · parent · pose` in SE(3). Its sides are already as long as a
-    // parent's `scale` makes them (`to_output` holds it), so they are only turned here.
+    // parent's `scale` makes them (`to_output` holds it), so they are only turned here, and
+    // flipped where a parent flips a picture.
     if let Some(rig) = scene.rigged.get(&clip.id) {
-        across = rig.way(across);
-        down = rig.way(down);
+        across = rig.side(across);
+        down = rig.side(down);
         middle = rig.point(middle);
     }
     let origin = minus(

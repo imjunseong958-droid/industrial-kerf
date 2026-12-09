@@ -679,8 +679,8 @@ fn in_the_world(
         let mut down = vec_times(ry, len_y * sy_sign);
         let mut middle = pose.trans;
         if let Some(rig) = rigged {
-            across = rig.way(across);
-            down = rig.way(down);
+            across = rig.side(across);
+            down = rig.side(down);
             middle = rig.point(middle);
         }
         let origin = vec_minus(
