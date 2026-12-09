@@ -259,6 +259,50 @@ pub struct MeshAovs {
 
 pub use kerf_raster::zbuf::{SurfaceAovs, SurfacePixel};
 
+/// The picture of a moment as light, before any display is fitted to it
+/// ([`Compositor::linear_frame`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinearFrame {
+    pub width: u32,
+    pub height: u32,
+    /// Linear Rec.709 light over black, three floats a pixel, row by row from the top: the
+    /// numbers the picture is drawn in, with nothing clamped or rounded.
+    pub rgb: Vec<f32>,
+}
+
+/// How the program's scene is seen and lit at a moment ([`Compositor::scene_at`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneAt {
+    pub camera: SceneCamera,
+    pub lights: Vec<SceneLight>,
+}
+
+/// A light of the program's scene at a moment ([`Compositor::scene_at`]), as it lights the
+/// picture: its color is linear Rec.709 times its intensity.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SceneLight {
+    /// The same from every way.
+    Ambient { color: [f32; 3] },
+    /// From a place in the world of [`Compositor::in_depth`], a disc `radius` wide, both in
+    /// frame heights.
+    Point {
+        place: [f64; 3],
+        color: [f32; 3],
+        radius: f64,
+    },
+    /// From far away, shining the unit way `way`.
+    Directional { way: [f64; 3], color: [f32; 3] },
+    /// From all around, as the track `track` shows it.
+    Environment { color: [f32; 3], track: String },
+    /// Order-2 real spherical harmonics, `coeffs` a row of nine for each of red, green and blue
+    /// over the basis `[1, y, z, x, xy, yz, 3z² - 1, xz, x² - y²]` of the way the light comes
+    /// from, times `tint`.
+    Sh {
+        tint: [f32; 3],
+        coeffs: [[f32; 9]; 3],
+    },
+}
+
 /// The sequence's active 3D pinhole camera at a moment, expressed in frame-height world units
 /// (`+X` right, `+Y` down, `+Z` forward; matches [`Compositor::in_depth`] world coordinates).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -365,6 +409,22 @@ impl Compositor {
     /// frame-height world coordinates matching [`Self::in_depth`].
     pub fn camera_at(&self, at: Time) -> Option<SceneCamera> {
         self.drawing.camera_at(at)
+    }
+
+    /// The camera and the lights of the program's scene at sequence time `at` as a frame drawn
+    /// at `scale` has them, the lights in the order its tracks do: in the world of
+    /// [`Self::mesh_aovs`] at that scale, which is [`Self::camera_at`]'s but where rounding the
+    /// canvas to whole pixels changes its shape.
+    pub fn scene_at(&self, at: Time, scale: f64) -> SceneAt {
+        self.drawing.scene_at(at, scale)
+    }
+
+    /// The picture at sequence time `at`, at `scale` of the canvas, as the light it is drawn in:
+    /// over black, before a display or an HDR signal is fitted to it, drawn by the CPU's path,
+    /// the reference, as [`Self::frame`] draws a frame it does not send to the GPU. Captions
+    /// are in it where the options burn them in.
+    pub fn linear_frame(&self, at: Time, scale: f64) -> LinearFrame {
+        self.drawing.linear_frame(at, scale)
     }
 
     /// What the program has in depth at sequence time `at`, in the world its frame is drawn

@@ -99,6 +99,26 @@ impl Drawing {
         frame
     }
 
+    /// See [`Compositor::linear_frame`](crate::Compositor::linear_frame).
+    pub fn linear_frame(&self, at: Time, scale: f64) -> crate::LinearFrame {
+        let _done = DoneWith(self, at);
+        let image = self.draw(0, at, scale.clamp(1.0 / 16.0, 1.0));
+        let linear = match image.encoding {
+            kerf_draw::ColorEncoding::SrgbEncoded => image.to_linear(),
+            _ => image,
+        };
+        let rgb = linear
+            .px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+            .collect();
+        let (width, height) = (linear.w as u32, linear.h as u32);
+        spare::keep(linear);
+        crate::LinearFrame { width, height, rgb }
+    }
+
     /// See [`Compositor::flush_frames`](crate::Compositor::flush_frames).
     pub fn flush_frames(&self) {
         if let Some(disk) = &self.disk {
