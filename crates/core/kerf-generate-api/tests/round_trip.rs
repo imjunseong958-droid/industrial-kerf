@@ -213,3 +213,458 @@ fn a_model_that_reads_what_this_kerf_does_not_hand_is_still_listed() {
         assert!(said.is_err(), "{wrong} read as {said:?}");
     }
 }
+
+mod posterior_v2 {
+    //! Posterior v2 as Kerf writes it reads back as written: halves, Stream C deltas, and
+    //! every container, bit for bit.
+
+    use kerf_generate_api::kpb2::{
+        self, Container, CrossTimeHoldout, Data, HoldoutTarget, Kind, Kpb2Error, Kpb2Manifest,
+        PartialExposure, RequestManifest, TensorOut, ALIGN,
+    };
+    use kerf_generate_api::posterior::{
+        f16_from_f32, f32_from_f16, merge_diff, merge_patch, tensor_spec, Camera, Clock,
+        Continuity, Dtype, Intrinsics, Pose, StreamC, VisibleEntity,
+    };
+    use proptest::prelude::*;
+    use serde_json::{Map, Value};
+
+    type Tensor = (String, Dtype, [u32; 4], Vec<u8>);
+
+    fn stream_c(frame: u32, continuity: Continuity) -> StreamC {
+        StreamC {
+            camera: Camera {
+                intrinsics: Intrinsics {
+                    fx: 50.0,
+                    fy: 50.0,
+                    cx: 2.0,
+                    cy: 1.0,
+                    width: 4,
+                    height: 2,
+                },
+                world_from_camera: Pose {
+                    rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+                    translation_m: [0.0, 0.0, -f64::from(frame)],
+                },
+                focus_distance_m: Some(3.5),
+                f_stop: None,
+                shutter_s: Some(0.02),
+            },
+            clock: Clock {
+                time_flicks: i64::from(frame) * 29_400_000,
+                dt_flicks: 29_400_000,
+                speed_ratio: 1.0,
+                shot_id: "s1".into(),
+                continuity,
+                transition_alpha: None,
+            },
+            lighting: Default::default(),
+            entities: vec![VisibleEntity {
+                inst_id: 7,
+                velocity: Default::default(),
+                dirty: frame == 0,
+                ref_hash: None,
+            }],
+            audio_window: None,
+            paired_refs: Vec::new(),
+            policy: Default::default(),
+            extra: Map::new(),
+        }
+    }
+
+    /// A tensor of the catalog, or of a model's own, and bytes of its shape.
+    fn tensor() -> impl Strategy<Value = Tensor> {
+        let named = prop_oneof![
+            Just("direct_radiance"),
+            Just("depth"),
+            Just("world_xyz"),
+            Just("entity_id"),
+            Just("obs_count"),
+            Just("exposure_mask"),
+            Just("x_model_own"),
+        ];
+        (named, 1u32..3, 1u32..5, 1u32..6, 1u32..5, any::<u64>()).prop_map(
+            |(name, frames, height, width, channels, seed)| {
+                let (dtype, channels) = match tensor_spec(name) {
+                    Some(spec) => (spec.dtype, spec.channels),
+                    None => (Dtype::U16, channels),
+                };
+                let shape = [frames, height, width, channels];
+                let length = kpb2::byte_length(dtype, shape).unwrap() as usize;
+                let mut state = seed | 1;
+                let bytes = (0..length)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        state as u8
+                    })
+                    .collect();
+                (name.to_owned(), dtype, shape, bytes)
+            },
+        )
+    }
+
+    fn file(tensors: &[Tensor], frames: u32) -> (Kpb2Manifest, Vec<u8>) {
+        let manifest = Kpb2Manifest {
+            frames,
+            size: [4, 2],
+            tensors: Vec::new(),
+            stream_c: (0..frames)
+                .map(|frame| stream_c(frame, Continuity::Continuous))
+                .collect(),
+            cross_time_holdout: None,
+            extra: Map::new(),
+        };
+        let out: Vec<TensorOut<'_>> = tensors
+            .iter()
+            .map(|(name, dtype, shape, bytes)| TensorOut {
+                name,
+                dtype: *dtype,
+                shape: *shape,
+                data: Data::Inline(bytes),
+            })
+            .collect();
+        let bytes = kpb2::encode(
+            Kind::File,
+            0,
+            Continuity::Continuous,
+            kpb2::manifest_object(&manifest).unwrap(),
+            &out,
+            true,
+        )
+        .unwrap();
+        (manifest, bytes)
+    }
+
+    fn unique(tensors: Vec<Tensor>) -> Vec<Tensor> {
+        let mut seen = Vec::new();
+        tensors
+            .into_iter()
+            .filter(|(name, ..)| {
+                let first = !seen.contains(name);
+                seen.push(name.clone());
+                first
+            })
+            .collect()
+    }
+
+    /// A JSON value with no `null` inside an object, which a merge patch cannot say.
+    fn json() -> impl Strategy<Value = Value> {
+        let leaf = prop_oneof![
+            any::<bool>().prop_map(Value::from),
+            (-1000i64..1000).prop_map(Value::from),
+            "[a-z]{0,4}".prop_map(Value::from),
+        ];
+        leaf.prop_recursive(3, 24, 4, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 0..3).prop_map(Value::from),
+                proptest::collection::btree_map("[a-c]", inner, 0..4)
+                    .prop_map(|members| Value::Object(members.into_iter().collect())),
+            ]
+        })
+    }
+
+    #[test]
+    fn every_half_reads_back_as_the_same_half() {
+        for half in 0..=u16::MAX {
+            let float = f32_from_f16(half);
+            if float.is_nan() {
+                assert!(f32_from_f16(f16_from_f32(float)).is_nan(), "{half:#06x}");
+            } else {
+                assert_eq!(f16_from_f32(float), half, "{half:#06x} read as {float}");
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn a_float_becomes_its_nearest_half(value in -70_000.0f32..70_000.0) {
+            let half = f16_from_f32(value);
+            let near = f64::from(f32_from_f16(half));
+            for other in [half.wrapping_sub(1), half.wrapping_add(1), half ^ 0x8000] {
+                let far = f64::from(f32_from_f16(other));
+                if far.is_finite() && near.is_finite() {
+                    prop_assert!(
+                        (f64::from(value) - near).abs() <= (f64::from(value) - far).abs(),
+                        "{} became {} and {} is nearer", value, near, far
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_stream_c_delta_makes_the_old_into_the_new(old in json(), new in json()) {
+            let mut made = old.clone();
+            merge_patch(&mut made, &merge_diff(&old, &new));
+            prop_assert_eq!(made, new);
+        }
+
+        #[test]
+        fn a_file_reads_back_bit_for_bit_with_every_tensor_on_64_bytes(
+            tensors in proptest::collection::vec(tensor(), 0..5),
+            frames in 1u32..3,
+        ) {
+            let tensors = unique(tensors);
+            let (manifest, bytes) = file(&tensors, frames);
+            prop_assert_eq!(bytes.len() as u64 % ALIGN, 0);
+            let read = Container::parse(&bytes, Kind::File).unwrap();
+            read.verify_hashes().unwrap();
+            prop_assert_eq!(read.entries.len(), tensors.len());
+            for (name, dtype, shape, data) in &tensors {
+                let view = read.tensor(name).unwrap();
+                prop_assert_eq!(view.entry.dtype, *dtype);
+                prop_assert_eq!(view.entry.shape, *shape);
+                prop_assert_eq!(view.data.unwrap(), &data[..]);
+                let at = read.header.data_offset + view.entry.offset.unwrap();
+                prop_assert_eq!(at % ALIGN, 0);
+                // In place: the tensor's bytes are the file's own, not a copy.
+                prop_assert_eq!(view.data.unwrap().as_ptr(), bytes[at as usize..].as_ptr());
+            }
+            let said: Kpb2Manifest = read.manifest_as().unwrap();
+            prop_assert_eq!(said.stream_c, manifest.stream_c);
+            // Written again from what was read, it is the same bytes.
+            let again: Vec<TensorOut<'_>> = read
+                .tensors()
+                .map(|view| TensorOut {
+                    name: &view.entry.name,
+                    dtype: view.entry.dtype,
+                    shape: view.entry.shape,
+                    data: Data::Inline(view.data.unwrap()),
+                })
+                .collect();
+            let rewritten = kpb2::encode(
+                Kind::File,
+                0,
+                Continuity::Continuous,
+                read.manifest.clone(),
+                &again,
+                true,
+            )
+            .unwrap();
+            prop_assert_eq!(rewritten, bytes);
+        }
+
+        #[test]
+        fn any_bytes_are_read_or_refused_and_never_panic(
+            bytes in proptest::collection::vec(any::<u8>(), 0..400),
+        ) {
+            for kind in [Kind::File, Kind::Request, Kind::Response] {
+                let _ = Container::parse(&bytes, kind);
+                let _ = kpb2::split(&bytes, kind);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_or_changed_file_is_refused_and_never_misread() {
+        let tensors = vec![
+            (
+                "direct_radiance".to_owned(),
+                Dtype::F16,
+                [2, 2, 4, 3],
+                (0..96u8).collect::<Vec<_>>(),
+            ),
+            (
+                "depth".to_owned(),
+                Dtype::F32,
+                [2, 2, 4, 1],
+                (0..64u8).collect::<Vec<_>>(),
+            ),
+        ];
+        let (_, bytes) = file(&tensors, 2);
+        for length in 0..bytes.len() {
+            assert!(
+                Container::parse(&bytes[..length], Kind::File).is_err(),
+                "a file cut to {length} bytes was read"
+            );
+        }
+        let read = Container::parse(&bytes, Kind::File).unwrap();
+        let data: Vec<std::ops::Range<usize>> = read
+            .tensors()
+            .map(|view| {
+                let at = (read.header.data_offset + view.entry.offset.unwrap()) as usize;
+                at..at + view.entry.length as usize
+            })
+            .collect();
+        for at in 0..bytes.len() {
+            let mut changed = bytes.clone();
+            changed[at] ^= 0x5a;
+            let read = Container::parse(&changed, Kind::File);
+            if data.iter().any(|range| range.contains(&at)) {
+                assert!(
+                    matches!(
+                        read.map(|read| read.verify_hashes()),
+                        Ok(Err(Kpb2Error::Hash { .. }))
+                    ),
+                    "a changed tensor byte at {at} passed"
+                );
+            }
+        }
+        // Another version, and a flag this Kerf does not read, are refused, not misread.
+        let mut later = bytes.clone();
+        later[4..8].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            Container::parse(&later, Kind::File).unwrap_err(),
+            Kpb2Error::UnknownVersion(3)
+        );
+        let mut flagged = bytes.clone();
+        flagged[60] = 1;
+        assert_eq!(
+            Container::parse(&flagged, Kind::File).unwrap_err(),
+            Kpb2Error::UnknownFlags(1)
+        );
+        // A file is not a frame, nor a frame a file.
+        assert!(matches!(
+            Container::parse(&bytes, Kind::Request),
+            Err(Kpb2Error::Magic { .. })
+        ));
+    }
+
+    #[test]
+    fn frames_after_one_another_read_back_each_with_its_seq_id_and_continuity() {
+        let radiance: Vec<u8> = (0..24u8).collect();
+        let slab = kpb2::sha256(b"a plate sent once");
+        let mut body = Vec::new();
+        let mut last = Value::Null;
+        let sent = [
+            (10, Continuity::Continuous),
+            (11, Continuity::Cut),
+            (12, Continuity::DragPreview),
+        ];
+        for (seq_id, continuity) in sent {
+            let now = serde_json::to_value(stream_c(seq_id as u32, continuity)).unwrap();
+            let manifest = RequestManifest {
+                stream_c: merge_diff(&last, &now),
+                tensors: Vec::new(),
+                extra: Map::new(),
+            };
+            last = now;
+            kpb2::write(
+                &mut body,
+                Kind::Request,
+                seq_id,
+                continuity,
+                kpb2::manifest_object(&manifest).unwrap(),
+                &[
+                    TensorOut {
+                        name: "direct_radiance",
+                        dtype: Dtype::F16,
+                        shape: [1, 1, 4, 3],
+                        data: Data::Inline(&radiance),
+                    },
+                    TensorOut {
+                        name: "footage_rgb",
+                        dtype: Dtype::F16,
+                        shape: [1, 1, 4, 3],
+                        data: Data::Slab(&slab),
+                    },
+                ],
+                false,
+            )
+            .unwrap();
+        }
+        let frames = kpb2::split(&body, Kind::Request).unwrap();
+        let mut whole = Value::Null;
+        for (frame, (seq_id, continuity)) in frames.iter().zip(sent) {
+            assert_eq!(frame.header.seq_id, seq_id);
+            assert_eq!(frame.header.continuity, continuity);
+            let manifest: RequestManifest = frame.manifest_as().unwrap();
+            merge_patch(&mut whole, &manifest.stream_c);
+            let read: StreamC = serde_json::from_value(whole.clone()).unwrap();
+            assert_eq!(read, stream_c(seq_id as u32, continuity));
+            assert_eq!(
+                frame.tensor("direct_radiance").unwrap().data,
+                Some(&radiance[..])
+            );
+            let footage = frame.tensor("footage_rgb").unwrap();
+            assert_eq!(footage.entry.slab.as_ref(), Some(&slab));
+            assert_eq!(footage.data, None);
+        }
+        // Bytes left over after the last frame are refused.
+        body.extend_from_slice(&[0; 8]);
+        assert!(kpb2::split(&body, Kind::Request).is_err());
+    }
+
+    /// A training file of three 4×2 frames whose frame 1 is held out, observed from frames 0
+    /// and 2 as `source` says, with the pixel at index 6 of frame 1 hidden.
+    fn holdout_file(source: &[i32], anchors: Vec<u32>) -> Vec<u8> {
+        let mut mask = vec![255u8; 3 * 8];
+        mask[8 + 6] = 0;
+        let manifest = Kpb2Manifest {
+            frames: 3,
+            size: [4, 2],
+            tensors: Vec::new(),
+            stream_c: (0..3)
+                .map(|frame| stream_c(frame, Continuity::Continuous))
+                .collect(),
+            cross_time_holdout: Some(CrossTimeHoldout {
+                targets: vec![HoldoutTarget { frame: 1, anchors }],
+                target_tensor: "target_rgb".into(),
+                source_tensor: "obs_source_frame".into(),
+                exposure: PartialExposure {
+                    method: "patches".into(),
+                    keep_ratio: 0.75,
+                    seed: 7,
+                    mask_tensor: Some("exposure_mask".into()),
+                },
+            }),
+            extra: Map::new(),
+        };
+        let target = vec![0u8; 3 * 8 * 3 * 2];
+        let source: Vec<u8> = source.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tensor = |name, dtype, channels, data| TensorOut {
+            name,
+            dtype,
+            shape: [3, 2, 4, channels],
+            data: Data::Inline(data),
+        };
+        kpb2::encode(
+            Kind::File,
+            0,
+            Continuity::Continuous,
+            kpb2::manifest_object(&manifest).unwrap(),
+            &[
+                tensor("target_rgb", Dtype::F16, 3, &target),
+                tensor("obs_source_frame", Dtype::I32, 1, &source),
+                tensor("exposure_mask", Dtype::U8, 1, &mask),
+            ],
+            true,
+        )
+        .unwrap()
+    }
+
+    fn verify(file: &[u8]) -> Result<kpb2::HoldoutReport, String> {
+        kpb2::verify_cross_time_holdout(&Container::parse(file, Kind::File).unwrap())
+    }
+
+    #[test]
+    fn a_holdout_is_verified_to_never_show_a_frame_itself() {
+        let mut source: Vec<i32> = vec![-1; 3 * 8];
+        source[8..16].copy_from_slice(&[0, 2, 0, 2, -1, 0, -1, 2]);
+        let report = verify(&holdout_file(&source, vec![0, 2])).unwrap();
+        assert_eq!(
+            (report.targets, report.observed, report.unobserved),
+            (1, 6, 2)
+        );
+
+        let mut leaking = source.clone();
+        leaking[8 + 3] = 1;
+        let said = verify(&holdout_file(&leaking, vec![0, 2])).unwrap_err();
+        assert!(
+            said.contains("pixel (3, 0) of target frame 1 is observed from frame 1 itself"),
+            "{said}"
+        );
+
+        let said = verify(&holdout_file(&source, vec![0, 1])).unwrap_err();
+        assert!(said.contains("names anchor 1"), "{said}");
+
+        let mut hidden = source.clone();
+        hidden[8 + 6] = 2;
+        let said = verify(&holdout_file(&hidden, vec![0, 2])).unwrap_err();
+        assert!(
+            said.contains("is hidden and still carries an observation"),
+            "{said}"
+        );
+    }
+}
