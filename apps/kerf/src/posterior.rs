@@ -133,6 +133,7 @@ fn policy(said: &str) -> Result<PosteriorPolicy> {
 /// `anchors=…,seed=…,exposure=…,patch=…`, each optional.
 fn holdout(said: &str) -> Result<HoldoutOptions> {
     let mut options = HoldoutOptions::default();
+    let mut nearest_said = false;
     for part in said
         .split(',')
         .map(str::trim)
@@ -157,7 +158,13 @@ fn holdout(said: &str) -> Result<HoldoutOptions> {
                     ),
                 };
             }
-            "nearest" => options.nearest = value.parse().with_context(number)?,
+            "nearest" => {
+                options.nearest = value.parse().with_context(number)?;
+                nearest_said = true;
+                if options.nearest == 0 {
+                    bail!("`--holdout nearest=` is 1 or more: how many anchors observe a target");
+                }
+            }
             "seed" => options.seed = value.parse().with_context(number)?,
             "exposure" => options.keep_ratio = value.parse().with_context(number)?,
             "patch" => options.patch = value.parse().with_context(number)?,
@@ -165,6 +172,12 @@ fn holdout(said: &str) -> Result<HoldoutOptions> {
                 "`--holdout` has no `{key}`: it takes anchors, nearest, seed, exposure and patch"
             ),
         }
+    }
+    if nearest_said && matches!(options.anchors, Anchors::Near(_)) {
+        bail!(
+            "`--holdout nearest=` is for anchors listed as frames (`anchors=0+8+16`): with \
+             `anchors=nearN` every frame is observed from the N on each side of it"
+        );
     }
     Ok(options)
 }
