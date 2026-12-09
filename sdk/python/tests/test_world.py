@@ -1603,7 +1603,11 @@ class WithKerf(WorldCase):
                 obj.opacity = 0.0
             for obj in (base, holder, carried):
                 obj.set_material_mode("unlit_footage")
-            for at, (x, y, z, rx, ry, rz) in ((0.0, (-0.15, 0.1, 0.5, 0.0, 20.0, 10.0)), (2.0, (0.2, -0.05, 0.8, 35.0, -25.0, 70.0))):
+            for at, (x, y, z, rx, ry, rz) in (
+                (0.0, (-0.15, 0.1, 0.5, 0.0, 20.0, 10.0)),
+                (1.0, (0.05, 0.15, 0.6, -20.0, 10.0, 40.0)),
+                (2.0, (0.2, -0.05, 0.8, 35.0, -25.0, 70.0)),
+            ):
                 holder.set_pose(x, y, z, rx=rx, ry=ry, rz=rz, at=at)
                 there = holder.effective_pose_at(at) @ SE3.from_kerf_euler_deg(25.0 + 30.0 * at, -10.0, 5.0 * at, (0.1, 0.05 * at, -0.05))
                 rx, ry, rz = there.to_kerf_euler_deg()
@@ -1906,9 +1910,17 @@ class WithKerf(WorldCase):
                             rx, ry, rz = there.to_kerf_euler_deg()
                             for obj in (child, alone):
                                 obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+                        if target == "sign" and name == "moving":
+                            # A title keyed between its parent's keys, where the parent is on its
+                            # cubic path through all three.
+                            there = parent.effective_pose_at(0.5) @ places["sign"]
+                            rx, ry, rz = there.to_kerf_euler_deg()
+                            for obj in (child, alone):
+                                obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=0.5)
                         held.save()
                         free.save()
-                        frames = (0, 5, 10, 15, 20) if target in ("thing", "deep") else (0, 10, 20)
+                        # A title on its keys only: it eases each of its numbers on its own.
+                        frames = {"thing": (0, 5, 10, 15, 20), "deep": (0, 5, 10, 15, 20), "sign": (0, 5, 10, 20)}.get(target, (0, 10, 20))
                         for frame in frames if name == "moving" else (0,):
                             mattes = []
                             for world in ("held", "free"):

@@ -1898,12 +1898,15 @@ class World:
         the innermost one's place, and a turn `R` to `Q R`, `Q = R_n ... R_1`; the one it names
         first last. That is the frame `(Q, b)` and `across = Q^T A`. Under meshes alone `(Q, b)`
         is the parent's world pose; a title among them is not where its numbers say in SE(3),
-        and what it carries goes by its numbers."""
+        and what it carries goes by its numbers. A title on a mesh is taken from where that mesh
+        is drawn ([`_drawn_world`]), on its keys its world pose and between them on its path."""
         eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
         if parent is None:
             return parent_w, eye
         if obj.kind == "title_3d":
             by = self._carry_scale(parent)
+            if parent.kind != "title_3d":
+                parent_w = self._drawn_world(parent, frame, cache)
             return parent_w, [[by, 0.0, 0.0], [0.0, by, 0.0], [0.0, 0.0, 1.0]]
         chain: list[WorldObject] = []
         cur: WorldObject | None = parent
@@ -2040,12 +2043,15 @@ class World:
         as the engine carries it through each parent in turn, each as it is drawn there
         ([`_carry_frame`]). A mesh says no turn of its parents' roll of its own: it is turned
         with them as one rigid thing."""
-        frame = float(t) * self.fps
-        said = self._clip_pose_at(obj, frame)
+        return self._drawn_world(obj, float(t) * self.fps, {})
+
+    def _drawn_world(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> SE3:
+        """Where the engine draws the mesh `obj` in the world at `frame`: [`_pose_at`]."""
+        said = self._clip_pose_at(obj, frame, cache)
         parent = self._composed_parent(obj)
         if parent is None:
             return said
-        took_w, across = self._carry_frame(obj, parent, None, frame)
+        took_w, across = self._carry_frame(obj, parent, None, frame, cache)
         assert took_w is not None
         return took_w @ _local_of_said(said, across, 0.0)
 
