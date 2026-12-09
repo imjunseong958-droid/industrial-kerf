@@ -1,4 +1,5 @@
-"""`kerf-gen key add` makes an API key; `kerf-gen serve` serves the Kerf generation API;
+"""`kerf-gen key add` makes an API key; `kerf-gen serve` serves the Kerf generation API, and
+Posterior v2 under `/v2` with its reference render model;
 `kerf-gen verify-vfx` runs the 4-setting mechanical verification harness on a 3D VFX operator."""
 import argparse
 import json
@@ -12,7 +13,7 @@ from .models import proxy_vfx
 def main(argv):
     parser = argparse.ArgumentParser(
         prog="kerf-gen",
-        description="Kerf's generation server: the Kerf generation API, version 1, in front of models on this machine.",
+        description="Kerf's generation server: the Kerf generation API, version 1, in front of models on this machine, and Posterior v2 with its reference render model.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
 

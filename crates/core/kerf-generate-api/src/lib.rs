@@ -18,6 +18,10 @@
 //!
 //! Every request carries the person's key, `Authorization: Bearer <key>`. A request that is
 //! refused answers an [`ApiError`].
+//!
+//! A render model that makes frames as the engine draws them is spoken to in Posterior v2
+//! ([`posterior`]), under `/v2`, with the same key; its tensors travel in one container,
+//! live and in training files alike ([`kpb2`]).
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -26,6 +30,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub mod host;
+pub mod kpb2;
+pub mod posterior;
 pub use host::{Catalog, CatalogModel, GenerateError, Generation, Generator, HostResult};
 
 /// The version of this API: what `GET /v1` answers ([`ApiInfo::api`]) and `kerf contract`

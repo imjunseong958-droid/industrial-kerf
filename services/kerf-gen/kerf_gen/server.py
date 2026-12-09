@@ -1,6 +1,7 @@
 """The Kerf generation API, version 1, over HTTP: the standard library's server, every request
 checked for a key, the files a request names kept by their SHA-256, and one worker that runs the
-requests in turn.
+requests in turn. Posterior v2, under `/v2`, is served beside it with the same keys
+(`posterior_v2`).
 """
 import hashlib
 import http.server
@@ -18,6 +19,7 @@ import urllib.parse
 import uuid
 
 from . import jobs as jobs_module
+from . import posterior_v2
 from .keys import Keys
 from .models import Stopped
 
@@ -255,6 +257,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     store = None
     gpu_lock = None
     job_meta = None
+    posterior = None
 
     def _job_state(self, job_id, state):
         if state is None:
@@ -294,6 +297,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.refuse(401, "this server takes an API key: Authorization: Bearer <key>")
         return False
 
+    def is_posterior(self):
+        """Whether the request is of Posterior v2, under `/v2`."""
+        path = self.path.split("?", 1)[0]
+        return path == "/v2" or path.startswith("/v2/")
+
     def drain(self):
         raw = self.headers.get("Content-Length")
         try:
@@ -323,6 +331,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.allowed():
             return
+        if self.is_posterior():
+            return posterior_v2.handle(self, self.posterior)
         if self.path == "/v1":
             return self.answer(200, api_info())
         if self.path == "/v1/models":
@@ -370,6 +380,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self):
         if not self.allowed():
             return
+        if self.is_posterior():
+            return posterior_v2.handle(self, self.posterior)
         found = FILE_PATH.match(self.path)
         if not found or not SHA256.match(found.group(1)):
             return self.answer(404)
@@ -378,6 +390,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_PUT(self):
         if not self.allowed():
             return
+        if self.is_posterior():
+            return posterior_v2.handle(self, self.posterior)
         found = FILE_PATH.match(self.path)
         if not found or not SHA256.match(found.group(1)):
             self.drain()
@@ -422,6 +436,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed():
             return
+        if self.is_posterior():
+            return posterior_v2.handle(self, self.posterior)
         if self.path == "/v1/generations":
             try:
                 request = self.body_json()
@@ -483,6 +499,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_DELETE(self):
         if not self.allowed():
             return
+        if self.is_posterior():
+            return posterior_v2.handle(self, self.posterior)
         self.drain()
         found = MEMORY_PATH.match(self.path)
         if found and found.group(1):
@@ -613,6 +631,7 @@ def make_server(data, listen, models):
             "store": store,
             "gpu_lock": gpu_lock,
             "job_meta": job_meta,
+            "posterior": posterior_v2.Service(data),
         },
     )
     server = Server((host or "127.0.0.1", int(port)), handler)
