@@ -129,8 +129,13 @@ class ReferenceModel:
             if preserved:
                 confidence.append(1.0)
                 for channel in range(3):
-                    difference = made[pixel * 3 + channel] - footage[pixel * 3 + channel]
-                    observed_error += difference * difference
+                    at = pixel * 3 + channel
+                    # The same bits are no error, an infinity or a NaN observed as well.
+                    if rgb[at * 2:at * 2 + 2] == footage_bytes[at * 2:at * 2 + 2]:
+                        continue
+                    difference = made[at] - footage[at]
+                    if math.isfinite(difference):
+                        observed_error += difference * difference
                 observed += 1
             elif precision is not None:
                 confidence.append(precision[pixel] / (1.0 + precision[pixel]))
@@ -401,6 +406,22 @@ def _refuse(handler, status, why):
     _json(handler, status, {"error": why})
 
 
+def _drop_body(handler, refusing):
+    """Read the body a request is not answered from and drop it. After a refusal, or where the
+    body is more than is read, the connection ends with the answer: what is left of the body is
+    never read as the next request."""
+    from .server import MAX_JSON_BYTES  # what `drain` reads at most; server imports this module
+
+    raw = handler.headers.get("Content-Length")
+    try:
+        length = int(raw or 0)
+    except ValueError:
+        length = -1
+    if refusing or not 0 <= length <= MAX_JSON_BYTES:
+        handler.close_connection = True
+    handler.drain()
+
+
 def _body(handler, most):
     raw = handler.headers.get("Content-Length")
     try:
@@ -427,7 +448,7 @@ def handle(handler, service):
         pass
     said = handler.headers.get(VERSION_HEADER)
     if said != str(POSTERIOR_VERSION):
-        handler.drain()
+        _drop_body(handler, refusing=True)
         return _refuse(
             handler, 400, f"this server speaks Posterior v{POSTERIOR_VERSION}: send {VERSION_HEADER}: {POSTERIOR_VERSION}"
         )
@@ -440,7 +461,7 @@ def handle(handler, service):
         if found:
             sha256 = found.group(1)
             if not SHA256.match(sha256):
-                handler.drain()
+                _drop_body(handler, refusing=True)
                 return _refuse(handler, 404, "a slab is named by its SHA-256 in lowercase hex")
             if method == "HEAD":
                 return _send(handler, 200 if service.has_slab(sha256) else 404)
@@ -465,7 +486,7 @@ def handle(handler, service):
             return _json(handler, 201, service.open(asked))
         found = SESSION_PATH.match(path)
         if found and method == "DELETE":
-            handler.drain()
+            _drop_body(handler, refusing=False)
             closed = service.close(found.group(1))
             if closed is None:
                 return _refuse(handler, 404, "no such session")
@@ -492,5 +513,5 @@ def handle(handler, service):
         return _refuse(handler, 400, str(why))
     except (AttributeError, KeyError, TypeError, ValueError, IndexError) as why:
         return _refuse(handler, 400, f"the request is not one Posterior v2 reads: {why!r}")
-    handler.drain()
+    _drop_body(handler, refusing=True)
     return _refuse(handler, 404, "no such path in Posterior v2")

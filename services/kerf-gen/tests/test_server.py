@@ -442,6 +442,52 @@ class PosteriorV2ServerTest(unittest.TestCase):
         self.assertEqual((status, said), (200, {"closed": opened["session_id"], "frames": 4}))
         self.assertEqual(self.ask("POST", stream, body)[0], 404)
 
+    def test_an_observed_infinity_or_nan_is_kept_and_its_frame_says_numbers_json_can(self):
+        width, height = 4, 2
+        footage = [float("inf"), float("nan"), -float("inf")] + [0.5] * (width * height * 3 - 3)
+        footage_bytes = kpb2.pack("f16", footage)
+        status, opened = self.ask(
+            "POST", "/v2/sessions", {"model": "kerf-reference", "size": [width, height], "chunk_frames": 1}
+        )
+        self.assertEqual(status, 201, opened)
+        tensors = [
+            {"name": "direct_radiance", "dtype": "f16", "shape": [1, height, width, 3],
+             "data": kpb2.pack("f16", [1.0] * (width * height * 3))},
+            {"name": "footage_rgb", "dtype": "f16", "shape": [1, height, width, 3], "data": footage_bytes},
+            {"name": "precision", "dtype": "f32", "shape": [1, height, width, 1],
+             "data": kpb2.pack("f32", [9.0] * (width * height))},
+        ]
+        status, answered = self.ask(
+            "POST", f"/v2/sessions/{opened['session_id']}/stream",
+            self.frame(0, "continuous", stream_c(0, "continuous", threshold=4.0), tensors),
+        )
+        self.assertEqual(status, 200, answered)
+        # Read as Kerf reads it: a manifest with NaN in it would be refused here.
+        (frame,) = kpb2.split(answered, "response")
+        self.assertEqual(frame.manifest["observed_consistency_rms"], 0.0)
+        self.assertEqual(bytes(frame.data("hdr_linear_rgb")), footage_bytes)
+
+    def test_a_refused_request_ends_its_connection(self):
+        import socket
+
+        for request in (
+            # No version said, with a body the server does not read whole.
+            b"POST /v2/sessions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + self.key.encode()
+            + b"\r\nContent-Length: 5\r\n\r\nhello",
+            # No such path.
+            b"GET /v2/nothing HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + self.key.encode()
+            + b"\r\nX-Kerf-Posterior-Version: 2\r\n\r\n",
+        ):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as connection:
+                connection.sendall(request)
+                answered = b""
+                while True:
+                    block = connection.recv(65536)
+                    if not block:
+                        break
+                    answered += block
+            self.assertTrue(answered.startswith((b"HTTP/1.1 400", b"HTTP/1.1 404")), answered)
+
     def test_a_file_is_answered_with_a_file_of_what_the_model_made(self):
         written = bytes.fromhex(CONTRACT_V2["kpb2_file"])
         status, made = self.ask("POST", "/v2/posterior?model=kerf-reference", written)
