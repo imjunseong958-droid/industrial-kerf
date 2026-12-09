@@ -214,8 +214,26 @@ fn execute_expanded(
         snapped: RefCell::default(),
     };
     let mut ops = Vec::with_capacity(lexed.len());
-    for line in &lexed {
-        let line_ops = state.parse(line).map_err(|error| vec![error])?;
+    let mut index = 0;
+    while index < lexed.len() {
+        let line = &lexed[index];
+        // `world set` takes the lines under it, which say the world as a document does.
+        let body = if is_world(line) {
+            let under = lexed[index + 1..]
+                .iter()
+                .take_while(|under| under.depth > line.depth)
+                .count();
+            &lexed[index + 1..index + 1 + under]
+        } else {
+            &[]
+        };
+        index += 1 + body.len();
+        let line_ops = if is_world(line) {
+            state.world(line, body)
+        } else {
+            state.parse(line)
+        }
+        .map_err(|error| vec![error])?;
         if line_ops.is_empty() {
             continue;
         }
@@ -246,7 +264,12 @@ fn execute_expanded(
     })
 }
 
-const COMMANDS: &str = "use, media, step, sequence, track, bus, insert, overwrite, delete, ripple-delete, lift, extract, trim, roll, slip, slide, split, blade, move, set, speed, mask, fx, transition, marker, captions, link, unlink, attach, detach";
+/// Whether `line` is a `world` command.
+fn is_world(line: &Line) -> bool {
+    matches!(line.args.first(), Some(Arg { key: None, value: Atom::Word(word), .. }) if word == "world")
+}
+
+const COMMANDS: &str = "use, media, step, sequence, world, track, bus, insert, overwrite, delete, ripple-delete, lift, extract, trim, roll, slip, slide, split, blade, move, set, speed, mask, fx, transition, marker, captions, link, unlink, attach, detach";
 
 struct Script<'a, 'c> {
     steps: Steps<'a>,
@@ -358,6 +381,27 @@ impl Script<'_, '_> {
                 format!("unknown command `{other}`; commands are {COMMANDS}"),
             )),
         }
+    }
+
+    /// `world set`, and the lines of the world under it, or `world remove`: what the current
+    /// sequence's world is from now on.
+    fn world(&self, line: &Line, body: &[Line]) -> Parsed {
+        let fields = Fields::new(line)?;
+        let world = match fields.word(1, "set or remove")? {
+            "set" => Some(crate::world::read_world(line, 2, body)?),
+            "remove" => {
+                fields.finish(2)?;
+                if let Some(under) = body.first() {
+                    return Err(under.error(1, "`world remove` has nothing under it"));
+                }
+                None
+            }
+            other => {
+                return Err(line.error(1, format!("`world {other}`: say `world set` or `world remove`")))
+            }
+        };
+        let sequence = self.project().sequences[self.current(line)?].id.clone();
+        Ok(vec![Op::SetWorld { sequence, world }])
     }
 
     /// The sequence that `use` selected, or the only one.

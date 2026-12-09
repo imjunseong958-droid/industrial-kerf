@@ -330,7 +330,8 @@ impl Place<'_> {
             | Op::AddTrack { .. }
             | Op::SetTrack { .. }
             | Op::RemoveTrack { .. }
-            | Op::SetTrackRole { .. } => op.clone(),
+            | Op::SetTrackRole { .. }
+            | Op::SetWorld { .. } => op.clone(),
             Op::Insert {
                 sequence,
                 at,
