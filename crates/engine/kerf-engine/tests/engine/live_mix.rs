@@ -184,4 +184,27 @@ fn the_live_mix_sounds_like_a_render() {
     let late = difference(&whole, &live(&project, 0.0, whole.len()));
     eprintln!("a late sound, live against a render: {late:e}");
     assert!(late < 1e-6, "{late}");
+
+    // Two sounds: stereo from 40 ms on first, and second 5.1 from the start and the default,
+    // which libav's best stream and FFmpeg unasked would both choose. Both hear the first.
+    let two = encode(
+        &ffmpeg,
+        directory.path(),
+        "two.mkv",
+        "-f lavfi -i testsrc2=size=64x36:rate=25:d=4 -itsoffset 0.04 -f lavfi \
+         -i sine=frequency=330:sample_rate=48000:d=4 -f lavfi \
+         -i sine=frequency=700:sample_rate=48000:d=4 -map 0 -map 1 -map 2 -c:v mpeg4 \
+         -c:a aac -ac:a:0 2 -ac:a:1 6 -disposition:a:0 0 -disposition:a:1 default",
+    );
+    let project = parse(&format!(
+        "kerf 1\nproject name=\"Two\"\n\
+         media t path=\"{two}\" rate=25 dur=4s video=64x36 audio=2ch@48000\n\
+         sequence s1 rate=25 size=64x36 audio=48000\n\
+         \x20 track A1 audio\n\
+         \x20   clip t1 media=t src=0s at=0s dur=3s\n"
+    ));
+    let whole = rendered(&project, None, directory.path());
+    let two = difference(&whole, &live(&project, 0.0, whole.len()));
+    eprintln!("two sounds, live against a render: {two:e}");
+    assert!(two < 1e-6, "{two}");
 }
