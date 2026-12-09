@@ -21,6 +21,7 @@
 
 pub mod blur;
 pub mod buffer;
+pub mod ewa;
 pub mod flow;
 pub mod klt;
 pub mod plane;

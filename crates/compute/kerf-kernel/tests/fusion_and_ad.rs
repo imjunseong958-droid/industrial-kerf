@@ -384,3 +384,71 @@ fn pullback_metric_is_the_eigensystem_of_jt_j_and_stays_finite_when_prescaled() 
     let huge = PullbackMetric::from_jacobian([[1e20, 0.0], [0.0, 1e20]]);
     assert!(!huge.is_unit_or_magnifying());
 }
+
+#[test]
+fn spatial_ewa_is_kerf_raster_ewa() {
+    use kerf_kernel::spatial as old;
+    use kerf_raster::ewa as new;
+    let same = |a: &old::PullbackMetric, b: &new::PullbackMetric| {
+        [
+            a.a,
+            a.b,
+            a.c,
+            a.lambda_max,
+            a.lambda_min,
+            a.mip_level,
+            a.anisotropy,
+        ]
+        .iter()
+        .chain(&a.v_max)
+        .chain(&a.major_uv)
+        .chain(&a.minor_uv)
+        .map(|v| v.to_bits())
+        .eq([
+            b.a,
+            b.b,
+            b.c,
+            b.lambda_max,
+            b.lambda_min,
+            b.mip_level,
+            b.anisotropy,
+        ]
+        .iter()
+        .chain(&b.v_max)
+        .chain(&b.major_uv)
+        .chain(&b.minor_uv)
+        .map(|v| v.to_bits()))
+    };
+    assert_eq!(old::EWA_MAX_ANISOTROPY, new::EWA_MAX_ANISOTROPY);
+    for k in 0..20_000u32 {
+        let n = |i: u32| kerf_raster::hash_noise(k, i, 23);
+        let e = |i: u32| (n(i) - 0.5) * (n(i + 50) * 40.0 - 24.0).exp2();
+        let mut j = [[e(0), e(1)], [e(2), e(3)]];
+        match k % 50 {
+            0 => j[1] = [0.0, 0.0],
+            1 => j[0][1] = f32::NAN,
+            2 => j = [[0.0; 2]; 2],
+            3 => j = [[e(0), 0.0], [0.0, e(0)]],
+            _ => {}
+        }
+        let (a, b) = (
+            old::PullbackMetric::from_jacobian(j),
+            new::PullbackMetric::from_jacobian(j),
+        );
+        assert!(same(&a, &b), "{j:?}");
+        let (uu, vv) = (n(10) * 64.0, n(11) * 48.0);
+        // A tap reads a hashed field and rejects some samples, as a depth test would.
+        let tap = |px: f32, py: f32, ti: f32, tj: f32| {
+            let h = kerf_raster::hash_noise(px.to_bits(), py.to_bits(), 3);
+            (h > 0.2).then_some([f64::from(h), f64::from(ti), f64::from(tj)])
+        };
+        let (sa, sb) = (
+            old::sample_ewa_taps(uu, vv, &a, tap),
+            new::sample_ewa_taps(uu, vv, &b, tap),
+        );
+        assert_eq!(
+            sa.map(|s| s.map(f64::to_bits)),
+            sb.map(|s| s.map(f64::to_bits))
+        );
+    }
+}
