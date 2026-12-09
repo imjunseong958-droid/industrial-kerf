@@ -6,6 +6,7 @@ use kerf_generate::posterior::{client, probe, PosteriorClient, ProbeOptions};
 use kerf_generate::settings::{Protocol, Settings};
 use kerf_generate::Generator;
 use kerf_oracle::{OracleContext, PosteriorOracle};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -112,6 +113,145 @@ impl Drop for Server {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A server of one session that refuses its `refuse`-th chunk (counting from 1), and keeps the
+/// Stream C each frame it took came to, as it applies each merge patch over the last.
+fn session_server(refuse: usize) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+    use kerf_generate_api::kpb2::{self, Kind, RequestManifest, ResponseManifest};
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    std::thread::spawn(move || {
+        let mut state = Value::Null;
+        let mut chunks = 0;
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut stream = stream;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let (status, kind, answer) = if path == "/v2/sessions" {
+                    (
+                        "201 Created",
+                        "application/json",
+                        br#"{"session_id": "s1", "chunk_frames": 4}"#.to_vec(),
+                    )
+                } else {
+                    chunks += 1;
+                    if chunks == refuse {
+                        ("503 Busy", "text/plain", b"busy".to_vec())
+                    } else {
+                        let mut answer = Vec::new();
+                        for frame in kpb2::split(&body, Kind::Request).unwrap() {
+                            let manifest: RequestManifest = frame.manifest_as().unwrap();
+                            kerf_generate_api::posterior::merge_patch(
+                                &mut state,
+                                &manifest.stream_c,
+                            );
+                            kept.lock().unwrap().push(state.clone());
+                            let made = ResponseManifest {
+                                elapsed_ms: 0.0,
+                                observed_consistency_rms: None,
+                                error: None,
+                                surface_memory_delta: None,
+                                tensors: Vec::new(),
+                                extra: Default::default(),
+                            };
+                            kpb2::write(
+                                &mut answer,
+                                Kind::Response,
+                                frame.header.seq_id,
+                                frame.header.continuity,
+                                kpb2::manifest_object(&made).unwrap(),
+                                &[],
+                                true,
+                            )
+                            .unwrap();
+                        }
+                        ("200 OK", "application/x-kerf-posterior-frames", answer)
+                    }
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n",
+                    answer.len()
+                )
+                .unwrap();
+                stream.write_all(&answer).unwrap();
+            }
+        }
+    });
+    (url, seen)
+}
+
+/// A frame whose camera stands `x` metres along.
+fn frame_at(seq_id: u64, x: f64) -> kerf_generate_api::kpb2::FrameRequest {
+    kerf_generate_api::kpb2::FrameRequest {
+        seq_id,
+        stream_c: serde_json::from_value(serde_json::json!({
+            "camera": {
+                "intrinsics": {"fx": 2.0, "fy": 2.0, "cx": 2.0, "cy": 1.0, "width": 4, "height": 2},
+                "world_from_camera": {"rotation_wxyz": [1.0, 0.0, 0.0, 0.0], "translation_m": [x, 0.0, 0.0]}
+            },
+            "clock": {
+                "time_flicks": seq_id * 29_400_000, "dt_flicks": 29_400_000, "speed_ratio": 1.0,
+                "shot_id": "s1", "continuity": "continuous"
+            },
+            "policy": {"mode": "forward"}
+        }))
+        .unwrap(),
+        tensors: Vec::new(),
+    }
+}
+
+/// A chunk the server did not take, sent again, reaches it as it was meant: the Stream C it was
+/// to carry is not taken as sent already.
+#[test]
+fn a_chunk_sent_again_after_a_refusal_carries_its_own_camera() {
+    let (url, seen) = session_server(2);
+    let live = PosteriorClient::new("live", &url, "kg_test");
+    let mut session = live
+        .open(&kerf_generate_api::posterior::SessionOpen {
+            model: "m".into(),
+            size: [4, 2],
+            chunk_frames: 4,
+            prompt: None,
+            paired_refs: Vec::new(),
+            extra: Default::default(),
+        })
+        .unwrap();
+    session.step(&[frame_at(0, 1.0)]).unwrap();
+    assert!(session.step(&[frame_at(1, 2.0)]).is_err());
+    session.step(&[frame_at(1, 2.0)]).unwrap();
+    let at: Vec<Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|stream_c| stream_c["camera"]["world_from_camera"]["translation_m"][0].clone())
+        .collect();
+    assert_eq!(at, [1.0, 2.0]);
 }
 
 #[test]

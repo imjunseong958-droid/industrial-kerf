@@ -136,7 +136,15 @@ impl Settings {
             *named = Value::Object(Map::new());
         }
         let named = named.as_object_mut().expect("made an object above");
-        named.insert(name.to_owned(), serde_json::json!({ "url": url }));
+        // A server keeps what else it says (its `protocol`, say); a program becomes a server.
+        let said = match named.remove(name) {
+            Some(Value::Object(mut said)) if !said.contains_key("run") => {
+                said.insert("url".to_owned(), Value::String(url));
+                Value::Object(said)
+            }
+            _ => serde_json::json!({ "url": url }),
+        };
+        named.insert(name.to_owned(), said);
         *self = Self::parse(&Value::Object(self.written.clone()).to_string())?;
         Ok(())
     }

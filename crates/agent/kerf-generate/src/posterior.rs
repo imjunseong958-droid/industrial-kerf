@@ -349,8 +349,10 @@ impl Session<'_> {
             ));
         }
         let client = self.client;
-        let body = self
-            .encoder
+        // The Stream C the server holds moves on only once it took the frames: a chunk it did
+        // not take is sent again as a patch over what it does hold.
+        let mut encoder = self.encoder.clone();
+        let body = encoder
             .encode(frames)
             .map_err(|error| format!("the frames cannot be written: {error}"))?;
         let mut answer = client
@@ -361,6 +363,7 @@ impl Session<'_> {
         if !answer.status().is_success() {
             return Err(client.refused(&mut answer));
         }
+        self.encoder = encoder;
         let made = answer
             .body_mut()
             .with_config()
@@ -665,13 +668,13 @@ pub fn probe(client: &PosteriorClient, options: &ProbeOptions) -> Result<ProbeRe
             }
         })
         .collect();
-    let chunk = model
-        .supported_chunk_frames
-        .iter()
-        .copied()
-        .filter(|chunk| *chunk <= 4)
+    // The largest chunk of 4 frames or fewer the model takes, else the smallest it takes.
+    let takes = || model.supported_chunk_frames.iter().copied();
+    let chunk = takes()
+        .filter(|chunk| (1..=4).contains(chunk))
         .max()
-        .unwrap_or(1);
+        .or_else(|| takes().filter(|chunk| *chunk > 0).min())
+        .ok_or_else(|| format!("model `{}` says no chunk of frames it takes", model.name))?;
     let mut session = client.open(&SessionOpen {
         model: model.name.clone(),
         size: options.size,
