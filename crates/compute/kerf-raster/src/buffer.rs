@@ -56,11 +56,6 @@ impl FrameBuffer {
         Self::with_encoding(w, h, ColorEncoding::Linear)
     }
 
-    /// A transparent sRGB-encoded picture.
-    pub fn new_encoded(w: usize, h: usize) -> Self {
-        Self::with_encoding(w, h, ColorEncoding::SrgbEncoded)
-    }
-
     /// A transparent picture with an explicit [`ColorEncoding`].
     pub fn with_encoding(w: usize, h: usize, encoding: ColorEncoding) -> Self {
         Self {
@@ -92,17 +87,6 @@ impl FrameBuffer {
     pub fn from_px_with(w: usize, h: usize, px: Vec<f32>, encoding: ColorEncoding) -> Self {
         debug_assert_eq!(px.len(), w * h * 4);
         Self { w, h, px, encoding }
-    }
-
-    /// Build a buffer from packed `[f32; 4]` pixels with an explicit encoding.
-    pub fn from_pixels(w: usize, h: usize, pixels: &[Px], encoding: ColorEncoding) -> Self {
-        debug_assert_eq!(pixels.len(), w * h);
-        Self {
-            w,
-            h,
-            px: pixels.as_flattened().to_vec(),
-            encoding,
-        }
     }
 
     /// Width as `u32` (for GPU textures and EffectCraft raster APIs).
@@ -151,12 +135,6 @@ impl FrameBuffer {
     #[inline]
     pub fn as_f32(&self) -> &[f32] {
         &self.px
-    }
-
-    /// Zero-copy mutable flat `f32` slice (`w * h * 4` floats).
-    #[inline]
-    pub fn as_f32_mut(&mut self) -> &mut [f32] {
-        &mut self.px
     }
 
     /// Parallel mutable row iterator yielding `(y, &mut [[f32; 4]])`.
@@ -383,42 +361,6 @@ impl FrameBuffer {
         dst.encoding = out_enc;
     }
 
-    /// Extract the pixels where `mask[i]` is true in linear light, preserving index order.
-    pub fn linear_pixels_in_mask(&self, mask: &[bool]) -> Vec<Px> {
-        let decode = match self.encoding {
-            ColorEncoding::SrgbEncoded => true,
-            ColorEncoding::Linear | ColorEncoding::RawData => false,
-        };
-        self.pixels()
-            .iter()
-            .zip(mask)
-            .filter(|(_, keep)| **keep)
-            .map(|(value, _)| {
-                if !decode {
-                    return *value;
-                }
-                let a = value[3];
-                if a <= 1e-6 {
-                    return [0.0; 4];
-                }
-                let channel = |c: f32| transfer::to_linear(c / a) * a;
-                [channel(value[0]), channel(value[1]), channel(value[2]), a]
-            })
-            .collect()
-    }
-
-    /// Per-row FNV-1a hash over the raw `f32::to_bits()` of [`Self::px`] (row-parallel, bit-exact).
-    pub fn row_hashes(&self) -> Vec<u64> {
-        self.px
-            .par_chunks(self.w.max(1) * 4)
-            .map(|row| {
-                row.iter().fold(0xCBF2_9CE4_8422_2325, |hash: u64, value| {
-                    (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0000_0100_0000_01B3)
-                })
-            })
-            .collect()
-    }
-
     // ------------------------------------------------------------------ byte / bit-depth I/O
 
     /// Straight 16-bit little-endian RGBA, `stride` bytes a row, with each pixel's code values
@@ -620,106 +562,6 @@ impl FrameBuffer {
                 }
             })
             .reduce(|| 0.0, f32::min)
-    }
-
-    /// Bring each pixel under 1 and inside BT.709, hue and all, and say what to put it back by.
-    pub fn to_unit(&mut self) -> Vec<[f32; 2]> {
-        debug_assert_eq!(
-            self.encoding,
-            ColorEncoding::Linear,
-            "to_unit expects linear-light pixels"
-        );
-        self.pixels_mut()
-            .par_iter_mut()
-            .map(|pixel| {
-                let held = to_gamut(&mut pixel[..3]);
-                let gain = pixel[0].max(pixel[1]).max(pixel[2]).max(1.0);
-                for value in &mut pixel[..3] {
-                    *value /= gain;
-                }
-                [gain, held]
-            })
-            .collect()
-    }
-
-    /// Put each pixel back by what [`Self::to_unit`] said.
-    pub fn from_unit(&mut self, held: &[[f32; 2]]) {
-        debug_assert_eq!(
-            self.encoding,
-            ColorEncoding::Linear,
-            "from_unit expects linear-light pixels"
-        );
-        self.pixels_mut()
-            .par_iter_mut()
-            .zip(held)
-            .for_each(|(pixel, [gain, chroma])| {
-                for value in &mut pixel[..3] {
-                    *value *= gain;
-                }
-                from_gamut(&mut pixel[..3], *chroma);
-            });
-    }
-
-    /// Bring each pixel inside BT.709, leaving how bright it is alone, and say what to put it back by.
-    pub fn to_gamut(&mut self) -> Vec<f32> {
-        debug_assert_eq!(
-            self.encoding,
-            ColorEncoding::Linear,
-            "to_gamut expects linear-light pixels"
-        );
-        self.pixels_mut()
-            .par_iter_mut()
-            .map(|pixel| to_gamut(&mut pixel[..3]))
-            .collect()
-    }
-
-    /// Put each pixel back by what [`Self::to_gamut`] said.
-    pub fn from_gamut(&mut self, held: &[f32]) {
-        debug_assert_eq!(
-            self.encoding,
-            ColorEncoding::Linear,
-            "from_gamut expects linear-light pixels"
-        );
-        self.pixels_mut()
-            .par_iter_mut()
-            .zip(held)
-            .for_each(|(pixel, chroma)| from_gamut(&mut pixel[..3], *chroma));
-    }
-
-    /// Take `lift` from every straight color and divide what is left by `by`: an even way to bring a
-    /// whole picture between 0 and 1 that a filter over its pixels can run on and be undone from.
-    pub fn lift_rgb(&mut self, lift: f32, by: f32) {
-        if lift == 0.0 {
-            return self.scale_rgb(1.0 / by);
-        }
-        self.pixels_mut().par_iter_mut().for_each(|pixel| {
-            let under = lift * pixel[3];
-            for value in &mut pixel[..3] {
-                *value = (*value - under) / by;
-            }
-        });
-    }
-
-    /// Undo [`Self::lift_rgb`].
-    pub fn unlift_rgb(&mut self, lift: f32, by: f32) {
-        if lift == 0.0 {
-            return self.scale_rgb(by);
-        }
-        self.pixels_mut().par_iter_mut().for_each(|pixel| {
-            let under = lift * pixel[3];
-            for value in &mut pixel[..3] {
-                *value = *value * by + under;
-            }
-        });
-    }
-
-    /// Multiply the color of every pixel.
-    pub fn scale_rgb(&mut self, by: f32) {
-        self.pixels_mut().par_iter_mut().for_each(|pixel| {
-            for value in &mut pixel[..3] {
-                *value *= by;
-            }
-        });
     }
 
     /// This picture over black as 16-bit little-endian RGBA with `signal` making each pixel's code
@@ -928,93 +770,6 @@ impl FrameBuffer {
         o
     }
 
-    /// Catmull-Rom bicubic sample; transparent outside.
-    pub fn sample_bicubic(&self, x: f64, y: f64) -> Px {
-        let fx = x - 0.5;
-        let fy = y - 0.5;
-        let x0 = fx.floor();
-        let y0 = fy.floor();
-        let tx = fx - x0;
-        let ty = fy - y0;
-        let w = |t: f64| -> [f32; 4] {
-            let t2 = t * t;
-            let t3 = t2 * t;
-            [
-                (-0.5 * t3 + t2 - 0.5 * t) as f32,
-                (1.5 * t3 - 2.5 * t2 + 1.0) as f32,
-                (-1.5 * t3 + 2.0 * t2 + 0.5 * t) as f32,
-                (0.5 * t3 - 0.5 * t2) as f32,
-            ]
-        };
-        let wx = w(tx);
-        let wy = w(ty);
-        let mut o = [0.0f32; 4];
-        for j in 0..4 {
-            for i in 0..4 {
-                let p =
-                    self.get_or_clear(x0 as isize - 1 + i as isize, y0 as isize - 1 + j as isize);
-                let k = wx[i] * wy[j];
-                for c in 0..4 {
-                    o[c] += p[c] * k;
-                }
-            }
-        }
-        // Keep premultiplied invariants after ringing.
-        o[3] = o[3].max(0.0);
-        for c in 0..3 {
-            o[c] = o[c].max(0.0);
-        }
-        o
-    }
-
-    /// Copy with `pad` transparent pixels on every side, preserving [`Self::encoding`].
-    pub fn padded(&self, pad: u32) -> Self {
-        let pad = pad as usize;
-        let mut out = Self::with_encoding(self.w + 2 * pad, self.h + 2 * pad, self.encoding);
-        let ow = out.w;
-        let src_px = self.pixels();
-        let dst_px = out.pixels_mut();
-        for y in 0..self.h {
-            let src = &src_px[y * self.w..(y + 1) * self.w];
-            let o = (y + pad) * ow + pad;
-            dst_px[o..o + self.w].copy_from_slice(src);
-        }
-        out
-    }
-
-    /// Clamp to [0, 1] (8/16 bpc working space).
-    pub fn clamp01(&mut self) {
-        self.pixels_mut().par_iter_mut().for_each(|p| {
-            for c in p.iter_mut() {
-                *c = c.clamp(0.0, 1.0);
-            }
-            for c in 0..3 {
-                p[c] = p[c].min(p[3]);
-            }
-        });
-    }
-
-    /// Quantise to `levels` per channel (simulates 8/16 bpc output).
-    pub fn quantize(&mut self, levels: f32) {
-        self.pixels_mut().par_iter_mut().for_each(|p| {
-            for c in p.iter_mut() {
-                *c = (*c * levels).round() / levels;
-            }
-        });
-    }
-
-    /// Map every pixel through `f` on straight colour (keeps alpha).
-    pub fn map_straight(&mut self, f: impl Fn([f32; 3]) -> [f32; 3] + Sync) {
-        self.pixels_mut().par_iter_mut().for_each(|p| {
-            let a = p[3];
-            if a <= 0.0 {
-                return;
-            }
-            let c = f([p[0] / a, p[1] / a, p[2] / a]);
-            *p = [c[0] * a, c[1] * a, c[2] * a, a];
-        });
-    }
-
     // ------------------------------------------------------------------ resampling & blending
 
     /// This picture drawn into a transparent `w` × `h` one through `m`,
@@ -1192,14 +947,6 @@ impl FrameBuffer {
         self
     }
 
-    /// Fade the whole picture by `alpha`.
-    pub fn scale_alpha(&mut self, alpha: f32) {
-        if (alpha - 1.0).abs() < 1e-6 {
-            return;
-        }
-        self.px.par_iter_mut().for_each(|value| *value *= alpha);
-    }
-
     /// Keep `coverage` of each pixel (one value a pixel).
     pub fn mul_coverage(&mut self, coverage: &[f32]) {
         self.pixels_mut()
@@ -1210,20 +957,6 @@ impl FrameBuffer {
                     *value *= covered;
                 }
             });
-    }
-
-    /// A premultiplied pixel's straight color.
-    #[inline]
-    pub fn unpremul(pixel: Px) -> [f32; 3] {
-        if pixel[3] <= 1e-6 {
-            [0.0; 3]
-        } else {
-            [
-                pixel[0] / pixel[3],
-                pixel[1] / pixel[3],
-                pixel[2] / pixel[3],
-            ]
-        }
     }
 
     /// Change each pixel's straight color, in its current encoding, leaving its
@@ -1261,43 +994,6 @@ impl FrameBuffer {
                 self.map_rgb(|rgb, _, _| f(rgb));
             }
         }
-    }
-}
-
-fn brightness(rgb: &[f32]) -> f32 {
-    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
-}
-
-/// Pull a color BT.709 cannot hold, with a channel below 0, straight toward the gray of its own
-/// brightness until it can, and say how much of its color is left: 1 for a color it can hold, where
-/// nothing moves, and 0 for one with no light in it to keep, which comes to black.
-#[inline]
-fn to_gamut(rgb: &mut [f32]) -> f32 {
-    let lowest = rgb[0].min(rgb[1]).min(rgb[2]);
-    if lowest >= 0.0 {
-        return 1.0;
-    }
-    let gray = brightness(rgb);
-    if gray <= 0.0 {
-        rgb.fill(0.0);
-        return 0.0;
-    }
-    let left = gray / (gray - lowest);
-    for value in rgb.iter_mut() {
-        *value = gray + (*value - gray) * left;
-    }
-    left
-}
-
-/// Put back what [`to_gamut`] took, around the brightness the color has now.
-#[inline]
-fn from_gamut(rgb: &mut [f32], left: f32) {
-    if left >= 1.0 || left <= 0.0 {
-        return;
-    }
-    let gray = brightness(rgb);
-    for value in rgb.iter_mut() {
-        *value = gray + (*value - gray) / left;
     }
 }
 
@@ -1514,18 +1210,6 @@ pub struct EwaParams {
 mod tests {
     use super::*;
 
-    fn pixel(rgb: [f32; 3]) -> FrameBuffer {
-        let mut image = FrameBuffer::new(1, 1);
-        image.px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 1.0]);
-        image
-    }
-
-    fn near(found: &[f32], wanted: [f32; 3]) {
-        for (found, wanted) in found.iter().zip(wanted) {
-            assert!((found - wanted).abs() < 1e-5, "{found} of {wanted}");
-        }
-    }
-
     #[test]
     fn layout_isomorphism_between_flat_f32_and_packed_pixels() {
         let mut fb = FrameBuffer::new(7, 5);
@@ -1608,28 +1292,6 @@ mod tests {
         assert!(empty.transformed(0, 0, &Affine::IDENTITY).is_empty());
         enc_borrowed.decode_srgb_into_linear(&mut empty, [0.0, 0.0], 1.0);
         assert!(crate::flow::interpolate(&empty, &empty, 0.5).is_empty());
-    }
-
-    #[test]
-    fn a_color_past_bt709_goes_inside_and_comes_back() {
-        let wide = [-0.5876, 1.1329, -0.1006];
-        let mut image = pixel(wide);
-        assert!((image.floor() + 0.5876).abs() < 1e-6);
-        let held = image.to_unit();
-        assert!(image.px[..3]
-            .iter()
-            .all(|value| (0.0..=1.0).contains(value)));
-        assert!(image.px[0].min(image.px[2]) < 1e-5, "{:?}", image.px);
-        image.from_unit(&held);
-        near(&image.px[..3], wide);
-        let mut image = pixel(wide);
-        let brightness = |rgb: &[f32]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-        let before = brightness(&image.px[..3]);
-        let held = image.to_gamut();
-        assert!((brightness(&image.px[..3]) - before).abs() < 1e-5);
-        assert!(image.px[..3].iter().all(|value| *value > -1e-6));
-        image.from_gamut(&held);
-        near(&image.px[..3], wide);
     }
 
     #[test]
