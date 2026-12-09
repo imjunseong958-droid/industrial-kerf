@@ -159,10 +159,12 @@ impl Streamed {
     fn open(path: &str) -> Result<Self, PlaybackError> {
         libav::ensure_init().map_err(audio_error)?;
         let input = ffmpeg::format::input(&path).map_err(ffmpeg_error)?;
+        // The first sound, as a render mixes it: not libav's best, which ranks by flags,
+        // bit rate and what it read while probing.
         let (stream, time_base, parameters) = {
             let stream = input
                 .streams()
-                .best(media::Type::Audio)
+                .find(|stream| stream.parameters().medium() == media::Type::Audio)
                 .ok_or_else(|| PlaybackError::Audio(format!("{path}: no audio stream")))?;
             (stream.index(), stream.time_base(), stream.parameters())
         };
