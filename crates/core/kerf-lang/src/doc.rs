@@ -37,6 +37,7 @@ use crate::text::{
     number, parse_speed, print_fx_ref, print_param, print_speed, quote, Clock, Fields,
 };
 use kerf_model::time::parse_timecode;
+use kerf_model::world::EntityRole;
 use kerf_model::Align;
 use kerf_model::{
     validate, AudioInfo, Catalog, Clip, Content, Diagnostic, Domain, Effect, FxDef, Id, Interp,
@@ -461,13 +462,30 @@ impl Parser<'_> {
         let mut track: Option<usize> = None;
         let mut clip: Option<usize> = None;
         let mut bus: Option<usize> = None;
+        // Whether the lines read are those under the open sequence's world, and how far it has
+        // read into them.
+        let mut world: Option<crate::world::Body> = None;
         let mut sequence_count = 0;
         // The media whose steps the lines under it are, and the files those so far make.
         let mut media: Option<usize> = None;
         let mut media_count = 0;
         let mut made: Vec<String> = Vec::new();
         for line in &lines[1..] {
+            if line.depth <= 1 {
+                world = None;
+            }
             let result = match (line.depth, keyword(line)) {
+                (depth @ 2..=3, _) if world.is_some() => match sequence {
+                    Some(s) => {
+                        let body = world.as_mut().expect("the guard checked a world is open");
+                        let open = self.project.sequences[s]
+                            .world
+                            .as_mut()
+                            .expect("a world's body is read only once its line is");
+                        body.line(open, line, depth - 1)
+                    }
+                    None => Err(line.error(1, "a world's lines belong under a sequence")),
+                },
                 (0, "sequence") => {
                     sequence = (!self.unread.contains(&line.number)).then(|| {
                         sequence_count += 1;
@@ -533,9 +551,16 @@ impl Parser<'_> {
                                 bus = None;
                                 self.marker_line(s, line)
                             }
+                            "world" => {
+                                track = None;
+                                bus = None;
+                                self.world_line(s, line).map(|()| {
+                                    world = Some(crate::world::Body::default());
+                                })
+                            }
                             other => Err(line.error(
                                 1,
-                                format!("expected track, bus, or marker, not `{other}`"),
+                                format!("expected track, bus, marker, or world, not `{other}`"),
                             )),
                         }
                     }
@@ -668,6 +693,15 @@ impl Parser<'_> {
         Ok(())
     }
 
+    fn world_line(&mut self, s: usize, line: &Line) -> Step {
+        let sequence = &mut self.project.sequences[s];
+        if sequence.world.is_some() {
+            return Err(line.error(1, "a sequence has one world"));
+        }
+        sequence.world = Some(crate::world::read_header(line, 1)?);
+        Ok(())
+    }
+
     fn clip_line(&mut self, s: usize, t: usize, line: &Line) -> Step<usize> {
         let clock = Clock::of_sequence(&self.project.sequences[s]);
         let mut fields = Fields::new(line)?;
@@ -714,6 +748,13 @@ impl Parser<'_> {
             clip.retime = retime;
         }
         clip.angle = fields.take_id("angle")?;
+        clip.role = match fields.take_with("role", |text| {
+            EntityRole::from_id(text)
+                .ok_or_else(|| format!("`{text}` is not foreground, shell, or plate"))
+        })? {
+            Some(role) => role,
+            None => crate::legacy::role_unsaid(&clip),
+        };
         fields.finish(2)?;
         self.record(&clip.id, line);
         if let Some(link) = &clip.link {
@@ -1397,6 +1438,7 @@ pub(crate) fn sequence_fields(fields: &mut Fields<'_>, id: Id) -> Result<Sequenc
         start,
         tracks: Vec::new(),
         markers: Vec::new(),
+        world: None,
     })
 }
 
@@ -1832,6 +1874,9 @@ fn print_sequence(
             out.push('\n');
         }
     }
+    if let Some(world) = &sequence.world {
+        crate::world::print_world(out, world, 1);
+    }
     for track in &sequence.tracks {
         write!(out, "  track {} {}", track.id, track.kind.name())
             .expect("writing to a String cannot fail");
@@ -2022,6 +2067,13 @@ fn print_clip(
     }
     if let Some(parent) = &clip.parent {
         write!(out, " parent={parent}").expect("writing to a String cannot fail");
+    }
+    // A role is written where it is not a thing in front, and where an unwritten one would
+    // read as another ([`crate::legacy::role_unsaid`]): a document says each role itself.
+    if clip.role != EntityRole::Foreground
+        || crate::legacy::role_unsaid(clip) != EntityRole::Foreground
+    {
+        write!(out, " role={}", clip.role.id()).expect("writing to a String cannot fail");
     }
     if options.annotate {
         out.push_str("  #");

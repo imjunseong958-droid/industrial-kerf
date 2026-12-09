@@ -64,7 +64,7 @@ const CLI_CONTRACT: u32 = 2;
 /// back within a contract's version. Version 2 took back what made a world out of a video
 /// (`world-build`, `world-observe`, `world-frames`, `world-build-sizes`, `world-cage`): Kerf
 /// authors its scenes and measures its references, and makes no 3D of footage.
-const FEATURES: [&str; 14] = [
+const FEATURES: [&str; 15] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
@@ -102,6 +102,10 @@ const FEATURES: [&str; 14] = [
     // `kerf scene` with `op: "vdtm"` (UV-free render-time multi-view camera projection) and
     // optional `shadow_albedo` / `displacement` diagnostics on `op: "project"`.
     "scene-vdtm",
+    // A sequence's `world` block and a clip's `role=` in a document and a script, and in
+    // `kerf check --view` and `kerf edit --view` each sequence's `world`, a clip's `role`, and
+    // the anchor clip of a world of before (`legacyAnchor`), read as the world it says.
+    "world-block",
 ];
 
 /// What `kerf contract` prints.

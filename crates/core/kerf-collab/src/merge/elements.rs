@@ -213,6 +213,7 @@ impl Flat {
                 buses: sequence.buses.clone(),
                 tracks: Vec::new(),
                 markers: Vec::new(),
+                world: sequence.world.clone(),
                 ..*sequence
             };
             flat.sequences.push((id.clone(), head));

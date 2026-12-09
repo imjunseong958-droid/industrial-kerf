@@ -4016,6 +4016,7 @@ version = "0.1.8"
 dependencies = [
  "kerf-model",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]

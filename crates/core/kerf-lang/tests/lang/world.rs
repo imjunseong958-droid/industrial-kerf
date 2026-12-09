@@ -1,0 +1,492 @@
+//! A sequence's 4D world as a document and a script write it, what each edit does to it, and the
+//! forms it was written in before: a shell named `bg_shell…`, and the `world_meta` anchor.
+
+use kerf_lang::legacy::{lift_world_anchor, AnchorFile, Lifted};
+use kerf_lang::{apply_script, parse_document, print_document, print_ops, PrintOptions};
+use kerf_model::world::{AutoLight, Entity, EntityRole, LensKey, LightSaid, PoseKey, Said, World};
+use kerf_model::{Catalog, Id, Op, Project};
+use proptest::prelude::*;
+
+/// A camera, a light, two objects, and an environment shell, as a world writes them.
+const WORLD: &str = "kerf 1
+project name=\"w\"
+
+sequence main name=\"\" rate=24 size=64x36 audio=48000 start=00:00:00:00
+  track V1 video
+    clip cam gen=camera@1 at=00:00:00:00 dur=00:00:02:00
+  track V2 video
+    clip key gen=light@1 at=00:00:00:00 dur=00:00:02:00
+  track V3 video
+    clip sky gen=mesh@1 at=00:00:00:00 dur=00:00:02:00
+  track V4 video
+    clip hero gen=mesh@1 at=00:00:00:00 dur=00:00:02:00
+  track V5 video
+    clip prop gen=mesh@1 at=00:00:00:00 dur=00:00:02:00 parent=hero
+";
+
+fn read(document: &str) -> Project {
+    parse_document(document, Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{document}\n{errors:?}"))
+        .project
+}
+
+fn printed(project: &Project) -> String {
+    print_document(project, Catalog::builtin(), PrintOptions::default())
+}
+
+fn run(project: &Project, script: &str) -> Project {
+    apply_script(project, Catalog::builtin(), script)
+        .unwrap_or_else(|errors| panic!("`{script}`: {errors:?}"))
+        .project
+}
+
+fn id(text: &str) -> Id {
+    Id::new(text).expect("an id")
+}
+
+fn role(project: &Project, clip: &str) -> EntityRole {
+    let at = project.locate(clip).expect("the clip");
+    project.clip_at(at).role
+}
+
+fn finite() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        prop::num::f64::NORMAL | prop::num::f64::SUBNORMAL | prop::num::f64::ZERO,
+        -10.0..10.0f64,
+    ]
+}
+
+fn places<const N: usize>() -> impl Strategy<Value = [f64; N]> {
+    prop::collection::vec(finite(), N)
+        .prop_map(|values| <[f64; N]>::try_from(values.as_slice()).expect("as many as asked for"))
+}
+
+fn text() -> impl Strategy<Value = String> {
+    prop::collection::vec(any::<char>(), 0..6).prop_map(String::from_iter)
+}
+
+fn said() -> impl Strategy<Value = Said> {
+    prop_oneof![
+        Just(Said::None),
+        any::<bool>().prop_map(Said::Bool),
+        finite().prop_map(Said::Number),
+        text().prop_map(Said::Text),
+    ]
+}
+
+fn saids() -> impl Strategy<Value = Vec<(String, Said)>> {
+    prop::collection::btree_map("[a-z][a-z0-9_]{0,6}", said(), 0..4)
+        .prop_map(|values| values.into_iter().collect())
+}
+
+fn lens_key() -> impl Strategy<Value = LensKey> {
+    places::<8>().prop_map(|[t, x, y, z, pan, tilt, roll, fov]| LensKey {
+        t,
+        x,
+        y,
+        z,
+        pan,
+        tilt,
+        roll,
+        fov,
+    })
+}
+
+fn light_said() -> impl Strategy<Value = LightSaid> {
+    (
+        (text(), places::<3>(), text(), finite(), finite()),
+        (
+            prop::option::of(finite()),
+            prop::option::of(text()),
+            prop::option::of(prop::collection::vec(finite(), 0..4)),
+        ),
+    )
+        .prop_map(
+            |((kind, at, color, intensity, shadow), (size, image, sh))| LightSaid {
+                kind,
+                at,
+                color,
+                intensity,
+                shadow,
+                size,
+                image,
+                sh,
+            },
+        )
+}
+
+fn pose_key() -> impl Strategy<Value = PoseKey> {
+    (
+        finite(),
+        places::<3>(),
+        prop::option::of(places::<3>()),
+        prop::option::of(places::<4>()),
+    )
+        .prop_map(|(t, at, turn, q)| PoseKey { t, at, turn, q })
+}
+
+/// What a world keeps of the clip `of`.
+fn entity(of: &'static str) -> impl Strategy<Value = Entity> {
+    (
+        (
+            prop::option::of(places::<2>()),
+            prop::option::of(prop::option::of(prop::sample::select(vec!["hero", "gone"]))),
+            prop::option::of(places::<3>()),
+            prop::option::of(places::<3>()),
+            prop::option::of(places::<3>()),
+        ),
+        (prop::collection::vec(pose_key(), 0..3), saids(), saids()),
+    )
+        .prop_map(
+            move |((retime, parent, mid, min, max), (base, has, said))| Entity {
+                id: id(of),
+                retime,
+                parent: parent.map(|parent| parent.map(id)),
+                mid,
+                min,
+                max,
+                base,
+                has,
+                said,
+            },
+        )
+}
+
+fn ids() -> impl Strategy<Value = Vec<Id>> {
+    prop::collection::vec(
+        prop::sample::select(vec!["key", "fill", "hero", "prop", "sky"]),
+        0..4,
+    )
+    .prop_map(|ids| ids.into_iter().map(id).collect())
+}
+
+fn world() -> impl Strategy<Value = World> {
+    (
+        (
+            prop::option::of(0.001..1000.0f64),
+            prop::option::of(0.001..1000.0f64),
+            prop::collection::vec(lens_key(), 0..3),
+        ),
+        (
+            prop::option::of(light_said()),
+            prop::option::of(prop::option::of(light_said())),
+            ids(),
+            ids(),
+        ),
+        prop::collection::vec(prop::sample::select(vec!["hero", "prop", "sky"]), 0..3),
+        (entity("hero"), entity("prop"), entity("sky")),
+    )
+        .prop_map(
+            |(
+                (fps, seconds, base_camera),
+                (key, fill, light_order, object_order),
+                kept,
+                (hero, prop, sky),
+            )| {
+                let mut auto_lights = vec![AutoLight {
+                    id: id("key"),
+                    said: key,
+                }];
+                if let Some(said) = fill {
+                    auto_lights.push(AutoLight {
+                        id: id("fill"),
+                        said,
+                    });
+                }
+                let mut entities: Vec<Entity> = Vec::new();
+                for of in kept {
+                    let entity = match of {
+                        "hero" => hero.clone(),
+                        "prop" => prop.clone(),
+                        _ => sky.clone(),
+                    };
+                    if !entities.iter().any(|had| had.id == entity.id) {
+                        entities.push(entity);
+                    }
+                }
+                World {
+                    fps,
+                    seconds,
+                    base_camera,
+                    auto_lights,
+                    light_order,
+                    object_order,
+                    entities,
+                }
+            },
+        )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+    /// Any world, and any role of each mesh, prints, reads back as itself, and prints as it
+    /// read; and a script that gives a sequence that world replays as itself.
+    #[test]
+    fn any_world_reads_as_written_and_prints_as_it_reads(
+        world in world(),
+        roles in prop::collection::vec(prop::sample::select(EntityRole::ALL.to_vec()), 3),
+    ) {
+        let base = read(WORLD);
+        let mut project = base.clone();
+        project.sequences[0].world = Some(world.clone());
+        for (clip, role) in ["sky", "hero", "prop"].into_iter().zip(&roles) {
+            let at = project.locate(clip).expect("the clip");
+            project.clip_at_mut(at).role = *role;
+        }
+        let text = printed(&project);
+        let once = read(&text);
+        prop_assert_eq!(&once, &project, "{}", text);
+        prop_assert_eq!(printed(&once), text);
+
+        let ops = vec![Op::SetWorld { sequence: id("main"), world: Some(world) }];
+        let script = print_ops(&base, Catalog::builtin(), &ops);
+        let applied = apply_script(&base, Catalog::builtin(), &script)
+            .unwrap_or_else(|errors| panic!("{script}\n{errors:?}"));
+        prop_assert_eq!(&applied.ops, &ops, "{}", script);
+        prop_assert_eq!(print_ops(&base, Catalog::builtin(), &applied.ops), script);
+    }
+}
+
+#[test]
+fn a_world_is_written_under_its_sequence_before_its_tracks() {
+    let document = WORLD.replace(
+        "  track V1 video\n",
+        "  world seconds=2.5 objects=prop,hero
+    camera t=0 x=0.1 y=0 z=0 pan=5 tilt=0 roll=0 fov=40
+    light key kind=point at=0.5,-1,1 color=\"#ffffff\" intensity=1.2 shadow=0.5 sh=\"\"
+    object hero retime=2,0.1 parent=\"\" mid=0.4,-0.1,2
+      key t=0 at=0.4,-0.1,2 turn=0,90,0
+      has roughness=0.3 visible=false title_text=\"Hi \\\"there\\\"\"
+      said roughness=none
+  track V1 video\n",
+    );
+    let project = read(&document);
+    let world = project.sequences[0].world.as_ref().expect("the world");
+    assert_eq!(world.seconds, Some(2.5));
+    assert_eq!(world.object_order, [id("prop"), id("hero")]);
+    assert_eq!(world.base_camera[0].pan, 5.0);
+    assert_eq!(world.auto_lights[0].said.as_ref().unwrap().sh, Some(vec![]));
+    let hero = world.entity("hero").expect("hero");
+    assert_eq!(hero.parent, Some(None));
+    assert_eq!(hero.base[0].turn, Some([0.0, 90.0, 0.0]));
+    assert_eq!(
+        hero.has[2],
+        (
+            "title_text".to_owned(),
+            Said::Text("Hi \"there\"".to_owned())
+        )
+    );
+    assert_eq!(printed(&project), document);
+
+    for (bad, says) in [
+        ("    camera t=0\n", "a camera key says `x=`"),
+        ("    object hero\n    object hero\n", "keeps `hero` twice"),
+        ("    key t=0 at=0,0,0\n", "not `key`"),
+        (
+            "      key t=0 at=0,0,0\n",
+            "key, has, and said lines belong under an object",
+        ),
+        ("    object hero mid=1,2\n", "is 3 numbers"),
+        ("    object hero\n      has a=b\n", "text is quoted"),
+    ] {
+        let document = WORLD.replace(
+            "  track V1 video\n",
+            &format!("  world\n{bad}  track V1 video\n"),
+        );
+        let errors = parse_document(&document, Catalog::builtin()).expect_err(bad);
+        assert!(
+            errors.iter().any(|error| error.message.contains(says)),
+            "{bad}: {errors:?}"
+        );
+    }
+    let twice = WORLD.replace("  track V1 video\n", "  world\n  world\n  track V1 video\n");
+    assert!(parse_document(&twice, Catalog::builtin()).is_err());
+}
+
+#[test]
+fn a_shell_named_as_before_roles_reads_as_one_and_is_written_with_its_role() {
+    let document = WORLD
+        .replace("clip sky gen=mesh@1", "clip bg_shell_sky gen=mesh@1")
+        .replace(
+            "    clip prop",
+            "    clip bg_shell_title gen=title@1 at=00:00:00:00 dur=00:00:02:00\n  track V6 video\n    clip prop",
+        );
+    let project = read(&document);
+    assert_eq!(role(&project, "bg_shell_sky"), EntityRole::EnvironmentShell);
+    // Only a mesh was ever a shell by its name.
+    assert_eq!(role(&project, "bg_shell_title"), EntityRole::Foreground);
+    assert_eq!(role(&project, "hero"), EntityRole::Foreground);
+    let text = printed(&project);
+    assert!(
+        text.contains("clip bg_shell_sky gen=mesh@1 at=00:00:00:00 dur=00:00:02:00 role=shell\n"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("bg_shell_title gen=title@1 at=00:00:00:00 dur=00:00:02:00 role"),
+        "{text}"
+    );
+    assert_eq!(read(&text), project);
+
+    // A role a document writes is the one it has, a shell's name or not.
+    let said = text.replace("role=shell", "role=foreground");
+    let project = read(&said);
+    assert_eq!(role(&project, "bg_shell_sky"), EntityRole::Foreground);
+    assert_eq!(printed(&project), said);
+    let plate = run(&project, "set hero role=plate");
+    assert_eq!(role(&plate, "hero"), EntityRole::BackdropPlate);
+    let applied = apply_script(&project, Catalog::builtin(), "set hero role=plate").unwrap();
+    assert_eq!(
+        print_ops(&project, Catalog::builtin(), &applied.ops),
+        "set hero role=plate\n"
+    );
+    let errors = apply_script(&project, Catalog::builtin(), "set hero role=sky").unwrap_err();
+    assert!(
+        errors[0]
+            .message
+            .contains("not foreground, shell, or plate"),
+        "{errors:?}"
+    );
+}
+
+/// The anchor of a world an author wrote with an edited camera, a retimed object, an object
+/// whose material and parent the document does not say, and the lights it wrote itself.
+fn anchor() -> serde_json::Value {
+    serde_json::json!({
+        "asset": {"version": "2.0", "extras": {"kerf": {
+            "schema": "kerf.world.v2",
+            "fps": 30.0,
+            "duration_s": 2.5,
+            "camera_base_keys": [{"t": 0.0, "x": 0.1, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0}],
+            "auto_lights": ["key"],
+            "auto_lights_said": [{
+                "id": "key", "kind": "point", "pos": [0.5, -1.0, 1.0], "color": "#ffffff",
+                "intensity": 1.2, "shadow": 0.5, "size": null, "image": null, "sh_coeffs": null
+            }],
+            "object_order": ["prop", "hero"],
+            "objects": {
+                "hero": {
+                    "retime": [2.0, 0.1],
+                    "material": {"roughness": 0.3, "metallic": 0.0, "emissive": 0.0},
+                    "parent_id": null,
+                    "base_track": [[0.0, {"t": [0.4, -0.1, 2.0], "euler_deg": [0.0, 90.0, 0.0]}]],
+                    "mid_world": [0.4, -0.1, 2.0],
+                    "fields": {"title_text": "Hi", "visible": false},
+                    "doc": {
+                        "material": {"roughness": 0.5, "metallic": 0.0, "emissive": 0.0},
+                        "parent_id": "prop",
+                        "fields": {"title_text": null, "visible": true}
+                    }
+                }
+            }
+        }}}
+    })
+}
+
+/// [`anchor`]'s world, as a document says it.
+const LIFTED: &str = "  world fps=30 seconds=2.5 objects=prop,hero
+    camera t=0 x=0.1 y=0 z=0 pan=5 tilt=0 roll=0 fov=40
+    light key kind=point at=0.5,-1,1 color=\"#ffffff\" intensity=1.2 shadow=0.5
+    object hero retime=2,0.1 parent=\"\" mid=0.4,-0.1,2
+      key t=0 at=0.4,-0.1,2 turn=0,90,0
+      has emissive=0 metallic=0 roughness=0.3 title_text=\"Hi\" visible=false
+      said emissive=0 metallic=0 roughness=0.5 title_text=none visible=true parent_id=\"prop\"
+";
+
+#[test]
+fn an_anchor_is_lifted_into_the_world_it_kept_and_its_clip_is_gone() {
+    let old = format!(
+        "{WORLD}  track META video\n    clip world_meta gen=mesh@1 at=00:00:00:00 dur=00:00:02:00 enabled=false\n      set file=\"assets/world_0123456789ab.glb\"\n"
+    );
+    let loaded = read(&old);
+    let mut project = loaded.clone();
+    let mut asked = Vec::new();
+    let lifted = lift_world_anchor(&mut project, 0, &mut |file: &str| {
+        asked.push(file.to_owned());
+        AnchorFile::Read(anchor())
+    });
+    assert_eq!(asked, ["assets/world_0123456789ab.glb"]);
+    assert_eq!(
+        lifted,
+        Lifted::Lifted {
+            clip: id("world_meta"),
+            file: "assets/world_0123456789ab.glb".to_owned()
+        }
+    );
+    assert!(project.locate("world_meta").is_none());
+    assert!(project.retired.contains(&id("world_meta")));
+
+    // Old, loaded and saved, reads as the new form, which a save writes as it read.
+    let saved = printed(&project);
+    let new = format!("{WORLD}  track META video\n")
+        .replace("  track V1 video\n", &format!("{LIFTED}  track V1 video\n"))
+        .replace(
+            "project name=\"w\"",
+            "project name=\"w\" retired=world_meta",
+        );
+    assert_eq!(saved, new);
+    let again = read(&saved);
+    assert_eq!(again, project);
+    assert_eq!(printed(&again), saved);
+    let mut twice = again.clone();
+    assert_eq!(
+        lift_world_anchor(&mut twice, 0, &mut |_| unreachable!()),
+        Lifted::Nothing
+    );
+
+    // A file that is not there leaves the world the clips say; one that cannot be read, all
+    // as it was.
+    let mut missing = loaded.clone();
+    let lifted = lift_world_anchor(&mut missing, 0, &mut |_| AnchorFile::Missing);
+    assert!(matches!(lifted, Lifted::Missing { .. }), "{lifted:?}");
+    assert_eq!(missing.sequences[0].world, None);
+    assert!(missing.locate("world_meta").is_none());
+    let mut unread = loaded.clone();
+    let lifted = lift_world_anchor(&mut unread, 0, &mut |_| AnchorFile::Unread("bad".into()));
+    assert!(matches!(lifted, Lifted::Unread { .. }), "{lifted:?}");
+    assert_eq!(unread, loaded);
+}
+
+#[test]
+fn a_split_object_is_the_same_thing_of_the_world_and_a_deleted_one_is_forgotten() {
+    let document = WORLD.replace(
+        "  track V1 video\n",
+        "  world lights=key objects=prop,hero
+    light key
+    object hero retime=2,0.1
+  track V1 video\n",
+    );
+    let project = read(&document);
+    let cut = run(&project, "split hero at=12f as=hero2");
+    let world = cut.sequences[0].world.as_ref().unwrap();
+    assert_eq!(world.object_order, [id("prop"), id("hero"), id("hero2")]);
+    assert_eq!(world.entity("hero2").unwrap().retime, Some([2.0, 0.1]));
+    let cut = run(&cut, "split key at=12f as=key2");
+    let world = cut.sequences[0].world.as_ref().unwrap();
+    assert_eq!(world.light_order, [id("key"), id("key2")]);
+    assert_eq!(
+        world.auto_lights.len(),
+        1,
+        "the lights it wrote are as written"
+    );
+
+    let gone = run(&cut, "delete hero key");
+    let world = gone.sequences[0].world.as_ref().unwrap();
+    assert!(world.entity("hero").is_none());
+    assert!(world.entity("hero2").is_some());
+    assert_eq!(world.object_order, [id("prop"), id("hero2")]);
+    assert_eq!(world.light_order, [id("key2")]);
+    assert_eq!(world.auto_lights[0].id, id("key"));
+    assert_eq!(read(&printed(&gone)), gone);
+
+    let removed = run(&gone, "world remove");
+    assert_eq!(removed.sequences[0].world, None);
+    let set = run(
+        &removed,
+        "world set seconds=3\n  object hero2 retime=1,0.5\nset hero2 role=plate",
+    );
+    let world = set.sequences[0].world.as_ref().unwrap();
+    assert_eq!(world.seconds, Some(3.0));
+    assert_eq!(world.entity("hero2").unwrap().retime, Some([1.0, 0.5]));
+    assert_eq!(role(&set, "hero2"), EntityRole::BackdropPlate);
+}

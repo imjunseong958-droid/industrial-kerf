@@ -50,7 +50,7 @@ sequence s1 name="Main Edit" rate=23.976 size=1920x1080 audio=48000 start=01:00:
 
 /// Most commands, in an order that applies to [`EDIT`] line after line. What it leaves is
 /// the rich document the other seeds start from.
-const SCRIPT: &str = r#"media add m3 path="wide.mov" rate=23.976 tc=14:22:31:05 dur=00:04:12:00 video=1920x1080 audio=2ch@48000 reel="B001"
+const SCRIPT: &str = r##"media add m3 path="wide.mov" rate=23.976 tc=14:22:31:05 dur=00:04:12:00 video=1920x1080 audio=2ch@48000 reel="B001"
 media sync m3 with=m1@1.5s
 insert media=m1 src=14:24:00:00 dur=36f at=c2.end on=V1,A1 as=c4,a4 opacity=0.8 name="cutaway"
 overwrite gen=title text="Later" dur=48f at=01:00:04:00 on=V2 y=0.3 as=c5
@@ -62,6 +62,14 @@ fx c4 add kernel.fx op=blur
 fx c4 move 2 to=1
 set c4 scale={0f:1 24f:1.2:ease} reset=opacity
 set c1 rotation=(t*90)
+world set seconds=2.5 lights=c3 objects=c4,c1
+  camera t=0 x=0.1 y=0 z=0 pan=5 tilt=0 roll=0 fov=40
+  light c3 kind=point at=0.5,-1,1 color="#ffffff" intensity=1.2 shadow=0.5
+  object c1 retime=2,0.1 parent="" mid=0.4,-0.1,2
+    key t=0 at=0.4,-0.1,2 turn=0,90,0
+    has roughness=0.3 visible=false title_text="Hi"
+    said roughness=none
+set c4 role=plate
 mask c1 add m rect=0.1,0.1,0.9,0.9 feather=4
 mask c1 set m inverted=true
 mask c1 add p points="0,0 0.5,0 0.5,0.5" closed=false mode=none
@@ -96,7 +104,7 @@ blade at=01:00:03:00 tracks=V1
 step m3 add render s1 {guide.mp4} size=832x480 rate=16
 step m3 add generate model=shot prompt="a boat leaves the harbour" guide={guide.mp4} seed=7
 step m3 set 2 seed=8
-"#;
+"##;
 
 /// What tidying the rich document takes away.
 const TIDY: &str = r#"use s1

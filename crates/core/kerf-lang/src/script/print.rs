@@ -74,7 +74,8 @@ fn context_of(op: &Op) -> Option<&Id> {
         | Op::SetBus { sequence, .. }
         | Op::RemoveBus { sequence, .. }
         | Op::BusFx { sequence, .. }
-        | Op::AddMarker { sequence, .. } => Some(sequence),
+        | Op::AddMarker { sequence, .. }
+        | Op::SetWorld { sequence, .. } => Some(sequence),
         _ => None,
     }
 }
@@ -128,6 +129,7 @@ fn op_line(project: &Project, steps: Option<&Steps<'_>>, catalog: &Catalog, op: 
         }
         Op::SetSequence { sequence, change } => set_sequence_line(project, sequence, change),
         Op::RemoveSequence { sequence } => format!("sequence remove {sequence}"),
+        Op::SetWorld { world, .. } => crate::world::print_world_command(world.as_ref()),
         Op::AddTrack {
             sequence,
             id,
@@ -682,6 +684,9 @@ fn set_line(clock: Clock, clip: &Id, changes: &[ClipChange]) -> String {
             ClipChange::Angle(None) => text.push_str(" angle=\"\""),
             ClipChange::Caption(caption) => write!(text, " caption={}", quote(caption))
                 .expect("writing to a String cannot fail"),
+            ClipChange::Role(role) => {
+                write!(text, " role={}", role.id()).expect("writing to a String cannot fail")
+            }
             ClipChange::Param(name, value) => params.push((name.clone(), value.clone())),
         }
     }
