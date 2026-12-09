@@ -9,6 +9,7 @@
 //! `kerf reject` answer what an agent proposed, so a project is worked on
 //! from a terminal with no editor open. `kerf export` writes a sequence as a
 //! timeline file another editor opens, and says what the file leaves out.
+//! `kerf posterior` speaks to a render model's server in Posterior v2.
 
 mod agent;
 mod direct;
@@ -17,6 +18,7 @@ mod files;
 mod llm;
 mod making;
 mod media;
+mod posterior;
 mod proposals;
 mod sharing;
 mod worker;
@@ -111,6 +113,7 @@ fn contract() -> serde_json::Value {
         "ipc": kerf_protocol::RequestEnvelope::PROTOCOL_VERSION,
         "mcp": kerf_tools::docs::MCP_PROTOCOL_VERSION,
         "generation": kerf_generate::api::API_VERSION,
+        "posterior": kerf_generate::api::posterior::POSTERIOR_VERSION,
         "schemas": [
             world_sheet::ANCHOR_SCHEMA,
             world_sheet::SCHEMA,
@@ -379,8 +382,9 @@ enum Command {
     Run(direct::RunArgs),
     /// Print, as one line of JSON, what this `kerf` speaks: its version, the version of
     /// what its commands print (`cli`), kerfd's protocol (`ipc`), MCP's (`mcp`), the
-    /// generation API it asks models through (`generation`), the schemas its world files
-    /// name, and by name the `features` a program may look for.
+    /// generation API it asks models through (`generation`), the Posterior v2 protocol it
+    /// asks render models through (`posterior`), the schemas its world files name, and by
+    /// name the `features` a program may look for.
     /// What a script or an SDK checks before relying on it.
     Contract,
     /// Answer commands written to the input a line at a time, each `{"args": [...], "cwd": "..."}`, with a line of JSON: what the command printed and the code it ended with, or `{"unsupported": true}` for one that has to be started by itself. Ends when its input does. What the Python SDK runs its commands through.
@@ -390,6 +394,12 @@ enum Command {
     Cache {
         #[command(subcommand)]
         action: CacheAction,
+    },
+    /// Speak to a render model's server in Posterior v2: the contract this Kerf speaks, what a
+    /// provider of `generation.json` serves, a small scene run through it, and `.kpb2` files.
+    Posterior {
+        #[command(subcommand)]
+        action: posterior::PosteriorAction,
     },
 }
 
@@ -687,6 +697,7 @@ fn run() -> Result<()> {
             return Ok(());
         }
         Some(Command::Worker) => return worker::run(),
+        Some(Command::Posterior { action }) => return posterior::run(action),
         None => {}
     }
 

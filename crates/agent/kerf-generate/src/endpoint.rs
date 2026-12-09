@@ -68,7 +68,7 @@ pub fn key(provider: &str) -> Option<String> {
 
 /// An agent that hands back every answer, refusals included, and gives up on a server that
 /// does not answer within `within` (none for a file of any size).
-fn agent(within: Option<Duration>) -> ureq::Agent {
+pub(crate) fn agent(within: Option<Duration>) -> ureq::Agent {
     ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(10)))
@@ -78,7 +78,7 @@ fn agent(within: Option<Duration>) -> ureq::Agent {
 }
 
 /// Why a server refused, from its answer: what its [`ApiError`] says, or its status.
-fn refused(url: &str, response: &mut ureq::http::Response<ureq::Body>) -> String {
+pub(crate) fn refused(url: &str, response: &mut ureq::http::Response<ureq::Body>) -> String {
     let status = response.status().as_u16();
     if matches!(status, 401 | 403) {
         return format!(

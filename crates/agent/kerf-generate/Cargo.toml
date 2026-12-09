@@ -9,6 +9,8 @@ description = "Where Kerf asks a model for a file: the providers a person sets u
 [dependencies]
 kerf-generate-api = { path = "../../core/kerf-generate-api" }
 kerf-model = { path = "../../core/kerf-model" }
+# A Posterior v2 server is a render oracle the engine names by its trait alone.
+kerf-oracle = { path = "../../core/kerf-oracle" }
 kerf-paths = { path = "../../core/kerf-paths" }
 kerf-secrets = { path = "../../core/kerf-secrets" }
 kerf-sidecar = { path = "../../core/kerf-sidecar" }
@@ -22,6 +24,7 @@ hex.workspace = true
 ureq = { workspace = true, features = ["json", "platform-verifier"] }
 
 [dev-dependencies]
+kerf-generate-api = { path = "../../core/kerf-generate-api" }
 kerf-engine = { path = "../../engine/kerf-engine", default-features = false }
 kerf-lang = { path = "../../core/kerf-lang" }
 tempfile.workspace = true
