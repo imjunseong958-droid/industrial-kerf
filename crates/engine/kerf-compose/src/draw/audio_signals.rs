@@ -483,6 +483,15 @@ pub(crate) fn bind_sequence_audio(
 ) {
     let mut needed = BTreeSet::new();
     collect_sequence_tracks(sequence, &mut needed);
+    // A `gen=sound` clip draws its track as it is mixed: the track's curves are what its frames
+    // are kept by, though it reads the samples themselves.
+    for track in &sequence.tracks {
+        for shown in &track.shown {
+            if let Source::Sound(show) = &shown.plan.source {
+                needed.insert(show.track.clone());
+            }
+        }
+    }
     if !sequence.sounds.is_empty() && sequence_has_audio_kernel(sequence) {
         for sound in &sequence.sounds {
             needed.insert(sound.id.clone());

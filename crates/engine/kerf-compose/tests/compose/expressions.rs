@@ -72,7 +72,7 @@ fn an_expression_stays_inside_what_its_parameter_allows() {
 }
 
 /// One second of a loud 440 Hz tone, as a 16-bit stereo WAV file at 48 kHz in `dir`.
-fn tone(dir: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn tone(dir: &std::path::Path) -> std::path::PathBuf {
     let wav_path = dir.join("tone.wav");
     let rate = 48_000u32;
     let frames_n = rate as usize;
