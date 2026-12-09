@@ -337,15 +337,20 @@ impl Kept {
         Ok(path)
     }
 
-    /// Put out the least recently joined stretches past the size limit, but
-    /// none of `joined`, which a render has just used; and what older Kerfs
-    /// and stopped encoders left behind.
+    /// Whether something is kept as `name`, without marking it as read.
+    pub fn has(&self, name: &str, extension: &str) -> bool {
+        self.path(name, extension).is_file()
+    }
+
     /// Where an encoder writes, and a render keeps what it makes for itself while it runs:
     /// what is left there once it is stale goes when the folder is tidied.
     fn making_folder(&self) -> PathBuf {
         self.folder.join("making")
     }
 
+    /// Put out the least recently joined stretches past the size limit, but
+    /// none of `joined`, which a render has just used; and what older Kerfs
+    /// and stopped encoders left behind.
     pub fn tidy(&self, joined: &[PathBuf]) {
         let old = stale;
         for other in listed(&self.root) {
@@ -437,8 +442,14 @@ pub struct SoundDecodes {
     /// The decodes from a start running now, and the most that ever ran at once.
     pub open: u64,
     pub most_open: u64,
+    /// Where nothing is kept, the scratch files made for decoded sound, one for each file
+    /// decoded from its start that has blocks to keep, and the bytes written to them.
+    pub scratch_files: u64,
+    pub scratch_bytes: u64,
 }
 
+static SCRATCH_FILES: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_BYTES: AtomicU64 = AtomicU64::new(0);
 static STREAMS: AtomicU64 = AtomicU64::new(0);
 static STREAMED: AtomicU64 = AtomicU64::new(0);
 static SOUGHT: AtomicU64 = AtomicU64::new(0);
@@ -453,6 +464,8 @@ pub fn sound_decodes() -> SoundDecodes {
         sought: SOUGHT.load(Ordering::Relaxed),
         open: OPEN.load(Ordering::Relaxed),
         most_open: MOST_OPEN.load(Ordering::Relaxed),
+        scratch_files: SCRATCH_FILES.load(Ordering::Relaxed),
+        scratch_bytes: SCRATCH_BYTES.load(Ordering::Relaxed),
     }
 }
 
@@ -472,6 +485,11 @@ pub(crate) fn count_streamed() {
 
 pub(crate) fn count_sought() {
     SOUGHT.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn count_scratch(files: u64, bytes: u64) {
+    SCRATCH_FILES.fetch_add(files, Ordering::Relaxed);
+    SCRATCH_BYTES.fetch_add(bytes, Ordering::Relaxed);
 }
 
 #[cfg(test)]

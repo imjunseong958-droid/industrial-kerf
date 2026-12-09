@@ -95,13 +95,16 @@ fn mixed(
         .collect())
 }
 
-/// What was decoded since `before`; how many decodes are open now, and the most ever.
+/// What was decoded and put in scratch files since `before`; how many decodes are open now, and
+/// the most ever.
 fn since(before: SoundDecodes) -> SoundDecodes {
     let now = sound_decodes();
     SoundDecodes {
         streams: now.streams - before.streams,
         streamed: now.streamed - before.streamed,
         sought: now.sought - before.sought,
+        scratch_files: now.scratch_files - before.scratch_files,
+        scratch_bytes: now.scratch_bytes - before.scratch_bytes,
         ..now
     }
 }
@@ -157,6 +160,15 @@ fn fifo(path: &Path) -> bool {
 
 #[test]
 fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
+    // A file that does not answer is given up on after three seconds, not the minutes a slow
+    // disk is given. Set before any thread starts: this is the only test of the process.
+    #[expect(
+        unsafe_code,
+        reason = "set before the test starts any thread, in a process running only this test"
+    )]
+    unsafe {
+        std::env::set_var("KERF_MEDIA_PROBE_TIMEOUT_MS", "3000");
+    }
     let ffmpeg = resolve_ffmpeg_bin();
     if run(ffmpeg, &["-version"]).is_none() {
         eprintln!("skipping: ffmpeg is not installed");
@@ -196,8 +208,21 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     let one = media("m", &long);
     let cancel = CancellationToken::new();
 
+    // Forward, the whole file once: each block is read once, as it is decoded, so nothing goes
+    // in a scratch file.
+    let before = sound_decodes();
+    let forward = project(
+        &one,
+        "  track A1 audio\n    clip f1 media=m src=0s at=0s dur=57s\n",
+    );
+    let heard = mixed(&forward, dir.path(), &cancel).expect("the mix");
+    let did = since(before);
+    assert!(heard == whole, "the file");
+    assert_eq!((did.streams, did.streamed), (1, 6), "{did:?}");
+    assert_eq!((did.scratch_files, did.scratch_bytes), (0, 0), "{did:?}");
+
     // Backward, from 25 seconds in to 5: blocks 2, 1 and 0 are asked for in that order, and the
-    // decode that reaches block 2 keeps the two it passes.
+    // decode that reaches block 2 keeps the two it passes, in one scratch file.
     let before = sound_decodes();
     let backward = project(
         &one,
@@ -215,6 +240,11 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
         .collect();
     assert!(heard == reversed, "the clip backward is the file backward");
     assert_eq!((did.streams, did.streamed), (1, 3), "{did:?}");
+    assert_eq!(
+        (did.scratch_files, did.scratch_bytes),
+        (1, 2 * BLOCK_BYTES),
+        "{did:?}"
+    );
 
     // Out of order: from 41, 11, 31 and 1 seconds in, two seconds each.
     let before = sound_decodes();
@@ -277,25 +307,55 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     );
     assert_eq!(did.streams, 10, "{did:?}");
     assert!(did.most_open <= 3, "{did:?}");
-    // All ten at once, on ten tracks, for longer than the mixer reads at a time: no more than
-    // eight decodes run, and none starts again.
+    // All ten at once, on ten tracks, for 25 seconds, across two blocks' borders: more files than
+    // decodes kept running for files no clip reads, and no decode a clip reads is stopped for
+    // another, so all ten run and none starts again. Each file is decoded once as far as it is
+    // read: three blocks, thirty in all.
     let before = sound_decodes();
     let mut clips = String::new();
     for copy in 0..10 {
         clips.push_str(&format!(
-            "  track A{copy} audio\n    clip k{copy} media=c{copy} src=1s at=0s dur=3s\n"
+            "  track A{copy} audio\n    clip t{copy} media=c{copy} src=0s at=0s dur=25s\n"
         ));
     }
     let heard = mixed(&project(&all, &clips), dir.path(), &cancel).expect("the mix");
     let did = since(before);
-    assert_eq!(heard.len(), at(3));
-    let worst = heard
+    let ten: Vec<f32> = whole[..at(25)]
         .iter()
-        .zip(&whole[at(1)..at(4)])
-        .map(|(heard, one)| (heard - 10.0 * one).abs())
-        .fold(0.0f32, f32::max);
-    assert!(worst < 1e-5, "ten copies at once: {worst}");
-    assert_eq!((did.streams, did.most_open), (10, 8), "{did:?}");
+        .map(|one| (0..10).fold(0.0f32, |sum, _| sum + one))
+        .collect();
+    assert!(heard == ten, "ten copies at once");
+    assert_eq!(
+        (did.streams, did.streamed, did.most_open),
+        (10, 30, 10),
+        "{did:?}"
+    );
+
+    // The ten in turn, and then again further on: five seconds of each across the first block's
+    // end, and then five across the third's. Past the eighth file a decode no clip reads now is
+    // stopped for the next, once it has read on to keep what its next clip reads, so that it
+    // does not start again: each file is decoded once as far as it is read, blocks 0 to 3, forty
+    // in all, however many files take turns. Each has one scratch file, however long it is.
+    let before = sound_decodes();
+    let mut clips = "  track A1 audio\n".to_owned();
+    for (round, from) in [7, 27].into_iter().enumerate() {
+        for copy in 0..10 {
+            let start = 5 * (10 * round + copy);
+            clips.push_str(&format!(
+                "    clip r{round}c{copy} media=c{copy} src={from}s at={start}s dur=5s\n"
+            ));
+        }
+    }
+    let heard = mixed(&project(&all, &clips), dir.path(), &cancel).expect("the mix");
+    let did = since(before);
+    let turns = [
+        whole[at(7)..at(12)].repeat(10),
+        whole[at(27)..at(32)].repeat(10),
+    ]
+    .concat();
+    assert!(heard == turns, "each copy's pieces");
+    assert_eq!((did.streams, did.streamed), (10, 40), "{did:?}");
+    assert!(did.scratch_files <= 10, "{did:?}");
 
     // Kept: a render of three seconds from 45 seconds in keeps the block it reads, not the four
     // its decode passes on the way.
@@ -349,17 +409,19 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     .expect_err("a file that does not answer fails the mix")
     .to_string();
     assert!(
-        failed.contains("stalled.mkv") && failed.contains("KERF_PROBE_TIMEOUT_MS"),
+        failed.contains("stalled.mkv") && failed.contains("KERF_MEDIA_PROBE_TIMEOUT_MS"),
         "{failed}"
     );
-    assert!(started.elapsed() < Duration::from_secs(70));
+    assert!(started.elapsed() < Duration::from_secs(60));
 
     // A file that stops answering halfway through its decode: a cancel stops the decode.
     let halting = dir.path().join("halting.mkv");
     assert!(fifo(&halting));
     let (done, hold) = std::sync::mpsc::channel::<()>();
-    let writer = {
+    {
         let (bytes, halting) = (std::fs::read(&long).expect("the file"), halting.clone());
+        // Not waited for: should the mix not open the pipe again, the writer waits to open it
+        // until the test is over.
         std::thread::spawn(move || {
             use std::io::Write;
             // FFprobe reads what it wants of the whole file; FFmpeg is given half of it, and
@@ -374,8 +436,8 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
             });
             let _ = hold.recv();
             drop(pipe);
-        })
-    };
+        });
+    }
     let halts = project(
         &media("h", &halting),
         "  track A1 audio\n    clip h1 media=h src=40s at=0s dur=2s\n",
@@ -387,11 +449,20 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     std::thread::spawn(move || {
         let _ = result.send(mixed(&halts, &folder, &mixing).map(|_| ()));
     });
-    std::thread::sleep(Duration::from_secs(3));
+    // Cancelled once the decode has read the two whole blocks it was given and waits for more.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while since(before).streamed < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let read = since(before);
     stop.cancel();
     let ended = finished.recv_timeout(Duration::from_secs(20));
     let _ = done.send(());
-    writer.join().expect("the writer");
+    assert_eq!(
+        (read.streams, read.streamed, read.open),
+        (1, 2, 1),
+        "the decode waits: {read:?}"
+    );
     assert!(
         matches!(ended, Ok(Err(EngineError::Cancelled))),
         "a cancel stops a decode that waits: {ended:?} after {:?}",
