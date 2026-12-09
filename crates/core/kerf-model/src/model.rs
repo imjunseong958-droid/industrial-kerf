@@ -561,6 +561,7 @@ impl Retime {
 
 impl Clip {
     pub fn new(id: Id, content: Content, start: Time, duration: Time) -> Self {
+        let role = EntityRole::unsaid(id.as_str(), &content);
         Self {
             id,
             start,
@@ -573,7 +574,7 @@ impl Clip {
             follows: None,
             retime: Retime::default(),
             angle: None,
-            role: EntityRole::Foreground,
+            role,
             props: Params::new(),
             masks: Vec::new(),
             effects: Vec::new(),

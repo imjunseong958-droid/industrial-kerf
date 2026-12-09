@@ -309,6 +309,24 @@ impl Place<'_> {
         Ok(at + carried.map_or(Time::ZERO, |(delta, _)| delta))
     }
 
+    /// A world a script gives `sequence`, as the edited project names its clips: what it
+    /// keeps of a clip that is no longer there is left out, as deleting the clip left it.
+    fn world(&self, sequence: &Id, world: &kerf_model::World) -> kerf_model::World {
+        let mut world = world.clone();
+        world.ids_mut().for_each(|id| *id = self.names.now(id));
+        let live: HashSet<&Id> = self
+            .now
+            .sequences
+            .iter()
+            .filter(|now| now.id == *sequence)
+            .flat_map(|now| &now.tracks)
+            .flat_map(|track| &track.clips)
+            .map(|clip| &clip.id)
+            .collect();
+        world.keep_live(|id| live.contains(id));
+        world
+    }
+
     /// The operation as the edited project is to run it.
     fn op(&self, op: &Op) -> Carried<Op> {
         Ok(match op {
@@ -330,8 +348,11 @@ impl Place<'_> {
             | Op::AddTrack { .. }
             | Op::SetTrack { .. }
             | Op::RemoveTrack { .. }
-            | Op::SetTrackRole { .. }
-            | Op::SetWorld { .. } => op.clone(),
+            | Op::SetTrackRole { .. } => op.clone(),
+            Op::SetWorld { sequence, world } => Op::SetWorld {
+                sequence: sequence.clone(),
+                world: world.as_ref().map(|world| self.world(sequence, world)),
+            },
             Op::Insert {
                 sequence,
                 at,
@@ -695,6 +716,8 @@ enum Part {
         sample_rate: u32,
         color: kerf_model::ColorSpace,
         start: Time,
+        /// Its 4D world, each clip named as the edited project names it.
+        world: Option<kerf_model::World>,
     },
     Track {
         kind: TrackKind,
@@ -726,6 +749,7 @@ enum Part {
         follows: Option<Id>,
         retime: Retime,
         angle: Option<Id>,
+        role: kerf_model::EntityRole,
         props: Params,
         /// A generator's own parameters, or a caption's text.
         made: Option<(Id, u32, Params)>,
@@ -755,6 +779,10 @@ fn parts(project: &Project, names: &Names) -> Parts {
                 sample_rate: sequence.sample_rate,
                 color: sequence.color,
                 start: sequence.start,
+                world: sequence.world.clone().map(|mut world| {
+                    world.ids_mut().for_each(|id| *id = names.now(id));
+                    world
+                }),
             },
         );
         for bus in &sequence.buses {
@@ -827,6 +855,7 @@ fn parts(project: &Project, names: &Names) -> Parts {
                         follows: clip.follows.as_ref().map(|followed| names.now(followed)),
                         retime: clip.retime,
                         angle: clip.angle.clone(),
+                        role: clip.role,
                         props: clip.props.clone(),
                         made,
                         caption,
