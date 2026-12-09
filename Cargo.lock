@@ -4223,6 +4223,7 @@ name = "kerf-render"
 version = "0.1.8"
 dependencies = [
  "hex",
+ "kerf-audio",
  "kerf-color",
  "kerf-compose",
  "kerf-core",

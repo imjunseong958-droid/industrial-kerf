@@ -1,7 +1,6 @@
-//! Effects whose gain follows the sound: the compressor and the gate (FFmpeg's `acompressor`
-//! and `agate` detectors), and Kerf's own limiter and de-esser.
+//! Effects whose gain follows the sound: the compressor, the gate and the de-esser (FFmpeg's
+//! `acompressor`, `agate` and `deesser`), and Kerf's own limiter.
 
-use super::biquad::{Biquad, Shape, Width};
 use super::Processor;
 use crate::RATE;
 use std::collections::VecDeque;
@@ -250,30 +249,42 @@ impl Processor for Limiter {
     }
 }
 
-/// `audio.deesser`: the band over 5 kHz brought down while it is loud against the whole sound,
-/// as an `s` is, the more by `amount`.
+/// `audio.deesser`: FFmpeg's `deesser` (Chris Johnson's DeEss) at its default `max` and
+/// `frequency`, with `amount` as its intensity.
 ///
-/// The band is split off by a second-order high-pass, and both it and the whole are followed by
-/// RMS detectors (1 ms attack, 60 ms release). Where the band's level is over half the whole's,
-/// it is brought down by `(half / share)^(2·amount)`, at most 20 dB. At `amount` 0 nothing changes.
+/// Each channel's sound is split by a one-pole low-pass whose rate falls as the sample is loud,
+/// and what is over it is divided by a ratio that rises fast with the third difference of the
+/// sound (which an `s` has much of) and falls back slowly. Every other sample goes through a
+/// second, independent filter and ratio, as FFmpeg's does. At `amount` 0 nothing changes.
 pub(crate) struct Deesser {
     on: bool,
     amount: f64,
-    split: Biquad,
-    band: f64,
-    whole: f64,
+    channels: [DeessChannel; 2],
+}
+
+#[derive(Clone, Copy)]
+struct DeessChannel {
+    s1: f64,
+    s2: f64,
+    s3: f64,
+    ratio: [f64; 2],
+    low: [f64; 2],
+    flip: bool,
 }
 
 impl Deesser {
     pub(crate) fn new(on: bool) -> Self {
-        let mut split = Biquad::default();
-        split.design(Shape::Highpass, 5000.0, 0.0, Width::Q(0.707));
         Self {
             on,
             amount: 0.0,
-            split,
-            band: 0.0,
-            whole: 0.0,
+            channels: [DeessChannel {
+                s1: 0.0,
+                s2: 0.0,
+                s3: 0.0,
+                ratio: [1.0; 2],
+                low: [0.0; 2],
+                flip: false,
+            }; 2],
         }
     }
 }
@@ -287,37 +298,37 @@ impl Processor for Deesser {
         if !self.on {
             return;
         }
-        let (attack, release) = (
-            1.0 - (-1000.0 / f64::from(RATE)).exp(),
-            1.0 - (-1000.0 / (60.0 * f64::from(RATE))).exp(),
-        );
-        let follow = |level: &mut f64, power: f64| {
-            let rate = if power > *level { attack } else { release };
-            *level += (power - *level) * rate;
-        };
+        // FFmpeg's defaults: `m` (max) 0.5, `f` (frequency) 0.5.
+        let scale = f64::from(RATE) / 44_100.0;
+        let intensity = self.amount.powi(5) * (8192.0 / scale);
+        let most = 1.0 / 10f64.powf((0.5 - 1.0) * 48.0 / 20.0);
+        let rate = 0.5f64.powi(2) / scale;
         for frame in frames.as_chunks_mut::<2>().0 {
-            let input = [f64::from(frame[0]), f64::from(frame[1])];
-            let high = [self.split.tick(0, input[0]), self.split.tick(1, input[1])];
-            follow(
-                &mut self.band,
-                (high[0] * high[0] + high[1] * high[1]) / 2.0,
-            );
-            follow(
-                &mut self.whole,
-                (input[0] * input[0] + input[1] * input[1]) / 2.0,
-            );
-            let share = if self.whole > 1e-12 {
-                (self.band / self.whole).sqrt()
-            } else {
-                0.0
-            };
-            let gain = if share > 0.5 {
-                (0.5 / share).powf(2.0 * self.amount).max(0.1)
-            } else {
-                1.0
-            };
-            for channel in 0..2 {
-                frame[channel] = (input[channel] - high[channel] * (1.0 - gain)) as f32;
+            for (value, channel) in frame.iter_mut().zip(&mut self.channels) {
+                let mut sample = f64::from(*value);
+                channel.s3 = channel.s2;
+                channel.s2 = channel.s1;
+                channel.s1 = sample;
+                let m1 = (channel.s1 - channel.s2) * ((channel.s1 - channel.s2) / 1.3);
+                let m2 = (channel.s2 - channel.s3) * ((channel.s1 - channel.s2) / 1.3);
+                let sense = (m1 - m2) * ((m1 - m2) / 1.3);
+                let attack = 7.0 + sense * 1024.0;
+                let sense = (1.0 + intensity * intensity * sense).min(intensity);
+                let recovery = 1.0 + 0.01 / sense;
+                let offset = 1.0 - sample.abs();
+                let side = usize::from(!channel.flip);
+                let low = &mut channel.low[side];
+                *low = *low * (1.0 - offset * rate) + sample * (offset * rate);
+                let ratio = &mut channel.ratio[side];
+                *ratio = if *ratio < sense {
+                    (*ratio * attack + sense) / (attack + 1.0)
+                } else {
+                    1.0 + (*ratio - 1.0) / recovery
+                };
+                *ratio = ratio.min(most);
+                sample = *low + (sample - *low) / *ratio;
+                channel.flip = !channel.flip;
+                *value = sample as f32;
             }
         }
     }

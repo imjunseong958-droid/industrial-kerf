@@ -121,10 +121,14 @@ impl Eq3 {
 
 impl Processor for Eq3 {
     fn set(&mut self, values: &[f64]) {
+        // FFmpeg's `bass` and `treble` at their width of 0.5 "Q": FFmpeg 9 designs a shelf with
+        // √2 times the Q it is given (measured: its impulse responses at widths 0.3 to 2 are
+        // RBJ shelves at Q = √2·w to the last bit).
+        let shelf = Width::Q(0.5 * std::f64::consts::SQRT_2);
         let designs = [
-            (Shape::LowShelf, 250.0, Width::Q(0.5)),
+            (Shape::LowShelf, 250.0, shelf),
             (Shape::Peaking, 1000.0, Width::Octaves(1.0)),
-            (Shape::HighShelf, 4000.0, Width::Q(0.5)),
+            (Shape::HighShelf, 4000.0, shelf),
         ];
         for ((band, (shape, freq, width)), gain) in self.bands.iter_mut().zip(designs).zip(values) {
             if let Some(band) = band {
