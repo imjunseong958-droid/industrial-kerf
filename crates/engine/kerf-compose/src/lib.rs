@@ -425,7 +425,8 @@ impl Compositor {
     }
 
     /// The scene's light at sequence time `at`, at `scale` of the canvas: the program's meshes as
-    /// lit, over black, as [`Self::mesh_aovs`] sees them. They are lit and shadowed by the whole
+    /// lit, over black, the meshes [`Self::mesh_aovs`] sees and each whole as it counts them, with
+    /// no transition, fade, mask or ink of a clip. They are lit and shadowed by the whole
     /// scene, and nothing else is drawn: no flat clip, in depth or not, no title, solid or
     /// adjustment, no effect beyond a mesh's surface, no camera effect, no caption, no display
     /// or HDR signal fitted. Drawn by the CPU's path, the reference.

@@ -530,6 +530,10 @@ const SDK_FILES: &[(&str, &str)] = &[
         include_str!("../../../../sdk/python/kerf/__init__.py"),
     ),
     (
+        "_kernel_catalog.py",
+        include_str!("../../../../sdk/python/kerf/_kernel_catalog.py"),
+    ),
+    (
         "contract.py",
         include_str!("../../../../sdk/python/kerf/contract.py"),
     ),

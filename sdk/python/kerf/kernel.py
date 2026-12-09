@@ -4,6 +4,10 @@ Follows the same dual-layer architecture as [`Scene3D`]: compute color matrices,
 tone curves, FIR/Gaussian stencils, keyframes, and procedural math expressions in
 Python (with optional NumPy), then compile deterministically into Kerf Kernel DSL
 executed at full speed on Kerf's Rust/WGSL E-Graph-fused engine.
+
+The operators, the parameters and the standard-library kernels are the engine's catalog's
+(`_kernel_catalog`, which `kerf contract kernel --python` writes): what this module offers is
+what the engine runs, and nothing it does not.
 """
 
 from __future__ import annotations
@@ -13,63 +17,49 @@ import math
 from pathlib import Path
 from typing import Any, Sequence
 
-KERNEL_OPS: tuple[str, ...] = (
-    "map",
-    "blur",
-    "unsharp",
-    "bloom",
-    "bokeh",
-    "sdf_outline",
-)
+from . import _kernel_catalog as _catalog
 
-STDLIB_OPTICS: tuple[str, ...] = (
-    "optics.chromatic",
-    "optics.depth_fog",
-    "optics.depth_dof",
-    "optics.velocity_blur",
-    "optics.normal_relight",
-    "optics.depth_edge",
-    "optics.lens_distort",
-    "optics.film_halation",
-    "optics.anamorphic_flare",
-    "optics.id_isolate",
-)
 
-STDLIB_EFFECTS: tuple[str, ...] = (
-    "grade.exposure",
-    "grade.filmic",
-    "grade.teal_orange",
-    "grade.vignette",
-    "grade.mono_silver",
-    "grade.cdl",
-    "grade.basic",
-    "grade.film_grain",
-    "stylize.duotone",
-    "stylize.scanlines",
-    "stylize.glitch",
-    "matte.luma",
-)
+def _stdlib_ids(kind: str) -> tuple[str, ...]:
+    """The ids of the catalog's standard-library kernels of `kind`, a family (`grade`,
+    `stylize`, ...) at a time in the order the families first come, each family in the
+    engine's order."""
+    ids = [entry[0] for entry in _catalog.STDLIB if entry[1] == kind]
+    families = list(dict.fromkeys(i.split(".", 1)[0] for i in ids))
+    return tuple(i for family in families for i in ids if i.split(".", 1)[0] == family)
 
-STDLIB_TRANSITIONS: tuple[str, ...] = (
-    "transition.dissolve",
-    "transition.luma_wipe",
-    "transition.radial_wave",
-    "transition.chromatic_dissolve",
-    "transition.whip_blur",
-    "transition.glitch_cut",
-    "transition.iris_reveal",
-    "transition.burn_edge",
-    "transition.dip",
-    "transition.wipe",
-)
+
+KERNEL_OPS: tuple[str, ...] = _catalog.OPS
+"""Each `op` of `kernel.fx@1` (`Kernel.op`), as the engine's catalog lists them."""
+
+STDLIB_OPTICS: tuple[str, ...] = _stdlib_ids("optics")
+"""The camera-optics and 3D-AOV kernels (`optics.*`) of `kernel.fx@1` `op=map`."""
+
+STDLIB_EFFECTS: tuple[str, ...] = _stdlib_ids("effect")
+"""The grades, stylizers and mattes (`grade.*`, `stylize.*`, `matte.*`) of `kernel.fx@1` `op=map`."""
+
+STDLIB_TRANSITIONS: tuple[str, ...] = _stdlib_ids("transition")
+"""The transition kernels (`transition.*`) of `kernel.transition@1`."""
+
+STDLIB_SURFACE: tuple[str, ...] = _stdlib_ids("surface")
+"""The 3D surface shaders (`surface.*`) of `kernel.fx@1` `op=surface`, for `gen=mesh` clips."""
 
 STDLIB_FX: tuple[str, ...] = STDLIB_OPTICS + STDLIB_EFFECTS
+"""The picture kernels of `kernel.fx@1` (`op=map`): optics and effects."""
+
 STDLIB_ALL: tuple[str, ...] = STDLIB_FX + STDLIB_TRANSITIONS
+"""Every picture kernel: those of `kernel.fx@1` `op=map` and of `kernel.transition@1`. The
+surface shaders, which draw on a mesh rather than on a picture, are `STDLIB_SURFACE`."""
 
 _STDLIB_FX_SET = frozenset(STDLIB_FX)
+_STDLIB_SURFACE_SET = frozenset(STDLIB_SURFACE)
 _STDLIB_TRANSITION_SET = frozenset(STDLIB_TRANSITIONS)
 _KERNEL_OP_SET = frozenset(KERNEL_OPS)
-_ALLOWED_USER_PARAMS = frozenset({"p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "c0", "c1"})
+# What a kernel's numbers and colors are named: the parameters of each besides what picks the
+# program (`op`, `stdlib`, `code`). `mix` is `kernel.fx`'s alone.
+_PROGRAM_PARAMS = frozenset({"op", "stdlib", "code"})
+_FX_USER_PARAMS = frozenset(p[0] for p in _catalog.FX_PARAMS) - _PROGRAM_PARAMS
+_TRANSITION_USER_PARAMS = frozenset(p[0] for p in _catalog.TRANSITION_PARAMS) - _PROGRAM_PARAMS
 _MAX_CONV1D_TAPS = 33
 
 
@@ -90,7 +80,7 @@ def _f(value: float) -> str:
 
 
 def _filter_user_params(params: dict[str, Any], *, allow_mix: bool) -> dict[str, Any]:
-    allowed = _ALLOWED_USER_PARAMS | ({"mix"} if allow_mix else set())
+    allowed = _FX_USER_PARAMS if allow_mix else _TRANSITION_USER_PARAMS
     unknown = sorted(set(params) - allowed)
     if unknown:
         raise ValueError(
@@ -157,26 +147,51 @@ def _horner_expr(var: str, coeffs_asc: Sequence[float]) -> str:
 class Kernel:
     """Programmable `kernel.fx@1` specification authored from Python and executed by Rust/WGSL."""
 
-    fx: str = "kernel.fx@1"
+    fx: str = _catalog.FX
     params: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def stdlib(cls, id: str, **params: Any) -> Kernel:
-        """Select one of Kerf's built-in mathematical stdlib kernels (`optics.*`, `grade.*`, `stylize.*`, `matte.*`)."""
+        """Select one of Kerf's built-in mathematical stdlib kernels: a picture's (`optics.*`,
+        `grade.*`, `stylize.*`, `matte.*`), or a mesh's surface shader (`surface.*`), which
+        runs under `op=surface` on a `gen=mesh` clip and is written with it."""
+        if id in _STDLIB_SURFACE_SET:
+            return cls.surface(stdlib=id, **params)
         if id not in _STDLIB_FX_SET:
             raise ValueError(
-                f"unknown kernel.fx stdlib `{id}`; expected one of {STDLIB_FX}"
+                f"unknown kernel.fx stdlib `{id}`; expected one of {STDLIB_FX + STDLIB_SURFACE}"
             )
         clean = _filter_user_params(params, allow_mix=True)
         return cls(params={"stdlib": id, **clean})
 
     @classmethod
     def op(cls, op: str, **params: Any) -> Kernel:
-        """Select one of the 6 unified operators (`map`, `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`)."""
+        """Select one of the engine's unified operators (`KERNEL_OPS`: `map`, `blur`, `unsharp`,
+        `bloom`, `bokeh`, `sdf_outline`, `surface`) with its numbers. `map` and `surface` run
+        a program: `Kernel.dsl` and `Kernel.stdlib` give `map` one, `Kernel.surface` gives
+        `surface` one."""
         if op not in _KERNEL_OP_SET:
             raise ValueError(f"unknown kernel.fx op `{op}`; expected one of {KERNEL_OPS}")
         clean = _filter_user_params(params, allow_mix=True)
         return cls(params={"op": op, **clean})
+
+    @classmethod
+    def surface(cls, code: str | None = None, *, stdlib: str | None = None, **params: Any) -> Kernel:
+        """A 3D surface shader (`op=surface`) for a `gen=mesh` clip: inline Kerf Kernel DSL `code`
+        returning `vec4` (or `vec3`) and reading the surface's `world_pos`, `normal`,
+        `view_dir`, `base_color`, `roughness`, `metallic` and DEC mean `curvature`, or a
+        standard-library shader (`stdlib`, one of `STDLIB_SURFACE`). Give one of the two."""
+        if (code is None) == (stdlib is None):
+            raise ValueError("Kernel.surface() takes DSL `code` or a `surface.*` `stdlib`: one of the two")
+        clean = _filter_user_params(params, allow_mix=True)
+        if stdlib is not None:
+            if stdlib not in _STDLIB_SURFACE_SET:
+                raise ValueError(f"unknown surface stdlib `{stdlib}`; expected one of {STDLIB_SURFACE}")
+            return cls(params={"op": "surface", "stdlib": stdlib, **clean})
+        src = str(code).strip()
+        if not src:
+            raise ValueError("Kernel.surface() requires non-empty Kerf Kernel DSL code")
+        return cls(params={"op": "surface", "code": src, **clean})
 
     @classmethod
     def dsl(cls, code: str, **params: Any) -> Kernel:
@@ -419,7 +434,7 @@ class Kernel:
 class Transition:
     """Programmable `kernel.transition@1` specification authored from Python and executed by Rust/WGSL."""
 
-    fx: str = "kernel.transition@1"
+    fx: str = _catalog.TRANSITION
     params: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -466,7 +481,10 @@ def compile_check(
 ) -> dict[str, Any]:
     """Compile-check a [`Kernel`], [`Transition`], or raw DSL string against the real Rust `kerf` compiler.
 
-    Pipes a minimal in-memory `.kerf` document to `kerf check -` without writing any files.
+    Pipes a minimal in-memory `.kerf` document to `kerf check -` without writing any files: a
+    `Kernel` on a solid, or on a mesh where it is a surface shader (`op=surface`), and a
+    `Transition` between two solids. A DSL string is checked as `kind` says: `fx`,
+    `transition`, or `surface`.
     Raises [`kerf.DocumentError`] with the exact byte offset and error message when the DSL fails to
     compile, or returns the `kerf check` JSON dict (`{"ok": True, ...}`) when valid.
     """
@@ -476,7 +494,10 @@ def compile_check(
 
     proj = Project("_kernel_check")
     seq = proj.sequence("s1", rate=24, size=(64, 64))
-    if isinstance(target, Kernel):
+    if isinstance(target, Kernel) and target.params.get("op") == "surface":
+        c1 = seq.mesh("c1", track="V1", at="0f", dur="24f")
+        c1.fx(target)
+    elif isinstance(target, Kernel):
         c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
         c1.fx(target)
     elif isinstance(target, Transition):
@@ -491,8 +512,11 @@ def compile_check(
             c1 = seq.solid("c1", track="V1", at="0f", dur="24f", color="#000000")
             c2 = seq.solid("c2", track="V1", at="24f", dur="24f", color="#ffffff")
             seq.transition(c1, c2, fx=Transition.dsl(target), dur="12f")
+        elif kind == "surface":
+            c1 = seq.mesh("c1", track="V1", at="0f", dur="24f")
+            c1.fx(Kernel.surface(target))
         else:
-            raise ValueError(f"compile_check kind must be 'fx' or 'transition', got {kind!r}")
+            raise ValueError(f"compile_check kind must be 'fx', 'transition' or 'surface', got {kind!r}")
     else:
         raise TypeError("compile_check expects a Kernel, Transition, or DSL code string")
 

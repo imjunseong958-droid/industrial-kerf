@@ -594,12 +594,17 @@ struct Limits {
     reserve: u64,
     reserve_per_frame: u64,
     max_manifest: u64,
+    /// A test's: the pack panics once this many frames are written.
+    #[cfg(test)]
+    panic_after: Option<usize>,
 }
 
 const LIMITS: Limits = Limits {
     reserve: 64 * 1024,
     reserve_per_frame: 4096,
     max_manifest: kerf_generate_api::kpb2::MAX_MANIFEST_LEN,
+    #[cfg(test)]
+    panic_after: None,
 };
 
 /// Write the frames of `options` of `project` to the `.kpb2` file `out`, each as it is drawn:
@@ -635,20 +640,41 @@ fn pack_with(
         .file_name()
         .ok_or_else(|| format!("{} names no file", out.display()))?;
     refuse_to_replace(out)?;
-    let partial = out.with_file_name(format!(
-        ".{}.{}.partial",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let written = write_pack(&mut packets, options, range, &partial, limits).and_then(|report| {
-        std::fs::rename(&partial, out)
-            .map(|_| report)
-            .map_err(|error| format!("cannot write {}: {error}", out.display()))
-    });
-    if written.is_err() {
-        let _ = std::fs::remove_file(&partial);
+    let partial = Partial {
+        path: out.with_file_name(format!(
+            ".{}.{}.partial",
+            name.to_string_lossy(),
+            std::process::id()
+        )),
+        whole: false,
+    };
+    let report = write_pack(&mut packets, options, range, &partial.path, limits)?;
+    std::fs::rename(&partial.path, out)
+        .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
+    partial.taken();
+    Ok(report)
+}
+
+/// The file a pack is written to before it takes its name: removed, as it is dropped, unless it
+/// took it, however the pack ended (refused, failed or panicked). One left by a process that was
+/// killed stays, named for that process.
+struct Partial {
+    path: std::path::PathBuf,
+    whole: bool,
+}
+
+impl Partial {
+    fn taken(mut self) {
+        self.whole = true;
     }
-    written
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if !self.whole {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 /// Refused where `out` is something other than an empty file or a `.kpb2` file: a document, a
@@ -695,15 +721,22 @@ fn write_pack(
         .transpose()?;
     let mut file = Writing::create(path, &names, count, size, limits)?;
     let mut stream_c: Vec<StreamC> = Vec::with_capacity(count as usize);
-    // Refused once the first frame says the manifest will not fit, before the rest are drawn.
-    let fits_in = |stream_c: &[StreamC]| -> Result<(), String> {
-        if stream_c.len() != 1 {
+    // Refused before the rest are drawn where the frames so far say the manifest will be well
+    // past what a reader takes: their Stream C's mean, times the frames, over twice that. Where
+    // it is less clear, `Writing::finish` says, by the manifest as it is.
+    let mut said_so_far = 0u64;
+    let mut fits_in = |stream_c: &[StreamC]| -> Result<(), String> {
+        let Some(last) = stream_c.last() else {
             return Ok(());
+        };
+        said_so_far += serde_json::to_vec(last).map_or(0, |text| text.len() as u64);
+        let likely = said_so_far / stream_c.len() as u64 * u64::from(count);
+        #[cfg(test)]
+        if limits.panic_after == Some(stream_c.len()) {
+            panic!("a pack that panics, as a test asks");
         }
-        let first = serde_json::to_vec(&stream_c[0]).map_or(0, |text| text.len() as u64);
-        let likely = first * u64::from(count);
-        match likely > limits.max_manifest {
-            true => Err(too_long(likely, limits)),
+        match likely > 2 * limits.max_manifest {
+            true => Err(too_long(likely, limits, true)),
             false => Ok(()),
         }
     };
@@ -744,7 +777,7 @@ fn write_pack(
                     let exposed = held.exposure(index, size);
                     seen.hidden(&exposed)
                 } else {
-                    Observation::itself(index, &target.rgb)
+                    Observation::itself(index, &target.rgb, &target.alpha)
                 };
                 if held.is_target(index) {
                     for source in &observation.source {
@@ -755,7 +788,12 @@ fn write_pack(
                         }
                     }
                 }
-                tensors.push(radiance("direct_radiance", &observation.rgb, size));
+                // A target's light is what it observes; an anchor's, its own.
+                let light = match held.is_target(index) {
+                    true => &observation.rgb,
+                    false => &target.rgb,
+                };
+                tensors.push(radiance("direct_radiance", light, size));
                 tensors.extend(packets.geometry(&target.seen));
                 tensors.extend(observation.tensors(&target.rgb, size));
                 let mut said = packets.stream_c(&target.seen);
@@ -811,8 +849,9 @@ fn write_pack(
             json!({
                 "exposure_patch_px": held.options.patch,
                 "roles": "each frame's stream_c.extra.role: target, made by the model, or anchor, shown it as it is",
-                "direct_radiance": "of a target frame, its observation from other frames, as footage_rgb",
+                "direct_radiance": "of a target frame, its observation from other frames, as footage_rgb; of an anchor frame, its own light",
                 "precision": "+inf where a frame drawn by the engine is observed, its own colour being exact; residual says how far its anchors disagree",
+                "observed": "a pixel is observed, of an anchor frame and of a target's anchor alike, only where the meshes cover it whole (the scene's light has alpha 1): footage_alpha is 1 there and 0 elsewhere, where obs_source_frame is -1, obs_count 0, precision 0 and footage_rgb 0. A pixel covered in part, at a silhouette, is the light of a surface and of what is behind it, and is not observed",
             }),
         );
     }
@@ -840,9 +879,12 @@ fn write_pack(
     })
 }
 
-fn too_long(manifest: u64, limits: Limits) -> String {
+/// A manifest of `manifest` bytes refused, as the frames so far say it is likely to be (`likely`)
+/// or as it is.
+fn too_long(manifest: u64, limits: Limits, likely: bool) -> String {
+    let is = if likely { "would be about" } else { "is" };
     format!(
-        "the file's manifest would be about {manifest} bytes, more than the {} a reader takes: pack fewer frames at a time, splitting the range",
+        "the file's manifest {is} {manifest} bytes, more than the {} a reader takes: pack fewer frames at a time, splitting the range",
         limits.max_manifest
     )
 }
@@ -1000,7 +1042,7 @@ impl Writing {
             .map_err(|error| error.to_string())?;
         let manifest_len = text.len() as u64;
         if manifest_len > self.limits.max_manifest {
-            return Err(too_long(manifest_len, self.limits));
+            return Err(too_long(manifest_len, self.limits, false));
         }
         let needed = round_up(HEADER_LEN + manifest_len);
         let data_at = if needed > self.data_at {
@@ -1028,6 +1070,8 @@ impl Writing {
                 std::io::copy(&mut std::io::repeat(0).take(gap), &mut self.file).map(|_| ())
             })
             .and_then(|_| self.file.flush())
+            // On the disk before it takes its name.
+            .and_then(|_| self.file.sync_all())
             .map_err(|error| error.to_string())?;
         Ok(total)
     }
@@ -1072,6 +1116,11 @@ impl Holdout {
         if options.patch == 0 {
             return Err("a patch is a pixel or more across".to_owned());
         }
+        if options.nearest == 0 {
+            return Err(
+                "a target is observed from the nearest 1 or more of the frames given".to_owned(),
+            );
+        }
         let nearest = |frame: u32, of: &mut Vec<u32>| {
             of.sort_by_key(|anchor| (anchor.abs_diff(frame), *anchor));
         };
@@ -1101,11 +1150,6 @@ impl Holdout {
                 if (0..frames).all(|frame| given.contains(&frame)) || given.is_empty() {
                     return Err(
                         "the anchors leave no frame to hold out, or there are none".to_owned()
-                    );
-                }
-                if options.nearest == 0 {
-                    return Err(
-                        "a target is observed from 1 or more of the frames given".to_owned()
                     );
                 }
                 let mut given = given.clone();
@@ -1248,13 +1292,20 @@ struct Observation {
 }
 
 impl Observation {
-    /// An anchor frame, observed as itself.
-    fn itself(frame: u32, rgb: &[f32]) -> Self {
-        let pixels = rgb.len() / 3;
+    /// An anchor frame, observed as itself where its meshes cover a pixel whole (`alpha` 1). A
+    /// pixel they cover in part, at a silhouette, is the light of a surface and of what is
+    /// behind it, which is no one surface's light: it is unobserved, as one they do not cover.
+    fn itself(frame: u32, rgb: &[f32], alpha: &[f32]) -> Self {
+        let whole = |at: usize| alpha[at] == 1.0;
+        let pixels = alpha.len();
         Self {
-            rgb: rgb.to_vec(),
-            source: vec![frame as i32; pixels],
-            count: vec![1; pixels],
+            rgb: (0..pixels * 3)
+                .map(|at| if whole(at / 3) { rgb[at] } else { 0.0 })
+                .collect(),
+            source: (0..pixels)
+                .map(|at| if whole(at) { frame as i32 } else { -1 })
+                .collect(),
+            count: (0..pixels).map(|at| u16::from(whole(at))).collect(),
             residual: vec![0.0; pixels],
             exposed: vec![true; pixels],
         }

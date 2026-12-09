@@ -118,8 +118,8 @@ pub(crate) struct Drawing {
     /// The program's sequence first, then the sequences nested in it.
     sequences: Vec<SequencePlan>,
     pictures: Pictures,
-    /// The sound of media files, decoded for the effects that draw it.
-    sounds: crate::sound::Sounds,
+    /// The sound of media files, decoded for the mixer that makes the tracks effects draw.
+    sounds: Arc<dyn kerf_audio::Library>,
     captions: bool,
     accel: Accel,
     keep_frames: bool,
@@ -191,7 +191,7 @@ impl Drawing {
         if options.only_filmed {
             only_filmed(&mut sequences[0], &top.id)?;
         }
-        let sounds = crate::sound::Sounds::default();
+        let sounds: Arc<dyn kerf_audio::Library> = Arc::new(audio_signals::Decodes::default());
         for plan in &mut sequences {
             audio_signals::bind_sequence_audio(plan, &sounds);
         }

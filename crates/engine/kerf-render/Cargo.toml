@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Kerf render pipeline: section caching, still/pass rendering, audio ramps, and FFmpeg encode orchestration"
 
 [dependencies]
+kerf-audio = { path = "../../compute/kerf-audio" }
 kerf-color = { path = "../../core/kerf-color" }
 kerf-compose = { path = "../kerf-compose" }
 kerf-core = { path = "../../core/kerf-core" }
@@ -26,8 +27,6 @@ rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
 
 [lints]

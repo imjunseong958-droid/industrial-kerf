@@ -69,10 +69,11 @@ asks for OpenCL on any machine. All visual effects and video transitions run
 through the unified programmable kernel engine (`kernel.fx@1` and
 `kernel.transition@1`), backed by an E-Graph-optimized SSA IR (`kerf-kernel`)
 that compiles to CPU (`f32`), Forward-Mode AD (`Dual`), and OpenCL-safe WGSL
-with a 6-operator basis (`map`, `blur`, `unsharp`, `bloom`, `bokeh`,
-`sdf_outline`) and 32 standard-library kernels (`optics.*`, `grade.*`,
-`stylize.*`, `matte.*`, `transition.*`). On `gen=camera@1`, camera effects read
-3D scene `depth`, `normal`, `velocity`, and `ids` AOVs directly.
+with a 7-operator basis (`map`, `blur`, `unsharp`, `bloom`, `bokeh`,
+`sdf_outline`, `surface`) and 35 standard-library kernels (`optics.*`, `grade.*`,
+`stylize.*`, `matte.*`, `transition.*`, and `surface.*` for `gen=mesh@1`). On
+`gen=camera@1`, camera effects read 3D scene `depth`, `normal`, `velocity`, and
+`ids` AOVs directly.
 Media can carry transparency too (`alpha=true`, found from the
 pixel format on import), which compositing keeps, and depth and color (`bits=10
 color=rec2100-hlg`, found from its tags on import, or written by hand for log footage), which
@@ -193,7 +194,9 @@ daemon; the `KERFD_BIN` environment variable does the same.
 For a program rather than a person: `kerf contract` prints, as one line of
 JSON, the version of `kerf` and of what it speaks (its commands' output, kerfd's
 protocol, MCP, the generation API, Posterior v2 (`posterior`), the world schemas, and
-by name the `features` a program may look for);
+by name the `features` a program may look for), and `kerf contract kernel`
+the programmable kernel surface as the catalog says it (`--python` writes it as
+the module the Python SDK builds `kerf.kernel` from);
 `kerf proposals`, `kerf accept` and
 `kerf reject` print JSON with `--json`; and `--errors json` on any command
 writes a failure as one last line of stderr, `{"error": {"code", "message"}}`,

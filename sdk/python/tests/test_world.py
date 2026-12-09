@@ -18,6 +18,7 @@ import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,11 @@ try:
 except ImportError:  # the stdlib-only interpreter
     np = None
 
+try:
+    from PIL import Image
+except ImportError:  # the stdlib-only interpreter
+    Image = None
+
 NEEDS_NUMPY = unittest.skipIf(np is None, "NumPy is not installed: label maps cannot be read")
 LEGACY_SUFFIXES = (".json", ".npz", ".png")
 
@@ -48,6 +54,92 @@ def triangle(seed: int = 0) -> Scene3D:
     scene = Scene3D("tri")
     scene.mesh([(0, 0, 0), (1, 0, 0), (0, 1 + seed / 8, 0)], [0, 1, 2])
     return scene
+
+
+class RawGltf:
+    """A `.glb` written by hand, number for number, for the parts of glTF a `Scene3D` never
+    writes: strips and fans, morph weights, whole numbers read as shares, a turn that is not of
+    length one, a scene that names no nodes. Every material is white, two-sided and unlit."""
+
+    _CODES = {5120: "b", 5121: "B", 5122: "h", 5123: "H", 5125: "I", 5126: "f"}
+
+    def __init__(self) -> None:
+        self.bin = bytearray()
+        self.json: dict = {
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_materials_unlit"],
+            "materials": [
+                {
+                    "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1]},
+                    "doubleSided": True,
+                    "extensions": {"KHR_materials_unlit": {}},
+                }
+            ],
+            "accessors": [],
+            "bufferViews": [],
+            "meshes": [],
+            "nodes": [],
+        }
+
+    def data(self, rows, *, component: int = 5126, normalized: bool = False, indices: bool = False) -> int:
+        """An accessor of `rows` (tuples, or numbers for indices), each element padded to four
+        bytes as glTF asks of a vertex attribute."""
+        rows = [r if isinstance(r, (tuple, list)) else (r,) for r in rows]
+        across = len(rows[0])
+        size = struct.calcsize("<" + self._CODES[component] * across)
+        stride = size if indices else (size + 3) // 4 * 4
+        while len(self.bin) % 4:
+            self.bin.append(0)
+        start = len(self.bin)
+        for row in rows:
+            self.bin += struct.pack("<" + self._CODES[component] * across, *row)
+            self.bin += bytes(stride - size)
+        view = {"buffer": 0, "byteOffset": start, "byteLength": len(self.bin) - start}
+        if not indices and stride != size:
+            view["byteStride"] = stride
+        self.json["bufferViews"].append(view)
+        accessor = {
+            "bufferView": len(self.json["bufferViews"]) - 1,
+            "componentType": component,
+            "count": len(rows),
+            "type": {1: "SCALAR", 3: "VEC3", 4: "VEC4"}[across],
+        }
+        if normalized:
+            accessor["normalized"] = True
+        if across == 3 and not indices:
+            accessor["min"] = [min(r[a] for r in rows) for a in range(3)]
+            accessor["max"] = [max(r[a] for r in rows) for a in range(3)]
+        self.json["accessors"].append(accessor)
+        return len(self.json["accessors"]) - 1
+
+    def mesh(self, primitives: list[dict], **more) -> int:
+        for primitive in primitives:
+            primitive.setdefault("material", 0)
+        self.json["meshes"].append({"primitives": primitives, **more})
+        return len(self.json["meshes"]) - 1
+
+    def node(self, **said) -> int:
+        self.json["nodes"].append(said)
+        return len(self.json["nodes"]) - 1
+
+    def save(self, path: Path) -> Path:
+        self.json["buffers"] = [{"byteLength": len(self.bin)}]
+        text = json.dumps(self.json).encode()
+        text += b" " * (-len(text) % 4)
+        binary = bytes(self.bin) + bytes(-len(self.bin) % 4)
+        body = struct.pack("<II", len(text), 0x4E4F534A) + text + struct.pack("<II", len(binary), 0x004E4942) + binary
+        path.write_bytes(struct.pack("<III", 0x46546C67, 2, 12 + len(body)) + body)
+        return path
+
+
+def flat_model(corners, triangles) -> RawGltf:
+    """A model of plain triangles: `corners` as floats, one node, nothing to move them."""
+    model = RawGltf()
+    position = model.data([tuple(float(v) for v in c) for c in corners])
+    index = model.data([i for three in triangles for i in three], component=5125, indices=True)
+    model.node(mesh=model.mesh([{"attributes": {"POSITION": position}, "indices": index}]))
+    model.json["scenes"] = [{"nodes": [0]}]
+    return model
 
 
 # Models made by another program than the world's, in a folder of their own outside every world's.
@@ -1347,6 +1439,292 @@ class WithKerf(WorldCase):
         self.assertEqual((read["duration_s"], read["fps"], read["frames"]), (4.0, 30.0, 120))
         self.assertGreater(read["bpm"], 0.0)
 
+    def test_a_models_point_is_where_the_engine_draws_it_through_a_scene_or_through_the_world(self):
+        """A red marker in a `Scene3D`, above, right of and toward the viewer from a white box
+        (glTF's axes), placed in a world with the box: `WorldObject.to_world` says where the
+        marker is in world units. The same marker as an object of its own, put at that place
+        through `World`, is drawn by the engine where the first was, `kerf world sheet` says
+        it is there, and the camera, set by its eye in world units, sees it there. In a frame
+        wider than tall, taller than wide, and square, at two scales."""
+        self.need_kerf()
+        if Image is None:
+            self.skipTest("Pillow is not installed: a frame cannot be read")
+        from kerf import Material
+
+        g = (0.9, 0.7, 0.3)
+        red = Material(color="#ff0000", unlit=True)
+
+        for size in ((320, 180), (180, 320), (240, 240)):
+            aspect = size[0] / size[1]
+            camera = CameraKey.from_eye((0.12, -0.04, -1.2), aspect, pan=4.0, tilt=-3.0)
+            for scale in (1.0, 1.5):
+                with self.subTest(size=size, scale=scale):
+                    scene = Scene3D("marked")
+                    scene.box(size=(1.0, 1.0, 1.0), mat=Material(color="#ffffff", unlit=True))
+                    scene.box(size=(0.25, 0.25, 0.25), pos=g, mat=red)
+                    through_scene = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"scene_{size[0]}_{scale}")
+                    through_scene.camera = WorldCamera([camera], aspect=through_scene.aspect)
+                    origin = (-0.1, 0.05, 0.6)
+                    marked = through_scene.add_scene3d("marked", scene, pos=origin, rot=(10.0, 25.0, 0.0), height=0.5)
+                    marked.set_material_mode("unlit_footage").set_scale(scale)
+                    place = marked.to_world(g)
+                    self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(marked.from_world(place), g)))
+                    # Any point of the model, at any time of an edited motion, comes back.
+                    roaming = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"roam_{size[0]}_{scale}")
+                    moving = roaming.add_scene3d("moving", marked.glb_path, pos=origin, rot=(10.0, 25.0, 0.0), height=0.5)
+                    moving.set_scale(scale)
+                    moving.offset_se3(0.2, -0.1, 0.3, rx=20.0, ry=-35.0, at=1.0)
+                    rng = random.Random(size[0] * 10 + int(scale * 10))
+                    for _ in range(50):
+                        p = (rng.uniform(-3, 3), rng.uniform(-3, 3), rng.uniform(-3, 3))
+                        t = rng.uniform(0.0, 1.0)
+                        back = moving.from_world(moving.to_world(p, t=t), t=t)
+                        self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(back, p)), (p, t, back))
+                    # glTF's up is the world's `-Y`: the marker is above the box's middle.
+                    self.assertLess(place[1], origin[1])
+                    through_scene.save()
+
+                    marker = Scene3D("marker")
+                    marker.box(size=(0.25, 0.25, 0.25), mat=red)
+                    middle, tall = marked._fit()
+                    through_world = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"world_{size[0]}_{scale}")
+                    through_world.camera = WorldCamera([camera], aspect=through_world.aspect)
+                    alone = through_world.add_scene3d("marker", marker, pos=place, rot=(10.0, 25.0, 0.0), height=0.25 * 0.5 * scale / tall)
+                    alone.set_material_mode("unlit_footage")
+                    through_world.save()
+
+                    sheets = [json.loads(self.kerf("world", "sheet", str(w.out_dir))) for w in (through_scene, through_world)]
+                    self.assertEqual(sheets[0]["objects"][0]["origin"], [round(v, 3) for v in origin])
+                    self.assertEqual(sheets[1]["objects"][0]["origin"], [round(v, 3) for v in place])
+                    # The box's middle stands where the clip's numbers, written to five decimals, put it.
+                    self.assertTrue(all(abs(a - b) < 1e-5 for a, b in zip(marked.to_world(middle), origin)))
+
+                    drawn_in_scene, drawn_alone = self.red_middle(through_scene.out_dir), self.red_middle(through_world.out_dir)
+                    self.assertLess(math.dist(drawn_in_scene, drawn_alone), 1.0)
+                    u, v, _ = camera.project(place, aspect)
+                    self.assertLess(math.dist((u * size[0], v * size[1]), drawn_in_scene), 0.01 * size[1] + 1.0)
+
+    def red_middle(self, folder: Path, at: int = 0) -> tuple[float, float]:
+        """The middle, in pixels, of what is drawn red in frame `at` of the project in `folder`."""
+        picture = Image.open(self.kerf_frame(folder, at)).convert("RGB")
+        pixels = picture.load()
+        xs, ys = [], []
+        for y in range(picture.height):
+            for x in range(picture.width):
+                r, gr, b = pixels[x, y]
+                if r > 150 and gr < 90 and b < 90:
+                    xs.append(x + 0.5)
+                    ys.append(y + 0.5)
+        self.assertGreater(len(xs), 50, f"no marker drawn in {folder}")
+        return (sum(xs) / len(xs), sum(ys) / len(ys))
+
+    def test_a_moving_models_point_between_keys_is_where_the_engine_draws_it(self):
+        """A model whose placed motion moves and turns over two seconds, with an edit keyed at
+        one second, is drawn between its keys where `WorldObject.to_world` says: on the path
+        the engine takes through the keys the world writes (a cubic through three), not the
+        placed motion and the edit eased each on its own. A red marker of the model is drawn
+        where the same marker, alone and turned as the model is turned there, is drawn when
+        put at that place, in a frame wider than tall and one taller than wide."""
+        self.need_kerf()
+        if Image is None:
+            self.skipTest("Pillow is not installed: a frame cannot be read")
+        from kerf import Material, read_glb
+
+        g = (0.9, 0.7, 0.3)
+        red = Material(color="#ff0000", unlit=True)
+        scene = Scene3D("marked")
+        scene.box(size=(0.3, 0.3, 0.3), mat=Material(color="#ffffff", unlit=True))
+        scene.box(size=(0.25, 0.25, 0.25), pos=g, mat=red)
+        marker = Scene3D("marker")
+        marker.box(size=(0.25, 0.25, 0.25), mat=red)
+        for size in ((320, 180), (180, 320)):
+            aspect = size[0] / size[1]
+            camera = CameraKey.from_eye((0.0, 0.0, -1.4), aspect)
+            moving = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"moving_{size[0]}")
+            moving.camera = WorldCamera([camera], aspect=aspect)
+            marked = moving.add_scene3d("marked", scene, pos=(-0.2, 0.1, 0.4), rot=(10.0, 25.0, 0.0), height=0.35)
+            marked.set_material_mode("unlit_footage")
+            marked.base_track = [
+                (0.0, SE3.from_kerf_euler_deg(10.0, 25.0, 0.0, (-0.2, 0.1, 0.4))),
+                (2.0, SE3.from_kerf_euler_deg(-20.0, -35.0, 25.0, (0.25, -0.1, 0.9))),
+            ]
+            marked.offset_se3(0.05, 0.15, -0.15, rx=30.0, ry=20.0, at=1.0)
+            # The engine carries a child by its parent as layers are carried, which is not
+            # worked out: a model on a parent says no place rather than a wrong one.
+            rig = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"rig_{size[0]}")
+            holder = rig.add_scene3d("holder", scene, pos=(-0.2, 0.1, 0.4), height=0.35)
+            carried = rig.add_scene3d("carried", marker, pos=(0.3, 0.0, 0.5), height=0.1, parent=holder)
+            with self.assertRaises(ValueError):
+                carried.to_world(g)
+            moving.save()
+            least, most = read_glb(marked.glb_path).rest_bounds()
+            for frame in (6, 33):
+                t = frame / 24
+                place = marked.to_world(g, t=t)
+                # Which way the model's own axes point there, said as a turn of the world's.
+                ways = []
+                for axis, sign in ((0, 1.0), (1, -1.0), (2, -1.0)):
+                    step = list(g)
+                    step[axis] += 1.0
+                    d = [b - a for a, b in zip(place, marked.to_world(step, t=t))]
+                    ways.append([sign * v / math.sqrt(sum(c * c for c in d)) for v in d])
+                turn = SE3(R=tuple(tuple(ways[c][r] for c in range(3)) for r in range(3)), t=(0.0, 0.0, 0.0))
+                alone = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"alone_{size[0]}_{frame}")
+                alone.camera = WorldCamera([camera], aspect=aspect)
+                put = alone.add_scene3d("marker", marker, pos=place, rot=turn.to_kerf_euler_deg(), height=0.25 * 0.35 / (most[1] - least[1]))
+                put.set_material_mode("unlit_footage")
+                alone.save()
+                with self.subTest(size=size, frame=frame):
+                    drawn = self.red_middle(moving.out_dir, frame)
+                    self.assertLess(math.dist(drawn, self.red_middle(alone.out_dir)), 1.0)
+
+    def kerf_frame(self, folder: Path, at: int = 0) -> Path:
+        """Frame `at` of the project in `folder`, as `kerf frame` draws it."""
+        out = folder / f"frame_{at}.png"
+        self.kerf("frame", str(folder), "--at", f"{at}f", "--out", str(out))
+        return out
+
+    def drawn_box(self, folder: Path) -> tuple[tuple[int, int, int, int], int]:
+        """`((left, top, right, bottom), pixels)` of what is drawn on the black of the first
+        frame of the project in `folder`."""
+        picture = Image.open(self.kerf_frame(folder)).convert("L")
+        pixels = picture.load()
+        lit = [(x, y) for y in range(picture.height) for x in range(picture.width) if pixels[x, y] > 60]
+        self.assertGreater(len(lit), 100, f"nothing drawn in {folder}")
+        xs, ys = [x for x, _ in lit], [y for _, y in lit]
+        return (min(xs), min(ys), max(xs) + 1, max(ys) + 1), len(lit)
+
+    def test_the_box_a_model_is_fitted_into_is_the_engines(self):
+        """`GlbDocument.rest_bounds`, which `WorldObject.to_world` fits a model by, is the box of
+        the corners the engine reads at rest, wherever it reads them otherwise than a plain
+        triangle list does: strips and fans; morph targets at the node's weights, or else the
+        mesh's; whole numbers read as shares of the most they hold; a turn of length two, under
+        a parent placed by a matrix, in a scene that names no nodes, with a corner no triangle
+        uses; and a skin whose bones were bound elsewhere than they are, one corner on two
+        bones that turn differently. Each case's corners are worked out by hand, and the engine
+        draws the file just as it draws those corners written as plain triangles, in a frame
+        wider than tall and one taller than wide."""
+        self.need_kerf()
+        if Image is None:
+            self.skipTest("Pillow is not installed: a frame cannot be read")
+        from kerf import Material, read_glb
+
+        def strips_and_fans(path: Path) -> Path:
+            m = RawGltf()
+            triangle = m.data([(0, 0, 0), (0.2, 0, 0), (0, 0.2, 0)])
+            strip = m.data([(1, 0, 0), (1.4, 0, 0), (1, 0.5, 0), (1.4, 0.5, 0)])
+            fan = m.data([(-1, 1, 0), (-0.6, 1, 0), (-0.7, 1.4, 0), (-1, 1.6, 0)])
+            order = m.data([0, 1, 2, 3], component=5123, indices=True)
+            primitives = [
+                {"attributes": {"POSITION": triangle}},
+                {"attributes": {"POSITION": strip}, "indices": order, "mode": 5},
+                {"attributes": {"POSITION": fan}, "mode": 6},
+            ]
+            m.node(mesh=m.mesh(primitives))
+            m.json["scenes"] = [{"nodes": [0]}]
+            return m.save(path)
+
+        def morph_weights(path: Path) -> Path:
+            m = RawGltf()
+            square = m.data([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)])
+            moved = m.data([(0, 0, 0), (0, 0, 0), (0, 0, 0), (1, 1, 0)])
+            order = m.data([0, 1, 2, 1, 3, 2], component=5125, indices=True)
+            mesh = m.mesh([{"attributes": {"POSITION": square}, "indices": order, "targets": [{"POSITION": moved}]}], weights=[0.25])
+            m.node(mesh=mesh, weights=[1.0])
+            m.node(mesh=mesh, translation=[3, 0, 0])
+            m.json["scenes"] = [{"nodes": [0, 1]}]
+            return m.save(path)
+
+        def shares(path: Path) -> Path:
+            m = RawGltf()
+            floats = m.data([(0, 0, 0), (1, 0, 0), (0, 1, 0)])
+            bytes_ = m.data([(255, 255, 0), (255, 51, 0), (51, 255, 0)], component=5121, normalized=True)
+            shorts = m.data([(-32767, 0, 0), (0, -32767, 0), (-32768, -32767, 0)], component=5122, normalized=True)
+            m.node(mesh=m.mesh([{"attributes": {"POSITION": a}} for a in (floats, bytes_, shorts)]))
+            m.json["scenes"] = [{"nodes": [0]}]
+            return m.save(path)
+
+        def nodes(path: Path) -> Path:
+            m = RawGltf()
+            square = m.data([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (5, 5, 0)])
+            order = m.data([0, 1, 2, 1, 3, 2], component=5125, indices=True)
+            mesh = m.mesh([{"attributes": {"POSITION": square}, "indices": order}])
+            m.node(children=[1], matrix=[2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 1, 0, 1])
+            m.node(mesh=mesh, rotation=[0, 0, 2, 2], translation=[0.5, 0, 0])
+            m.json["scene"] = 0
+            m.json["scenes"] = [{}]
+            return m.save(path)
+
+        def skin(path: Path) -> Path:
+            scene = Scene3D("bound")
+            moved_by = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.5, 0, 0, 1]
+            quarter_turn = [0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+            still = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+            scene.skinned_mesh(
+                [(1, 0, 0), (0, 1, 0), (2, 0, 0), (0, -1, 0)],
+                [1, 3, 0, 1, 0, 2],
+                joints=[(0, 0, 0, 0), (1, 0, 0, 0), (1, 2, 0, 0), (2, 0, 0, 0)],
+                weights=[(1, 0, 0, 0), (1, 0, 0, 0), (0.5, 0.5, 0, 0), (1, 0, 0, 0)],
+                joint_anchors=[(0, 0, 0)] * 3,
+                inverse_bind_matrices=[moved_by, quarter_turn, still],
+                mat=Material(color="#ffffff", unlit=True, double_sided=True),
+            )
+            return scene.save(path)
+
+        half = math.sqrt(0.5)
+        cases = {
+            # Every corner of the three, in the order the plain model lists them.
+            strips_and_fans: (
+                [(0, 0, 0), (0.2, 0, 0), (0, 0.2, 0), (1, 0, 0), (1.4, 0, 0), (1, 0.5, 0), (1.4, 0.5, 0)]
+                + [(-1, 1, 0), (-0.6, 1, 0), (-0.7, 1.4, 0), (-1, 1.6, 0)],
+                [(0, 1, 2), (3, 4, 5), (4, 6, 5), (7, 8, 9), (7, 9, 10)],
+            ),
+            # The first square's corner moved all the way, the second's a quarter, 3 across.
+            morph_weights: (
+                [(0, 0, 0), (1, 0, 0), (0, 1, 0), (2, 2, 0), (3, 0, 0), (4, 0, 0), (3, 1, 0), (4.25, 1.25, 0)],
+                [(0, 1, 2), (1, 3, 2), (4, 5, 6), (5, 7, 6)],
+            ),
+            shares: (
+                [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (1, 51 / 255, 0), (51 / 255, 1, 0), (-1, 0, 0), (0, -1, 0), (-1, -1, 0)],
+                [(0, 1, 2), (3, 4, 5), (6, 7, 8)],
+            ),
+            # A quarter turn about z and half across, then twice as large and one up; the corner
+            # at (5, 5) is in no triangle and the primitive tells no normals.
+            nodes: ([(1, 1, 0), (1, 3, 0), (-1, 1, 0), (-1, 3, 0)], [(0, 1, 2), (1, 3, 2)]),
+            # One bone moved half across, one turned a quarter, one still: the corner on the last
+            # two halfway is turned an eighth (the bones blend as dual quaternions).
+            skin: ([(1.5, 0, 0), (-1, 0, 0), (2 * half, 2 * half, 0), (0, -1, 0)], [(1, 3, 0), (1, 0, 2)]),
+        }
+        for make, (corners, triangles) in cases.items():
+            model = make(self.tmp / f"{make.__name__}.glb")
+            least = tuple(min(c[a] for c in corners) for a in range(3))
+            most = tuple(max(c[a] for c in corners) for a in range(3))
+            with self.subTest(case=make.__name__):
+                got = read_glb(model).rest_bounds()
+                # The file holds its numbers as 32-bit floats.
+                for ours, theirs in zip(got[0] + got[1], least + most):
+                    self.assertAlmostEqual(ours, theirs, delta=1e-6)
+            plain = flat_model(corners, triangles).save(self.tmp / f"{make.__name__}_plain.glb")
+            for size in ((320, 180), (180, 320)):
+                aspect = size[0] / size[1]
+                drawn = {}
+                for name, path in (("file", model), ("plain", plain)):
+                    world = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"{make.__name__}_{name}_{size[0]}")
+                    world.camera = WorldCamera([CameraKey.from_eye((0.0, 0.0, -2.5), aspect)], aspect=aspect)
+                    obj = world.add_scene3d("model", path, pos=(0.05, -0.02, 0.0), rot=(0.0, 0.0, 0.0), height=0.3)
+                    obj.set_material_mode("unlit_footage")
+                    middle = tuple((a + b) / 2 for a, b in zip(least, most))
+                    with self.subTest(case=make.__name__, size=size, model=name):
+                        # The box's middle stands where the clip's numbers, written to five
+                        # decimals, put it.
+                        self.assertTrue(all(abs(a - b) < 1e-5 for a, b in zip(obj.to_world(middle), (0.05, -0.02, 0.0))))
+                    world.save()
+                    drawn[name] = self.drawn_box(world.out_dir)
+                with self.subTest(case=make.__name__, size=size):
+                    (box, count), (plain_box, plain_count) = drawn["file"], drawn["plain"]
+                    self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(box, plain_box)), (box, plain_box))
+                    self.assertLess(abs(count - plain_count), 0.03 * plain_count, (count, plain_count))
+
     def test_relight_puts_each_light_where_light_rig_puts_it_whatever_the_frames_shape(self):
         """`World.relight` and `Sequence.light_rig` place one rig: in a frame of any shape the
         engine reads each light of either at the same place in the world (a light clip's `x`
@@ -2093,6 +2471,85 @@ class PoseNumbers(unittest.TestCase):
         self.assertEqual(_fmt_value("optics.depth_fog", key="stdlib"), "optics.depth_fog")
 
 
+#: Frames of three shapes: one wider than tall, one taller than wide, and a square, which alone
+#: would hide a width taken for a height.
+SHAPES = ((1280, 720), (720, 1280), (720, 720))
+
+
+class WorldUnits(unittest.TestCase):
+    """The public API's places are in world units, and each other way of saying a place is
+    turned into them by one map whose inverse is exact: a camera clip's numbers (`x` in frame
+    widths, `z` from where the camera rests) and glTF's axes (`+Y` up, `+Z` toward the viewer)."""
+
+    def test_a_camera_keys_eye_is_in_world_units_and_round_trips_whatever_the_frames_shape(self):
+        rng = random.Random(17)
+        for size in SHAPES:
+            aspect = size[0] / size[1]
+            for case in range(200):
+                key = CameraKey(
+                    t=rng.uniform(0, 3),
+                    x=rng.uniform(-2, 2),
+                    y=rng.uniform(-2, 2),
+                    z=rng.uniform(-2, 2),
+                    pan=rng.uniform(-170, 170),
+                    tilt=rng.uniform(-80, 80),
+                    roll=rng.uniform(-170, 170),
+                    fov=rng.uniform(10, 120),
+                )
+                with self.subTest(size=size, case=case):
+                    eye = key.eye(aspect)
+                    self.assertEqual(eye, (key.x * aspect, key.y, key.z - kw.KERF_REST_DIST))
+                    self.assertEqual(key.to_se3(aspect).t, eye)
+                    self.assertEqual(key.basis(aspect)[0], eye)
+                    back = CameraKey.from_eye(eye, aspect, t=key.t, pan=key.pan, tilt=key.tilt, roll=key.roll, fov=key.fov)
+                    for name in ("x", "y", "z"):
+                        self.assertAlmostEqual(getattr(back, name), getattr(key, name), delta=1e-12)
+                    again = CameraKey.from_se3(key.to_se3(aspect), aspect, fov=key.fov, t=key.t)
+                    self.assertTrue(_pose_close(again.to_se3(aspect), key.to_se3(aspect), 1e-9))
+                    # A point the camera sees comes back from where it is seen.
+                    p = key.unproject(rng.uniform(0, 1), rng.uniform(0, 1), rng.uniform(0.2, 5), aspect)
+                    u, v, ahead = key.project(p, aspect)
+                    self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(key.unproject(u, v, ahead, aspect), p)))
+
+    def test_gltf_axes_turn_into_the_worlds_by_half_a_turn_that_is_its_own_inverse(self):
+        from kerf import gltf_to_world, world_to_gltf
+        from kerf.glb import gltf_quat_to_world, world_quat_to_gltf
+
+        x, y, z = (gltf_to_world(axis) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
+        # glTF's up is the world's up (`-Y`), its toward-the-viewer the world's toward (`-Z`), and
+        # the turn keeps handedness: x × y = z.
+        self.assertEqual((x, y, z), ((1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, -1.0)))
+        cross = (x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0])
+        self.assertEqual(cross, z)
+        self.assertIs(Scene3D.to_world, gltf_to_world)
+        self.assertIs(Scene3D.from_world, world_to_gltf)
+        def turned(q, v):
+            """`v` turned by the unit quaternion `q = (x, y, z, w)`."""
+            u, w = q[:3], q[3]
+            t = [2 * (u[1] * v[2] - u[2] * v[1]), 2 * (u[2] * v[0] - u[0] * v[2]), 2 * (u[0] * v[1] - u[1] * v[0])]
+            ut = [u[1] * t[2] - u[2] * t[1], u[2] * t[0] - u[0] * t[2], u[0] * t[1] - u[1] * t[0]]
+            return [v[a] + w * t[a] + ut[a] for a in range(3)]
+
+        rng = random.Random(19)
+        for case in range(300):
+            p = (rng.uniform(-9, 9), rng.uniform(-9, 9), rng.uniform(-9, 9))
+            q = [rng.gauss(0, 1) for _ in range(4)]
+            q = [v / math.sqrt(sum(c * c for c in q)) for v in q]
+            with self.subTest(case=case):
+                self.assertEqual(world_to_gltf(gltf_to_world(p)), p)
+                self.assertEqual(gltf_to_world(world_to_gltf(p)), p)
+                # A turn said in glTF's axes, said in the world's, turns the world's point where
+                # the glTF turn takes the glTF point: turning and then changing axes is changing
+                # axes and then turning.
+                there = gltf_to_world(turned(q, p))
+                here = turned(gltf_quat_to_world(q), gltf_to_world(p))
+                for a, b in zip(there, here):
+                    self.assertAlmostEqual(a, b, delta=1e-12)
+                back = turned(world_quat_to_gltf(q), world_to_gltf(p))
+                for a, b in zip(world_to_gltf(turned(q, p)), back):
+                    self.assertAlmostEqual(a, b, delta=1e-12)
+
+
 class KernelAuthoringTests(unittest.TestCase):
     def test_stdlib_catalog_constants_cover_all_32_unique_ids(self):
         from kerf import STDLIB_ALL, STDLIB_EFFECTS, STDLIB_FX, STDLIB_OPTICS, STDLIB_TRANSITIONS
@@ -2186,6 +2643,103 @@ class KernelAuthoringTests(unittest.TestCase):
         with self.assertRaises(DocumentError) as tr_err:
             compile_check("mix(a, b, unknown_var)", kind="transition", kerf_bin=kerf_bin)
         self.assertIn("unknown_var", str(tr_err.exception))
+
+    def test_the_kernel_surface_is_the_engines_catalog(self):
+        """`kerf.kernel` names every operator and standard-library kernel the engine's catalog
+        has, and no other: `KERNEL_OPS` is its operators, and the kernels of each kind are its
+        kernels of that kind. Where a `kerf` is found, its own `kerf contract kernel` says the
+        same as the module the SDK carries."""
+        from kerf import KERNEL_OPS, STDLIB_EFFECTS, STDLIB_OPTICS, STDLIB_SURFACE, STDLIB_TRANSITIONS
+        from kerf import _kernel_catalog as catalog
+
+        self.assertEqual(KERNEL_OPS, catalog.OPS)
+        by_kind = {"optics": STDLIB_OPTICS, "effect": STDLIB_EFFECTS, "transition": STDLIB_TRANSITIONS, "surface": STDLIB_SURFACE}
+        for kind, ids in by_kind.items():
+            self.assertEqual(sorted(ids), sorted(e[0] for e in catalog.STDLIB if e[1] == kind), kind)
+        self.assertEqual(sum(len(ids) for ids in by_kind.values()), len(catalog.STDLIB))
+        self.assertIn("surface", KERNEL_OPS)
+
+        try:
+            kerf_bin = _find_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+        said = json.loads(subprocess.run([kerf_bin, "contract", "kernel"], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(tuple(said["ops"]), catalog.OPS)
+        self.assertEqual(
+            [(e["id"], e["kind"], e["fx"], e["op"]) for e in said["stdlib"]],
+            [e[:4] for e in catalog.STDLIB],
+        )
+        self.assertEqual([p["name"] for p in said["fx"]["params"]], [p[0] for p in catalog.FX_PARAMS])
+        self.assertEqual([p["name"] for p in said["transition"]["params"]], [p[0] for p in catalog.TRANSITION_PARAMS])
+
+    def test_every_operator_and_kernel_of_the_catalog_is_written_as_the_engine_takes_it(self):
+        """Each operator of the catalog, and each of its standard-library kernels, made through
+        `kerf.kernel` (`Kernel.op`, `Kernel.stdlib`, `Transition.stdlib`) is a document the
+        engine takes; a surface shader is written with `op=surface`, on a mesh."""
+        from kerf import Kernel, Transition, compile_check
+        from kerf import _kernel_catalog as catalog
+
+        made = [(f"op {op}", Kernel.op(op)) for op in catalog.OPS]
+        for kernel_id, kind, _fx, op, _summary, _defaults in catalog.STDLIB:
+            spec = Transition.stdlib(kernel_id) if kind == "transition" else Kernel.stdlib(kernel_id)
+            if op == "surface":
+                self.assertEqual(spec.params, {"op": "surface", "stdlib": kernel_id})
+            made.append((kernel_id, spec))
+        try:
+            kerf_bin = _find_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+        for name, spec in made:
+            with self.subTest(name):
+                self.assertTrue(compile_check(spec, kerf_bin=kerf_bin)["ok"])
+
+    def test_a_surface_shader_written_in_python_draws_on_a_mesh(self):
+        """A surface shader made in Python (inline DSL, or a `surface.*` kernel) is taken by
+        `kerf check` and changes what `kerf frame` draws of a mesh: the inline one paints the
+        ball red, and a red Fresnel rim reddens its edge and leaves its middle."""
+        from kerf import DocumentError, Kernel, Project, compile_check
+
+        with self.assertRaises(ValueError):
+            Kernel.surface()
+        with self.assertRaises(ValueError):
+            Kernel.surface("vec4(1.0)", stdlib="surface.rim_fresnel")
+        with self.assertRaises(ValueError):
+            Kernel.surface(stdlib="grade.filmic")
+        try:
+            kerf_bin = _find_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+        if Image is None:
+            self.skipTest("Pillow is not installed: a frame cannot be read")
+        with self.assertRaises(DocumentError) as refused:
+            compile_check("vec4(no_such_input, 1.0)", kind="surface", kerf_bin=kerf_bin)
+        self.assertIn("no_such_input", str(refused.exception))
+
+        with tempfile.TemporaryDirectory() as td:
+
+            def drawn(name: str, shader: Kernel | None):
+                proj = Project(name, dir=Path(td) / name, size=(160, 90))
+                seq = proj.sequence("main", rate=24)
+                seq.camera("cam", dur="24f")
+                seq.light("key", kind="point", x=-0.4, y=-0.5, z=-0.6, intensity=1.2, dur="24f", track="L1")
+                seq.light("amb", kind="ambient", intensity=0.4, dur="24f", track="L2")
+                ball = seq.mesh("ball", kind="ball", width=0.5, height=0.5, length=0.5, color="#808080", dur="24f")
+                if shader is not None:
+                    ball.fx(shader)
+                self.assertTrue(proj.check()["ok"])
+                return Image.open(proj.frame(Path(td) / f"{name}.png", at="6f")).convert("RGB")
+
+            plain = drawn("plain", None)
+            red = drawn("red", Kernel.surface("vec4(1.0, 0.0, 0.0, base_color.w)"))
+            rim = drawn("rim", Kernel.stdlib("surface.rim_fresnel", p0=2.0, p1=3.0, c0="#ff0000"))
+        middle, edge = (80, 45), (80, 24)
+        r, g, b = red.getpixel(middle)
+        self.assertGreater(r, 150)
+        self.assertLess(max(g, b), 20)
+        self.assertEqual(plain.getpixel(middle)[0], plain.getpixel(middle)[1])
+        self.assertLessEqual(abs(rim.getpixel(middle)[0] - plain.getpixel(middle)[0]), 3)
+        rr, rg, _ = rim.getpixel(edge)
+        self.assertGreater(rr - rg, 60)
 
     def test_look_bridge_feeds_rust_solver_results_into_python_kernel(self):
         import socket

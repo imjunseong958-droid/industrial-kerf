@@ -25,7 +25,7 @@ use super::plan::{ClipPlan, SequencePlan, SoundPlan, Source};
 use crate::sound::{Sounds, RATE};
 use kerf_model::{AudioTable, AudioTrackCurve, Clip, Content, Params, Time};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::PI;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -412,52 +412,64 @@ fn build_onset_curve(superflux: &[f64], kernel: &[f64]) -> Arc<[f32]> {
     Arc::from(out)
 }
 
-/// Analyze one sound track of a sequence by streaming hop windows from its decoded clips.
-fn analyze_sound_plan(sound_plan: &SoundPlan, duration_s: f64, sounds: &Sounds) -> AudioTrackCurve {
+/// Media files' sound as the mixer reads it: each decoded once by libav ([`Sounds`]) and shared
+/// by every compositor that asks for it.
+#[derive(Default)]
+pub(crate) struct Decodes(Sounds);
+
+impl kerf_audio::Library for Decodes {
+    fn open(&self, path: &str) -> Option<Box<dyn kerf_audio::Reader>> {
+        Some(Box::new(kerf_audio::Decoded(self.0.of(path)?)))
+    }
+}
+
+/// How many frames the mixer is asked for at a time while a track is analyzed.
+const BLOCK: usize = 4096;
+
+/// Analyze one sound track of a sequence: its stem as the mixer makes it (gain, pan, effects,
+/// speed and crossfades all heard), mixed forward as the hop windows move on.
+fn analyze_sound_plan(
+    sound_plan: &SoundPlan,
+    duration_s: f64,
+    library: &Arc<dyn kerf_audio::Library>,
+) -> AudioTrackCurve {
     let total_s = (duration_s + TAIL_SECONDS).max(0.0);
     let hop_count = (total_s * CONTROL_RATE_HZ).ceil() as usize;
-    let decoded: Vec<_> = sound_plan
-        .clips
-        .iter()
-        .filter_map(|clip| {
-            let pcm = sounds.of(&clip.path)?;
-            Some((clip, pcm))
-        })
-        .collect();
-    if decoded.is_empty() || hop_count == 0 {
+    let Some(stem) = sound_plan.stem.as_ref().filter(|_| hop_count > 0) else {
         let empty = Arc::<[f32]>::from(vec![0.0_f32; hop_count]);
         return AudioTrackCurve {
             rate_hz: CONTROL_RATE_HZ,
             channels: std::array::from_fn(|_| empty.clone()),
         };
-    }
-
-    let rate_f = f64::from(RATE);
+    };
+    let mut mixer = kerf_audio::Mixer::new(stem, library.clone(), 0);
+    // The stem as mono, from sample `first` on: what the windows still to come reach back to.
+    let mut mono: VecDeque<f64> = VecDeque::new();
+    let mut first = 0i64;
+    let mut block = vec![0.0f32; BLOCK * kerf_audio::CHANNELS];
     analyze_hops(hop_count, |hop, window| {
-        window.fill(0.0);
-        let win_start_s = (hop * HOP_SAMPLES) as f64 / rate_f - (FFT_SIZE as f64 * 0.5) / rate_f;
-        let win_end_s = win_start_s + FFT_SIZE as f64 / rate_f;
-        for (clip, pcm) in &decoded {
-            let clip_from = clip.map.start().seconds();
-            let clip_dur = clip.map.duration().seconds();
-            let clip_to = clip_from + clip_dur;
-            if win_end_s <= clip_from || win_start_s >= clip_to {
-                continue;
-            }
-            let frame_count = pcm.len() / 2;
-            for (i, slot) in window.iter_mut().enumerate() {
-                let offset = win_start_s + i as f64 / rate_f - clip_from;
-                if !(0.0..clip_dur).contains(&offset) {
-                    continue;
-                }
-                let src_idx = clip.map.source_seconds(offset) * rate_f;
-                if src_idx >= 0.0 {
-                    let s = src_idx as usize;
-                    if s < frame_count {
-                        *slot += 0.5 * f64::from(pcm[2 * s] + pcm[2 * s + 1]);
-                    }
-                }
-            }
+        let start = (hop * HOP_SAMPLES) as i64 - (FFT_SIZE / 2) as i64;
+        let end = start + FFT_SIZE as i64;
+        while first + (mono.len() as i64) < end {
+            mixer.pull(&mut block);
+            mono.extend(
+                block
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[left, right]| 0.5 * f64::from(left + right)),
+            );
+        }
+        let behind = (start - first).clamp(0, mono.len() as i64);
+        mono.drain(..behind as usize);
+        first += behind;
+        for (i, slot) in window.iter_mut().enumerate() {
+            let at = start + i as i64;
+            *slot = if at < first {
+                0.0
+            } else {
+                mono[(at - first) as usize]
+            };
         }
     })
 }
@@ -465,9 +477,21 @@ fn analyze_sound_plan(sound_plan: &SoundPlan, duration_s: f64, sounds: &Sounds) 
 /// Scan `sequence` for any expression referencing audio tracks, precompute only those tracks once,
 /// bind the resulting [`AudioTable`] onto every expression in `sequence`, and record its content
 /// digest on `sequence.audio_digest` for frame-cache soundness.
-pub(crate) fn bind_sequence_audio(sequence: &mut SequencePlan, sounds: &Sounds) {
+pub(crate) fn bind_sequence_audio(
+    sequence: &mut SequencePlan,
+    library: &Arc<dyn kerf_audio::Library>,
+) {
     let mut needed = BTreeSet::new();
     collect_sequence_tracks(sequence, &mut needed);
+    // A `gen=sound` clip draws its track as it is mixed: the track's curves are what its frames
+    // are kept by, though it reads the samples themselves.
+    for track in &sequence.tracks {
+        for shown in &track.shown {
+            if let Source::Sound(show) = &shown.plan.source {
+                needed.insert(show.track.clone());
+            }
+        }
+    }
     if !sequence.sounds.is_empty() && sequence_has_audio_kernel(sequence) {
         for sound in &sequence.sounds {
             needed.insert(sound.id.clone());
@@ -485,7 +509,7 @@ pub(crate) fn bind_sequence_audio(sequence: &mut SequencePlan, sounds: &Sounds) 
     for track_id in &needed {
         track_id.hash(&mut hasher);
         if let Some(sound_plan) = sequence.sounds.iter().find(|s| s.id == *track_id) {
-            let curve = Arc::new(analyze_sound_plan(sound_plan, duration_s, sounds));
+            let curve = Arc::new(analyze_sound_plan(sound_plan, duration_s, library));
             for ch in &curve.channels {
                 ch.len().hash(&mut hasher);
                 for &v in ch.iter() {

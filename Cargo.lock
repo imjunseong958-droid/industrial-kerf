@@ -3703,6 +3703,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerf-audio"
+version = "0.1.8"
+dependencies = [
+ "kerf-lang",
+ "kerf-model",
+]
+
+[[package]]
 name = "kerf-bridge"
 version = "0.1.8"
 dependencies = [
@@ -3802,6 +3810,7 @@ name = "kerf-compose"
 version = "0.1.8"
 dependencies = [
  "ffmpeg-next",
+ "kerf-audio",
  "kerf-color",
  "kerf-core",
  "kerf-decode",
@@ -4138,11 +4147,14 @@ version = "0.1.8"
 dependencies = [
  "cpal",
  "ffmpeg-next",
+ "kerf-audio",
  "kerf-compose",
  "kerf-core",
  "kerf-draw",
  "kerf-lang",
+ "kerf-media",
  "kerf-model",
+ "kerf-render",
  "log",
  "tempfile",
  "thiserror 2.0.21",
@@ -4226,6 +4238,7 @@ name = "kerf-render"
 version = "0.1.8"
 dependencies = [
  "hex",
+ "kerf-audio",
  "kerf-color",
  "kerf-compose",
  "kerf-core",

@@ -267,6 +267,7 @@ fn default_folder() -> Option<PathBuf> {
 /// one drew. A file is there whole or not at all: an encoder writes under
 /// another name, in `<root>/<stamp>/making`, and the file is renamed when the
 /// encoder ends well. Past a size limit the least recently joined go.
+#[derive(Clone, Debug)]
 pub struct Kept {
     root: PathBuf,
     folder: PathBuf,

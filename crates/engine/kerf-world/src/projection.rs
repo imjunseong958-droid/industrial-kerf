@@ -3066,6 +3066,111 @@ mod tests {
         }
     }
 
+    /// Sheaf gains of frames seen in `patches` with the given colours, when frame `order[k]` is
+    /// listed at index `k`; returned by frame, not by listing.
+    fn sheaf_gains_listed(
+        colours: &[[f64; 3]],
+        patches: &[&[usize]],
+        order: &[usize],
+        mode: ExposureMode,
+    ) -> Vec<[f64; 3]> {
+        let overlaps: Vec<Vec<OverlapSample>> = patches
+            .iter()
+            .map(|patch| {
+                patch
+                    .iter()
+                    .map(|&frame| OverlapSample {
+                        frame: order.iter().position(|&f| f == frame).unwrap(),
+                        rgb: colours[frame],
+                        weight: 1.0,
+                    })
+                    .collect()
+            })
+            .collect();
+        let gains = solve_sheaf_exposure(colours.len(), &overlaps, mode, 0).gains;
+        let mut by_frame = vec![[0.0; 3]; colours.len()];
+        for (k, &frame) in order.iter().enumerate() {
+            by_frame[frame] = gains[k];
+        }
+        by_frame
+    }
+
+    #[test]
+    fn sheaf_gains_of_frames_cut_off_from_the_anchor_do_not_depend_on_frame_order() {
+        // Frames 0 and 1 overlap; frames 2, 3 and 4 overlap each other but not the anchor.
+        let colours = [0.30, 0.45, 0.20, 0.40, 0.70].map(|b| [b; 3]);
+        let patches: [&[usize]; 2] = [&[0, 1], &[2, 3, 4]];
+        let solve = |order: &[usize], mode| sheaf_gains_listed(&colours, &patches, order, mode);
+        for mode in [ExposureMode::Scalar, ExposureMode::PerChannel] {
+            let listed = solve(&[0, 1, 2, 3, 4], mode);
+            for order in [[0, 1, 4, 3, 2], [0, 3, 1, 2, 4], [0, 4, 2, 1, 3]] {
+                let reordered = solve(&order, mode);
+                for frame in 0..5 {
+                    for ch in 0..3 {
+                        assert!(
+                            (listed[frame][ch] - reordered[frame][ch]).abs() < 1e-9,
+                            "{mode:?} frame {frame}: {:?} listed as {order:?} vs {:?}",
+                            reordered[frame],
+                            listed[frame]
+                        );
+                    }
+                }
+            }
+            // Ratios inside the cut-off group still follow the overlaps.
+            assert!(
+                (listed[4][0] / listed[2][0] - 3.5).abs() < 1e-6,
+                "{listed:?}"
+            );
+            assert!((listed[1][0] - 1.5).abs() < 1e-6, "{listed:?}");
+        }
+    }
+
+    #[test]
+    fn sheaf_per_channel_gains_of_a_cut_off_group_keep_its_grey_neutral() {
+        // Frames 2, 3 and 4 see one grey-yellow texel at exposures 2 : 4 : 1 on every channel,
+        // and nothing the anchor sees. Frame 4's blue is too dark to compare; its luma is not.
+        let colours = [
+            [0.30; 3],
+            [0.45; 3],
+            [0.20, 0.20, 0.02],
+            [0.40, 0.40, 0.04],
+            [0.10, 0.10, 0.01],
+        ];
+        let patches: [&[usize]; 2] = [&[0, 1], &[2, 3, 4]];
+        let mut first: Option<Vec<[f64; 3]>> = None;
+        for order in [
+            [0, 1, 2, 3, 4],
+            [0, 1, 4, 3, 2],
+            [0, 3, 1, 2, 4],
+            [0, 4, 2, 1, 3],
+        ] {
+            let gains = sheaf_gains_listed(&colours, &patches, &order, ExposureMode::PerChannel);
+            for (frame, &[r, g, b]) in gains.iter().enumerate().skip(2) {
+                assert!(
+                    (g / r - 1.0).abs() < 1e-6 && (b / r - 1.0).abs() < 1e-6,
+                    "frame {frame} listed as {order:?} is cast: {:?}",
+                    [r, g, b]
+                );
+            }
+            assert!(
+                (gains[3][0] / gains[2][0] - 2.0).abs() < 1e-6
+                    && (gains[2][0] / gains[4][0] - 2.0).abs() < 1e-6,
+                "{gains:?}"
+            );
+            let first = first.get_or_insert_with(|| gains.clone());
+            for frame in 0..5 {
+                for ch in 0..3 {
+                    assert!(
+                        (gains[frame][ch] - first[frame][ch]).abs() < 1e-9,
+                        "frame {frame} listed as {order:?}: {:?} vs {:?}",
+                        gains[frame],
+                        first[frame]
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn ultra_dense_metric_preserves_psd_ratio_and_high_trust() {
         let clamped = clamp_metric_f32([1e40, 2e39, 1e40]);

@@ -20,6 +20,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use kerf_compose::{ComposeOptions, Compositor, Frame, Pass};
+use kerf_geom::gauge::GaugeConnection;
 use kerf_media::error::{EngineError, Result};
 use kerf_model::{
     Catalog, Clip, Content, Id, Interp, Keyframe, Param, Project, Rate, Sequence, Time, Track,
@@ -1040,6 +1041,10 @@ pub fn fit_proxy_masks(
 
     // Multi-scale adaptive Hooke-Jeeves / pattern search over (x, y, z, scale, rotate_y):
     // handles discrete rasterized objective smoothly with quadratic-like momentum steps.
+    // Its depth is free, unlike the track fit's ([`DepthGauge`]): a clip that holds still is
+    // drawn on whole pixels of the frame before it is put in depth, which growing it about the
+    // eye does not keep, and farther away those pixels look smaller, so a farther pose can fit
+    // closer.
     let mut steps = [0.22, 0.22, 0.50, 0.30, 18.0];
     let min_steps = [0.002, 0.002, 0.01, 0.005, 0.5];
     let clamp_param = |mut p: [f64; 5]| -> [f64; 5] {
@@ -2062,6 +2067,21 @@ struct TrackKnots<'a> {
     rots: &'a [f64],
 }
 
+impl<'a> TrackKnots<'a> {
+    /// The knots at `times` of the track fit's `numbers`: `[y, scale, x.., z.., rotate_y..]`.
+    fn of(times: &'a [Time], numbers: &'a [f64]) -> Self {
+        let m = times.len();
+        Self {
+            times,
+            y: numbers[0],
+            scale: numbers[1],
+            xs: &numbers[2..2 + m],
+            zs: &numbers[2 + m..2 + 2 * m],
+            rots: &numbers[2 + 2 * m..2 + 3 * m],
+        }
+    }
+}
+
 fn set_clip_track(
     project: &mut Project,
     seq_id: &str,
@@ -2107,9 +2127,160 @@ fn set_clip_track(
     false
 }
 
+/// The one move of a tracked clip that no silhouette sees: growing it about the camera's eye,
+/// `(p - eye, scale) -> (λ (p - eye), λ scale)` for its place `p = (x · aspect, y, z)` in frame
+/// heights at every knot, which draws every corner of it on the same pixel at every moment. A
+/// clip whose place animates is drawn where its numbers say, to the bit (a still one is drawn on
+/// whole pixels, which this move does not keep), and knots between which it goes in straight
+/// lines carry the move to every moment between them.
+///
+/// Silhouettes tell where the clip is seen and how large it looks, never how far it is, so where
+/// the fit's steps happen to leave it along this move says nothing about the footage. The fit
+/// reports the pose on the same line through the eye whose knots' depths are nearest those it
+/// started from: its move from the start with the part along the growing taken out in the
+/// metric of the knots' `z` (the inner constraint of a free network, Meissl 1969, its datum the
+/// depths the clip was placed at), which draws what the found pose draws.
+struct DepthGauge {
+    eye: [f64; 3],
+    /// Frame heights in a frame width, as `x` is in widths.
+    aspect: f64,
+    knots: usize,
+}
+
+impl DepthGauge {
+    /// The move of the track fit of `clip_id` whose knots at `knot_times` start at `from` (laid
+    /// out as the fit's numbers are), where it is certainly a symmetry of where the clip is in the
+    /// world at every target: the eye is the same at each, and growing the numbers about it grows
+    /// every corner of the clip about it then. None where not: a camera that moves sees depth by
+    /// parallax, and a parent may hold the clip so that its numbers move it otherwise. None also
+    /// where a knot is not farther along `z` than the eye.
+    ///
+    /// The clips around the fitted one do not move with it, so where one hides it its depth is
+    /// seen after all: the fit checks that the pose it reports draws as the one it found.
+    fn certified(
+        project: &Project,
+        (seq_id, clip_id): (&str, &str),
+        targets: &[(Time, BinaryMask)],
+        knot_times: &[Time],
+        from: &[f64],
+    ) -> Option<Self> {
+        const GROWN: f64 = 1.25;
+        let options = ComposeOptions {
+            sequence: Some(seq_id.to_owned()),
+            pass: Pass::Ids,
+            hard_edges: true,
+            accel: kerf_compose::Accel::Never,
+            ..ComposeOptions::default()
+        };
+        let compositor = |numbers: &[f64]| {
+            let mut posed = project.clone();
+            set_clip_track(
+                &mut posed,
+                seq_id,
+                clip_id,
+                &TrackKnots::of(knot_times, numbers),
+            );
+            Compositor::new(&posed, Catalog::builtin(), &options).ok()
+        };
+        let here = compositor(from)?;
+        let (width, height) = here.size();
+        let gauge = Self {
+            eye: here.camera_at(targets.first()?.0)?.eye,
+            aspect: f64::from(width.max(1)) / f64::from(height.max(1)),
+            knots: knot_times.len(),
+        };
+        gauge.depth(from)?;
+        let way = gauge.generator(from);
+        let grown: Vec<f64> = from
+            .iter()
+            .zip(&way)
+            .map(|(n, w)| n + (GROWN - 1.0) * w)
+            .collect();
+        let grown = compositor(&grown)?;
+        let corners = |compositor: &Compositor, at: Time| {
+            compositor
+                .in_depth(at)
+                .clips
+                .into_iter()
+                .find(|clip| clip.clip == clip_id)
+                .map(|clip| clip.corners)
+        };
+        let reach = 1.0 + gauge.eye.iter().fold(0.0f64, |most, e| most.max(e.abs()));
+        for (at, _) in targets {
+            // A camera the clip carries moves with it.
+            for compositor in [&here, &grown] {
+                let eye = compositor.camera_at(*at)?.eye;
+                if (0..3).any(|k| (eye[k] - gauge.eye[k]).abs() > 1e-9 * reach) {
+                    return None;
+                }
+            }
+            let (now, then) = (corners(&here, *at)?, corners(&grown, *at)?);
+            if now.is_empty() || now.len() != then.len() {
+                return None;
+            }
+            let size = now.iter().fold(reach, |most, corner| {
+                (0..3).fold(most, |most, k| most.max((corner[k] - gauge.eye[k]).abs()))
+            });
+            let off = now.iter().zip(&then).any(|(a, b)| {
+                (0..3).any(|k| {
+                    ((b[k] - gauge.eye[k]) - GROWN * (a[k] - gauge.eye[k])).abs() > 1e-9 * size
+                })
+            });
+            if off {
+                return None;
+            }
+        }
+        Some(gauge)
+    }
+
+    /// The way the fit's `numbers` move as the clip grows about the eye.
+    fn generator(&self, numbers: &[f64]) -> Vec<f64> {
+        let m = self.knots;
+        let [ex, ey, ez] = self.eye;
+        let mut way = vec![0.0; numbers.len()];
+        way[0] = numbers[0] - ey;
+        way[1] = numbers[1];
+        for k in 0..m {
+            way[2 + k] = numbers[2 + k] - ex / self.aspect;
+            way[2 + m + k] = numbers[2 + m + k] - ez;
+        }
+        way
+    }
+
+    /// How far the knots are beyond the eye along `z`, on average: what the growing scales. None
+    /// where a knot is not beyond it.
+    fn depth(&self, numbers: &[f64]) -> Option<f64> {
+        let m = self.knots;
+        let beyond = numbers[2 + m..2 + 2 * m].iter().map(|z| z - self.eye[2]);
+        let (mut sum, mut all) = (0.0, true);
+        for b in beyond {
+            all &= b > 0.0;
+            sum += b;
+        }
+        all.then_some(sum / m as f64)
+    }
+
+    /// The numbers that draw as `to` does, on its line through the eye, with the knots' depths
+    /// nearest those of `from`: `from + P (to - from)`, `P` taking out the part along the growing
+    /// at `to` in the metric of the knots' `z`. That line is straight, so the whole move, not only
+    /// a small one, lands on it. None where a knot of `to` is not beyond the eye.
+    fn held(&self, from: &[f64], to: &[f64]) -> Option<Vec<f64>> {
+        self.depth(to)?;
+        let m = self.knots;
+        let mut metric = vec![0.0; to.len()];
+        metric[2 + m..2 + 2 * m].fill(1.0);
+        let connection = GaugeConnection::from_weighted(metric, [self.generator(to)]);
+        let mut moved: Vec<f64> = to.iter().zip(from).map(|(t, f)| t - f).collect();
+        connection.project_step(&mut moved);
+        Some(from.iter().zip(&moved).map(|(f, d)| f + d).collect())
+    }
+}
+
 /// Bilevel dynamic trajectory solver: fits a moving 3D proxy clip's `(x(t), z(t), rotate_y(t))`
 /// control knots plus shared `(y, scale)` against multi-frame target silhouette masks via exact
-/// EDT Chamfer + IoU + centroid + knot acceleration regularization.
+/// EDT Chamfer + IoU + centroid + knot acceleration regularization. Where the camera's eye stays
+/// put, which leaves depth unseen, the knots reported are those at the depths the clip was
+/// placed at that draw what the fit found ([`DepthGauge`]), one more drawing checking that.
 pub fn fit_proxy_track_masks(
     project: &Project,
     sequence: Option<&str>,
@@ -2162,6 +2333,8 @@ pub fn fit_proxy_track_masks(
     for &kt in &knot_times {
         init.push(static_num(clip, "rotate_y", clip.time_at(kt), 0.0));
     }
+    let gauge = DepthGauge::certified(project, (seq_id, clip_id), targets, &knot_times, &init)
+        .and_then(|gauge| Some((gauge.depth(&init)?, gauge)));
 
     struct TargetEdt {
         boundary: Vec<bool>,
@@ -2330,6 +2503,13 @@ pub fn fit_proxy_track_masks(
                 reg += ddx * ddx + 0.25 * ddz * ddz;
             }
             reg *= 0.03 / (m - 2) as f64;
+            // Of the knots as seen, not as far as they are: growing the clip about the eye draws
+            // the same, and would otherwise smooth it by drawing it nearer.
+            if let Some((start, gauge)) = &gauge
+                && let Some(depth) = gauge.depth(params)
+            {
+                reg *= (start / depth) * (start / depth);
+            }
         }
         let n = targets.len().max(1) as f64;
         (
@@ -2348,7 +2528,8 @@ pub fn fit_proxy_track_masks(
     };
 
     let (mut best_loss, before) = eval_loss(&init);
-    let mut best_p = init;
+    let start_loss = best_loss;
+    let mut best_p = init.clone();
     let mut best_report = before.clone();
 
     let dim = best_p.len();
@@ -2377,7 +2558,8 @@ pub fn fit_proxy_track_masks(
         }
     };
 
-    let budget = max_evals.max(40);
+    // A certified gauge keeps one drawing of the budget for the pose it holds.
+    let budget = max_evals.max(40) - usize::from(gauge.is_some());
     while evaluations.get() < budget {
         let prev = best_p.clone();
         let mut improved = false;
@@ -2428,6 +2610,24 @@ pub fn fit_proxy_track_masks(
             }
             if !any_active || best_loss < 0.025 {
                 break;
+            }
+        }
+    }
+    // The pose found, at the depths the clip was placed at: drawn once more to be sure it draws
+    // the same, as it does unless a clip it passes behind sees its depth. The same is up to the
+    // rounding of the raster, which moves a pixel of thousands here and there: within a
+    // hundredth of the fit's own loss, and never worse than where the fit started.
+    if let Some((_, gauge)) = &gauge
+        && let Some(held) = gauge.held(&init, &best_p)
+        && held != best_p
+    {
+        let mut kept = held.clone();
+        clamp_vec(&mut kept);
+        if kept == held {
+            let (loss, rep) = eval_loss(&held);
+            if loss <= (best_loss * 1.01 + 1e-9).min(start_loss) {
+                best_p = held;
+                best_report = rep;
             }
         }
     }
@@ -3978,6 +4178,205 @@ mod tests {
             "{}",
             fit.script
         );
+    }
+
+    /// The moving car of [`dynamic_bilevel_fit_recovers_moving_car_trajectory`], placed as its
+    /// coarse guess, with a camera at `camera` (one `set` line, or none for the resting one).
+    fn coarse_moving_car(camera: &str) -> Project {
+        let doc = format!(
+            "kerf 1\n\
+             project name=\"dyn_coarse\"\n\
+             sequence s1 rate=16 size=320x180 audio=48000\n  \
+               track V1 video\n    \
+                 clip car gen=mesh@1 at=0f dur=16f\n      \
+                   set kind=car width=0.75 height=0.40 length=1.2 color=#cc3030 x=0.0 y=0.22 z=3.5 scale=0.75 rotate_y=35\n{camera}"
+        );
+        parse_document(&doc, Catalog::builtin()).unwrap().project
+    }
+
+    fn moving_car_targets(scale: f64) -> Vec<(Time, BinaryMask)> {
+        let truth = parse_document(
+            "kerf 1\n\
+             project name=\"dyn_truth\"\n\
+             sequence s1 rate=16 size=320x180 audio=48000\n  \
+               track V1 video\n    \
+                 clip car gen=mesh@1 at=0f dur=16f\n      \
+                   set kind=car width=0.75 height=0.40 length=1.2 color=#cc3030 x={0f:-0.35 15f:0.35} y=0.08 z={0f:2.6 15f:2.0} scale=1.0 rotate_y={0f:55 15f:75}\n",
+            Catalog::builtin(),
+        )
+        .unwrap()
+        .project;
+        let comp = Compositor::new(&truth, Catalog::builtin(), &ids_options()).unwrap();
+        let rate = Rate::new(16, 1).unwrap();
+        [0, 5, 10, 15]
+            .into_iter()
+            .map(|f| {
+                let t = rate.time_of(f);
+                (t, BinaryMask::from_ids(&comp.frame(t, scale), &[]))
+            })
+            .collect()
+    }
+
+    fn ids_options() -> ComposeOptions {
+        ComposeOptions {
+            sequence: Some("s1".to_owned()),
+            pass: Pass::Ids,
+            hard_edges: true,
+            accel: kerf_compose::Accel::Never,
+            ..ComposeOptions::default()
+        }
+    }
+
+    /// The track fit's numbers `[y, scale, x.., z.., rotate_y..]` of a shared `y` and `scale` and
+    /// each knot's `(x, z, rotate_y)`.
+    fn track_numbers(y: f64, scale: f64, knots: &[(f64, f64, f64)]) -> Vec<f64> {
+        let mut numbers = vec![y, scale];
+        numbers.extend(knots.iter().map(|k| k.0));
+        numbers.extend(knots.iter().map(|k| k.1));
+        numbers.extend(knots.iter().map(|k| k.2));
+        numbers
+    }
+
+    #[test]
+    fn growing_a_tracked_clip_about_a_still_eye_is_the_one_way_its_picture_does_not_see() {
+        // The Gauss-Newton matrix of where the clip's corners are seen at the targets, over the
+        // track fit's numbers: growing about the eye is in its null space, and nothing else is.
+        // A camera that moves sees depth by parallax, and the growing is then seen as well.
+        let scale = (FIT_HEIGHT / 180.0_f64).min(1.0);
+        let targets = moving_car_targets(scale);
+        let rate = Rate::new(16, 1).unwrap();
+        let times = [rate.time_of(0), rate.time_of(15)];
+        let numbers = track_numbers(0.08, 1.0, &[(-0.3, 2.6, 55.0), (0.3, 2.1, 75.0)]);
+        let quotients = |camera: &str| {
+            let coarse = coarse_moving_car(camera);
+            let seen = |numbers: &[f64]| -> Vec<f64> {
+                let mut posed = coarse.clone();
+                set_clip_track(&mut posed, "s1", "car", &TrackKnots::of(&times, numbers));
+                let comp = Compositor::new(&posed, Catalog::builtin(), &ids_options()).unwrap();
+                let mut seen = Vec::new();
+                for (at, _) in &targets {
+                    let camera = comp.camera_at(*at).unwrap();
+                    let world = comp.in_depth(*at);
+                    let car = world.clips.iter().find(|c| c.clip == "car").unwrap();
+                    for corner in &car.corners {
+                        let from: [f64; 3] = std::array::from_fn(|k| corner[k] - camera.eye[k]);
+                        let dot3 =
+                            |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                        let ahead = dot3(from, camera.forward);
+                        seen.push(dot3(from, camera.right) / ahead);
+                        seen.push(dot3(from, camera.down) / ahead);
+                    }
+                }
+                seen
+            };
+            let n = numbers.len();
+            let columns: Vec<Vec<f64>> = (0..n)
+                .map(|k| {
+                    let h = 1e-5 * (1.0 + numbers[k].abs());
+                    let (mut up, mut down) = (numbers.clone(), numbers.clone());
+                    up[k] += h;
+                    down[k] -= h;
+                    let (a, b) = (seen(&up), seen(&down));
+                    a.iter().zip(&b).map(|(a, b)| (a - b) / (2.0 * h)).collect()
+                })
+                .collect();
+            let mut normal = vec![0.0; n * n];
+            for i in 0..n {
+                for j in 0..n {
+                    normal[i * n + j] =
+                        columns[i].iter().zip(&columns[j]).map(|(a, b)| a * b).sum();
+                }
+            }
+            let comp = Compositor::new(&coarse, Catalog::builtin(), &ids_options()).unwrap();
+            let eye = comp.camera_at(Time::ZERO).unwrap().eye;
+            let gauge = DepthGauge {
+                eye,
+                aspect: 320.0 / 180.0,
+                knots: times.len(),
+            };
+            let way = gauge.generator(&numbers);
+            let length: f64 = way.iter().map(|w| w * w).sum();
+            let quotient = (0..n)
+                .map(|i| way[i] * (0..n).map(|j| normal[i * n + j] * way[j]).sum::<f64>())
+                .sum::<f64>()
+                / length;
+            let (values, _) = kerf_geom::linalg::symmetric_eigen(&normal, n);
+            let largest = values[n - 1];
+            (quotient / largest, values[0] / largest, values[1] / largest)
+        };
+
+        let (along, least, next) = quotients("");
+        assert!(along < 1e-10, "growing about the eye is seen: {along:e}");
+        assert!(least < 1e-10, "{least:e}");
+        assert!(next > 1e-6, "a second way is unseen: {next:e}");
+
+        let (along, _, _) = quotients(
+            "  track V2 video\n    clip cam gen=camera@1 at=0f dur=16f\n      set x={0f:-0.4 15f:0.4}\n",
+        );
+        assert!(along > 1e-6, "a moving camera sees depth: {along:e}");
+    }
+
+    #[test]
+    fn track_fit_reports_the_knots_at_the_depths_the_clip_was_placed_at() {
+        let scale = (FIT_HEIGHT / 180.0_f64).min(1.0);
+        let targets = moving_car_targets(scale);
+        let coarse = coarse_moving_car("");
+        let eye = Compositor::new(&coarse, Catalog::builtin(), &ids_options())
+            .unwrap()
+            .camera_at(Time::ZERO)
+            .unwrap()
+            .eye;
+        for knots in [2, 3] {
+            let fit =
+                fit_proxy_track_masks(&coarse, Some("s1"), "car", &targets, knots, scale, 180)
+                    .unwrap();
+            // Drawing the held pose comes out of the budget, not on top of it.
+            assert!(fit.evaluations <= 180, "{knots} knots: {fit:?}");
+            // Its move from where it was placed has no part along the growing in the metric of
+            // the knots' depths, up to the 4 decimals it is reported to.
+            let beyond: Vec<f64> = fit.knot_poses.iter().map(|k| k.2 - eye[2]).collect();
+            let along: f64 = beyond.iter().map(|b| b * (b - (3.5 - eye[2]))).sum();
+            let whole: f64 = beyond.iter().map(|b| b * b).sum();
+            assert!(along.abs() < 1e-3 * whole, "{knots} knots: {}", fit.script);
+
+            // Any pose on its line through the eye draws what it draws: which one is reported
+            // does not change what is fitted.
+            let rate = Rate::new(16, 1).unwrap();
+            let times: Vec<Time> = fit.knot_poses.iter().map(|k| rate.time_of(k.0)).collect();
+            let knot_numbers: Vec<(f64, f64, f64)> =
+                fit.knot_poses.iter().map(|k| (k.1, k.2, k.3)).collect();
+            let numbers = track_numbers(fit.y, fit.scale, &knot_numbers);
+            let gauge = DepthGauge {
+                eye,
+                aspect: 320.0 / 180.0,
+                knots: times.len(),
+            };
+            let way = gauge.generator(&numbers);
+            let reports: Vec<SilhouetteReport> = [1.0, 0.8, 1.25]
+                .into_iter()
+                .map(|by| {
+                    let grown: Vec<f64> = numbers
+                        .iter()
+                        .zip(&way)
+                        .map(|(n, w)| n + (by - 1.0) * w)
+                        .collect();
+                    let mut posed = coarse.clone();
+                    set_clip_track(&mut posed, "s1", "car", &TrackKnots::of(&times, &grown));
+                    let comp = Compositor::new(&posed, Catalog::builtin(), &ids_options()).unwrap();
+                    score_silhouette_masks(&comp, &[], scale, &targets)
+                })
+                .collect();
+            for report in &reports[1..] {
+                assert!(
+                    (report.mean_iou - reports[0].mean_iou).abs() < 2e-3,
+                    "{knots} knots: {reports:?}"
+                );
+            }
+            assert!(
+                (reports[0].mean_iou - fit.after.mean_iou).abs() < 5e-3,
+                "{fit:?}"
+            );
+        }
     }
 
     #[test]

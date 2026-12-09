@@ -504,3 +504,249 @@ fn listed_anchors_observe_the_targets_nearest_them() {
         ["anchor", "target", "target", "anchor", "target", "anchor"]
     );
 }
+
+/// A box seen against nothing, lit, for 20 frames: `cg` is its clip, and `before` what comes
+/// before it on its track.
+fn a_box(before: &str, cg: &str) -> Project {
+    let text = format!(
+        concat!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
+            "  track V1 video\n{}{}",
+            "  track V2 video\n    clip key gen=light@1 at=0f dur=20f\n",
+            "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
+            "  track V3 video\n    clip cam gen=camera@1 at=0f dur=20f\n      set fov=50\n",
+            "  track V4 video\n    clip fill gen=light@1 at=0f dur=20f\n      set kind=ambient intensity=0.3\n",
+        ),
+        before, cg
+    );
+    kerf_lang::parse_document(&text, Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project
+}
+
+const BOX: &str = "kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733 rotate_y=30";
+
+fn compositor_of(project: &Project) -> Compositor {
+    Compositor::new(
+        project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("composes")
+}
+
+/// Every tensor of `a` is `b`'s, frame by frame.
+fn same_tensors(a: &[u8], b: &[u8]) {
+    let (a, b) = (
+        Container::parse(a, Kind::File).expect("a .kpb2 file"),
+        Container::parse(b, Kind::File).expect("a .kpb2 file"),
+    );
+    assert_eq!(a.entries.len(), b.entries.len());
+    for entry in &a.entries {
+        for k in 0..entry.shape[0] as usize {
+            assert_eq!(
+                slice(&a, &entry.name, k),
+                slice(&b, &entry.name, k),
+                "`{}` of frame {k}",
+                entry.name
+            );
+        }
+    }
+}
+
+/// The scene's light is of the meshes `mesh_aovs` sees, each whole: a transition into one from a
+/// picture, or a mesh faded, is not in it, and a pixel a mesh covers is lit and covered.
+#[test]
+fn the_light_of_a_frame_is_of_the_meshes_its_surfaces_are() {
+    let alone = a_box(
+        "",
+        &format!("    clip cg gen=mesh@1 at=8f dur=12f\n      set {BOX}\n"),
+    );
+    let into = a_box(
+        "    clip plate gen=solid@1 at=0f dur=10f\n      set color=#ff00ff\n",
+        &format!(
+            "    clip cg gen=mesh@1 at=10f dur=10f\n      set {BOX}\n    transition x1 from=plate to=cg fx=kernel.transition@1 dur=4f\n"
+        ),
+    );
+    let faded = a_box(
+        "",
+        &format!("    clip cg gen=mesh@1 at=8f dur=12f\n      set {BOX} opacity=0.5\n"),
+    );
+    let by_itself = compositor_of(&alone);
+    for project in [&into, &faded] {
+        let compositor = compositor_of(project);
+        let mut seen = 0;
+        for k in 8..12 {
+            let at = Rate::FPS_24.time_of(k);
+            let aovs = compositor.mesh_aovs(at, 1.0);
+            let light = compositor.scene_radiance(at, 1.0);
+            assert!(
+                light == by_itself.scene_radiance(at, 1.0),
+                "the light of {k}"
+            );
+            for y in 0..36 {
+                for x in 0..64 {
+                    let (p, at) = (aovs.pixels.at(x, y), y * 64 + x);
+                    // Covered as the surfaces are: a pixel whole where all four of its
+                    // subsamples are, and in part at a silhouette.
+                    let covered = p.covered.count_ones() as f32 / 4.0;
+                    assert_eq!(light.alpha[at], covered, "({x}, {y}) of {k}");
+                    if p.entity.is_none() {
+                        continue;
+                    }
+                    seen += 1;
+                    assert!(
+                        light.rgb[at * 3..at * 3 + 3].iter().any(|v| *v > 0.0),
+                        "({x}, {y}) of {k} is black"
+                    );
+                }
+            }
+        }
+        assert!(seen > 4 * 100, "{seen}");
+    }
+    // Held out, each frame is what the mesh alone gives.
+    let holdout = HoldoutOptions {
+        anchors: Anchors::Near(2),
+        seed: 5,
+        ..HoldoutOptions::default()
+    };
+    let all = PackOptions {
+        frames: Some(0..20),
+        ..options(Some(holdout))
+    };
+    let (alone, _) = packed(&alone, &all);
+    for project in [&into, &faded] {
+        let (bytes, _) = packed(project, &all);
+        same_tensors(&bytes, &alone);
+    }
+}
+
+/// An anchor frame is observed where its meshes cover a pixel whole, and nowhere else: not
+/// where nothing is, nor at a silhouette.
+#[test]
+fn an_anchor_frame_is_observed_where_a_mesh_covers_it_whole() {
+    let project = a_box(
+        "",
+        &format!("    clip cg gen=mesh@1 at=0f dur=20f\n      set {BOX}\n"),
+    );
+    let holdout = HoldoutOptions {
+        anchors: Anchors::Frames(vec![0, 3, 5]),
+        nearest: 1,
+        seed: 3,
+        ..HoldoutOptions::default()
+    };
+    let (bytes, _) = packed(&project, &options(Some(holdout)));
+    let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+    verify_cross_time_holdout(&file).expect("it holds to its holdout");
+    let compositor = compositor_of(&project);
+    let float = |name: &str, at: usize| file.tensor(name).expect(name).float(at).expect(name);
+    let integer = |name: &str, at: usize| file.tensor(name).expect(name).integer(at).expect(name);
+    let pixels = 64 * 36;
+    let (mut nothing, mut part, mut whole) = (0, 0, 0);
+    for k in [0usize, 3, 5] {
+        let alpha = compositor
+            .scene_radiance(Rate::FPS_24.time_of(k as i64), 1.0)
+            .alpha;
+        for (pixel, alpha) in alpha.iter().enumerate() {
+            let at = k * pixels + pixel;
+            let rgb: Vec<f32> = (0..3).map(|c| float("footage_rgb", at * 3 + c)).collect();
+            if *alpha == 1.0 {
+                whole += 1;
+                assert_eq!(integer("obs_source_frame", at), k as i64);
+                assert_eq!(integer("obs_count", at), 1);
+                assert_eq!(float("precision", at), f32::INFINITY);
+                assert_eq!(float("footage_alpha", at), 1.0);
+                continue;
+            }
+            match *alpha == 0.0 {
+                true => nothing += 1,
+                false => part += 1,
+            }
+            assert_eq!(integer("obs_source_frame", at), -1, "{pixel} of {k}");
+            assert_eq!(integer("obs_count", at), 0);
+            assert_eq!(float("precision", at), 0.0);
+            assert_eq!(float("footage_alpha", at), 0.0);
+            assert_eq!(rgb, [0.0; 3]);
+        }
+    }
+    assert!(
+        nothing > 0 && part > 0 && whole > 0,
+        "{nothing} {part} {whole}"
+    );
+}
+
+/// A pack that panics part of the way leaves nothing of itself, and what was at its name.
+#[test]
+fn a_pack_that_panics_leaves_no_part_of_itself() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let out = folder.path().join("shot.kpb2");
+    let project = scene("");
+    let (before, _) = packed(&project, &options(None));
+    std::fs::write(&out, &before).expect("written");
+    let panics = Limits {
+        panic_after: Some(2),
+        ..LIMITS
+    };
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pack_with(&project, Catalog::builtin(), &options(None), &out, panics)
+    }));
+    assert!(ended.is_err(), "it panics");
+    assert_eq!(std::fs::read(&out).expect("it"), before);
+    let left: Vec<_> = std::fs::read_dir(folder.path())
+        .expect("the folder")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(left, ["shot.kpb2"]);
+}
+
+/// A manifest is refused before the frames are all drawn only where those so far say it is well
+/// past what a reader takes; otherwise as it is, when whole.
+#[test]
+fn a_manifest_is_refused_early_only_when_clearly_too_long() {
+    // Many lights on the first frame and none after: its Stream C, times the frames, is past
+    // the whole manifest, though not twice it.
+    let lights: String = (0..30)
+        .map(|n| {
+            format!(
+                "  track L{n} video\n    clip lamp{n} gen=light@1 at=0f dur=1f\n      set intensity=0.01 x=0.{n:02}1 y=-0.2{n} z=0.1{n}\n"
+            )
+        })
+        .collect();
+    let project = scene(&lights);
+    let (bytes, _) = packed(&project, &options(None));
+    let manifest_len = u64::from_le_bytes(bytes[24..32].try_into().expect("8 bytes"));
+    let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+    let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
+    let first = serde_json::to_vec(&manifest.stream_c[0])
+        .expect("json")
+        .len() as u64;
+    assert!(
+        (manifest_len + 1..=2 * manifest_len).contains(&(first * 6)),
+        "{first} × 6 is not past {manifest_len}, or is past twice it"
+    );
+    let folder = tempfile::tempdir().expect("a folder");
+    let out = folder.path().join("shot.kpb2");
+    let at_most = |max_manifest: u64| Limits {
+        max_manifest,
+        ..LIMITS
+    };
+    let pack_in =
+        |limits: Limits| pack_with(&project, Catalog::builtin(), &options(None), &out, limits);
+    // Room enough, just: packed.
+    pack_in(at_most(manifest_len)).expect("packs");
+    assert_eq!(std::fs::read(&out).expect("it"), bytes);
+    std::fs::remove_file(&out).expect("removed");
+    // A byte short: refused when whole, by its length.
+    let refused = pack_in(at_most(manifest_len - 1)).expect_err("refused");
+    assert!(
+        refused.contains(&format!("manifest is {manifest_len} bytes")),
+        "{refused}"
+    );
+    // Far short: refused early, as about so long.
+    let refused = pack_in(at_most(1024)).expect_err("refused");
+    assert!(refused.contains("would be about"), "{refused}");
+    assert_eq!(std::fs::read_dir(folder.path()).expect("it").count(), 0);
+}

@@ -35,8 +35,10 @@ pub enum ExposureMode {
 /// Summary of cellular-sheaf photometric gauge harmonization across reference frames.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SheafHarmonization {
-    /// Solved multiplicative gain `[r, g, b]` of each frame relative to its component's anchor.
-    /// Dividing frame `i`'s linear RGB by `gains[i]` aligns it into the anchor frame's gauge.
+    /// Solved multiplicative gain `[r, g, b]` of each frame. Frames that overlap the anchor
+    /// frame, directly or through others, are relative to it; a group of frames that does not
+    /// has gains whose geometric mean is `1`. Dividing frame `i`'s linear RGB by `gains[i]`
+    /// aligns it into the anchor frame's gauge.
     pub gains: Vec<[f64; 3]>,
     /// Number of pairwise overlapping frame edges `(i, j)` with valid log-ratio observations.
     pub edge_count: usize,
@@ -336,20 +338,27 @@ pub(crate) fn solve_sheaf_exposure(
             resid_den += w;
         }
         // For every channel component disconnected from `anchor`, compute the permutation-invariant
-        // mean offset aligning its luminance-anchored members to `luma_fallback`.
-        let mut shift_sum = vec![0.0f64; frame_count];
-        let mut shift_cnt = vec![0usize; frame_count];
+        // mean offset aligning its luminance-anchored members to `luma_fallback`. A component
+        // with none of those is aligned to the luminance of all its members instead, so that
+        // its channels agree with each other where one of them dropped out of an overlap.
+        let mut shift_sum = vec![[0.0f64; 2]; frame_count];
+        let mut shift_cnt = vec![[0usize; 2]; frame_count];
         for f in 0..frame_count {
             let ca = solved.comp_anchor[f];
-            if ca != anchor && luma_anchored[f] {
-                shift_sum[ca] += luma_fallback[f] - solved.log_g[f];
-                shift_cnt[ca] += 1;
+            if ca != anchor {
+                let to_luma = luma_fallback[f] - solved.log_g[f];
+                for slot in [0, 1].into_iter().filter(|&s| s == 1 || luma_anchored[f]) {
+                    shift_sum[ca][slot] += to_luma;
+                    shift_cnt[ca][slot] += 1;
+                }
             }
         }
         for f in 0..frame_count {
             let ca = solved.comp_anchor[f];
-            let base_shift = if ca != anchor && shift_cnt[ca] > 0 {
-                shift_sum[ca] / shift_cnt[ca] as f64
+            let base_shift = if ca == anchor {
+                0.0
+            } else if let Some(slot) = (0..2).find(|&s| shift_cnt[ca][s] > 0) {
+                shift_sum[ca][slot] / shift_cnt[ca][slot] as f64
             } else {
                 0.0
             };
@@ -504,6 +513,16 @@ fn solve_channel_laplacian(
                         log_g[node] = sol[k];
                     }
                 }
+            }
+        }
+        // Overlaps fix only gain ratios inside a component; the anchor fixes the level of its
+        // own. A component without it has no datum, and pinning whichever of its frames happens
+        // to be listed first would make its gains depend on the order the frames came in. Its
+        // log-gains are centred on zero instead, the level closest to unit gain on every frame.
+        if !has_pref {
+            let mean = nodes.iter().map(|&u| log_g[u]).sum::<f64>() / nodes.len() as f64;
+            for &u in &nodes {
+                log_g[u] -= mean;
             }
         }
 
