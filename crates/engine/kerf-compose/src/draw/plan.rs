@@ -102,7 +102,30 @@ impl SequencePlan {
     pub(super) fn taken_by_parents(&self, clip: &Clip, at: Time) -> Taken {
         let canvas = (f64::from(self.width), f64::from(self.height));
         let parents = self.parents_of(clip);
-        Taken::by(parents.map(|rig| rig.at(rig.clip.time_at(at))), canvas)
+        Taken::by(
+            parents.map(|rig| rig.at(rig.clip.time_at(at), canvas)),
+            canvas,
+        )
+    }
+
+    /// How the parents of `clip` take it at sequence time `at` if it holds a rigid pose of its own,
+    /// each in turn as one rigid thing ([`Rigid::by`]), in a world of `per` pixels to each of the
+    /// canvas's and `height` of them to its height.
+    pub(super) fn rigid_by_parents(
+        &self,
+        clip: &Clip,
+        at: Time,
+        per: (f64, f64),
+        height: f64,
+    ) -> Rigid {
+        let canvas = (f64::from(self.width), f64::from(self.height));
+        let parents = self.parents_of(clip);
+        Rigid::by(
+            parents.map(|rig| rig.at(rig.clip.time_at(at), canvas)),
+            canvas,
+            per,
+            height,
+        )
     }
 
     /// How the parents of `clip` have moved it across the canvas at sequence time `at`, in
@@ -132,18 +155,43 @@ impl SequencePlan {
 }
 
 impl Rig {
-    /// Its numbers at its clip time `time`, as kerf-geom works out from them how it has moved
-    /// what moves with it.
-    pub(super) fn at(&self, time: Time) -> Parent {
-        let depth = || {
-            ["z", "rotate_x", "rotate_y"]
-                .map(|name| number(&param(&self.clip, name).value_at(time)))
-        };
+    /// Its numbers at its clip time `time`, on a `canvas`, as kerf-geom works out from them how
+    /// it has moved what moves with it.
+    ///
+    /// A mesh that holds a rigid pose of its own (`geodesic=true`) is drawn where that pose is
+    /// ([`three_d::mesh_pose`]): between its keys not where its numbers each come to on their
+    /// own, and nowhere moved by a motion path or turned about an anchor off its middle. Its
+    /// numbers here are the pose's, so that what moves with it moves as one thing with it as it
+    /// is drawn: a pose turned by `rotate_x`, `rotate_y` and `rotation` in that order is the turn
+    /// its children are taken by, about its middle.
+    pub(super) fn at(&self, time: Time, canvas: (f64, f64)) -> Parent {
+        let mut geometry = geometry_numbers(&self.clip, self.path.as_ref(), time);
+        let mut depth = ["z", "rotate_x", "rotate_y"]
+            .map(|name| number(&param(&self.clip, name).value_at(time)));
+        match three_d::mesh_pose(&self.clip, time, canvas) {
+            Some((pose, true)) => {
+                let (tilt, pan, roll) = pose.rot.to_euler_yxz_deg();
+                let [x, y, z] = pose.trans;
+                geometry.at = Vec2::new(x / canvas.0, y / canvas.1);
+                geometry.anchor = Vec2::ZERO;
+                geometry.rotation = roll;
+                depth = [z / canvas.1, tilt, pan];
+            }
+            // On a key and off them its pose is its own numbers, which no motion path moves and
+            // which turn it about its middle, as it is drawn.
+            Some((_, false)) => {
+                let own = |name: &str| number(&param(&self.clip, name).value_at(time));
+                geometry.at = Vec2::new(own("x"), own("y"));
+                geometry.anchor = Vec2::ZERO;
+                geometry.rotation = own("rotation");
+            }
+            None => {}
+        }
         Parent {
-            geometry: geometry_numbers(&self.clip, self.path.as_ref(), time),
+            geometry,
             size: pixels(self.size),
             fit: self.fit,
-            depth: self.in_depth.then(depth),
+            depth: self.in_depth.then_some(depth),
         }
     }
 }

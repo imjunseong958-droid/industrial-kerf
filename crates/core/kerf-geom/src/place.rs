@@ -415,6 +415,44 @@ impl Rigged {
     }
 }
 
+/// How a chain of parents moves a thing that holds a rigid pose of its own, a mesh on one path:
+/// each parent in turn, the one it names first first, takes it as one rigid thing as that parent
+/// alone takes a camera or a light ([`Rigged`]), so that for parents at their own size it is
+/// where `outermost · … · parent · pose` puts it in SE(3). [`Taken::rigged`] instead moves it
+/// across the frame by all of them and only then holds it in depth by all of them, which turns
+/// it otherwise wherever an outer parent's `rotation` and an inner one's `rotate_x` or `rotate_y`
+/// do not commute.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rigid(Vec<Rigged>);
+
+impl Rigid {
+    /// By `parents`, the one the thing names first, on a `canvas`, in a world of `per` pixels to
+    /// each of the canvas's and `height` of them to its height.
+    pub fn by(
+        parents: impl IntoIterator<Item = Parent>,
+        canvas: (f64, f64),
+        per: (f64, f64),
+        height: f64,
+    ) -> Self {
+        Self(
+            parents
+                .into_iter()
+                .map(|parent| Taken::by([parent], canvas).rigged(canvas, per, height))
+                .collect(),
+        )
+    }
+
+    /// Where a point of the world is, its parents having moved it.
+    pub fn point(&self, at: Vector) -> Vector {
+        self.0.iter().fold(at, |at, rigged| rigged.point(at))
+    }
+
+    /// Where a way is turned to, its parents having turned it.
+    pub fn way(&self, of: Vector) -> Vector {
+        self.0.iter().fold(of, |of, rigged| rigged.way(of))
+    }
+}
+
 /// A camera's own numbers at a moment.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Lens {

@@ -1405,6 +1405,46 @@ def _normal_zeros(value):
     return value
 
 
+def _lit(png: Path) -> set[tuple[int, int]]:
+    """The pixels of a matte `kerf frame --matte` wrote that are more than half on, as
+    `(x, y)`: an 8-bit grey, grey-and-alpha, RGB or RGBA PNG, read with the standard library."""
+    import struct
+    import zlib
+
+    data = png.read_bytes()
+    pos, chunks = 8, []
+    while pos < len(data):
+        (length,) = struct.unpack(">I", data[pos : pos + 4])
+        chunks.append((data[pos + 4 : pos + 8], data[pos + 8 : pos + 8 + length]))
+        pos += 12 + length
+    width, height, depth, color = struct.unpack(">IIBB", chunks[0][1][:10])
+    assert depth == 8 and color in (0, 2, 4, 6), (depth, color)
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[color]
+    raw = zlib.decompress(b"".join(body for kind, body in chunks if kind == b"IDAT"))
+    stride = width * channels
+    rows: list[bytearray] = []
+    prev = bytearray(stride)
+    for y in range(height):
+        kind, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
+        for i in range(stride):
+            left = row[i - channels] if i >= channels else 0
+            up = prev[i]
+            corner = prev[i - channels] if i >= channels else 0
+            if kind == 1:
+                row[i] = (row[i] + left) & 0xFF
+            elif kind == 2:
+                row[i] = (row[i] + up) & 0xFF
+            elif kind == 3:
+                row[i] = (row[i] + (left + up) // 2) & 0xFF
+            elif kind == 4:
+                p = left + up - corner
+                pa, pb, pc = abs(p - left), abs(p - up), abs(p - corner)
+                row[i] = (row[i] + (left if pa <= pb and pa <= pc else up if pb <= pc else corner)) & 0xFF
+        rows.append(row)
+        prev = row
+    return {(x, y) for y, row in enumerate(rows) for x in range(width) if row[x * channels] > 127}
+
+
 class WithKerf(WorldCase):
     def test_a_videos_cuts_flashes_and_beats_are_the_engines_reading(self):
         """`analyze_video_beats_and_cuts` computes nothing itself: it gives what `kerf index`
@@ -1724,6 +1764,67 @@ class WithKerf(WorldCase):
                     (box, count), (plain_box, plain_count) = drawn["file"], drawn["plain"]
                     self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(box, plain_box)), (box, plain_box))
                     self.assertLess(abs(count - plain_count), 0.03 * plain_count, (count, plain_count))
+
+    def test_a_parented_mesh_is_drawn_where_the_world_composes_it_on_and_between_keys(self):
+        """A mesh with a parent is where the world puts it, `parent_world * child_local`: the
+        engine draws it on the very pixels it draws an object with no parent on, set at those
+        world poses in a world of its own, on its keys and between them, on wide, tall and
+        square frames, whether its parent moves, turning every way, or holds still, and when
+        that parent, tilted and panned, has a parent of its own that rolls."""
+        self.need_kerf()
+
+        def model(kind: str) -> Scene3D:
+            # Lopsided, so that a turn the world and the engine disagree on shows in its matte.
+            scene = Scene3D(kind)
+            scene.box((1.0, 0.3, 0.3), pos=(0.2, 0.0, 0.0))
+            scene.sphere(0.3, pos=(-0.4, 0.3, 0.2))
+            return scene
+
+        moving = [
+            (0.0, (-0.25, 0.05, 0.0), (0.0, 0.0, 0.0)),
+            (1.0, (0.15, -0.1, 0.3), (20.0, 35.0, 40.0)),
+            (2.0, (0.3, 0.1, -0.1), (-15.0, 60.0, 90.0)),
+        ]
+        still = [(0.0, (0.1, -0.05, 0.1), (25.0, 30.0, 50.0))]
+        local = SE3.from_kerf_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05))
+        between = SE3.from_kerf_euler_deg(60.0, 25.0, -10.0, (-0.1, 0.12, 0.08))
+        for size in ((320, 180), (180, 320), (240, 240)):
+            for name, parent_keys in (("moving", moving), ("still", still), ("nested", moving)):
+                with self.subTest(size=size, parent=name):
+                    folder = self.tmp / f"{name}_{size[0]}x{size[1]}"
+                    held = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
+                    free = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "free")
+                    outer = held.add_scene3d("rig", model("rig"), height=0.2)
+                    inner = held.add_scene3d("arm", model("arm"), height=0.1, parent=outer)
+                    parent = inner if name == "nested" else outer
+                    child = held.add_scene3d("thing", model("thing"), height=0.15, parent=parent)
+                    alone = free.add_scene3d("thing", model("thing"), height=0.15)
+                    # Its parents carry it but draw nothing, so that they hide none of it.
+                    outer.opacity = inner.opacity = 0.0
+                    for t, pos, rot in parent_keys:
+                        outer.set_pose(*pos, rx=rot[0], ry=rot[1], rz=rot[2], at=t)
+                        arm = outer.effective_pose_at(t) @ between
+                        arm_turn = arm.to_kerf_euler_deg()
+                        inner.set_pose(*arm.t, rx=arm_turn[0], ry=arm_turn[1], rz=arm_turn[2], at=t)
+                        there = parent.effective_pose_at(t) @ local
+                        rx, ry, rz = there.to_kerf_euler_deg()
+                        for obj in (child, alone):
+                            obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+                    held.save()
+                    free.save()
+                    for frame in (0, 5, 10, 15, 20):
+                        mattes = []
+                        for world in ("held", "free"):
+                            doc, out = folder / world / "project.kerf", folder / f"{world}_{frame}.png"
+                            self.kerf("frame", str(doc), "--at", f"{frame}f", "--matte", "thing", "--out", str(out))
+                            mattes.append(_lit(out))
+                        drawn, put = mattes
+                        self.assertGreater(len(put), 30, f"frame {frame}")
+                        self.assertGreater(
+                            len(drawn & put) / len(drawn | put),
+                            0.97,
+                            f"frame {frame}: {len(drawn)} px drawn against {len(put)} where the world puts it",
+                        )
 
     def test_relight_puts_each_light_where_light_rig_puts_it_whatever_the_frames_shape(self):
         """`World.relight` and `Sequence.light_rig` place one rig: in a frame of any shape the

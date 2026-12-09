@@ -27,7 +27,7 @@ use kerf_draw::effect::Files;
 use kerf_draw::source::{premultiplied, PictureSource, SourceRun};
 use kerf_draw::text::{self, Justify, Text};
 use kerf_draw::{mask, Affine, Affine3, Blend, Image, Rect, Vec2};
-use kerf_geom::place::{fitted, Camera, Geometry, Lens, Parent, Taken};
+use kerf_geom::place::{fitted, Camera, Geometry, Lens, Parent, Rigid, Taken};
 use kerf_model::{
     Catalog, Clip, Content, Domain, Effect, FxDef, Id, Media, MotionPath, Param, ParamType, Params,
     PastEnd, Project, Rate, Rgba, Sequence, Time, TimeMap, Track, TrackKind, Value,
@@ -756,7 +756,7 @@ mod tests {
                 in_depth: true,
                 digest: None,
             };
-            let moved = Taken::by([rig.at(Time::ZERO)], canvas).moved;
+            let moved = Taken::by([rig.at(Time::ZERO, canvas)], canvas).moved;
             let at = moved.apply(Vec2::new(from.0, from.1));
             assert!(
                 (at.x - to.0).abs() < 1e-6 && (at.y - to.1).abs() < 1e-6,

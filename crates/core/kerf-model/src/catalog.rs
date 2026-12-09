@@ -1475,7 +1475,9 @@ fn builtin_catalog() -> Catalog {
                 "Joint overrides (`id:dx,dy,dz[,rx,ry,rz]`), space-separated; keyed, `;`-joined: `{0f:0:0,0,0 12f:0:0.1,0,0;top:0,0.2,0:ease}`.",
             ),
         )
-        .param(P::toggle("geodesic", false).doc("SE(3) geodesic pose interpolation."))
+        .param(P::toggle("geodesic", false).doc(
+            "A rigid SE(3) pose: along geodesics between keys, and carried by its parents as one rigid thing.",
+        ))
         .param(P::toggle("cubic", false).doc("With `geodesic=true`, C¹ cubic SE(3) spline.")),
         FxDef::new(
             "null",
