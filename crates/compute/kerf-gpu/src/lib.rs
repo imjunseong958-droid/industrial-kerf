@@ -17,6 +17,7 @@
 
 use kerf_color::{HdrOutput, InputTransform};
 use kerf_draw::{Affine, Blend, Image, Landing, Rect};
+use kerf_raster::EwaFootprint;
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2930,8 +2931,8 @@ impl<'a> Frame<'a> {
     ///
     /// - At unit or magnifying scale (`lambda_max <= 1 + 1e-4`), reduces identically to
     ///   [`Self::composite`].
-    /// - Under isotropic or anisotropic minification, selects mip level
-    ///   `l = floor(0.5 * log2(max(lambda_min, 1)))` via `halve` and filters along the pushforward
+    /// - Under isotropic or anisotropic minification, halves [`EwaFootprint::halvings`] times
+    ///   via `halve` and filters along the pushforward
     ///   major eigenvector with up to 8 normalized Gaussian taps (`Σ w_i = 1.0`), eliminating
     ///   moiré on 4K downscales and steep perspective tilts.
     pub fn composite_ewa(
@@ -2943,33 +2944,20 @@ impl<'a> Frame<'a> {
         opacity: f32,
         mode: Blend,
     ) -> Picture {
-        let Some(inv) = m.inverse() else {
+        let Some(footprint) = EwaFootprint::of(m) else {
             return canvas;
         };
-        let (ux, uy, vx, vy) = (inv.a, inv.c, inv.b, inv.d);
-        let ga = ux * ux + vx * vx;
-        let gb = ux * uy + vx * vy;
-        let gc = uy * uy + vy * vy;
-        let half_tr = 0.5 * (ga + gc);
-        let diff = 0.5 * (ga - gc);
-        let disc = (diff * diff + gb * gb).sqrt();
-        let lambda_max = (half_tr + disc).max(0.0);
-        let lambda_min = (half_tr - disc).max(0.0);
-        if lambda_max <= 1.0 + 1e-4 {
+        if !footprint.minifies() {
             return self.composite(canvas, source, m, rect, opacity, mode);
         }
-        let mip_target = (0.5 * lambda_min.max(1.0).log2()).floor().clamp(0.0, 6.0) as u32;
         let mut cur_m = *m;
         let mut cur_rect = rect;
         let mut mip_pic: Option<Picture> = None;
         let gpu = self.gpu;
-        for _ in 0..mip_target {
+        for _ in 0..footprint.halvings((source.w as usize, source.h as usize)) {
             let (sw, sh) = mip_pic
                 .as_ref()
                 .map_or((source.w, source.h), |p| (p.w, p.h));
-            if sw < 4 || sh < 4 {
-                break;
-            }
             let src_view = mip_pic
                 .as_ref()
                 .map_or_else(|| source.view.clone(), |p| p.view.clone());

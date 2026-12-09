@@ -17,6 +17,7 @@
 use kerf_draw::Landing;
 use kerf_geom::{Affine, Rect};
 use kerf_gpu::{MaskCombine, MaskGeom, MaskSpec};
+use kerf_raster::EwaFootprint;
 
 /// Half-open axis-aligned integer pixel rectangle `[x0, x1) × [y0, y1)` in `\mathbb{Z}^2`.
 ///
@@ -475,9 +476,25 @@ fn halving_steps(mut size: (usize, usize), to_output: &Affine) -> u32 {
     steps
 }
 
+/// EWA's mip halvings of a picture of `size` placed through `to_output` and the source-space
+/// pullback pad radius its taps reach, as `FrameBuffer::placement_ewa` and
+/// `kerf_gpu::Frame::composite_ewa` sample it ([`EwaFootprint`]).
+fn ewa_steps_and_pad(size: (usize, usize), to_output: &Affine) -> (u32, i32) {
+    let Some(footprint) = EwaFootprint::of(to_output) else {
+        return (0, 1);
+    };
+    if !footprint.minifies() {
+        return (0, 1);
+    }
+    // Tap radius in full-res source pixels is at most `0.5 * sqrt(lambda_max)` (+1 px bilinear).
+    let pad = (0.5 * footprint.lambda_max.sqrt()).ceil().clamp(1.0, 64.0) as i32 + 1;
+    (footprint.halvings(size), pad)
+}
+
+#[cfg(test)]
 /// Compute EWA mip halving steps and source-space pullback pad radius matching
 /// `kerf_gpu::Frame::composite_ewa` / `kerf_draw::Image::placement_ewa`.
-fn ewa_steps_and_pad(size: (usize, usize), to_output: &Affine) -> (u32, i32) {
+fn ewa_steps_and_pad_before(size: (usize, usize), to_output: &Affine) -> (u32, i32) {
     let Some(inv) = to_output.inverse() else {
         return (0, 1);
     };
@@ -757,5 +774,27 @@ mod tests {
         // Horizon-crossing homography must conservatively return `frame`.
         let horizon = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]];
         assert_eq!(homography_forward_box(&horizon, b, frame), frame);
+    }
+
+    #[test]
+    fn ewa_steps_and_pad_are_as_before() {
+        for k in 0..4000u32 {
+            let n = |i: u32| f64::from(kerf_raster::hash_noise(k, i, 17));
+            let s = |i: u32| (n(i) * 9.0 - 7.0).exp2();
+            let m = Affine {
+                a: s(0) * if n(1) < 0.1 { -1.0 } else { 1.0 },
+                b: (n(2) - 0.5) * s(3),
+                c: (n(4) - 0.5) * s(5),
+                d: if n(6) < 0.03 { 0.0 } else { s(7) },
+                e: n(8) * 100.0,
+                f: n(9) * 100.0,
+            };
+            let size = (1 + (n(10) * 4000.0) as usize, 1 + (n(11) * 2500.0) as usize);
+            assert_eq!(
+                ewa_steps_and_pad(size, &m),
+                ewa_steps_and_pad_before(size, &m),
+                "{m:?} {size:?}"
+            );
+        }
     }
 }

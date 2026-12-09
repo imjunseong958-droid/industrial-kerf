@@ -850,10 +850,57 @@ impl FrameBuffer {
     }
 
     /// How this picture lands in a `w` × `h` one through `m` using mip-assisted anisotropic EWA
+    /// matching `kerf_gpu::Frame::composite_ewa`: halved [`EwaFootprint::halvings`] times,
+    /// falling back identically to [`Self::placement`]'s unhalved landing where `m` does not
+    /// shrink it ([`EwaFootprint::minifies`]).
+    pub fn placement_ewa(
+        &self,
+        w: usize,
+        h: usize,
+        m: &Affine,
+        rect: Rect,
+    ) -> Option<Placement<'_>> {
+        let footprint = EwaFootprint::of(m)?;
+        if rect.w <= 0.0 || rect.h <= 0.0 || self.w == 0 || self.h == 0 {
+            return None;
+        }
+        if !footprint.minifies() {
+            return Some(Placement {
+                image: std::borrow::Cow::Borrowed(self),
+                at: Landing::new((self.w, self.h), (w, h), m, rect)?,
+            });
+        }
+        let mut cur_m = *m;
+        let mut cur_rect = rect;
+        let mut mip_img: Option<Self> = None;
+        for _ in 0..footprint.halvings((self.w, self.h)) {
+            let next = mip_img.as_ref().unwrap_or(self).downsample2();
+            mip_img = Some(next);
+            cur_m = cur_m.then_apply(&Affine::scale(2.0, 2.0));
+            cur_rect = Rect::new(
+                cur_rect.x / 2.0,
+                cur_rect.y / 2.0,
+                cur_rect.w / 2.0,
+                cur_rect.h / 2.0,
+            );
+        }
+        let (sw, sh) = mip_img.as_ref().map_or((self.w, self.h), |p| (p.w, p.h));
+        let at = Landing::new((sw, sh), (w, h), &cur_m, cur_rect)?;
+        Some(Placement {
+            image: match mip_img {
+                Some(img) => std::borrow::Cow::Owned(img),
+                None => std::borrow::Cow::Borrowed(self),
+            },
+            at,
+        })
+    }
+
+    /// How this picture lands in a `w` × `h` one through `m` using mip-assisted anisotropic EWA
     /// matching `kerf_gpu::Frame::composite_ewa`: halves `floor(0.5 * log2(max(lambda_min, 1)))`
     /// times (clamped to `0..=6`, stopping at `< 4` px), falling back identically to
     /// [`Self::placement`] when `lambda_max <= 1.0001`.
-    pub fn placement_ewa(
+    #[cfg(test)]
+    pub(crate) fn placement_ewa_before(
         &self,
         w: usize,
         h: usize,
@@ -1196,6 +1243,62 @@ impl Placement<'_> {
     }
 }
 
+/// How much of a picture one pixel of another covers when the picture is placed in it through
+/// an affine map: the eigenvalues of the pullback metric `G = JᵀJ` of the map's inverse `J`,
+/// the squared lengths of the axes of the pixel's footprint ellipse, in the picture's pixels.
+/// Where the map shrinks the picture, EWA samples it along the ellipse from a copy halved
+/// until the ellipse's minor axis is about a pixel long (Heckbert 1989, with mip levels).
+/// `FrameBuffer::placement_ewa`, `kerf_gpu`'s `Frame::composite_ewa` and the compositor's
+/// region-of-interest planning read it, so the three halve alike.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EwaFootprint {
+    pub lambda_max: f64,
+    pub lambda_min: f64,
+}
+
+impl EwaFootprint {
+    /// The footprint of a picture placed through `m`; none where `m` has no inverse.
+    pub fn of(m: &Affine) -> Option<Self> {
+        let inv = m.inverse()?;
+        let (ux, uy, vx, vy) = (inv.a, inv.c, inv.b, inv.d);
+        let ga = ux * ux + vx * vx;
+        let gb = ux * uy + vx * vy;
+        let gc = uy * uy + vy * vy;
+        let half_tr = 0.5 * (ga + gc);
+        let diff = 0.5 * (ga - gc);
+        let disc = (diff * diff + gb * gb).sqrt();
+        Some(Self {
+            lambda_max: (half_tr + disc).max(0.0),
+            lambda_min: (half_tr - disc).max(0.0),
+        })
+    }
+
+    /// Whether the map shrinks the picture along some direction (`lambda_max > 1 + 1e-4`).
+    /// Where it does not, EWA is the plain bilinear sample.
+    pub fn minifies(&self) -> bool {
+        self.lambda_max > 1.0 + 1e-4
+    }
+
+    /// How many times a picture of `size` is halved before it is sampled:
+    /// `floor(0.5 · log2(max(lambda_min, 1)))`, at most 6, and none once a side is under 4
+    /// pixels. A halving takes `(w, h)` to `(max(w / 2, 1), max(h / 2, 1))`.
+    pub fn halvings(&self, size: (usize, usize)) -> u32 {
+        let target = (0.5 * self.lambda_min.max(1.0).log2())
+            .floor()
+            .clamp(0.0, 6.0) as u32;
+        let (mut w, mut h) = size;
+        let mut steps = 0;
+        for _ in 0..target {
+            if w < 4 || h < 4 {
+                break;
+            }
+            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+            steps += 1;
+        }
+        steps
+    }
+}
+
 /// Precomputed anisotropic EWA filter parameters for an affine [`Placement`].
 #[derive(Clone, Copy, Debug)]
 pub struct EwaParams {
@@ -1366,5 +1469,58 @@ mod tests {
         assert_eq!(mapped.encoding, ColorEncoding::RawData);
         assert!((mapped.px[0] - 0.25).abs() < 1e-6);
         assert!((mapped.px[1] - 0.125).abs() < 1e-6);
+    }
+
+    #[test]
+    fn placement_ewa_lands_and_samples_as_before() {
+        let (mut checked, mut halved) = (0, 0);
+        for k in 0..600u32 {
+            let n = |i: u32| f64::from(crate::hash_noise(k, i, 91));
+            let (w, h) = (1 + (n(0) * 90.0) as usize, 1 + (n(1) * 70.0) as usize);
+            let mut img = FrameBuffer::new(w, h);
+            for (i, v) in img.px.iter_mut().enumerate() {
+                *v = crate::hash_noise(i as u32, k, 5);
+            }
+            // Scales from a 40th to 3 times, any rotation and shear, the odd mirror and
+            // degenerate map.
+            let s = |i: u32| (n(i) * 7.0 - 5.3).exp2();
+            let m = Affine {
+                a: s(2) * if n(3) < 0.1 { -1.0 } else { 1.0 },
+                b: (n(4) - 0.5) * s(5),
+                c: (n(6) - 0.5) * s(7),
+                d: if n(8) < 0.03 { 0.0 } else { s(9) },
+                e: n(10) * 40.0 - 10.0,
+                f: n(11) * 30.0 - 8.0,
+            };
+            let rect = Rect::new(n(12) * 5.0, n(13) * 5.0, w as f64 * n(14), h as f64);
+            let (cw, ch) = (64, 48);
+            let new = img.placement_ewa(cw, ch, &m, rect);
+            let old = img.placement_ewa_before(cw, ch, &m, rect);
+            let (Some(new), Some(old)) = (new, old) else {
+                assert!(
+                    img.placement_ewa(cw, ch, &m, rect).is_none()
+                        && img.placement_ewa_before(cw, ch, &m, rect).is_none()
+                );
+                continue;
+            };
+            assert_eq!(new.at, old.at, "{m:?}");
+            halved += usize::from(matches!(new.image, std::borrow::Cow::Owned(_)));
+            assert_eq!(new.image.as_ref(), old.image.as_ref(), "{m:?}");
+            let (ewa_new, ewa_old) = (new.ewa_params(), old.ewa_params());
+            for y in 0..ch {
+                for x in 0..cw {
+                    let (a, b) = (
+                        new.sample_ewa(x, y, &ewa_new),
+                        old.sample_ewa(x, y, &ewa_old),
+                    );
+                    assert_eq!(
+                        a.map(|p| p.map(f32::to_bits)),
+                        b.map(|p| p.map(f32::to_bits))
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 400 && halved > 100, "{checked} {halved}");
     }
 }

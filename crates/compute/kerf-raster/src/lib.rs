@@ -29,7 +29,9 @@ pub mod transfer;
 pub mod zbuf;
 
 pub use blur::{box_blur, directional_blur, gaussian_blur, radial_blur};
-pub use buffer::{ColorEncoding, EwaParams, FrameBuffer, Landing, Placement, Yuv16Planes};
+pub use buffer::{
+    ColorEncoding, EwaFootprint, EwaParams, FrameBuffer, Landing, Placement, Yuv16Planes,
+};
 
 pub type Px = [f32; 4];
 
