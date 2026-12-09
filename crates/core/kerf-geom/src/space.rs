@@ -10,6 +10,7 @@
 //! and unit quaternions conjugate by $C$: $(w, x, y, z) \mapsto (w, x, -y, -z)$.
 
 use crate::lie::{Quat, Se3};
+use crate::place::{Camera, Lens};
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
 
@@ -28,6 +29,11 @@ pub struct Gltf;
 /// Screen pixel coordinates: `(u, v, depth)` with origin at top-left, `+u` right, `+v` down.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Pixel;
+
+/// A camera's own coordinates: origin at the eye, `+X` right, `+Y` down, `+Z` forward along the
+/// optical axis (the `[right, down, forward]` basis of [`Camera`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CameraLocal;
 
 /// A 3D point tagged with its coordinate frame `Space`. Zero runtime overhead.
 #[repr(transparent)]
@@ -132,6 +138,34 @@ pub type GltfPt = Point3<Gltf>;
 pub type PixelPt = Point3<Pixel>;
 pub type WorldVec = Vec3<World>;
 pub type GltfVec = Vec3<Gltf>;
+pub type CameraPt = Point3<CameraLocal>;
+
+/// Where a camera stands: the map from its own coordinates into the world. Applying it the wrong
+/// way round (to a world point) or composing it in the wrong order does not compile.
+///
+/// ```compile_fail,E0308
+/// use kerf_geom::space::{CameraPose, WorldPt};
+/// let pose = CameraPose::new(kerf_geom::lie::Se3::IDENTITY);
+/// // A world point is not in the camera's own coordinates: use `untransform_point`.
+/// let _ = pose.transform_point(WorldPt::ORIGIN);
+/// ```
+///
+/// ```compile_fail,E0308
+/// use kerf_geom::space::CameraPose;
+/// let pose = CameraPose::new(kerf_geom::lie::Se3::IDENTITY);
+/// // Camera -> World cannot be followed by another Camera -> World.
+/// let _ = pose.then(pose);
+/// ```
+///
+/// ```
+/// use kerf_geom::space::{CameraPose, CameraPt, WorldPt};
+/// let pose = CameraPose::new(kerf_geom::lie::Se3::IDENTITY);
+/// let seen: CameraPt = pose.untransform_point(WorldPt::new(0.0, 0.0, 2.0));
+/// let back: WorldPt = pose.transform_point(seen);
+/// assert_eq!(back, WorldPt::new(0.0, 0.0, 2.0));
+/// let _round_trip = pose.then(pose.inverse());
+/// ```
+pub type CameraPose = TypedSe3<CameraLocal, World>;
 
 /// A rigid transform in $SE(3)$ mapping coordinates from frame `From` into frame `To`.
 #[repr(transparent)]
@@ -172,10 +206,39 @@ impl<From, To> TypedSe3<From, To> {
         TypedSe3::new(self.raw.inverse())
     }
 
+    /// Carry a point of `To` back into `From`: $R^T (p - t)$, rounded as written here (not as
+    /// `inverse().transform_point`, which rotates the translation separately).
+    #[inline]
+    pub fn untransform_point(self, p: Point3<To>) -> Point3<From> {
+        let [x, y, z] = p.to_array();
+        let [tx, ty, tz] = self.raw.trans;
+        Point3::from_array(self.raw.rot.inverse().rotate_vec([x - tx, y - ty, z - tz]))
+    }
+
     /// Compose `self` (From -> To) followed by `next` (To -> Next), producing `From -> Next`.
     #[inline]
     pub fn then<Next>(self, next: TypedSe3<To, Next>) -> TypedSe3<From, Next> {
         TypedSe3::new(next.raw.compose(&self.raw))
+    }
+
+    /// Left-invariant geodesic between two transforms of the same frames ([`Se3::interpolate`]).
+    #[inline]
+    pub fn interpolate(&self, other: &Self, t: f64) -> Self {
+        Self::new(self.raw.interpolate(&other.raw, t))
+    }
+}
+
+impl TypedSe3<CameraLocal, World> {
+    /// The pose of a [`Camera`] ([`Se3::from_camera`]).
+    #[inline]
+    pub fn of_camera(camera: &Camera) -> Self {
+        Self::new(Se3::from_camera(camera))
+    }
+
+    /// The pose of a [`Lens`] on a frame of `(width, height)` ([`Se3::from_lens`]).
+    #[inline]
+    pub fn of_lens(lens: &Lens, frame: (f64, f64)) -> Self {
+        Self::new(Se3::from_lens(lens, frame))
     }
 }
 
@@ -256,6 +319,29 @@ mod tests {
                     (lhs.to_array()[k] - rhs.to_array()[k]).abs() < 1e-11,
                     "k={k}: lhs={lhs:?} rhs={rhs:?}"
                 );
+            }
+        }
+
+        #[test]
+        fn a_camera_pose_carries_points_back_into_the_camera_as_its_inverse_does(
+            rx in -3.0f64..3.0,
+            ry in -3.0f64..3.0,
+            rz in -3.0f64..3.0,
+            tx in -10.0f64..10.0,
+            ty in -10.0f64..10.0,
+            tz in -10.0f64..10.0,
+            px in -10.0f64..10.0,
+            py in -10.0f64..10.0,
+            pz in -10.0f64..10.0,
+        ) {
+            let pose = CameraPose::new(Se3::new(Quat::exp([rx, ry, rz]), [tx, ty, tz]));
+            let world = WorldPt::new(px, py, pz);
+            let seen: CameraPt = pose.untransform_point(world);
+            let by_inverse: CameraPt = pose.inverse().transform_point(world);
+            let back: WorldPt = pose.transform_point(seen);
+            for k in 0..3 {
+                proptest::prop_assert!((seen.to_array()[k] - by_inverse.to_array()[k]).abs() < 1e-11);
+                proptest::prop_assert!((back.to_array()[k] - world.to_array()[k]).abs() < 1e-11);
             }
         }
     }

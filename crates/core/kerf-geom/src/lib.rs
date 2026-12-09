@@ -26,6 +26,7 @@ pub mod dec;
 pub mod dual;
 pub mod gauge;
 pub mod lie;
+pub mod linalg;
 pub mod mat4;
 pub mod place;
 pub mod space;

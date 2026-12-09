@@ -3,10 +3,11 @@
 
 use crate::{OracleBackendKind, OracleContext, OracleDescriptor, OracleError, OracleResult};
 use kerf_generate_api::kpb2::{FrameRequest, FrameResponse};
-use kerf_generate_api::posterior::{Capabilities, SessionClosed, SessionOpen};
+use kerf_generate_api::posterior::{Capabilities, Clock, Continuity, SessionClosed, SessionOpen};
 use kerf_generate_api::{
     Catalog, GenerateError, GenerateRequest, Generation, Generator, ModelList, NamedModel, Sha256,
 };
+use kerf_model::{FrameAsk, Project};
 use kerf_sidecar::CancellationToken;
 use std::path::Path;
 use std::sync::Arc;
@@ -87,6 +88,32 @@ pub trait PosteriorSession: Send {
 
     /// Close it.
     fn close(self: Box<Self>, ctx: &OracleContext) -> OracleResult<SessionClosed>;
+}
+
+/// The Stream C clock of frame `current` of `project` in a session whose last frame was
+/// `previous`: its time, the time to the next frame, the shot it is of and how fast that plays,
+/// and the step it is from the last ([`kerf_model::continuity`]). A frame within no clip that
+/// decides a shot is of the sequence's own.
+pub fn stream_clock(previous: Option<&FrameAsk>, current: &FrameAsk, project: &Project) -> Clock {
+    let reading = kerf_model::continuity(previous, current, project);
+    Clock {
+        time_flicks: current.time.flicks(),
+        dt_flicks: reading.dt.flicks(),
+        speed_ratio: reading.speed_ratio,
+        shot_id: reading
+            .shot
+            .as_ref()
+            .unwrap_or(&current.sequence)
+            .to_string(),
+        continuity: match reading.continuity {
+            kerf_model::Continuity::Continuous => Continuity::Continuous,
+            kerf_model::Continuity::Cut => Continuity::Cut,
+            kerf_model::Continuity::Seek => Continuity::Seek,
+            kerf_model::Continuity::EditDelta => Continuity::EditDelta,
+            kerf_model::Continuity::DragPreview => Continuity::DragPreview,
+        },
+        transition_alpha: None,
+    }
 }
 
 /// Adapts any [`kerf_generate_api::Generator`] (e.g. `kerf-generate`'s `Providers`) into a
@@ -289,5 +316,38 @@ mod tests {
         handle.join().expect("canceller thread completes");
         assert!(matches!(err, OracleError::Cancelled));
         assert!(observed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_sessions_clock_is_the_documents() {
+        let text = "kerf 1\nproject name=\"t\"\n\
+            media a path=\"a.mov\" rate=24 dur=96f video=64x36\n\
+            media b path=\"b.mov\" rate=24 dur=96f video=64x36\n\
+            sequence s1 rate=24 size=64x36\n  track V1 video\n\
+            \x20   clip one media=a src=0f at=0f dur=24f\n\
+            \x20   clip two media=b src=48f at=24f dur=24f speed=-1/2\n";
+        let project = kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+            .expect("the document reads")
+            .project;
+        let ask = |frame: i64| FrameAsk {
+            sequence: kerf_model::Id::new("s1").expect("an id"),
+            time: kerf_model::Rate::FPS_24.time_of(frame),
+            revision: 1,
+            drag: false,
+        };
+        let clock = stream_clock(Some(&ask(23)), &ask(24), &project);
+        assert_eq!(clock.continuity, Continuity::Cut);
+        assert_eq!(clock.shot_id, "two");
+        assert_eq!(clock.speed_ratio, -0.5);
+        assert_eq!(clock.time_flicks, 24 * 29_400_000);
+        assert_eq!(clock.dt_flicks, 29_400_000);
+        let clock = stream_clock(Some(&ask(24)), &ask(25), &project);
+        assert_eq!(clock.continuity, Continuity::Continuous);
+        // Past the last clip no clip decides the shot: it is the sequence's.
+        let clock = stream_clock(Some(&ask(47)), &ask(48), &project);
+        assert_eq!(
+            (clock.continuity, clock.shot_id.as_str()),
+            (Continuity::Cut, "s1")
+        );
     }
 }

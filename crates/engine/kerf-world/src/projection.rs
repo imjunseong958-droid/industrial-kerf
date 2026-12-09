@@ -394,7 +394,7 @@ impl RigidFramePose {
             return None;
         }
         let b_norm = [b[0] / v_scale, b[1] / v_scale, b[2] / v_scale];
-        let x = math::solve_linear::<3>(a, b_norm)?;
+        let x = kerf_geom::linalg::solve_gepp(a, b_norm, math::PIVOT_FLOOR)?;
         let out = [x[0] * v_scale, x[1] * v_scale, x[2] * v_scale];
         out.iter().all(|c| c.is_finite()).then_some(out)
     }
