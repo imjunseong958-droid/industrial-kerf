@@ -38,6 +38,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 [dev-dependencies]
 kerf-color = { path = "../../core/kerf-color" }
 kerf-lang = { path = "../../core/kerf-lang" }
+kerf-playback = { path = "../kerf-playback" }
 kerf-sidecar = { path = "../../core/kerf-sidecar" }
 tempfile.workspace = true
 

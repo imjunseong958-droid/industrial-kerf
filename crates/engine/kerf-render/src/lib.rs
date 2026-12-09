@@ -881,19 +881,29 @@ pub fn renderable_with_catalog(
 }
 
 /// A file for a program's mixed sound before it is encoded, which goes when it is dropped: in
-/// Kerf's cache folder, beside what renders keep, or the system's temporary folder where there
-/// is none. A program's sound is 1.4 GB an hour, more than the system's temporary folder holds
-/// where it is memory. It is a file, not a pipe, because the encoder reads it as an input beside
-/// the picture piped to it, and kept AAC pieces are each encoded from their place in it at once.
-fn sound_scratch() -> Result<tempfile::NamedTempFile> {
+/// `folder` ([`sections::scratch_folder`]), or the system's temporary folder where there is
+/// none. It is a file, not a pipe, because the encoder reads it as an input beside the picture
+/// piped to it, and kept AAC pieces are each encoded from their place in it at once.
+fn sound_scratch(folder: Option<&Path>) -> Result<tempfile::NamedTempFile> {
     let mut file = tempfile::Builder::new();
     file.prefix("kerf-sound-").suffix(".f32");
-    if let Some(folder) = kerf_paths::cache_dir().map(|cache| cache.join("sound"))
-        && std::fs::create_dir_all(&folder).is_ok()
-    {
-        return Ok(file.tempfile_in(folder)?);
-    }
-    Ok(file.tempfile()?)
+    Ok(match folder {
+        Some(folder) => file.tempfile_in(folder)?,
+        None => file.tempfile()?,
+    })
+}
+
+/// The media's sound decoded for a mix whose scratch files go in the folder `cache` says
+/// ([`sections::scratch_folder`]), and whose blocks are kept there where `kept`.
+fn decodes_for(
+    cache: &CacheFolder,
+    kept: bool,
+    cancellation: &CancellationToken,
+) -> (Option<PathBuf>, Arc<crate::mixed::Decodes>) {
+    let scratch = sections::scratch_folder(cache);
+    let kept = kept.then(|| sections::Kept::open(cache)).flatten();
+    let decodes = crate::mixed::Decodes::new(kept, scratch.clone(), cancellation);
+    (scratch, decodes)
 }
 
 /// What the mixer refuses, as a render's error: about the clip, transition or bus it names, as
@@ -1044,7 +1054,14 @@ pub fn render_sound_with_catalog(
     // Held until FFmpeg has read it.
     let mut mixed = None;
     if mixer_sound() {
-        let (pcm, duration) = mix_sound(project, catalog, sequence, range, cancellation)?;
+        let (pcm, duration) = mix_sound(
+            project,
+            catalog,
+            sequence,
+            range,
+            &CacheFolder::Default,
+            cancellation,
+        )?;
         command.args(["-hide_banner", "-nostats", "-y"]);
         command.args(crate::kept_sound::raw_input()).arg(pcm.path());
         command.args(["-ac", "1", "-ar", &sample_rate.to_string()]);
@@ -1080,19 +1097,22 @@ pub fn render_sound_with_catalog(
 
 /// The sound of `[from, to)` of a sequence (all of it when no range) as the mixer makes it, in a
 /// file of stereo floats at the mix's rate that goes when it is dropped, and how long it is:
-/// what a render's sound is encoded from, for whatever else reads the sound.
+/// what a render's sound is encoded from, for whatever else reads the sound. Its scratch files
+/// go where a render keeping its stretches as `section_cache` says puts them, and nothing is
+/// kept.
 pub fn mix_sound(
     project: &kerf_model::Project,
     catalog: &kerf_model::Catalog,
     sequence: Option<&str>,
     range: Option<(Time, Time)>,
+    section_cache: &CacheFolder,
     cancellation: &CancellationToken,
 ) -> Result<(tempfile::NamedTempFile, Time)> {
     let program = kerf_audio::Program::new(project, catalog, sequence).map_err(unmixable)?;
     let (duration, _) = picture_span(project, sequence, range)?;
     let from = range.map_or(0, |(from, _)| kerf_core::program::samples(from));
-    let file = sound_scratch()?;
-    let decodes = crate::mixed::Decodes::new(None, cancellation);
+    let (scratch, decodes) = decodes_for(section_cache, false, cancellation);
+    let file = sound_scratch(scratch.as_deref())?;
     let frames = kerf_core::program::samples(duration).max(0) as u64;
     crate::mixed::write(&program, &decodes, from, frames, file.path(), cancellation)?;
     Ok((file, duration))
@@ -1155,7 +1175,8 @@ pub fn program_sound(
     let program = kerf_audio::Program::new(project, catalog, sequence).map_err(unmixable)?;
     let (duration, _) = picture_span(project, sequence, None)?;
     let frames = kerf_core::program::samples(duration).max(0) as u64;
-    let file = sound_scratch()?;
+    let (scratch, decodes) = decodes_for(&CacheFolder::Default, false, cancellation);
+    let file = sound_scratch(scratch.as_deref())?;
     let name = crate::mixed::name(&program, 0, frames, &[])
         .ok_or_else(|| EngineError::msg("a file the sound reads cannot be read"))?;
     let mut argv = vec![resolve_ffmpeg_bin().to_owned()];
@@ -1173,7 +1194,7 @@ pub fn program_sound(
             program,
             from: 0,
             frames,
-            decodes: crate::mixed::Decodes::new(None, cancellation),
+            decodes,
             file,
             mixed: Mutex::new(None),
         }),
@@ -1352,7 +1373,8 @@ fn composited_render(
         let program = kerf_audio::Program::new(project, &catalog, sequence).map_err(unmixable)?;
         let (duration, rate) = picture_span(project, sequence, range)?;
         let from = range.map_or(0, |(from, _)| kerf_core::program::samples(from));
-        let file = sound_scratch()?;
+        let (scratch, decodes) = decodes_for(&opts.section_cache, true, cancellation);
+        let file = sound_scratch(scratch.as_deref())?;
         let mut args = vec!["-y".to_owned()];
         args.extend(crate::kept_sound::raw_input());
         args.push(file.path().to_string_lossy().into_owned());
@@ -1360,10 +1382,7 @@ fn composited_render(
             program,
             from,
             frames: kerf_core::program::samples(duration).max(0) as u64,
-            decodes: crate::mixed::Decodes::new(
-                crate::sections::Kept::open(&opts.section_cache),
-                cancellation,
-            ),
+            decodes,
             file,
             mixed: Mutex::new(None),
         });
