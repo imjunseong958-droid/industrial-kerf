@@ -1,0 +1,61 @@
+//! A program's sound, mixed in Rust: what playback plays, a render writes, and audio-reactive
+//! pictures read, so that the three hear the same.
+//!
+//! A [`Program`] is a sequence's sound as the model says it: every clip heard with its gain,
+//! pan, effects, crossfades, and speed, the nested sequences it holds, and its buses. A
+//! [`Mixer`] plays it block by block from any sample on, stereo at [`RATE`], reading media's
+//! sound through a [`Library`] the caller gives (decoding is not this crate's).
+//!
+//! - **Exact envelopes.** Gain, pan, and every effect parameter are read from the model's own
+//!   curves ([`kerf_model::Param::value_at`]) at the time of each sample, keyframes, eases,
+//!   bezier curves, and expressions alike. Effect parameters are read every [`CONTROL`]
+//!   samples, counted from the program's start.
+//! - **Chunk-size invariance.** A mixer cut into blocks of any size plays the same samples as
+//!   one that plays them in one pass: every piece of state (filters, detectors, delay lines,
+//!   the grains of a speed change, a nested sequence's own mixer) is held explicitly and moves
+//!   one sample at a time, and nothing depends on where a block starts.
+//! - **Buses hear their sum.** A bus, in a program or in a nested sequence, runs its effects on
+//!   the sum of what feeds it, so a compressor on a bus is one compressor on the submix, not
+//!   one on each clip. A nested sequence is mixed whole, buses and all, and that mix plays as a
+//!   clip's sound does, at its clip's speed.
+//! - **Delay compensated.** An effect that looks ahead (the limiter, the denoiser) says how far,
+//!   and what holds it is read that far ahead, so nothing it outputs is late.
+
+mod curve;
+mod fx;
+mod mixer;
+mod program;
+mod source;
+mod stretch;
+
+pub use mixer::Mixer;
+pub use program::{PlanError, Program};
+pub use source::{Decoded, Library, Reader};
+
+use kerf_model::time::FLICKS_PER_SECOND;
+use kerf_model::Time;
+
+/// The rate everything is mixed at.
+pub const RATE: u32 = 48_000;
+
+/// The mix is stereo, interleaved.
+pub const CHANNELS: usize = 2;
+
+/// How often, in samples, effect parameters are read again. Counted from the start of the
+/// sequence (or clip) they are keyed to, so a block may start anywhere.
+pub const CONTROL: i64 = 32;
+
+/// Flicks in a sample at [`RATE`]: a whole number.
+pub const FLICKS_PER_SAMPLE: i64 = FLICKS_PER_SECOND / RATE as i64;
+
+/// The sample at [`RATE`] a time falls on, rounded to the nearest.
+pub fn sample_of(time: Time) -> i64 {
+    let flicks = i128::from(time.flicks()) * i128::from(RATE);
+    let per = i128::from(FLICKS_PER_SECOND);
+    ((flicks + per / 2).div_euclid(per)) as i64
+}
+
+/// The time sample `sample` at [`RATE`] starts at.
+pub fn time_of(sample: i64) -> Time {
+    Time::from_flicks(sample * FLICKS_PER_SAMPLE)
+}

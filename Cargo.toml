@@ -25,6 +25,7 @@ members = [
     "crates/compute/kerf-motion",
     "crates/compute/kerf-track",
     "crates/compute/kerf-scopes",
+    "crates/compute/kerf-audio",
     # engine (Layer 2: 4D world, decode, media, compositor, playback, render, recipe, 4D solvers, facade)
     "crates/engine/kerf-media",
     "crates/engine/kerf-decode",

@@ -23,7 +23,6 @@ use crate::qc::{
 };
 use kerf_engine::analysis::loudness::{self, Loudness};
 use kerf_engine::analysis::qc::{self as picture, PictureCheck, PictureQc, QcRange};
-use kerf_engine::program::{compile_program, ProgramOptions};
 use kerf_engine::{CancellationToken, EngineError};
 use kerf_lang::Clock;
 use kerf_model::{Catalog, Project, Sequence, Time};
@@ -660,22 +659,21 @@ fn locate_peak(
     limit: f64,
     cancel: &CancellationToken,
 ) -> Result<Option<PeakStretch>, EngineError> {
-    let heard = kerf_engine::render::ramps::with_sound_with_catalog(project, catalog, cancel);
-    let compiled = compile_program(
-        &heard,
-        catalog,
-        &ProgramOptions {
-            sequence: Some(sequence.id.to_string()),
-            ..ProgramOptions::default()
-        },
-    )
-    .map_err(|error| EngineError::msg(error.to_string()))?;
+    // The mixer reads media where they are: a path the project keeps relative is found in
+    // its folder, as FFmpeg run there finds it.
+    let mut project = project.clone();
+    if dir.is_dir() {
+        project.resolve_paths(catalog, dir);
+    }
+    let sound =
+        kerf_engine::render::program_sound(&project, catalog, Some(sequence.id.as_str()), cancel)?;
     // The program mixes its sound at one rate whatever the media's.
     let rate = kerf_engine::program::SAMPLE_RATE * PEAK_OVERSAMPLE;
     let block = (f64::from(rate) * PEAK_BLOCK_SECONDS).round() as u32;
-    let Some(args) = peak_args(&compiled.argv, rate, block) else {
+    let Some(args) = peak_args(&sound.argv, rate, block) else {
         return Ok(None);
     };
+    sound.ready(cancel)?;
     let blocks = run_ffmpeg_lines(&args, dir, cancel, parse_peaks)?;
     Ok(stretch_over(&blocks, limit))
 }
