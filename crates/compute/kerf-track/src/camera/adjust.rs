@@ -38,7 +38,7 @@ pub struct Options {
     /// where they were; with one, their size about it.
     pub fixed: Vec<bool>,
     /// A camera to stand back where it started once the solve is done, the whole turned and moved
-    /// with it, for a solve with no camera fixed.
+    /// with it, for a solve with no camera fixed. Where a camera or the points stay, it does nothing.
     pub back_to: Option<usize>,
     /// Where the Huber loss turns from square to straight, in pixels.
     pub huber: f64,
@@ -547,9 +547,12 @@ pub fn adjust_with_loss(
     if n == 0 && options.fixed_points {
         return now;
     }
+    // Standing a camera back moves every camera and point with it, so it is done only where
+    // nothing is held: a held camera or held points would be moved off where they were told to stay.
+    let nothing_held = !options.fixed_points && layout.start.iter().all(Option::is_some);
     let back_to = options
         .back_to
-        .filter(|index| *index < cameras.len())
+        .filter(|index| nothing_held && *index < cameras.len())
         .map(|index| (index, cameras[index].view));
     let mut damping = 1e-4;
     for _ in 0..options.iterations {
@@ -1142,6 +1145,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_camera_that_stays_is_not_moved_by_standing_another_back() {
+        let (start_cameras, start_points, sightings) = shaken(17, (8, 120), 0.5);
+        let mut held = free(8, 20, None);
+        held.fixed[3] = true;
+        let mut plain = (start_cameras.clone(), start_points.clone());
+        adjust(&mut plain.0, &mut plain.1, &sightings, &held);
+        held.back_to = Some(0);
+        let (mut cameras, mut points) = (start_cameras.clone(), start_points);
+        adjust(&mut cameras, &mut points, &sightings, &held);
+        assert_eq!(cameras[3].view, start_cameras[3].view);
+        for (camera, was) in cameras.iter().zip(&plain.0) {
+            assert_eq!(camera.view, was.view);
+        }
+        assert_eq!(points, plain.1);
     }
 
     #[test]
