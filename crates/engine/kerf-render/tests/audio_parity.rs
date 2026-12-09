@@ -523,7 +523,10 @@ fn the_mixer_nests_sequences_as_deep_as_a_render_does() {
             "{}  track A2 audio\n    clip t2 seq=n1 src=0s at=0s dur=1s\n",
             holding("n8")
         );
-        cases.push((format!("{depth} deep, and its 8th held too"), project(depth, &top)));
+        cases.push((
+            format!("{depth} deep, and its 8th held too"),
+            project(depth, &top),
+        ));
     }
     // Played from past the end of what it holds (which a document cannot say, but a model
     // edited can hold): not heard at all.

@@ -32,17 +32,22 @@ pub(crate) struct Input {
     reader: Box<dyn Reader>,
     origin: i64,
     reverse: bool,
+    /// Frames kept behind the earliest asked for.
+    keep: i64,
     /// What is held: frames `[base, base + cache.len() / 2)`.
     base: i64,
     cache: Vec<f32>,
 }
 
 impl Input {
-    pub(crate) fn new(reader: Box<dyn Reader>, origin: i64, reverse: bool) -> Self {
+    /// The source from `origin`, forward or backward; keeping what grains reach back to when
+    /// `grains`.
+    pub(crate) fn new(reader: Box<dyn Reader>, origin: i64, reverse: bool, grains: bool) -> Self {
         Self {
             reader,
             origin,
             reverse,
+            keep: if grains { KEEP } else { 0 },
             base: 0,
             cache: Vec::new(),
         }
@@ -52,31 +57,33 @@ impl Input {
         self.base + (self.cache.len() / 2) as i64
     }
 
-    /// Frames `[lo, hi)`, interleaved.
+    /// Frames `[lo, hi)`, interleaved. Read into what it holds, which once as long as it gets
+    /// is not allocated again.
     pub(crate) fn frames(&mut self, lo: i64, hi: i64) -> &[f32] {
         let hi = hi.max(lo);
         if lo < self.base || lo > self.end() {
             self.base = lo;
             self.cache.clear();
-        } else if lo - KEEP > self.base {
-            let drop = lo - KEEP - self.base;
+        } else if lo - self.keep - self.base >= self.keep.max(1) {
+            // Let go of at least as much as is kept, so that what is kept moves seldom.
+            let drop = lo - self.keep - self.base;
             self.cache.drain(..(drop * 2) as usize);
             self.base += drop;
         }
         let end = self.end();
         if hi > end {
-            let count = (hi - end) as usize;
-            let mut read = vec![0.0; count * 2];
+            let held = self.cache.len();
+            self.cache.resize(held + (hi - end) as usize * 2, 0.0);
+            let read = &mut self.cache[held..];
             if self.reverse {
-                self.reader.read(self.origin - hi, &mut read);
+                self.reader.read(self.origin - hi, read);
                 read.reverse();
                 for frame in read.as_chunks_mut::<2>().0 {
                     frame.swap(0, 1);
                 }
             } else {
-                self.reader.read(self.origin + end, &mut read);
+                self.reader.read(self.origin + end, read);
             }
-            self.cache.extend(read);
         }
         let from = ((lo - self.base) * 2) as usize;
         &self.cache[from..from + ((hi - lo) * 2) as usize]

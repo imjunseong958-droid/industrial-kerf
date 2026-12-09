@@ -11,7 +11,7 @@
 
 use crate::curve::{amplitude, number, pan};
 use crate::fx::Chain;
-use crate::program::{BusPlan, Program, SeqPlan, SourcePlan, VoicePlan};
+use crate::program::{Program, SeqPlan, SourcePlan, VoicePlan};
 use crate::source::{Library, Reader};
 use crate::stretch::{Input, Stretch, HOP, WINDOW};
 use crate::{sample_of, time_of, CHANNELS, RATE};
@@ -219,10 +219,6 @@ impl BusNode {
         }
     }
 
-    fn bus(&self) -> &BusPlan {
-        &self.plan.buses[self.index]
-    }
-
     fn pull(&mut self, out: &mut [f32]) {
         let latency = self.chain.latency() as i64;
         if !self.primed {
@@ -238,8 +234,9 @@ impl BusNode {
         if !self.chain.is_empty() {
             self.chain.run(out, self.cursor + latency);
         }
-        let (gain, pan) = (self.bus().gain.clone(), self.bus().pan.clone());
-        level(out, self.cursor, Time::ZERO, &gain, &pan);
+        let plan = self.plan.clone();
+        let bus = &plan.buses[self.index];
+        level(out, self.cursor, Time::ZERO, &bus.gain, &bus.pan);
         self.cursor += (out.len() / CHANNELS) as i64;
     }
 }
@@ -326,6 +323,8 @@ struct VoiceNode {
     /// The sample its source is read at next: `cursor` plus its effects' latency.
     reading: i64,
     primed: bool,
+    /// What it made for the last block.
+    sound: Vec<f32>,
 }
 
 /// What a voice reads when its media or nested sequence has nothing to give.
@@ -387,7 +386,8 @@ impl VoiceNode {
         let chain = Chain::new(&voice.effects, voice.start);
         let hi = voice.hi;
         Self {
-            input: Input::new(reader, origin, reverse),
+            // Grains reach back; a clip read sample for sample never does.
+            input: Input::new(reader, origin, reverse, !direct),
             plan,
             at,
             play,
@@ -397,6 +397,7 @@ impl VoiceNode {
             hi,
             reading: open,
             primed: false,
+            sound: Vec::new(),
         }
     }
 
@@ -447,7 +448,9 @@ impl VoiceNode {
             }
         }
         let frames = end - self.cursor;
-        let mut sound = vec![0.0; frames as usize * CHANNELS];
+        // Kept from block to block, so that a block once as long allocates nothing.
+        let mut sound = std::mem::take(&mut self.sound);
+        sound.resize(frames as usize * CHANNELS, 0.0);
         let reading = self.reading;
         self.source(&mut sound);
         if !self.chain.is_empty() {
@@ -473,6 +476,7 @@ impl VoiceNode {
         for (out, sample) in out[into..].iter_mut().zip(&sound) {
             *out += *sample;
         }
+        self.sound = sound;
         self.cursor = end;
     }
 }
@@ -490,7 +494,10 @@ fn position(voice: &VoicePlan, k: i64) -> f64 {
 /// library it reads, and the sample it is mixed from: each the same whichever mixer made it.
 /// Each holds its plan and library, so no other takes their place while it is kept.
 #[derive(Default)]
-pub(crate) struct Held(Mutex<HashMap<(usize, usize, i64), Arc<Mutex<Mix>>>>);
+pub(crate) struct Held(Mutex<HashMap<MixKey, Arc<Mutex<Mix>>>>);
+
+/// Where a nested plan and a library are held, and the sample a mix of them starts at.
+type MixKey = (usize, usize, i64);
 
 /// A nested sequence's mix, rendered forward from `floor` as far as it is read.
 struct Mix {

@@ -92,9 +92,8 @@ impl Biquad {
     /// nought once it decays past hearing ([`super::flushed`]), so silence stays cheap.
     pub(crate) fn tick(&mut self, channel: usize, x: f64) -> f64 {
         let [x1, x2, y1, y2] = self.state[channel];
-        let y = super::flushed(
-            self.b0 * x + self.b1 * x1 + self.b2 * x2 - self.a1 * y1 - self.a2 * y2,
-        );
+        let y =
+            super::flushed(self.b0 * x + self.b1 * x1 + self.b2 * x2 - self.a1 * y1 - self.a2 * y2);
         self.state[channel] = [x, x1, y, y1];
         y
     }

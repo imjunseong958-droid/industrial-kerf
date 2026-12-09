@@ -115,11 +115,13 @@ impl EffectPlan {
 
     /// The value of each parameter at `at`; 0 for one that is not a number (an expression that
     /// divides by nought), which each effect then keeps inside its range.
-    fn values(&self, at: Time) -> Vec<f64> {
-        self.params
-            .iter()
-            .map(|param| finite(number(param, at, 0.0)))
-            .collect()
+    fn values(&self, at: Time, into: &mut Vec<f64>) {
+        into.clear();
+        into.extend(
+            self.params
+                .iter()
+                .map(|param| finite(number(param, at, 0.0))),
+        );
     }
 
     /// Whether parameter `index` is one number all through, and that number.
@@ -173,21 +175,28 @@ pub(crate) struct Effect {
     /// The sample of `origin`, which parameters are read again every CONTROL samples from.
     zero: i64,
     varies: bool,
-    /// The values last set; `None` before the first.
-    values: Option<Vec<f64>>,
+    /// The values last set, once they are.
+    set: bool,
+    values: Vec<f64>,
+    /// The values read at the latest control point, held so that reading them allocates
+    /// nothing.
+    read: Vec<f64>,
     processor: Box<dyn Processor>,
 }
 
 impl Effect {
     /// `plan` running, its parameters keyed to times counted from sample `origin`'s time.
     pub(crate) fn new(plan: &EffectPlan, origin: Time) -> Self {
+        let count = plan.params.len();
         Self {
             varies: plan.params.iter().any(Param::varies),
             processor: processor(plan),
             plan: plan.clone(),
             origin,
             zero: crate::sample_of(origin),
-            values: None,
+            set: false,
+            values: Vec::with_capacity(count),
+            read: Vec::with_capacity(count),
         }
     }
 
@@ -198,10 +207,10 @@ impl Effect {
     /// Run on interleaved stereo `frames`, the first of which is sample `at` of the sequence.
     pub(crate) fn run(&mut self, frames: &mut [f32], at: i64) {
         if !self.varies {
-            if self.values.is_none() {
-                let values = self.plan.values(Time::ZERO);
-                self.processor.set(&values);
-                self.values = Some(values);
+            if !self.set {
+                self.plan.values(Time::ZERO, &mut self.values);
+                self.processor.set(&self.values);
+                self.set = true;
             }
             self.processor.run(frames);
             return;
@@ -213,11 +222,12 @@ impl Effect {
             // Up to the next multiple of CONTROL counted from the origin's sample.
             let phase = (n - self.zero).rem_euclid(CONTROL);
             let until = (done + CONTROL - phase).min(total);
-            if self.values.is_none() || phase == 0 {
-                let values = self.plan.values(time_of(n) - self.origin);
-                if self.values.as_ref() != Some(&values) {
-                    self.processor.set(&values);
-                    self.values = Some(values);
+            if !self.set || phase == 0 {
+                self.plan.values(time_of(n) - self.origin, &mut self.read);
+                if !self.set || self.read != self.values {
+                    self.processor.set(&self.read);
+                    std::mem::swap(&mut self.read, &mut self.values);
+                    self.set = true;
                 }
             }
             self.processor
@@ -278,6 +288,35 @@ pub(crate) fn flushed(value: f64) -> f64 {
 }
 
 /// The value of a number as FFmpeg reads one Kerf writes with six decimals.
+/// Written into a buffer on the stack, so that an effect whose parameters move allocates
+/// nothing as it plays.
 pub(crate) fn printed(value: f64) -> f64 {
-    format!("{value:.6}").parse().unwrap_or(value)
+    use std::fmt::Write;
+    /// Room for any `f64` with six decimals: 309 digits before the point at most.
+    struct Line {
+        bytes: [u8; 330],
+        len: usize,
+    }
+    impl Write for Line {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            let end = self.len + text.len();
+            self.bytes
+                .get_mut(self.len..end)
+                .ok_or(std::fmt::Error)?
+                .copy_from_slice(text.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+    let mut line = Line {
+        bytes: [0; 330],
+        len: 0,
+    };
+    if write!(line, "{value:.6}").is_err() {
+        return value;
+    }
+    std::str::from_utf8(&line.bytes[..line.len])
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(value)
 }

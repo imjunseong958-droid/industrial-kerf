@@ -438,8 +438,7 @@ impl<'a> Planner<'a> {
                     return self.leave(deep, true);
                 }
                 let Some(nested) = self.project.sequence(sequence.as_str()) else {
-                    let missing =
-                        format!("clip `{}` uses missing sequence `{sequence}`", clip.id);
+                    let missing = format!("clip `{}` uses missing sequence `{sequence}`", clip.id);
                     return self.leave(PlanError::Invalid(missing), false);
                 };
                 let key = (sequence.clone(), clip.angle.clone());

@@ -35,19 +35,21 @@ impl Echo {
     fn new(echoes: Echoes) -> Self {
         Self {
             echoes,
-            taps: Vec::new(),
+            taps: Vec::with_capacity(6),
             history: Vec::new(),
             at: 0,
         }
     }
 
-    /// Make the ring hold `frames`, keeping what it holds in order.
+    /// Make the ring hold `frames`, keeping what it holds in order. It grows at least twofold,
+    /// so that a delay drawn out a little at a time seldom grows it.
     fn hold(&mut self, frames: usize) {
         if frames <= self.history.len() {
             return;
         }
-        let mut grown = vec![[0.0; 2]; frames];
         let old = self.history.len();
+        let frames = frames.max(2 * old);
+        let mut grown = vec![[0.0; 2]; frames];
         for back in 1..=old {
             grown[(frames - back) % frames] = self.history[(self.at + old - back) % old];
         }
@@ -63,36 +65,35 @@ fn samples(ms: f64) -> usize {
 
 impl Processor for Echo {
     fn set(&mut self, values: &[f64]) {
-        self.taps = match self.echoes {
+        // Into the taps it has, which hold six at most, so that a change allocates nothing.
+        self.taps.clear();
+        match self.echoes {
             Echoes::Delay => {
                 let time = values[0].clamp(1.0, 5000.0);
                 let feedback = values[1].clamp(0.0, 0.9);
                 let mix = values[2].clamp(0.0, 1.0);
-                (1..=6)
-                    .map(|index| (time * f64::from(index), feedback.powi(index) * mix))
-                    .filter(|(at, level)| *at <= 90_000.0 && *level >= 0.01)
-                    .map(|(at, level)| (samples(at), printed(level)))
-                    .collect()
+                self.taps.extend(
+                    (1..=6)
+                        .map(|index| (time * f64::from(index), feedback.powi(index) * mix))
+                        .filter(|(at, level)| *at <= 90_000.0 && *level >= 0.01)
+                        .map(|(at, level)| (samples(at), printed(level))),
+                );
             }
             Echoes::Reverb => {
                 let size = values[0].clamp(0.0, 1.0);
                 let mix = values[1].clamp(0.0, 1.0);
                 if mix > 0.0 {
                     let base = 12.0 + size * 60.0;
-                    [1.0, 1.7, 2.3, 3.1, 4.3, 5.9]
-                        .iter()
-                        .map(|step: &f64| {
+                    self.taps
+                        .extend([1.0, 1.7, 2.3, 3.1, 4.3, 5.9].iter().map(|step: &f64| {
                             (
                                 samples(base * step),
                                 printed(mix * (0.8 + size * 0.15).powf(step * 2.0)),
                             )
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
+                        }));
                 }
             }
-        };
+        }
         let longest = self.taps.iter().map(|(delay, _)| *delay).max().unwrap_or(0);
         self.hold(longest + 1);
     }

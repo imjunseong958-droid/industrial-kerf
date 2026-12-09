@@ -39,6 +39,10 @@ pub(crate) struct Denoise {
     /// that one is there for every frame that comes in before the window it is in is done.
     ready: std::collections::VecDeque<f32>,
     gains: Vec<f64>,
+    /// Each channel's spectrum of the window, and their power together: held from window to
+    /// window, so that a window allocates nothing.
+    spectra: [(Vec<f64>, Vec<f64>); 2],
+    power: Vec<f64>,
     fft: Fft,
 }
 
@@ -57,6 +61,8 @@ impl Denoise {
             filled: 0,
             ready: std::iter::repeat_n(0.0, HOP * 2).collect(),
             gains: vec![1.0; BINS],
+            spectra: std::array::from_fn(|_| (vec![0.0; SIZE], vec![0.0; SIZE])),
+            power: vec![0.0; BINS],
             fft: Fft::new(SIZE),
         }
     }
@@ -64,22 +70,22 @@ impl Denoise {
     /// Run one window over the input held, and move the finished frames to `ready`.
     fn window(&mut self) {
         let energy: f64 = self.window.iter().map(|w| w * w).sum();
-        let mut spectra = Vec::with_capacity(2);
-        let mut power = vec![0.0; BINS];
-        for input in &self.input {
+        let power = &mut self.power;
+        power.fill(0.0);
+        for (input, (re, im)) in self.input.iter().zip(&mut self.spectra) {
             let (newer, older) = input.split_at(self.head);
-            let mut re: Vec<f64> = older
-                .iter()
-                .chain(newer)
+            for ((into, x), w) in re
+                .iter_mut()
+                .zip(older.iter().chain(newer))
                 .zip(&self.window)
-                .map(|(x, w)| x * w)
-                .collect();
-            let mut im = vec![0.0; SIZE];
-            self.fft.run(&mut re, &mut im);
+            {
+                *into = x * w;
+            }
+            im.fill(0.0);
+            self.fft.run(re, im);
             for (bin, power) in power.iter_mut().enumerate() {
                 *power += (re[bin] * re[bin] + im[bin] * im[bin]) / 2.0;
             }
-            spectra.push((re, im));
         }
         let noise = self.noise * energy;
         for (bin, gain) in self.gains.iter_mut().enumerate() {
@@ -95,7 +101,7 @@ impl Denoise {
                 *gain + (wanted - *gain) * 0.5
             };
         }
-        for (channel, (mut re, mut im)) in spectra.into_iter().enumerate() {
+        for (channel, (re, im)) in self.spectra.iter_mut().enumerate() {
             for bin in 0..BINS {
                 re[bin] *= self.gains[bin];
                 im[bin] *= self.gains[bin];
@@ -108,7 +114,7 @@ impl Denoise {
             for value in im.iter_mut() {
                 *value = -*value;
             }
-            self.fft.run(&mut re, &mut im);
+            self.fft.run(re, im);
             let output = &mut self.output[channel];
             for (at, value) in re.iter().enumerate() {
                 output[at] += value / SIZE as f64 * self.window[at] / 1.5;
