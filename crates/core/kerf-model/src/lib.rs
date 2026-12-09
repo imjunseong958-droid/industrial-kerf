@@ -5,6 +5,7 @@
 //! and writes projects through this crate; text and wire formats live outside.
 
 pub mod catalog;
+pub mod clock;
 pub mod diag;
 pub mod expr;
 mod features;
@@ -20,8 +21,12 @@ pub mod time;
 pub mod time_map;
 pub mod validate;
 pub mod value;
+pub mod world;
 
 pub use catalog::{Area, Catalog, Domain, Engine, FxDef, FxKind, ParamDef, ParamType};
+pub use clock::{
+    continuity, Affine, ClockMorphism, ClockReading, Continuity, FrameAsk, PastEnd, TimeChain,
+};
 pub use diag::{Diagnostic, Missing, MissingKind, Severity, Span};
 pub use expr::{AudioBand, AudioTable, AudioTrackCurve};
 pub use features::parse_features;
@@ -40,8 +45,9 @@ pub use ops::{
 pub use path::{parse_moves, parse_path_points, parse_points, MotionPath, PathPoint};
 pub use speed::{Ramp, RampKey, Speed};
 pub use time::{Rate, Ratio, Time, TimeError};
-pub use time_map::{PastEnd, TimeChain, TimeMap};
+pub use time_map::TimeMap;
 pub use validate::validate;
+pub use world::{EntityRole, World};
 
 /// The effect that gives a `gen=shape` clip another outline. It draws no pass of its own: the shape
 /// reads it where it draws.

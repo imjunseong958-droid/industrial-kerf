@@ -176,6 +176,53 @@ impl Validator<'_> {
             .push(Diagnostic::warning(code, message).entity(entity));
     }
 
+    /// A sequence's world holds finite numbers, a rate and a length above nothing, and keeps
+    /// each object and each light it wrote on its own once. What it keeps of a clip that is not
+    /// there is read by no one, and is no error.
+    fn world(&mut self, sequence: &Sequence) {
+        let Some(world) = &sequence.world else {
+            return;
+        };
+        let id = &sequence.id;
+        if crate::world::numbers(world).any(|number| !number.is_finite()) {
+            self.error(
+                "world.number",
+                id,
+                format!("the world of sequence `{id}` holds a number that is not finite"),
+            );
+        }
+        if world.fps.is_some_and(|fps| fps <= 0.0) || world.seconds.is_some_and(|s| s <= 0.0) {
+            self.error(
+                "world.clock",
+                id,
+                format!("the world of sequence `{id}` has a rate or a length of nothing"),
+            );
+        }
+        let mut seen = HashSet::new();
+        for entity in &world.entities {
+            if !seen.insert(&entity.id) {
+                self.error(
+                    "world.duplicate",
+                    &entity.id,
+                    format!("the world of sequence `{id}` keeps `{}` twice", entity.id),
+                );
+            }
+        }
+        let mut seen = HashSet::new();
+        for light in &world.auto_lights {
+            if !seen.insert(&light.id) {
+                self.error(
+                    "world.duplicate",
+                    &light.id,
+                    format!(
+                        "the world of sequence `{id}` names `{}` twice among the lights it wrote",
+                        light.id
+                    ),
+                );
+            }
+        }
+    }
+
     fn ids(&mut self) {
         let project = self.project;
         let mut seen = HashMap::<&str, &str>::new();
@@ -410,6 +457,7 @@ impl Validator<'_> {
 
     fn sequence(&mut self, sequence: &Sequence) {
         self.buses(sequence);
+        self.world(sequence);
         let id = &sequence.id;
         if sequence.width == 0 || sequence.height == 0 || sequence.sample_rate == 0 {
             self.error(

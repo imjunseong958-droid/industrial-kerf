@@ -3,12 +3,14 @@
 //! Kerf's symplectic/XPBD physics operates strictly **zero-model by default** — deterministic,
 //! offline, and exact. Where a problem asks more than that (fast equilibrium finding for stiff
 //! nonlinear potentials such as NeDO-style neural descent optimizers, generative synthesis, or
-//! future 4D spatial acoustics), external models plug in strictly through the three traits
+//! future 4D spatial acoustics), external models plug in strictly through the traits
 //! defined here:
 //!
 //! - [`PhysicsOptimizer`]: variational incremental-potential minimization ($\nabla E(q^*) = 0$)
 //!   with [`MonotoneGuardedOptimizer`] enforcing strict Lyapunov energy decrease ($E(q) \le E(q_0)$).
 //! - [`RenderOracle`]: generative guide/video/inpaint synthesis bridged to `kerf-generate-api`.
+//! - [`PosteriorOracle`]: a render model that makes frames from the engine's packets, frame by
+//!   frame in a session or a `.kpb2` file at a time (Posterior v2), whichever model it is.
 //! - [`AudioOracle`]: future 4D spatial audio & acoustic rendering coupled to camera `Se3`.
 
 #![cfg_attr(
@@ -38,7 +40,9 @@ pub use physics::{
 };
 pub use registry::{OracleManifest, OracleRegistry};
 #[cfg(feature = "render")]
-pub use render::{GeneratorRenderOracle, RenderOracle};
+pub use render::{
+    stream_clock, GeneratorRenderOracle, PosteriorOracle, PosteriorSession, RenderOracle, SlabPut,
+};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

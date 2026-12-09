@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The Kerf generation API, version 1: what a model is asked and what it takes, the one place both Kerf and a generation server read it from"
+description = "The Kerf generation API, version 1, and Posterior v2: what a model is asked and what it takes, the one place both Kerf and a generation server read it from"
 
 [dependencies]
 # The names a `generate` line hands a model by are read with the line, in kerf-model.
@@ -12,7 +12,10 @@ kerf-model = { path = "../kerf-model" }
 kerf-protocol = { path = "../kerf-protocol" }
 kerf-sidecar = { path = "../kerf-sidecar" }
 serde = { workspace = true, features = ["derive"] }
+# A `.kpb2` tensor and a slab are named by the SHA-256 of their bytes.
+hex.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

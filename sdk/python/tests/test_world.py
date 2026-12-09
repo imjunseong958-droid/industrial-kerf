@@ -28,7 +28,7 @@ from unittest import mock
 
 import kerf
 import kerf.world as kw
-from kerf import SE3, CameraKey, Scene3D, World, WorldCamera, WorldObject, read_glb
+from kerf import SE3, CameraKey, Scene3D, World, WorldCamera, WorldObject
 from kerf.project import _find_kerf_bin
 
 try:
@@ -373,6 +373,13 @@ def asset_names(root: str | Path) -> set[str]:
     return {p.name for p in assets.iterdir()} if assets.is_dir() else set()
 
 
+# What an object has that a clip has a word for, which a world block therefore never says.
+WORLD_FIELDS = (
+    "kind", "tall_world", "scale", "opacity", "visible", "material_mode", "physics",
+    "title_text", "title_color", "title_size",
+)
+
+
 def clip_line(doc: str, clip_id: str) -> str:
     found = re.search(rf"^\s*clip {re.escape(clip_id)} .*$", doc, re.M)
     if found is None:
@@ -476,8 +483,9 @@ class SavedForm(WorldCase):
             self.assertIsNotNone(named, f"unexpected file `{rel}`")
             self.assertEqual(named.group(2), hashlib.sha256((self.tmp / rel).read_bytes()).hexdigest()[:12], rel)
             owners.append(named.group(1))
-        # One file per mesh object (the title has none) and the world anchor.
-        self.assertEqual(sorted(owners), ["actor", "ghost", "lost", "prop", "stage", "world"])
+        # One file per mesh object (the title has none). What no clip can say is the sequence's
+        # world block, in the document itself.
+        self.assertEqual(sorted(owners), ["actor", "ghost", "lost", "prop", "stage"])
         doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
         for obj in w.objects:
             if obj.kind != "title_3d":
@@ -486,7 +494,8 @@ class SavedForm(WorldCase):
         # The model made elsewhere is copied in, byte for byte.
         self.assertEqual(w.obj("actor").glb_path.read_bytes(), made_elsewhere(2).read_bytes())
         self.assertIn("enabled=false", clip_line(doc, "ghost"))
-        self.assertIn("enabled=false", clip_line(doc, "world_meta"))
+        self.assertRegex(doc, r"\nsequence main [^\n]*\n  world[^\n]*\n    ")
+        self.assertNotIn("world_meta", doc)
         self.assertNotIn("enabled=false", clip_line(doc, "actor"))
 
     def test_what_a_clip_declares_never_writes_a_glb_and_a_new_model_gets_a_new_name(self):
@@ -572,9 +581,9 @@ class Invariants(WorldCase):
                 root = self.tmp / build.__name__
                 a = build(root)
                 a.save()
-                names = asset_names(root)
-                self.assertEqual(len(names), 1 if anchored else 0, names)
-                self.assertTrue(all(re.fullmatch(r"world_[0-9a-f]{12}\.glb", n) for n in names), names)
+                self.assertEqual(asset_names(root), set())
+                doc = (root / "project.kerf").read_text(encoding="utf-8")
+                self.assertEqual(bool(re.search(r"^  world\b", doc, re.M)), anchored, doc)
                 b = World.load(root)
                 assert_worlds_equal(a, b)
                 first = stamp(root)
@@ -626,7 +635,9 @@ class Invariants(WorldCase):
         a.save()
         names = asset_names(self.tmp)
         doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
-        self.assertNotIn("roughness", doc)  # an unlit clip does not say them: only the anchor can
+        # An unlit clip does not say them: only the sequence's world can.
+        self.assertNotIn("roughness", "\n".join(line for line in doc.splitlines() if line.lstrip().startswith("set ")))
+        self.assertIn("has emissive=1.25 metallic=0.81 roughness=0.37", doc)
 
         b = World.load(self.tmp)
         assert_worlds_equal(a, b)
@@ -725,7 +736,7 @@ class Invariants(WorldCase):
         out = fresh.stage_proposal(dry_run=True)
         self.assertEqual(stamp(self.tmp / "fresh", runtime=True), before)
         self.assertEqual((out["ok"], out["mode"], out["dry_run"]), (True, "proposal_dry_run", True))
-        self.assertEqual(sorted(n.split("_")[0] for n in out["new_assets"]), ["assets/actor", "assets/world"])
+        self.assertEqual(sorted(n.split("_")[0] for n in out["new_assets"]), ["assets/actor"])
         self.assertIn("clip actor", out["diff"])
         empty = World(out_dir=self.tmp / "empty")
         empty.add_title("t", "T")
@@ -736,10 +747,10 @@ class Invariants(WorldCase):
         saved.save()
         before = stamp(self.tmp / "saved", runtime=True)
         saved.add_scene3d("stage", made_elsewhere(4), pos=(0.0, 0.0, 0.6), height=0.6)  # a new model: a new `.glb`
-        saved.obj("ttl").offset_se3(dx=0.1)  # an edit to an object without a `.glb`: a new anchor
+        saved.obj("ttl").offset_se3(dx=0.1)  # an edit to an object without a `.glb`: no file
         out = saved.stage_proposal(dry_run=True)
         self.assertEqual(stamp(self.tmp / "saved", runtime=True), before)
-        self.assertEqual(sorted(n.split("_")[0] for n in out["new_assets"]), ["assets/stage", "assets/world"])
+        self.assertEqual(sorted(n.split("_")[0] for n in out["new_assets"]), ["assets/stage"])
         self.assertFalse([n for n in out["new_assets"] if (self.tmp / "saved" / n).exists()])
         self.assertIn("stage", out["diff"])
         # The dry run did not settle anything in the world either: a real save still writes them.
@@ -759,12 +770,12 @@ class Invariants(WorldCase):
 
         edited = World.load(self.tmp)
         edited.add_scene3d("stage", made_elsewhere(4), pos=(0.0, 0.0, 0.6), height=0.6)  # a new object `.glb`
-        edited.obj("ttl").offset_se3(dx=0.1)  # a new anchor
+        edited.obj("ttl").offset_se3(dx=0.1)  # a new world block, and no file
         edited.obj("actor").offset_se3(dx=0.2)
         edited.camera.compose_delta(orbit_yaw=4.0)
         staged = edited.stage_proposal(kerfd=kerfd_bin)
         self.assertEqual((staged["ok"], staged["mode"], staged["status"]), (True, "proposal", "awaiting_review"))
-        self.assertEqual(sorted(n.split("_")[0] for n in staged["new_assets"]), ["assets/stage", "assets/world"])
+        self.assertEqual(sorted(n.split("_")[0] for n in staged["new_assets"]), ["assets/stage"])
         during = stamp(self.tmp)
         self.assertEqual(during["project.kerf"], before["project.kerf"])
         self.assertEqual(sorted(set(during) - set(before)), sorted(staged["new_assets"]))
@@ -910,9 +921,12 @@ class Invariants(WorldCase):
         changed = self.tmp.with_name(self.tmp.name + "_changed")
         shutil.copytree(self.tmp, changed, ignore=shutil.ignore_patterns(".kerf*"))
         self.addCleanup(shutil.rmtree, changed, True)
-        doc = (changed / "project.kerf").read_text(encoding="utf-8")
-        self.assertEqual(doc.count("intensity=1.1 "), 1)
-        (changed / "project.kerf").write_text(doc.replace("intensity=1.1 ", "intensity=1.1004 "), encoding="utf-8")
+        lines = (changed / "project.kerf").read_text(encoding="utf-8").split("\n")
+        # The light's clip, not what the world says the SDK wrote it as.
+        said = [i for i, line in enumerate(lines) if line.lstrip().startswith("set ") and "intensity=1.1 " in line]
+        self.assertEqual(len(said), 1)
+        lines[said[0]] = lines[said[0]].replace("intensity=1.1 ", "intensity=1.1004 ")
+        (changed / "project.kerf").write_text("\n".join(lines), encoding="utf-8")
         lit = World.load(changed)
         self.assertEqual(len(lit.lights), 2)
         self.assertEqual(
@@ -996,11 +1010,11 @@ class RoundTrips(WorldCase):
                 root = self.tmp / f"s{seed}"
                 a = random_world(seed, root)
                 a.save()
-                # The clips say every parameter they have a word for: the anchor repeats none.
-                for name in asset_names(root):
-                    if name.startswith("world_"):
-                        said = read_glb(root / "assets" / name).asset_extras["kerf"].get("objects") or {}
-                        self.assertEqual([oid for oid, rec in said.items() if "fields" in rec], [])
+                # The clips say every parameter they have a word for: the world repeats none.
+                doc = (root / "project.kerf").read_text(encoding="utf-8")
+                for line in doc.splitlines():
+                    if line.lstrip().startswith("has "):
+                        self.assertFalse(set(re.findall(r"(\w+)=", line)) & set(WORLD_FIELDS), line)
                 b = World.load(root)
                 assert_worlds_equal(a, b)
                 first = stamp(root)
@@ -1074,11 +1088,11 @@ class RoundTrips(WorldCase):
         World.load(self.tmp).save()
         self.assertEqual(stamp(self.tmp), first)
 
-    def test_what_the_anchor_keeps_for_a_clip_yields_to_an_edit_of_that_clip(self):
-        """A clip drawn unlit, or with no collider, does not say its PBR or physics numbers: the
-        anchor keeps them. Once the document says them, the document is what loads, and a save
-        writes the document's numbers back, not the anchor's. A parameter nobody touched keeps
-        what the anchor holds for it."""
+    def test_what_the_world_keeps_for_a_clip_yields_to_an_edit_of_that_clip(self):
+        """A clip drawn unlit, or with no collider, does not say its PBR or physics numbers: its
+        sequence's world keeps them. Once the clip says them, the clip is what loads, and a save
+        writes the clip's numbers back, not the world's. A parameter nobody touched keeps what
+        the world holds for it."""
         rnd = random.Random(5)
         for case in range(20):
             with self.subTest(case=case):
@@ -1332,6 +1346,148 @@ class WithKerf(WorldCase):
             self.assertAlmostEqual(onset, click, delta=0.03)
         self.assertEqual((read["duration_s"], read["fps"], read["frames"]), (4.0, 30.0, 120))
         self.assertGreater(read["bpm"], 0.0)
+
+    def test_relight_puts_each_light_where_light_rig_puts_it_whatever_the_frames_shape(self):
+        """`World.relight` and `Sequence.light_rig` place one rig: in a frame of any shape the
+        engine reads each light of either at the same place in the world (a light clip's `x`
+        counts widths of the frame, a world's heights)."""
+        self.need_kerf()
+        for size in ((1280, 720), (720, 720)):
+            for preset in ("studio", "dramatic", "sunset", "neon"):
+                with self.subTest(size=size, preset=preset):
+                    rig_dir = self.tmp / f"rig_{size[0]}_{preset}"
+                    proj = kerf.Project("rig", dir=rig_dir, size=size)
+                    seq = proj.sequence("main")
+                    seq.camera("cam")
+                    seq.light_rig(preset, prefix="relight")
+                    proj.save()
+                    relit_dir = self.tmp / f"relit_{size[0]}_{preset}"
+                    World(size=size, out_dir=relit_dir).relight(preset).save()
+
+                    def places(folder: Path) -> dict[str, list[float]]:
+                        sheet = json.loads(self.kerf("world", "sheet", str(folder)))
+                        return {light["id"]: light["pos"] for light in sheet["lights"]}
+
+                    self.assertEqual(places(relit_dir), places(rig_dir))
+
+    def test_a_world_kept_in_an_anchor_clip_loads_as_it_did_and_is_saved_as_a_document_says_it_now(self):
+        """A world a Kerf of before saved kept what its clips could not say in the `.glb` of a
+        disabled `world_meta` clip, and named an environment shell `bg_shell...`. It loads as it
+        did; a save writes it in the sequence's `world` block, with the shell's role, and takes
+        the clip away; and it loads as the same world again."""
+        self.need_kerf()
+        anchor = Scene3D(
+            name="world",
+            asset_extras={
+                "kerf": {
+                    "schema": "kerf.world.v2",
+                    "duration_s": 1.3,
+                    "camera_base_keys": [{"t": 0.0, "x": 0.0, "y": 0.0, "z": -0.5, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0}],
+                    "objects": {"hero": {"retime": [2.0, 0.1]}},
+                }
+            },
+        )
+        (self.tmp / "assets").mkdir()
+        (self.tmp / "assets/world_old.glb").write_bytes(anchor.to_glb_bytes())
+        (self.tmp / "assets/sky.glb").write_bytes(triangle(5).to_glb_bytes())
+        (self.tmp / "assets/hero.glb").write_bytes(triangle(2).to_glb_bytes())
+        (self.tmp / "project.kerf").write_text(
+            "kerf 1\n"
+            'project name="old"\n'
+            "sequence main rate=24 size=320x180 audio=48000\n"
+            "  track CAM video\n"
+            "    clip cam gen=camera@1 at=0f dur=31f\n"
+            "      set x=0 y=0 z=0 pan=10 tilt=0 roll=0 fov=40\n"
+            "  track V1 video\n"
+            "    clip bg_shell_sky gen=mesh@1 at=0f dur=31f\n"
+            '      set file="assets/sky.glb" height=3 z=3 three_d=true unlit=true\n'
+            "  track V2 video\n"
+            "    clip hero gen=mesh@1 at=0f dur=31f\n"
+            '      set file="assets/hero.glb" height=0.5 z=0.5 three_d=true unlit=true\n'
+            "  track META video\n"
+            "    clip world_meta gen=mesh@1 at=0f dur=31f enabled=false\n"
+            '      set file="assets/world_old.glb"\n',
+            encoding="utf-8",
+        )
+        old = World.load(self.tmp)
+        self.assertEqual(old.duration_s, 1.3)
+        self.assertEqual((old.obj("hero").time_scale, old.obj("hero").time_offset), (2.0, 0.1))
+        self.assertTrue(old.camera.delta_applied)
+        self.assertEqual(old.camera._base_keys[0].pan, 5.0)
+        self.assertEqual((old.obj("bg_shell_sky").role, old.obj("hero").role), ("shell", "foreground"))
+        sheet = json.loads(self.kerf("world", "sheet", str(self.tmp)))
+
+        old.save()
+        doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
+        self.assertNotIn("world_meta", doc)
+        self.assertIn("\n  world seconds=1.3\n", doc)
+        self.assertIn("\n    object hero retime=2,0.1\n", doc)
+        self.assertIn("role=shell", clip_line(doc, "bg_shell_sky"))
+        self.assertNotIn("role=", clip_line(doc, "hero"))
+        assert_worlds_equal(old, World.load(self.tmp))
+        self.assertEqual(json.loads(self.kerf("world", "sheet", str(self.tmp))), sheet)
+
+    def test_an_environment_shell_is_a_mesh_whose_role_says_so(self):
+        """A mesh's role is the world's word for what it is, kept by its clip whatever its id:
+        a shell or a plate is written `role=`, comes back after a load, and an edit to it
+        writes the role, not an id. A mesh given no role and named as a shell was before roles
+        (`bg_shell...`) is one still, as it was for a script of before."""
+        self.need_kerf()
+        w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
+        w.add_scene3d("sky", triangle(5), pos=(0.0, 0.0, 3.0), height=3.0).role = "shell"
+        w.add_scene3d("far", triangle(3), pos=(0.0, 0.0, 2.0), height=1.0).role = "plate"
+        w.add_scene3d("bg_shell_room", triangle(4), pos=(0.0, 0.0, 2.5), height=2.0)
+        w.add_scene3d("bg_shell_actor", triangle(2), pos=(0.0, 0.0, 0.5), height=0.5).role = "foreground"
+        w.save()
+        doc = (self.tmp / "project.kerf").read_text(encoding="utf-8")
+        self.assertIn("role=shell", clip_line(doc, "sky"))
+        self.assertIn("role=plate", clip_line(doc, "far"))
+        self.assertIn("role=shell", clip_line(doc, "bg_shell_room"))
+        # Named as a shell was before roles, but a thing in front: the document says so.
+        self.assertIn("role=foreground", clip_line(doc, "bg_shell_actor"))
+        b = World.load(self.tmp)
+        ids = ("sky", "far", "bg_shell_room", "bg_shell_actor")
+        self.assertEqual([b.obj(i).role for i in ids], ["shell", "plate", "shell", "foreground"])
+        b.obj("far").role = "foreground"
+        script = b.to_edit_script(self.tmp / "project.kerf")
+        self.assertIn("set far role=foreground", script)
+        with self.assertRaisesRegex(ValueError, "role"):
+            WorldObject(id="x", kind="python_3d", role="backdrop")
+
+    def test_a_project_reads_back_with_the_same_roles_written_whole_or_as_an_edit(self):
+        """A `Project`'s clips have one role whichever way it is written: as a whole document
+        (`to_kerf`) or as an edit of one already there (`to_edit_script`). A mesh given no role
+        and named `bg_shell...` is a shell either way, as before roles."""
+        self.need_kerf()
+
+        def build(folder: Path) -> kerf.Project:
+            proj = kerf.Project("roles", dir=folder, size=(320, 180))
+            seq = proj.sequence("main")
+            seq.mesh("bg_shell_room", kind="room", height=4.0, z=2.0, track="V1")
+            seq.mesh("prop", kind="box", height=0.5, z=1.0, track="V2")
+            seq.mesh("far", kind="box", height=1.0, z=3.0, track="V3", role="plate")
+            seq.mesh("bg_shell_actor", kind="box", height=0.5, z=0.5, track="V4", role="foreground")
+            return proj
+
+        def roles(doc: Path) -> dict[str, str]:
+            view = kerf.read_project(doc)
+            return {
+                clip["id"]: clip.get("role", "foreground")
+                for seq in view["sequences"]
+                for track in seq["tracks"]
+                for clip in track["clips"]
+            }
+
+        whole = self.tmp / "whole"
+        build(whole).save()
+        edited = self.tmp / "edited"
+        edited.mkdir()
+        (edited / "project.kerf").write_text('kerf 1\nproject name="roles"\n', encoding="utf-8")
+        script = build(edited).to_edit_script(edited / "project.kerf")
+        self.kerf("edit", str(edited / "project.kerf"), "--script", "-", input_text=script)
+        want = {"bg_shell_room": "shell", "prop": "foreground", "far": "plate", "bg_shell_actor": "foreground"}
+        self.assertEqual(roles(whole / "project.kerf"), want)
+        self.assertEqual(roles(edited / "project.kerf"), want)
 
     def test_the_engine_reads_a_title_of_any_characters(self):
         """The document of such titles is one the engine takes, which ends a line at a newline

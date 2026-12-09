@@ -247,6 +247,18 @@ impl Landing {
     }
 }
 
+/// The lossless AOVs of a program's meshes at a moment ([`Compositor::mesh_aovs`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshAovs {
+    /// Each pixel's, as [`SurfacePixel`] says: a pixel's `entity` is its clip's place in
+    /// `clips`.
+    pub pixels: SurfaceAovs,
+    /// The ids of the clips whose meshes they are.
+    pub clips: Vec<String>,
+}
+
+pub use kerf_raster::zbuf::{SurfaceAovs, SurfacePixel};
+
 /// The sequence's active 3D pinhole camera at a moment, expressed in frame-height world units
 /// (`+X` right, `+Y` down, `+Z` forward; matches [`Compositor::in_depth`] world coordinates).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -362,6 +374,20 @@ impl Compositor {
     /// footage fitted to the frame, which is fitted to whole pixels of it.
     pub fn in_depth(&self, at: Time) -> World {
         self.drawing.in_depth(at)
+    }
+
+    /// The lossless AOVs of the program's mesh clips at sequence time `at`, drawn at `scale`:
+    /// for each pixel, the depth, normal, motion to the next frame, place in the world and on
+    /// its mesh at rest of the surface it sees, and which clip and triangle that is, as
+    /// [`SurfacePixel`] says, all from one visibility buffer of their triangles. Meshes hide
+    /// each other by depth alone, whatever tracks they are on, and every part counts as
+    /// opaque but where `alphaMode=MASK` cuts it. Nothing else is in it: a clip in depth that
+    /// is a flat picture, and anything not in depth, are not. A place on a mesh at rest is
+    /// where it is on the mesh as [`World`]'s own space has it, at the size the clip has at
+    /// its first frame, before any animation, skin, morph, or simulation moves it; a mesh whose
+    /// corners then are not the ones it has has none.
+    pub fn mesh_aovs(&self, at: Time, scale: f64) -> MeshAovs {
+        self.drawing.mesh_aovs(at, scale)
     }
 
     /// Where the program's clip `clip` has its media's picture on the frame at sequence time

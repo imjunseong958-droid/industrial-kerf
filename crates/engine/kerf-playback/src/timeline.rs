@@ -85,7 +85,7 @@ impl PlaybackClip {
     pub fn source_time_at(&self, timeline_time: f64) -> f64 {
         let at = Time::from_seconds(timeline_time).unwrap_or(self.span.0);
         self.plays
-            .source(at.clamp(self.span.0, self.span.1))
+            .apply(at.clamp(self.span.0, self.span.1))
             .seconds()
     }
 
@@ -106,13 +106,17 @@ impl PlaybackClip {
 
     /// The clip's own time at `at` of the program, where its keyframes are read.
     pub(crate) fn clip_time_at(&self, at: Time) -> Time {
-        self.plays.clip().time(self.plays.own(at))
+        self.plays
+            .last_clip()
+            .map_or(Time::ZERO, |clip| clip.time(self.plays.own(at)))
     }
 
     /// The clip's own time where it plays second `source_time` of its media.
     pub(crate) fn clip_time_of_source(&self, source_time: f64) -> Time {
-        let own = self.plays.clip();
-        Time::from_seconds(source_time).map_or(Time::ZERO, |source| own.time(own.played_at(source)))
+        match (self.plays.last_clip(), Time::from_seconds(source_time)) {
+            (Some(own), Some(source)) => own.time(own.played_at(source)),
+            _ => Time::ZERO,
+        }
     }
 }
 

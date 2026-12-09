@@ -4109,14 +4109,16 @@ mod tests {
     #[test]
     fn every_kernel_here_is_written_out_for_opencl() {
         let by_depth = depth::by_depth_source();
+        let plain = depth::depth_source();
         let baked = depth::baked_depth_source();
         let extended = depth::extended_depth_source();
-        assert_ne!(
-            baked,
-            include_str!("depth.wgsl"),
-            "nothing turns the baked specular on"
-        );
+        let vis = depth::vis_raster_source();
+        let masked = depth::masked_vis_raster_source();
+        let guide = depth::raster_guide_source();
+        let emit = depth::vis_emit_source();
+        assert_ne!(baked, plain, "nothing turns the baked specular on");
         assert_ne!(extended, baked, "nothing turns extended materials on");
+        assert_ne!(masked, vis, "nothing turns alpha masks on");
         for (name, source) in [
             ("picture", include_str!("picture.wgsl")),
             ("smear", include_str!("smear.wgsl")),
@@ -4129,11 +4131,14 @@ mod tests {
             ("finish_p010", include_str!("finish_p010.wgsl")),
             ("planes", include_str!("planes.wgsl")),
             ("output", include_str!("output.wgsl")),
-            ("depth", include_str!("depth.wgsl")),
+            ("depth", plain.as_str()),
             ("depth, baked specular", baked.as_str()),
             ("depth, extended materials", extended.as_str()),
             ("raster_bin", include_str!("raster_bin.wgsl")),
-            ("raster_guide", include_str!("raster_guide.wgsl")),
+            ("vis_raster", vis.as_str()),
+            ("vis_raster, alpha masks", masked.as_str()),
+            ("raster_guide", guide.as_str()),
+            ("vis_emit", emit.as_str()),
             ("depth_prep", include_str!("depth_prep.wgsl")),
             ("by_depth", by_depth.as_str()),
             ("distance", include_str!("distance.wgsl")),
@@ -4196,16 +4201,26 @@ mod tests {
         tris
     }
 
-    #[test]
-    fn triangles_binned_into_tiles_of_any_width_draw_the_same_picture() {
-        let Some(gpu) = shared() else {
-            eprintln!("no GPU: nothing to compare");
-            return;
-        };
-        // Neither way a whole number of the widest tiles.
-        let (w, h) = (212u32, 124u32);
-        let tris = scattered_triangles(w, h);
-        let seen = depth::Seen {
+    /// Every tile of `1 << shift` pixels the box of each of `tris`, `stride` floats each, may
+    /// touch on a canvas `w` by `h`, and one more each way: enough for `Frame::bin_meshes`.
+    fn tile_nodes(tris: &[f32], stride: u32, (w, h): (u32, u32), shift: u32) -> u32 {
+        tris.chunks_exact(stride as usize)
+            .map(|tri| {
+                let tiles = |at: usize, most: u32| {
+                    let along = [tri[at], tri[at + 3], tri[at + 6]];
+                    let tile = |v: f32| (v.clamp(0.0, (most * 2) as f32) as u32) >> (shift + 1);
+                    let least = along.iter().fold(f32::MAX, |a, b| a.min(*b));
+                    let last = along.iter().fold(f32::MIN, |a, b| a.max(*b));
+                    tile(last) - tile(least) + 2
+                };
+                tiles(0, w) * tiles(1, h)
+            })
+            .sum()
+    }
+
+    /// A camera looking along `+z` at a canvas `w` by `h`, in an ambient light.
+    fn ambient_seen(w: u32, h: u32) -> depth::Seen {
+        depth::Seen {
             right: [1.0, 0.0, 0.0],
             down: [0.0, 1.0, 0.0],
             forward: [0.0, 0.0, 1.0],
@@ -4223,30 +4238,135 @@ mod tests {
             share: 0.0,
             materials: vec![[1.0, 0.0, 0.0, 0.0]; 4],
             sh_lights: Vec::new(),
-        };
-        let ids = [
-            [1.0, 0.0, 0.0, 1.0],
-            [0.0, 1.0, 0.0, 1.0],
-            [0.0, 0.0, 1.0, 1.0],
-            [1.0, 1.0, 0.0, 1.0],
-        ];
-        let drawn = depth::RASTER_TILE_SHIFTS.map(|shift| {
-            // Every tile a triangle's box may touch, and one more each way.
-            let nodes: u32 = tris
-                .as_chunks::<{ depth::RASTER_STRIDE as usize }>()
-                .0
-                .iter()
-                .map(|tri| {
-                    let tiles = |at: usize, most: u32| {
-                        let along = [tri[at], tri[at + 3], tri[at + 6]];
-                        let tile = |v: f32| (v.clamp(0.0, (most * 2) as f32) as u32) >> (shift + 1);
-                        let least = along.iter().fold(f32::MAX, |a, b| a.min(*b));
-                        let last = along.iter().fold(f32::MIN, |a, b| a.max(*b));
-                        tile(last) - tile(least) + 2
+        }
+    }
+
+    const FOUR_IDS: [[f32; 4]; 4] = [
+        [1.0, 0.0, 0.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 1.0],
+        [1.0, 1.0, 0.0, 1.0],
+    ];
+
+    /// Whether a GPU's visibility buffer `got` of a canvas `w` wide is the CPU's `cpu`, as near
+    /// as a GPU's arithmetic lets it be: it may fuse multiplies and adds that the CPU rounds
+    /// apart, and divide to 2.5 ULP, so a subsample right on an edge, or right on the cutoff of a
+    /// masked part's alpha, may fall to the other side. A thousandth of them may differ, each where
+    /// the CPU's buffer sees another triangle next to it; a wrong triangle, tie or mask is seen
+    /// across whole triangles.
+    fn assert_visibility_agrees(got: &[u32], cpu: &[u32], w: usize, what: &str) {
+        assert_eq!(got.len(), cpu.len());
+        let h = cpu.len() / (w * 4);
+        let at = |sx: usize, sy: usize| ((sy / 2) * w + sx / 2) * 4 + (sy % 2) * 2 + sx % 2;
+        let mut differ = 0;
+        for sy in 0..h * 2 {
+            for sx in 0..w * 2 {
+                let here = at(sx, sy);
+                if got[here] == cpu[here] {
+                    continue;
+                }
+                differ += 1;
+                let edge = [(-1, 0), (1, 0), (0, -1), (0, 1)].iter().any(|(dx, dy)| {
+                    let (nx, ny) = (sx as i64 + dx, sy as i64 + dy);
+                    (0..(w * 2) as i64).contains(&nx)
+                        && (0..(h * 2) as i64).contains(&ny)
+                        && cpu[at(nx as usize, ny as usize)] != cpu[here]
+                });
+                assert!(
+                    edge,
+                    "{what}: subsample {sx} {sy} sees {} where the CPU sees {}, off any edge",
+                    got[here], cpu[here]
+                );
+            }
+        }
+        assert!(
+            differ <= cpu.len() / 1000,
+            "{what}: {differ} subsamples of {} differ from the CPU's",
+            cpu.len()
+        );
+    }
+
+    /// Whether a GPU's AOVs `got` are the CPU's `cpu` of the same visibility buffer, as near as a
+    /// GPU's arithmetic lets them be (see [`assert_visibility_agrees`]): which surface each pixel
+    /// stands for, its numbers and flags exactly, but at a thousandth of the pixels, where two
+    /// of its subsamples are as near to the ULP; and every number of that surface to within a
+    /// hundred-thousandth of its size, motion of the canvas's width. A wrong triangle, space or
+    /// sign is out by far more.
+    fn assert_surfaces_agree(
+        got: &kerf_raster::zbuf::SurfaceAovs,
+        cpu: &kerf_raster::zbuf::SurfaceAovs,
+    ) {
+        assert_eq!((got.w, got.h), (cpu.w, cpu.h));
+        let near = |g: f32, c: f32, size: f32| (g - c).abs() <= 1e-5 * size.max(c.abs());
+        let mut picked_otherwise = 0;
+        for y in 0..cpu.h {
+            for x in 0..cpu.w {
+                let (g, c) = (got.at(x, y), cpu.at(x, y));
+                assert_eq!(g.covered, c.covered, "at {x} {y}");
+                let which = |p: &kerf_raster::zbuf::SurfacePixel| {
+                    (
+                        p.triangle,
+                        p.sample,
+                        p.entity,
+                        p.primitive,
+                        p.motion.is_some(),
+                        p.canonical.is_some(),
+                    )
+                };
+                if which(&g) != which(&c) {
+                    picked_otherwise += 1;
+                    continue;
+                }
+                let floats = |p: &kerf_raster::zbuf::SurfacePixel| {
+                    let motion = p.motion.unwrap_or_default();
+                    let rest = p.canonical.unwrap_or_default();
+                    [
+                        p.depth,
+                        p.normal[0],
+                        p.normal[1],
+                        p.normal[2],
+                        motion[0],
+                        motion[1],
+                        p.world[0],
+                        p.world[1],
+                        p.world[2],
+                        rest[0],
+                        rest[1],
+                        rest[2],
+                    ]
+                };
+                for (k, (gv, cv)) in floats(&g).into_iter().zip(floats(&c)).enumerate() {
+                    let size = if (4..6).contains(&k) {
+                        cpu.w as f32
+                    } else {
+                        1.0
                     };
-                    tiles(0, w) * tiles(1, h)
-                })
-                .sum();
+                    assert!(
+                        near(gv, cv, size),
+                        "at {x} {y}, number {k} is {gv} on the GPU, {cv} on the CPU"
+                    );
+                }
+            }
+        }
+        assert!(
+            picked_otherwise <= cpu.w * cpu.h / 1000,
+            "{picked_otherwise} pixels stand for other surfaces than the CPU's"
+        );
+    }
+
+    #[test]
+    fn triangles_binned_into_tiles_of_any_width_draw_the_same_picture() {
+        let Some(gpu) = shared() else {
+            eprintln!("no GPU: nothing to compare");
+            return;
+        };
+        // Neither way a whole number of the widest tiles.
+        let (w, h) = (212u32, 124u32);
+        let tris = scattered_triangles(w, h);
+        let seen = ambient_seen(w, h);
+        let ids = FOUR_IDS;
+        let drawn = depth::RASTER_TILE_SHIFTS.map(|shift| {
+            let nodes = tile_nodes(&tris, depth::RASTER_STRIDE, (w, h), shift);
             // The lit picture, then the ids guide: a frame is read back once.
             let mut both = Vec::new();
             for lit in [true, false] {
@@ -4291,6 +4411,353 @@ mod tests {
                 1 << shift
             );
         }
+    }
+
+    #[test]
+    fn every_pass_reads_one_visibility_buffer_that_the_cpu_makes_the_same() {
+        use kerf_raster::zbuf::{self, RasterTris};
+        let Some(gpu) = shared() else {
+            eprintln!("no GPU: nothing to compare");
+            return;
+        };
+        let (w, h) = (212u32, 124u32);
+        let stride = depth::RASTER_ALBEDO_STRIDE;
+        // Every third triangle is of a part with `alphaMode=MASK` whose picture's alpha is a
+        // checker of opaque and nearly clear, laid over it many times.
+        let mut tris = Vec::new();
+        for (number, tri) in scattered_triangles(w, h)
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let mut tri = *tri;
+            if number % 3 == 0 {
+                (tri[18], tri[19]) = (1.0, 0.0);
+                tri[21] += 1.0;
+                tri[23] += 16.0;
+            }
+            tris.extend(tri);
+            tris.extend([1.0; 9]);
+            tris.extend([0, 1, 3, 4, 6, 7].map(|at| tri[at] * 0.05));
+            tris.push(0.0);
+        }
+        // Every fifth again, after all: as near everywhere, so only the tie picks between them.
+        let twins: Vec<f32> = tris
+            .chunks_exact(stride as usize)
+            .step_by(5)
+            .flatten()
+            .copied()
+            .collect();
+        tris.extend(twins);
+        let mut atlas = vec![4, 4, 4, 0];
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let alpha = if (x + y) % 2 == 0 { 255 } else { 40 };
+                atlas.push(0x00ff_ffff | alpha << 24);
+            }
+        }
+        let mut masked = [0.0; depth::RASTER_MATERIAL_FLOATS];
+        (masked[0], masked[2], masked[7], masked[15], masked[16]) = (0.5, 0.1, 4.0, 1.0, 0.5);
+        let materials = [masked];
+        let seen_by_cpu = |materials: &[f32]| {
+            let raster = RasterTris {
+                tris: &tris,
+                stride: stride as usize,
+                materials,
+                textures: &atlas,
+            };
+            zbuf::visibility(&raster, (w as usize, h as usize))
+        };
+        let cpu = seen_by_cpu(&masked);
+        let mut opaque = masked;
+        opaque[7] = 0.0;
+        let unmasked = seen_by_cpu(&opaque);
+        assert!(cpu != unmasked, "the mask cuts nothing");
+        // A quarter of the subsamples and more see a triangle.
+        assert!(cpu.iter().filter(|t| **t != zbuf::VIS_EMPTY).count() > (w * h) as usize);
+        let seen = ambient_seen(w, h);
+        let camera = zbuf::SurfaceCamera {
+            right: seen.right,
+            down: seen.down,
+            forward: seen.forward,
+            focal: seen.focal,
+            center: seen.center,
+            eye: [0.0; 3],
+            height: h as f32,
+            next: None,
+        };
+        for shift in depth::RASTER_TILE_SHIFTS {
+            let nodes = tile_nodes(&tris, stride, (w, h), shift);
+            let mut frame = gpu.frame();
+            let binned = frame
+                .bin_meshes(
+                    &tris,
+                    stride,
+                    (w, h),
+                    (shift, nodes),
+                    Some((&atlas, 0)),
+                    &materials,
+                )
+                .expect("binned");
+            let scene = frame.depth_scene(&seen, &[], &[], &[]).expect("a scene");
+            frame.raster_lit(&binned, &scene, None).expect("lit");
+            let mode = depth::GuideMode::Ids { hard: true };
+            frame
+                .raster_guide(&binned, &seen, mode, &FOUR_IDS, None)
+                .expect("a guide");
+            frame
+                .raster_guide(&binned, &seen, depth::GuideMode::Normals, &[], None)
+                .expect("a guide");
+            frame.vis_emit_aovs(&binned, None, &camera).expect("AOVs");
+            assert_eq!(
+                binned.tile_walks(),
+                1,
+                "the tiles are walked once for every pass"
+            );
+            let vis = frame.read_visibility(&binned).expect("read back");
+            assert_eq!(binned.tile_walks(), 1);
+            assert_visibility_agrees(
+                &vis,
+                &cpu,
+                w as usize,
+                &format!("tiles {} wide", 1 << shift),
+            );
+        }
+    }
+
+    #[test]
+    fn surface_aovs_are_the_cpu_s_and_each_lands_on_its_own_subsample() {
+        use kerf_raster::zbuf::{self, NextCamera, RasterTris, SurfaceCamera};
+        let Some(gpu) = shared() else {
+            eprintln!("no GPU: nothing to compare");
+            return;
+        };
+        let (w, h) = (212u32, 124u32);
+        let (focal, center) = (h as f32, [w as f32 / 2.0, h as f32 / 2.0]);
+        let stride = depth::RASTER_MOTION_STRIDE;
+        // Each corner a frame on, as that camera sees it: 3 pixels right, 2 up, and a tenth
+        // farther; and at rest, somewhere of its own, but every seventh, of a mesh with no rest.
+        let (mut tris, mut canonical) = (Vec::new(), Vec::new());
+        for (number, tri) in scattered_triangles(w, h)
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            tris.extend(tri);
+            for k in 0..3 {
+                let ahead = 1.0 / tri[3 * k + 2];
+                let across = (tri[3 * k] * 0.5 - center[0] + 3.0) * ahead / focal;
+                let down = (tri[3 * k + 1] * 0.5 - center[1] - 2.0) * ahead / focal;
+                tris.extend([across, down, ahead * 1.1]);
+                canonical.extend([tri[3 * k] * 0.01, tri[3 * k + 1] * 0.01, number as f32]);
+            }
+            tris.extend([0.0; 3]);
+            let rest = if number % 7 == 3 {
+                zbuf::CANON_REST_UNKNOWN
+            } else {
+                0
+            };
+            canonical.push(f32::from_bits(number as u32 | rest));
+        }
+        let (sin, cos) = 0.3f32.sin_cos();
+        let camera = SurfaceCamera {
+            right: [cos, 0.0, -sin],
+            down: [0.0, 1.0, 0.0],
+            forward: [sin, 0.0, cos],
+            focal,
+            center,
+            eye: [0.1, -0.2, 0.5],
+            height: h as f32,
+            next: Some(NextCamera {
+                focal: focal * 1.05,
+                center: [center[0] + 1.5, center[1] - 0.5],
+                near: 0.01,
+            }),
+        };
+        let shift = depth::RASTER_TILE_SHIFTS[0];
+        let binned_on = |frame: &mut Frame| {
+            frame
+                .bin_meshes(
+                    &tris,
+                    stride,
+                    (w, h),
+                    (shift, tile_nodes(&tris, stride, (w, h), shift)),
+                    None,
+                    &[],
+                )
+                .expect("binned")
+        };
+        let mut frame = gpu.frame();
+        let binned = binned_on(&mut frame);
+        let aovs = frame
+            .vis_emit_aovs(&binned, Some(&canonical), &camera)
+            .expect("AOVs");
+        let got = frame.read_surface_aovs(&aovs).expect("read back");
+        // The visibility buffer they were made of, again: the same triangles make the same one.
+        let mut frame = gpu.frame();
+        let binned = binned_on(&mut frame);
+        let vis = frame.read_visibility(&binned).expect("read back");
+        let raster = RasterTris {
+            tris: &tris,
+            stride: stride as usize,
+            materials: &[],
+            textures: &[],
+        };
+        let size = (w as usize, h as usize);
+        assert_visibility_agrees(&vis, &zbuf::visibility(&raster, size), size.0, "unmasked");
+        let cpu = zbuf::surface_aovs(&raster, Some(&canonical), &vis, size, &camera);
+        assert_surfaces_agree(&got, &cpu);
+        let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let mut covered = 0;
+        for y in 0..size.1 {
+            for x in 0..size.0 {
+                let pixel = got.at(x, y);
+                let seen = &vis[(y * size.0 + x) * 4..][..4];
+                let mask = (0..4)
+                    .filter(|s| seen[*s] != zbuf::VIS_EMPTY)
+                    .fold(0, |m, s| m | 1 << s);
+                assert_eq!(pixel.covered, mask);
+                let Some(triangle) = pixel.triangle else {
+                    assert_eq!(
+                        (pixel.depth, pixel.entity, pixel.primitive),
+                        (0.0, None, None)
+                    );
+                    continue;
+                };
+                covered += 1;
+                let s = usize::from(pixel.sample);
+                assert_eq!(triangle, seen[s], "it is the visibility buffer's triangle");
+                let tag = tris[triangle as usize * stride as usize + 21] as u32;
+                assert_eq!(pixel.entity, Some(tag >> 1));
+                assert_eq!(pixel.primitive, Some(triangle));
+                assert!(pixel.motion.is_some());
+                assert_eq!(pixel.canonical.is_some(), triangle % 7 != 3);
+                // The world place is where its subsample looks, as far ahead as its depth.
+                let from = [0, 1, 2].map(|k| (pixel.world[k] - camera.eye[k]) * camera.height);
+                let ahead = dot(from, camera.forward);
+                assert!(
+                    (ahead / camera.height - pixel.depth).abs() < 1e-5,
+                    "{pixel:?}"
+                );
+                let onto = [camera.right, camera.down].map(|way| dot(from, way) * focal / ahead);
+                let sub = [
+                    x as f32 + 0.25 + 0.5 * (s & 1) as f32,
+                    y as f32 + 0.25 + 0.5 * (s >> 1) as f32,
+                ];
+                for k in 0..2 {
+                    assert!(
+                        (center[k] + onto[k] - sub[k]).abs() < 0.01,
+                        "{pixel:?} at {x} {y}"
+                    );
+                }
+            }
+        }
+        assert!(covered > (w * h / 4) as usize, "{covered} pixels covered");
+    }
+
+    #[test]
+    fn a_frame_too_big_for_a_binding_is_drawn_in_bands_to_the_same_bits() {
+        let Some(gpu) = shared() else {
+            eprintln!("no GPU: nothing to compare");
+            return;
+        };
+        // 64 by 80 pixels: a visibility buffer of 80 KiB and AOVs of 320 KiB, with bindings of
+        // 64 KiB made here. Each takes bands: the visibility buffer one of 64 rows and one of 16,
+        // the AOVs five of 16.
+        let (w, h) = (64u32, 80u32);
+        let stride = depth::RASTER_MOTION_STRIDE;
+        let mut tris = Vec::new();
+        for tri in scattered_triangles(w, h).as_chunks::<24>().0 {
+            tris.extend(tri);
+            tris.extend([0, 1, 2, 3, 4, 5, 6, 7, 8].map(|at| tri[at] * 0.9 + 1.0));
+            tris.extend([0.0; 3]);
+        }
+        let seen = ambient_seen(w, h);
+        let camera = kerf_raster::zbuf::SurfaceCamera {
+            right: seen.right,
+            down: seen.down,
+            forward: seen.forward,
+            focal: seen.focal,
+            center: seen.center,
+            eye: [0.0; 3],
+            height: h as f32,
+            next: Some(kerf_raster::zbuf::NextCamera {
+                focal: seen.focal,
+                center: seen.center,
+                near: 0.01,
+            }),
+        };
+        let shift = depth::RASTER_TILE_SHIFTS[0];
+        let nodes = tile_nodes(&tris, stride, (w, h), shift);
+        let drawn = |binding: Option<u64>| {
+            depth::BAND_BYTES.with(|bytes| bytes.set(binding));
+            type Pass<'a> = &'a dyn Fn(Frame, &depth::BinnedMeshes) -> Vec<u32>;
+            let passes: [Pass; 5] = [
+                &|mut frame, binned| {
+                    let scene = frame.depth_scene(&seen, &[], &[], &[]).expect("a scene");
+                    let lit = frame.raster_lit(binned, &scene, None).expect("lit");
+                    let floats = frame.read_floats(&lit).expect("read back");
+                    floats.iter().map(|v| v.to_bits()).collect()
+                },
+                &|mut frame, binned| {
+                    let mode = depth::GuideMode::Ids { hard: true };
+                    let ids = frame
+                        .raster_guide(binned, &seen, mode, &FOUR_IDS, None)
+                        .expect("a guide");
+                    let floats = frame.read_floats(&ids).expect("read back");
+                    floats.iter().map(|v| v.to_bits()).collect()
+                },
+                &|mut frame, binned| {
+                    let mode = depth::GuideMode::Motion {
+                        next_focal: seen.focal,
+                        next_center: seen.center,
+                        next_near: 0.01,
+                        most_motion: 8.0,
+                    };
+                    let motion = frame
+                        .raster_guide(binned, &seen, mode, &[], None)
+                        .expect("a guide");
+                    let floats = frame.read_floats(&motion).expect("read back");
+                    floats.iter().map(|v| v.to_bits()).collect()
+                },
+                &|mut frame, binned| {
+                    let aovs = frame.vis_emit_aovs(binned, None, &camera).expect("AOVs");
+                    frame.read_surface_aovs(&aovs).expect("read back").words
+                },
+                &|frame, binned| frame.read_visibility(binned).expect("read back"),
+            ];
+            let words = passes.map(|pass| {
+                let mut frame = gpu.frame();
+                let binned = frame
+                    .bin_meshes(&tris, stride, (w, h), (shift, nodes), None, &[])
+                    .expect("binned");
+                pass(frame, &binned)
+            });
+            depth::BAND_BYTES.with(|bytes| bytes.set(None));
+            words
+        };
+        let whole = drawn(None);
+        let banded = drawn(Some(64 << 10));
+        assert!(
+            whole[4].iter().filter(|t| **t != u32::MAX).count() > (w * h) as usize,
+            "a quarter of the subsamples and more see a triangle"
+        );
+        for (pass, (whole, banded)) in ["lit", "ids", "motion", "AOVs", "visibility"]
+            .iter()
+            .zip(whole.iter().zip(&banded))
+        {
+            assert!(whole == banded, "the {pass} pass in bands is another");
+        }
+        // Not even 16 rows of AOVs in a binding: the GPU says no, and the CPU draws them.
+        depth::BAND_BYTES.with(|bytes| bytes.set(Some(u64::from(w) * 64 * 15)));
+        let mut frame = gpu.frame();
+        let binned = frame
+            .bin_meshes(&tris, stride, (w, h), (shift, nodes), None, &[])
+            .expect("binned");
+        assert!(frame.vis_emit_aovs(&binned, None, &camera).is_none());
+        depth::BAND_BYTES.with(|bytes| bytes.set(None));
     }
 
     #[test]

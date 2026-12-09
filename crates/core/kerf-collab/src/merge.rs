@@ -10,6 +10,7 @@ mod elements;
 mod repairs;
 mod summary;
 mod three_way;
+mod worlds;
 
 use collisions::rename_collisions;
 use elements::{place, written, Flat, Placed, Written};
@@ -159,6 +160,7 @@ pub fn merge_projects(
     }
     separate_overlaps(&mut project, &o, &track_ids, &mut conflicts);
     repair_transitions(&mut project, &o, catalog, &mut conflicts);
+    worlds::merge_worlds(&mut project, [base, ours, &renamed_theirs], &mut conflicts);
     let live: HashSet<&Id> = project.ids().collect();
     let retired = [base, ours, theirs]
         .iter()

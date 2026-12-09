@@ -74,7 +74,7 @@ except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
 from . import contract as _contract
-from .glb import Scene3D, read_glb
+from .glb import Scene3D
 from .project import (
     Project,
     DocumentError,
@@ -87,6 +87,9 @@ from .project import (
     _KeyedText,
     _read_document_lenient,
     _scan_kerf_ids,
+    _coerce_role,
+    _role_unsaid,
+    world_lines,
 )
 
 
@@ -155,8 +158,9 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-# Clip id of the world anchor: one disabled mesh clip whose `.glb` holds what neither the
-# clips nor the object `.glb`s can say. No world object may use it.
+# Clip id of a world of before's anchor: one disabled mesh clip whose `.glb` held what a
+# document now says in its sequence's `world` block. The engine still reads one, so no world
+# object may take the id.
 WORLD_META_ID = "world_meta"
 
 
@@ -174,7 +178,28 @@ def _is_anchor_id(clip_id: str) -> bool:
     return clip_id == WORLD_META_ID or (head == "" and count.isascii() and count.isdigit())
 
 
-_WORLD_ANCHOR_SCHEMA = _contract.WORLD_ANCHOR_SCHEMA
+
+def _world_x(doc_x: float, aspect: float) -> float:
+    """A clip's `x` (in widths of the frame, the `.kerf` gauge) as the world has it, in
+    heights. This and [`_document_x`] are the one place the SDK turns one into the other;
+    `y` and `z` count heights in both."""
+    return float(doc_x) * aspect
+
+
+def _document_x(world_x: float, aspect: float) -> float:
+    """A world's `x` (in heights) as a clip writes it, in widths of the frame."""
+    return float(world_x) / max(aspect, 1e-9)
+
+
+def place_in_world(doc: Sequence[float], aspect: float) -> Vec3:
+    """A place as a clip writes it (`x` in widths, `y` and `z` in heights) in the world's
+    isotropic frame, every number in heights: `kerf_model::world::place_in_world`."""
+    return (_world_x(doc[0], aspect), float(doc[1]), float(doc[2]))
+
+
+def place_in_document(world: Sequence[float], aspect: float) -> Vec3:
+    """A place of the world as a clip writes it: the inverse of [`place_in_world`]."""
+    return (_document_x(world[0], aspect), float(world[1]), float(world[2]))
 
 
 def _rz(value: float, digits: int) -> float:
@@ -684,7 +709,7 @@ class CameraKey:
 
     def basis(self, aspect: float) -> tuple[Vec3, Vec3, Vec3, Vec3, float]:
         """Exact `(eye, right, down, forward, focal)` matching `kerf_geom::place::Camera::of`."""
-        eye = (self.x * aspect, self.y, self.z - KERF_REST_DIST)
+        eye = (_world_x(self.x, aspect), self.y, self.z - KERF_REST_DIST)
         pose = SE3.from_kerf_euler_deg(self.tilt, self.pan, self.roll, eye)
         right = (pose.R[0][0], pose.R[1][0], pose.R[2][0])
         down = (pose.R[0][1], pose.R[1][1], pose.R[2][1])
@@ -694,7 +719,7 @@ class CameraKey:
         return (eye, right, down, forward, focal)
 
     def to_se3(self, aspect: float) -> SE3:
-        eye = (self.x * aspect, self.y, self.z - KERF_REST_DIST)
+        eye = (_world_x(self.x, aspect), self.y, self.z - KERF_REST_DIST)
         return SE3.from_kerf_euler_deg(self.tilt, self.pan, self.roll, eye)
 
     @classmethod
@@ -702,7 +727,7 @@ class CameraKey:
         tilt, pan, roll = pose.to_kerf_euler_deg()
         return cls(
             t=float(t),
-            x=pose.t[0] / max(aspect, 1e-9),
+            x=_document_x(pose.t[0], aspect),
             y=pose.t[1],
             z=pose.t[2] + KERF_REST_DIST,
             pan=pan,
@@ -1002,6 +1027,11 @@ class WorldObject:
     title_text: str | None = None
     title_color: str = "#ffffff"
     title_size: float = 0.08
+    # What a mesh is to the world: a thing in front (`foreground`), or part of its
+    # environment, a `shell` around the scene or a backdrop `plate`, which `--clean-bg` stills
+    # keep. Its clip says it (`role=`). Given none, a mesh named as a shell was before roles
+    # (`bg_shell...`) is one, as a clip of that name is.
+    role: str | None = None
     base_track: list[tuple[float, SE3]] = field(default_factory=list)
     delta_track: list[tuple[float, SE3]] = field(default_factory=list)
     # The `handles` its mesh clip holds (moving the joints of a skinned `.glb`), plain or keyed,
@@ -1015,6 +1045,11 @@ class WorldObject:
 
     def __post_init__(self) -> None:
         _validate_object_id(self.id)
+        self.role = (
+            _role_unsaid(self.id, "gen=mesh@1" if self.kind == "python_3d" else "")
+            if self.role is None
+            else _coerce_role(self.role)
+        )
         if not self.base_track:
             self.base_track = [(0.0, SE3.from_translation(*self.mid_world))]
         if not self.delta_track:
@@ -1321,7 +1356,7 @@ class World:
 
     def _register_obj(self, obj: WorldObject) -> WorldObject:
         if _is_anchor_id(obj.id):
-            raise ValueError(f"`{obj.id}` is reserved for the world anchor clip; give the object another id")
+            raise ValueError(f"`{obj.id}` is reserved for the anchor clip of a world of before; give the object another id")
         if obj.id not in self._objects:
             self._object_order.append(obj.id)
         self._objects[obj.id] = obj
@@ -1420,7 +1455,12 @@ class World:
         )
 
     def relight(self, preset: str = "studio", *, shadow: float = 0.45, intensity: float = 1.0) -> World:
-        """Put a studio, neon, dramatic or sunset light rig in place of the world's lights."""
+        """Put a studio, neon, dramatic or sunset light rig in place of the world's lights.
+
+        Each light stands where `Sequence.light_rig` puts the light of the same rig: the
+        places below are numbers a light clip writes (`x` in widths of the frame), so they
+        are put in the world for its frame's shape.
+        """
         self.clear_lights()
         key = preset.lower()
         rigs = {
@@ -1451,7 +1491,7 @@ class World:
             self.add_light(
                 f"relight_{suffix}",
                 kind=lkind,
-                pos=pos,
+                pos=place_in_world(pos, self.aspect),
                 color=col,
                 intensity=round(base_i * intensity, 4),
                 shadow=sh,
@@ -1667,7 +1707,7 @@ class World:
             if prev is not None:
                 e = (_continue_deg(prev[0], e[0]), _continue_deg(prev[1], e[1]), _continue_deg(prev[2], e[2]))
             nums = (
-                _text_num(loc.t[0] / self.aspect),
+                _text_num(_document_x(loc.t[0], self.aspect)),
                 _text_num(loc.t[1]),
                 _text_num(loc.t[2]),
                 _text_num(e[0]),
@@ -1676,7 +1716,7 @@ class World:
             )
             prev = (nums[3], nums[4], nums[5])
             local.append(nums)
-            written = SE3.from_kerf_euler_deg(nums[3], nums[4], nums[5], (nums[0] * self.aspect, nums[1], nums[2]))
+            written = SE3.from_kerf_euler_deg(nums[3], nums[4], nums[5], place_in_world(nums[:3], self.aspect))
             world.append((float(frame), (parent_w @ written) if parent_w is not None else written))
         if len(ordered) == 1:
             # One key is a still pose: the clip writes plain numbers, on no frame in particular.
@@ -1753,7 +1793,7 @@ class World:
         """
         for oid in self._objects:
             if _is_anchor_id(oid):
-                raise ValueError(f"`{oid}` is reserved for the world anchor clip; give the object another id")
+                raise ValueError(f"`{oid}` is reserved for the anchor clip of a world of before; give the object another id")
         assets_dir = self.out_dir / "assets"
         if write_assets:
             assets_dir.mkdir(parents=True, exist_ok=True)
@@ -1879,7 +1919,8 @@ class World:
             # still says them when they are set, so a light is whole in the document.
             placed = lt.kind not in ("ambient", "sh")
             if placed or any(v != 0.0 for v in lt.pos):
-                light_props.update(x=lt.pos[0] / self.aspect, y=lt.pos[1], z=lt.pos[2])
+                x, y, z = place_in_document(lt.pos, self.aspect)
+                light_props.update(x=x, y=y, z=z)
             if lt.shadow != 0.0:
                 light_props["shadow"] = lt.shadow
             if lt.size is not None:
@@ -1974,6 +2015,7 @@ class World:
                     props["restitution"] = obj.restitution
                     props["friction"] = obj.friction
             props["enabled"] = obj.visible
+            props["role"] = obj.role
             seq._place(
                 obj.id,
                 "gen=mesh@1",
@@ -1984,9 +2026,9 @@ class World:
                 props=props,
             )
 
-        # 4. The world anchor: what neither the clips above nor the object `.glb`s can say.
-        # A clip that is already in the document keeps its place there, so the document's order
-        # can differ from the world's: the anchor then holds the world's.
+        # 4. The sequence's world: what neither the clips above nor the object `.glb`s can
+        # say. A clip that is already in the document keeps its place there, so the document's
+        # order can differ from the world's: the world then holds the world's.
         order: dict[str, list[str]] = {}
         for key, ids in (
             ("light_order", [lt.id for lt in emit_lights]),
@@ -1996,37 +2038,11 @@ class World:
             if in_doc != ids:
                 order[key] = ids
         meta = self._anchor_meta(proj.to_kerf(), sequence, emit_lights if auto_ids else [], order)
-        anchor_id = next((cid for cid in live_clips if _is_anchor_id(cid)), None)
-        if meta or anchor_id is not None:
-            # An id deleted from a document can never be used in it again, so an anchor clip
-            # that is already there stays even when it has nothing left to say, and where the
-            # anchor's id was deleted (a proposal that brought the anchor was undone) the anchor
-            # takes the next one.
-            retired = set((live or {}).get("retired", ()))
-            k = 1
-            while anchor_id is None:
-                cand = WORLD_META_ID if k == 1 else f"{WORLD_META_ID}_{k}"
-                anchor_id = None if cand in retired else cand
-                k += 1
-            anchor = Scene3D(name="world", asset_extras={"kerf": {"schema": _WORLD_ANCHOR_SCHEMA, **meta}})
-            data = anchor.to_glb_bytes()
-            anchor_rel = f"assets/world_{hashlib.sha256(data).hexdigest()[:12]}.glb"
-            anchor_path = self.out_dir / anchor_rel
-            if not anchor_path.is_file():
-                new_assets.append(anchor_rel)
-                if write_assets:
-                    _atomic_write_bytes(anchor_path, data)
-            seq._place(
-                anchor_id,
-                "gen=mesh@1",
-                "0f",
-                n_frames,
-                track_for(anchor_id, "META"),
-                props={"file": anchor_rel, "enabled": False},
-            )
-            owned[anchor_id] = "meta"
+        seq.world = _world_of_meta(meta)
+        # A world of before kept this in an anchor clip: the clip goes, as the world says it now.
+        legacy = [cid for cid in live_clips if _is_anchor_id(cid)]
 
-        return proj, {"new_assets": new_assets, "clips": owned}
+        return proj, {"new_assets": new_assets, "clips": owned, "legacy": legacy}
 
     def to_project(
         self,
@@ -2039,8 +2055,8 @@ class World:
 
         The clips say everything that renders. Each mesh clip names an immutable
         `assets/<id>_<hash12>.glb`, written into `<out_dir>/assets` if it is not there yet, and
-        one disabled `world_meta` clip names the world anchor `.glb` when the world has something
-        only it can hold (camera base keys, retimes, an edited object's placement, ...).
+        the sequence's `world` block says what only the world holds (camera base keys,
+        retimes, an edited object's placement, ...), when it holds any of it.
         """
         return self._compile(name, sequence, track_prefix, write_assets=True)[0]
 
@@ -2053,8 +2069,11 @@ class World:
         auto_lights: Sequence[WorldLight],
         order: dict[str, list[str]] | None = None,
     ) -> dict[str, Any]:
-        """What the world anchor must hold: exactly what loading `doc_text` and the object
-        `.glb`s without it would get wrong. An empty dict means no anchor is needed.
+        """What the sequence's `world` block must hold: exactly what loading `doc_text` and
+        the object `.glb`s without it would get wrong. An empty dict means no world block.
+
+        It is said in the form a world anchor `.glb` held it in before (`kerf.world.v2`),
+        which [`_world_of_meta`] writes as the block and [`_meta_of_world`] reads back.
 
         Two kinds of entry. What a load needs before it reads the clips (the exact frame rate
         and length, camera base keys, retimes) is decided here directly. The rest
@@ -2167,7 +2186,7 @@ class World:
         """True when `project.kerf` holds nothing but clips this world wrote: rewriting it whole
         then loses nothing. Media, effects, transitions, retired ids, other sequences, clips of
         other ids, and parameters the world does not manage all make the answer False."""
-        known = set(self._owned_clips) | {o.id for o in self.objects} | set(self._light_order) | {"cam", WORLD_META_ID}
+        known = set(self._owned_clips) | {o.id for o in self.objects} | set(self._light_order) | {"cam"}
         if not doc_text.strip():
             return True
         try:
@@ -2182,7 +2201,8 @@ class World:
             head = words[0][1] if words and words[0][0] is None else None
             keys = [key for key, _said in words[1:] if key is not None]
             bare = [said for key, said in words[1:] if key is None]
-            if head == "kerf":
+            if head in ("kerf", *_WORLD_BLOCK_HEADS):
+                # The world block is the world's own.
                 continue
             if head == "project":
                 if any(key != "name" for key in keys):
@@ -2195,13 +2215,13 @@ class World:
                 if bare[1:2] != ["video"] or any(key != "name" for key in keys):
                     return False
             elif head == "clip":
-                if not bare or bare[0] not in known:
+                if not bare or (bare[0] not in known and not _is_anchor_id(bare[0])):
                     return False
                 gen = None
                 for key, said in words[1:]:
                     if key == "gen":
                         gen = (said or "").split("@", 1)[0]
-                    elif key not in (None, "at", "dur", "enabled", "parent"):
+                    elif key not in (None, "at", "dur", "enabled", "parent", "role"):
                         return False
                 if gen not in ("camera", "light", "mesh", "title"):
                     return False
@@ -2243,16 +2263,21 @@ class World:
                     tracks.get(cid),
                     _frame_of(entry.get("at_s", 0.0), rate),
                     _frame_of(entry.get("dur_s", 0.0), rate),
+                    entry.get("role", "foreground"),
                     sorted(props.items(), key=lambda kv: kv[0]),
                 )
             )
-        return (_fmt_num(rate), parsed["size"], sorted(scan["sequences"]), clips)
+        world = world_lines(parsed.get("world"), 1)
+        return (_fmt_num(rate), parsed["size"], sorted(scan["sequences"]), world, clips)
 
-    def _stale_clips(self, owned_now: dict[str, str]) -> tuple[list[str], list[str]]:
+    def _stale_clips(self, info: dict[str, Any]) -> tuple[list[str], list[str]]:
         """`(clips to delete, clips to switch off)`: clips this world put in the document for
-        things it no longer has. A light is switched off, not deleted: a deleted id is retired
-        for good and lights get the same ids again (`relight`, the lights `to_project` adds)."""
+        things it no longer has, and the anchor clip a world of before was kept in. A light is
+        switched off, not deleted: a deleted id is retired for good and lights get the same
+        ids again (`relight`, the lights `to_project` adds)."""
+        owned_now: dict[str, str] = info["clips"]
         delete = [cid for cid, kind in self._owned_clips.items() if kind == "object" and cid not in owned_now]
+        delete += [cid for cid in info.get("legacy", ()) if cid not in delete]
         disable = [cid for cid, kind in self._owned_clips.items() if kind == "light" and cid not in owned_now]
         return delete, disable
 
@@ -2261,10 +2286,11 @@ class World:
         return the path of `project.kerf`.
 
         `project.kerf` holds everything that renders (camera, lights, each object's clip, with
-        `enabled=false` for a hidden object). `assets/<id>_<hash12>.glb` holds an object's
-        canonical content in glTF 2.0 with `extras`, named by the SHA-256 of its bytes, and
-        `assets/world_<hash12>.glb` (the `world_meta` clip) holds what neither can say. Nothing
-        else is written. A file whose content did not change is not touched; changed content
+        `enabled=false` for a hidden object), and its sequence's `world` block what no clip
+        can say. `assets/<id>_<hash12>.glb` holds an object's canonical content in glTF 2.0
+        with `extras`, named by the SHA-256 of its bytes. Nothing else is written. A world
+        saved before its document said it itself, in a `world_meta` clip and its `.glb`, is
+        written as the document says it now, and that clip is deleted. A file whose content did not change is not touched; changed content
         gets a new name, so earlier revisions stay valid for `kerfd` proposal reject and undo.
 
         A `project.kerf` that holds more than this world (other clips, media, effects, ...) is
@@ -2292,7 +2318,7 @@ class World:
                 "retired": scan["retired"],
             }
             proj, info = self._compile("Sovereign4DWorld", seq_id, "W", write_assets=True, live=live)
-            delete, disable = self._stale_clips(info["clips"])
+            delete, disable = self._stale_clips(info)
             script = proj.to_edit_script(
                 existing_doc=old, exact=_WORLD_CLIP_PROPS, delete_clips=delete, disable_clips=disable, folder=root
             )
@@ -2337,7 +2363,7 @@ class World:
         proj, info = self._compile(
             name, sequence, track_prefix, write_assets=True, live=self._live_layout(doc_text, sequence, folder)
         )
-        delete, disable = self._stale_clips(info["clips"])
+        delete, disable = self._stale_clips(info)
         return proj.to_edit_script(
             existing_doc=doc_text,
             replace_clips=replace_clips,
@@ -2399,7 +2425,7 @@ class World:
         finally:
             if dry_run:
                 self.out_dir = prev_out
-        delete, disable = self._stale_clips(info["clips"])
+        delete, disable = self._stale_clips(info)
         edit_kwargs: dict[str, Any] = {
             "replace_clips": replace_clips,
             "exact": _WORLD_CLIP_PROPS,
@@ -2529,17 +2555,16 @@ class World:
         sequence: str | None = None,
         meta: dict[str, Any] | None = None,
     ) -> World:
-        """Build a world from `.kerf` text: what the clips cannot say from the anchor (`meta`,
-        read from the `world_meta` clip's `.glb` when not given), and every edit derived as
+        """Build a world from `.kerf` text: what the clips cannot say from its sequence's
+        `world` (`meta`, as the engine reads it when not given: from the block, or from the
+        `.glb` of a world of before's `world_meta` clip), and every edit derived as
         `effective (-) base`."""
         parsed = _parse_kerf_doc(text, default_fps=30.0, target_sequence=sequence, folder=base_dir)
         clips: dict[str, dict[str, Any]] = parsed["clips"]
         _refuse_footage_objects(clips, base_dir)
         if meta is None:
-            meta = {}
-            anchor_file = next((clips[cid].get("props", {}).get("file") for cid in clips if _is_anchor_id(cid)), None)
-            if isinstance(anchor_file, str) and anchor_file.strip():
-                meta = _read_world_anchor(_resolve_doc_file(anchor_file, base_dir))
+            _warn_of_anchor(parsed.get("legacy_anchor"), base_dir)
+            meta = _meta_of_world(parsed.get("world"))
         doc_rate = float(parsed["rate"] or 30.0)
         fps = float(meta["fps"]) if "fps" in meta else doc_rate
         # Every world clip is one frame longer than the world, so its last moment renders.
@@ -2572,8 +2597,8 @@ class World:
         its `clip ... gen=camera|mesh|light|title` blocks or `set <id> ...` lines say updates
         camera keys, lights, object poses (handling parent-local inverse conversion), visibility
         (`enabled=false`), material mode (`unlit`), PBR scalars (`roughness`/`metallic`/
-        `emissive`) and a mesh clip's `handles`, none of which writes a `.glb`. What only the
-        anchor holds (base keys, retimes, ...) stays as this world has it.
+        `emissive`), a mesh clip's `role` and `handles`, none of which writes a `.glb`. What
+        only the sequence's `world` holds (base keys, retimes, ...) stays as this world has it.
         """
         p = Path(project_path).resolve()
         if p.is_dir():
@@ -2626,7 +2651,7 @@ class World:
         """Apply a parsed `.kerf` document or edit script to this world.
 
         `fresh` is a load: the world was just made from the document's header, every clip is the
-        whole truth, and `meta` (the anchor) supplies what the clips cannot say.
+        whole truth, and `meta` (the sequence's world) supplies what the clips cannot say.
         """
         meta = meta or {}
         meta_objs: dict[str, Any] = (meta.get("objects") or {}) if fresh else {}
@@ -2775,7 +2800,11 @@ class World:
             prev_lt = self._lights.get(cid)
             lkind = str(lprops.get("kind", prev_lt.kind if prev_lt else "point"))
             prev_pos = prev_lt.pos if prev_lt else (0.0, 0.0, 0.0)
-            lx = _eval_kf_float(lprops["x"], 0.0, prev_pos[0] / doc_aspect) * doc_aspect if "x" in lprops else prev_pos[0]
+            lx = (
+                _world_x(_eval_kf_float(lprops["x"], 0.0, _document_x(prev_pos[0], doc_aspect)), doc_aspect)
+                if "x" in lprops
+                else prev_pos[0]
+            )
             ly = _eval_kf_float(lprops["y"], 0.0, prev_pos[1]) if "y" in lprops else prev_pos[1]
             lz = _eval_kf_float(lprops["z"], 0.0, prev_pos[2]) if "z" in lprops else prev_pos[2]
             lcolor = str(lprops.get("color", prev_lt.color if prev_lt else "#ffffff"))
@@ -2860,6 +2889,8 @@ class World:
                 self._register_obj(obj)
             obj = self._objects[cid]
             self._owned_clips[cid] = "object"
+            if gen == "mesh" and "role" in centry:
+                obj.role = centry["role"]
             parent_val = centry.get("parent")
             if "parent" in oprops:
                 parent_val = str(oprops["parent"]).strip()
@@ -3008,7 +3039,7 @@ class World:
                     def said(key: str, current: float) -> float:
                         return _kf_at_frame(oprops[key], frame, fps, current) if key in oprops else current
 
-                    lx = said("x", 0.0) * doc_aspect if "x" in oprops else cur_local.t[0]
+                    lx = _world_x(said("x", 0.0), doc_aspect) if "x" in oprops else cur_local.t[0]
                     local_pose = SE3.from_kerf_euler_deg(
                         said("rotate_x", cur_rx),
                         said("rotate_y", cur_ry),
@@ -3412,24 +3443,166 @@ def _refuse_footage_objects(clips: dict[str, dict[str, Any]], base_dir: Path) ->
             )
 
 
-def _read_world_anchor(file: Path | None) -> dict[str, Any]:
-    """`asset.extras.kerf` of a world anchor `.glb` without its `schema` key ({} if it is not one)."""
-    if file is None or not file.is_file():
+def _warn_of_anchor(anchor: dict[str, Any] | None, base_dir: Path) -> None:
+    """Warn where the anchor of a world of before, which the engine reads in its view
+    (`legacyAnchor`), could not be read: what only it held loads as defaults."""
+    if not anchor or anchor.get("read") == "lifted":
+        return
+    file = _resolve_doc_file(anchor.get("file"), base_dir)
+    if anchor.get("read") == "missing":
         warnings.warn(
-            f"the world anchor `{file}` named by the `{WORLD_META_ID}` clip is missing; what only it "
+            f"the world anchor `{file}` named by the `{anchor.get('clip')}` clip is missing; what only it "
             "held (camera base keys, retimes, ...) loads as defaults",
             RuntimeWarning,
             stacklevel=4,
         )
+    else:
+        warnings.warn(
+            f"the world anchor `{file}` cannot be read ({anchor.get('why')}); loading without it",
+            RuntimeWarning,
+            stacklevel=4,
+        )
+
+
+# The heads of a sequence's world block's lines.
+_WORLD_BLOCK_HEADS = ("world", "camera", "light", "object", "key", "has", "said")
+
+# What an anchor kept of an object, by its stash: the numbers of a material and of physics.
+_STASHED = {"material": ("roughness", "metallic", "emissive"), "physics": ("mass", "restitution", "friction")}
+
+
+def _first_wins(*groups: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for group in groups:
+        for key, value in (group or {}).items():
+            out.setdefault(key, value)
+    return out
+
+
+def _world_of_meta(meta: dict[str, Any]) -> dict[str, Any] | None:
+    """What [`World._anchor_meta`] found the world must hold, as a sequence's `world` (the
+    form `kerf check --view` gives it in and [`world_lines`] writes): None where it holds
+    nothing. An object's stashes and fields are one list of what it `has`, and what the
+    document said of them one list of what it `said`, as the engine reads a world of before."""
+    if not meta:
+        return None
+    world: dict[str, Any] = {}
+    if "fps" in meta:
+        world["fps"] = float(meta["fps"])
+    if "duration_s" in meta:
+        world["seconds"] = float(meta["duration_s"])
+    if meta.get("camera_base_keys"):
+        world["base_camera"] = [
+            {name: float(key[name]) for name in ("t", *_CAMERA_KEYS)} for key in meta["camera_base_keys"]
+        ]
+    if meta.get("auto_lights"):
+        said = meta.get("auto_lights_said") or []
+        world["auto_lights"] = [
+            {"id": lid, **({"said": {k: v for k, v in said[i].items() if k != "id"}} if i < len(said) else {})}
+            for i, lid in enumerate(meta["auto_lights"])
+        ]
+    for key in ("light_order", "object_order"):
+        if meta.get(key):
+            world[key] = list(meta[key])
+    objects = []
+    for oid, rec in (meta.get("objects") or {}).items():
+        obj: dict[str, Any] = {"id": oid}
+        if "retime" in rec:
+            obj["retime"] = list(rec["retime"])
+        if "parent_id" in rec:
+            obj["parent"] = rec["parent_id"]
+        for key, word in (("mid_world", "mid"), ("bbox_min", "min"), ("bbox_max", "max")):
+            if key in rec:
+                obj[word] = list(rec[key])
+        if rec.get("base_track"):
+            obj["base"] = [
+                {
+                    "t": t,
+                    "at": pose.get("t", [0.0, 0.0, 0.0]),
+                    **({"turn": pose["euler_deg"]} if "euler_deg" in pose else {}),
+                    **({"q": pose["q"]} if "q" in pose else {}),
+                }
+                for t, pose in rec["base_track"]
+            ]
+        has = _first_wins(rec.get("material"), rec.get("physics"), rec.get("fields"))
+        if has:
+            obj["has"] = has
+        doc = rec.get("doc") or {}
+        said = _first_wins(doc.get("material"), doc.get("physics"), doc.get("fields"))
+        if "parent_id" in doc:
+            said.setdefault("parent_id", doc["parent_id"])
+        if said:
+            obj["said"] = said
+        objects.append(obj)
+    if objects:
+        world["objects"] = objects
+    return world
+
+
+def _meta_of_world(world: dict[str, Any] | None) -> dict[str, Any]:
+    """A sequence's `world`, as the engine's view gives it, in the form [`World._anchor_meta`]
+    says it in: the inverse of [`_world_of_meta`]. An object's `has` holds a stash of material
+    or physics numbers where it holds any of them, and its `said` what the document said of
+    the stashes it has and of its fields; `{}` for no world."""
+    if not world:
         return {}
-    try:
-        kerf = (read_glb(file).asset_extras or {}).get("kerf")
-    except (OSError, ValueError) as err:
-        warnings.warn(f"the world anchor `{file}` cannot be read ({err}); loading without it", RuntimeWarning, stacklevel=4)
-        return {}
-    if not isinstance(kerf, dict) or kerf.get("schema") != _WORLD_ANCHOR_SCHEMA:
-        return {}
-    return {k: v for k, v in kerf.items() if k != "schema"}
+    meta: dict[str, Any] = {}
+    if world.get("fps") is not None:
+        meta["fps"] = float(world["fps"])
+    if world.get("seconds") is not None:
+        meta["duration_s"] = float(world["seconds"])
+    if world.get("base_camera"):
+        meta["camera_base_keys"] = [dict(key) for key in world["base_camera"]]
+    if world.get("auto_lights"):
+        meta["auto_lights"] = [str(light["id"]) for light in world["auto_lights"]]
+        if all(light.get("said") is not None for light in world["auto_lights"]):
+            meta["auto_lights_said"] = [{"id": light["id"], **light["said"]} for light in world["auto_lights"]]
+    for key in ("light_order", "object_order"):
+        if world.get(key):
+            meta[key] = [str(i) for i in world[key]]
+    objects: dict[str, dict[str, Any]] = {}
+    for obj in world.get("objects") or []:
+        rec: dict[str, Any] = {}
+        if obj.get("retime") is not None:
+            rec["retime"] = [float(v) for v in obj["retime"]]
+        if obj.get("base"):
+            rec["base_track"] = [
+                [
+                    float(key["t"]),
+                    {
+                        "t": [float(v) for v in key["at"]],
+                        **({"euler_deg": [float(v) for v in key["turn"]]} if key.get("turn") is not None else {}),
+                        **({"q": [float(v) for v in key["q"]]} if key.get("q") is not None else {}),
+                    },
+                ]
+                for key in obj["base"]
+            ]
+        for word, key in (("mid", "mid_world"), ("min", "bbox_min"), ("max", "bbox_max")):
+            if obj.get(word) is not None:
+                rec[key] = [float(v) for v in obj[word]]
+        has = obj.get("has") or {}
+        said = obj.get("said") or {}
+        doc: dict[str, Any] = {}
+        for stash, names in _STASHED.items():
+            if any(name in has for name in names):
+                rec[stash] = {name: has.get(name) for name in names}
+                doc[stash] = {name: said.get(name) for name in _ANCHOR_SAID_BY[stash] if name in said}
+        fields = {name: value for name, value in has.items() if name in _META_FIELDS}
+        if fields:
+            rec["fields"] = fields
+            doc["fields"] = {name: said[name] for name in fields if name in said}
+        if "parent" in obj:
+            rec["parent_id"] = obj["parent"] or None
+            if "parent_id" in said:
+                doc["parent_id"] = said["parent_id"]
+        if said:
+            # A world whose document said nothing of its object is taken at its word.
+            rec["doc"] = doc
+        if rec:
+            objects[str(obj["id"])] = rec
+    if objects:
+        meta["objects"] = objects
+    return meta
 
 
 # ---------------------------------------------------------------------------
@@ -3507,7 +3680,8 @@ def _parse_kerf_doc(
     frames_fps: float | None = None,
 ) -> dict[str, Any]:
     """What a `project.kerf` document says of a sequence's clips: `rate`, `size`, `clips`
-    (each with `gen`, `parent`, `props`, `at_s`, `dur_s`, `track_enabled`) and `clip_order`.
+    (each with `gen`, `parent`, `role`, `props`, `at_s`, `dur_s`, `track_enabled`),
+    `clip_order`, and its `world` and `legacy_anchor` ([`_clips_of_view`]).
     `frames_fps` is the rate of the world that reads it, where it has one already: the pose
     keys of a sequence at another rate are then told on that world's frames.
 
@@ -3524,11 +3698,16 @@ def _parse_kerf_doc(
 
 
 def _world_sequence(doc_text: str, folder: Path | None = None) -> str:
-    """The sequence of a document a world is in: the one with its camera or its anchor, else
-    the first, and `main` in a document with none."""
-    clips = _scan_kerf_ids(doc_text, folder)["clips"]
+    """The sequence of a document a world is in: the one with its camera or its world (or a
+    world of before's anchor clip), else the first, and `main` in a document with none."""
+    scan = _scan_kerf_ids(doc_text, folder)
+    clips = scan["clips"]
     return next(
-        (sid for sid, seq_clips in clips.items() if "cam" in seq_clips or any(_is_anchor_id(cid) for cid in seq_clips)),
+        (
+            sid
+            for sid, seq_clips in clips.items()
+            if "cam" in seq_clips or scan["worlds"].get(sid) or any(_is_anchor_id(cid) for cid in seq_clips)
+        ),
         next(iter(clips), "main"),
     )
 
@@ -3592,6 +3771,8 @@ def _sets_of_script(
                 unsaid.add(name)
             elif name == "enabled":
                 clip["props"]["enabled"] = enabled.get(cid, True)
+            elif name == "role":
+                clip["role"] = full.get("role", "foreground")
             elif name == "handles" and name in written:
                 # Keyed handles are kept as the script writes them, as a document's are.
                 clip["props"][name] = _KeyedText(written[name])
@@ -3627,7 +3808,8 @@ def _clips_of_view(
     target_sequence: str | None,
 ) -> dict[str, Any]:
     """The engine's view of a document as [`_parse_kerf_doc`] hands it on: the clips of
-    `target_sequence`, or of the first sequence."""
+    `target_sequence`, or of the first sequence, each with its role, the sequence's `world`
+    and, where a world of before is kept in an anchor clip, that clip (`legacy_anchor`)."""
     sequences = view.get("sequences") or []
     chosen = next((seq for seq in sequences if seq["id"] == target_sequence), None)
     if chosen is None and target_sequence is None and sequences:
@@ -3670,6 +3852,7 @@ def _clips_of_view(
                 "id": clip["id"],
                 "gen": clip.get("fx") if clip.get("kind") == "generator" else None,
                 "parent": parent,
+                "role": str(clip.get("role") or "foreground"),
                 "props": props,
                 "is_full_clip": True,
                 "at_s": clip["startFrame"] / rate,
@@ -3683,6 +3866,8 @@ def _clips_of_view(
         "duration_s": float(chosen.get("duration") or 0.0),
         "clips": clips,
         "clip_order": clip_order,
+        "world": chosen.get("world") or None,
+        "legacy_anchor": chosen.get("legacyAnchor"),
     }
 
 

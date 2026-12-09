@@ -3822,6 +3822,7 @@ dependencies = [
  "kerf-model",
  "kerf-motion",
  "kerf-paths",
+ "kerf-raster",
  "kerf-sim",
  "kerf-text",
  "log",
@@ -3934,6 +3935,7 @@ dependencies = [
  "kerf-generate-api",
  "kerf-lang",
  "kerf-model",
+ "kerf-oracle",
  "kerf-paths",
  "kerf-secrets",
  "kerf-sidecar",
@@ -3949,12 +3951,14 @@ dependencies = [
 name = "kerf-generate-api"
 version = "0.1.8"
 dependencies = [
+ "hex",
  "kerf-model",
  "kerf-protocol",
  "kerf-sidecar",
  "proptest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
 
@@ -3974,6 +3978,7 @@ dependencies = [
  "kerf-color",
  "kerf-draw",
  "kerf-gpu-cl",
+ "kerf-raster",
  "pollster 1.0.3",
  "rayon",
  "wgpu",
@@ -4013,6 +4018,9 @@ dependencies = [
 [[package]]
 name = "kerf-kernel"
 version = "0.1.8"
+dependencies = [
+ "kerf-geom",
+]
 
 [[package]]
 name = "kerf-lang"
@@ -4020,6 +4028,7 @@ version = "0.1.8"
 dependencies = [
  "kerf-model",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]
@@ -4121,6 +4130,8 @@ version = "0.1.8"
 dependencies = [
  "kerf-generate-api",
  "kerf-geom",
+ "kerf-lang",
+ "kerf-model",
  "kerf-sidecar",
  "serde",
  "thiserror 2.0.21",

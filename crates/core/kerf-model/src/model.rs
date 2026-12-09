@@ -11,6 +11,7 @@ use crate::speed::Speed;
 use crate::time::{Rate, Time};
 use crate::time_map::TimeMap;
 use crate::value::{Interp, Param, Value};
+use crate::world::{EntityRole, World};
 use kerf_color::ColorSpace;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -135,6 +136,9 @@ pub struct Sequence {
     pub buses: Vec<Bus>,
     pub tracks: Vec<Track>,
     pub markers: Vec<Marker>,
+    /// What the 4D world its clips are keeps beyond what they say ([`crate::world`]); none
+    /// for a sequence that holds no world, or one whose clips say all of it.
+    pub world: Option<World>,
 }
 
 /// Sound tracks mixed together, then through gain, pan, and effects of their own, on to another bus
@@ -494,6 +498,8 @@ pub struct Clip {
     /// On a clip of a nested sequence, the one track of it that shows or is heard, as a cut of a
     /// multicam sequence shows one camera.
     pub angle: Option<Id>,
+    /// What it is to the 4D world it is in: a thing in front, or part of the background.
+    pub role: EntityRole,
     /// Intrinsic properties from the catalog; absent means default.
     pub props: Params,
     /// Masks on a picture clip, combined in order.
@@ -555,6 +561,7 @@ impl Retime {
 
 impl Clip {
     pub fn new(id: Id, content: Content, start: Time, duration: Time) -> Self {
+        let role = EntityRole::unsaid(id.as_str(), &content);
         Self {
             id,
             start,
@@ -567,6 +574,7 @@ impl Clip {
             follows: None,
             retime: Retime::default(),
             angle: None,
+            role,
             props: Params::new(),
             masks: Vec::new(),
             effects: Vec::new(),

@@ -1,0 +1,101 @@
+//! The lossless AOVs of a sequence's meshes, read from one visibility buffer of their triangles.
+
+use super::*;
+use kerf_raster::zbuf::{self, NextCamera, RasterTris, SurfaceAovs, SurfaceCamera};
+
+impl Drawing {
+    /// See [`Compositor::mesh_aovs`](crate::Compositor::mesh_aovs).
+    pub fn mesh_aovs(&self, at: Time, scale: f64) -> crate::MeshAovs {
+        let Some(sequence) = self.sequences.first() else {
+            return crate::MeshAovs {
+                pixels: SurfaceAovs {
+                    w: 0,
+                    h: 0,
+                    words: Vec::new(),
+                },
+                clips: Vec::new(),
+            };
+        };
+        let size = output_size(sequence.width, sequence.height, scale);
+        let scene = Scene::at(sequence, at, size);
+        let next = Scene::ahead(sequence, at, self.step, size);
+        let mut specs: Vec<(&ClipPlan, Placement, u32)> = Vec::new();
+        let mut clips = Vec::new();
+        for track in sequence.tracks.iter().filter(|track| track.shows) {
+            for shown in track.shown.iter().filter(|shown| shown.shows(at)) {
+                let plan = &shown.plan;
+                if !plan.three_d || !matches!(plan.source, Source::Mesh) {
+                    continue;
+                }
+                let time = plan.clip.time_at(at);
+                if number(&param(&plan.clip, "opacity").value_at(time)) <= 0.0 {
+                    continue;
+                }
+                let placement = sequence.placement(plan, at).scaled(scale);
+                specs.push((plan, placement, clips.len() as u32));
+                clips.push(plan.clip.id.to_string());
+            }
+        }
+        // Where each is a frame on, as the motion pass has it.
+        let later: Vec<Placement> = specs
+            .iter()
+            .map(
+                |(plan, placement, _)| match sequence.moving(plan, at, scale) {
+                    Some(moving) => {
+                        let (there, moved) = moving.to(at + self.step);
+                        there.with(moved.then_apply(&placement.to_output))
+                    }
+                    None => *placement,
+                },
+            )
+            .collect();
+        let packed = mesh::pack_gpu_tris(&scene, &specs, size, Some((&next, &later)), false, true);
+        let f = |v: Vector| v.map(|value| value as f32);
+        let height = scene.camera.height.max(1.0);
+        let (next_focal, next_center) = next.camera_projection();
+        let camera = SurfaceCamera {
+            right: f(scene.camera.right),
+            down: f(scene.camera.down),
+            forward: f(scene.camera.forward),
+            focal: scene.camera.focal as f32,
+            center: [scene.camera.center.0 as f32, scene.camera.center.1 as f32],
+            eye: f(scene.camera.eye.map(|value| value / height)),
+            height: height as f32,
+            next: Some(NextCamera {
+                focal: next_focal,
+                center: next_center,
+                near: next.camera_near(),
+            }),
+        };
+        let gpu_size = (size.0 as u32, size.1 as u32);
+        let on_gpu = || {
+            let gpu = self.gpu()?;
+            let mut frame = gpu.frame();
+            let binned = frame.bin_meshes(
+                &packed.tris,
+                packed.stride,
+                gpu_size,
+                (packed.tile_shift, packed.max_nodes),
+                packed.textures.as_ref().map(|t| (t.words(), t.cache_key())),
+                &packed.part_materials,
+            )?;
+            let aovs = frame.vis_emit_aovs(&binned, Some(&packed.canonical), &camera)?;
+            frame.read_surface_aovs(&aovs)
+        };
+        let pixels = (!packed.tris.is_empty())
+            .then(on_gpu)
+            .flatten()
+            .unwrap_or_else(|| {
+                let materials: Vec<f32> = packed.part_materials.iter().flatten().copied().collect();
+                let tris = RasterTris {
+                    tris: &packed.tris,
+                    stride: packed.stride as usize,
+                    materials: &materials,
+                    textures: packed.textures.as_ref().map_or(&[], |t| t.words()),
+                };
+                let vis = zbuf::visibility(&tris, size);
+                zbuf::surface_aovs(&tris, Some(&packed.canonical), &vis, size, &camera)
+            });
+        crate::MeshAovs { pixels, clips }
+    }
+}

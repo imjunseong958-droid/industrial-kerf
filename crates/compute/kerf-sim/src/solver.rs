@@ -2284,7 +2284,7 @@ pub fn rollout_position_and_jacobian_v0(
         ]
     };
     (
-        [p[0].val, p[1].val, p[2].val],
+        [p[0].value, p[1].value, p[2].value],
         [p[0].grad, p[1].grad, p[2].grad],
     )
 }

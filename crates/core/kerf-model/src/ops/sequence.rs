@@ -8,6 +8,7 @@ use crate::diag::Diagnostic;
 use crate::id::Id;
 use crate::model::{Bus, Content, Marker, MarkerColor, Sequence, Track, TrackKind};
 use crate::time::Time;
+use crate::world::World;
 
 /// A role as a track keeps it ([`crate::model::track_role`]).
 fn track_role(role: Option<&str>) -> Outcome<Option<String>> {
@@ -17,7 +18,10 @@ fn track_role(role: Option<&str>) -> Outcome<Option<String>> {
 
 impl Editor<'_> {
     pub(super) fn add_sequence(&mut self, sequence: &Sequence) -> Outcome {
-        if !sequence.tracks.is_empty() || !sequence.markers.is_empty() || !sequence.buses.is_empty()
+        if !sequence.tracks.is_empty()
+            || !sequence.markers.is_empty()
+            || !sequence.buses.is_empty()
+            || sequence.world.is_some()
         {
             return Err(fail(
                 "sequence.not_empty",
@@ -73,6 +77,12 @@ impl Editor<'_> {
             target.start = start;
             target.drop_frame = drop_frame;
         }
+        Ok(())
+    }
+
+    pub(super) fn set_world(&mut self, sequence: &Id, world: Option<&World>) -> Outcome {
+        let s = self.sequence(sequence)?;
+        self.project.sequences[s].world = world.cloned();
         Ok(())
     }
 

@@ -2,6 +2,7 @@
 //! geodesic interpolation, `Camera`/`Lens`/`Affine3` bridges, analytical optical flow, and
 //! `Ray3`/`Plane3` geometry).
 
+use kerf_geom::dual::{Jet64, SimScalar};
 use kerf_geom::lie::{
     left_jacobian_apply, left_jacobian_inv_apply, screen_velocity, screen_velocity_with_zoom,
     Motor, Plane3, Quat, Ray3, Se3, Sim3, Sim3Twist, Twist,
@@ -1153,4 +1154,105 @@ fn screen_velocity_with_zoom_quantitative_verification() {
     // Point behind camera returns None.
     let behind = cam_pose.apply_point([0.0, 0.0, -10.0]);
     assert!(screen_velocity_with_zoom(&cam, cam_twist, focal_dot, behind, [0.0; 3]).is_none());
+}
+
+/// The blend of [`Motor::blend_with_jacobian`] over any [`SimScalar`], written straight from its
+/// formula `vec((r p + 2d) r̃) / ‖r‖²`, for checking the analytic derivative against jets.
+fn blend_formula<S: SimScalar>(r: [S; 4], d: [S; 4], p: [f64; 3]) -> [S; 3] {
+    let mul = |a: [S; 4], b: [S; 4]| {
+        [
+            a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+            a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+            a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+            a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+        ]
+    };
+    let pq = [
+        S::ZERO,
+        S::from_f64(p[0]),
+        S::from_f64(p[1]),
+        S::from_f64(p[2]),
+    ];
+    let turned = mul(r, pq);
+    let two = S::from_f64(2.0);
+    let carried = [0, 1, 2, 3].map(|i| turned[i] + two * d[i]);
+    let placed = mul(carried, [r[0], -r[1], -r[2], -r[3]]);
+    let length_sq = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3];
+    [
+        placed[1] / length_sq,
+        placed[2] / length_sq,
+        placed[3] / length_sq,
+    ]
+}
+
+proptest! {
+    /// A weighted sum of motors (each in the first's hemisphere, as a skin sums them): the
+    /// blend's point is `blend_apply`'s; its tangent map matches central differences and an
+    /// eight-lane jet through the formula; and the VJP is its adjoint.
+    #[test]
+    fn motor_blend_jacobian_matches_differences_jets_and_its_adjoint(
+        poses in proptest::collection::vec(se3_strategy(), 1..4),
+        weights in proptest::collection::vec(0.05f64..1.0, 3),
+        p in small_vec(3.0),
+        tangent in proptest::array::uniform8(-1.0f64..1.0),
+        x_bar in small_vec(1.0),
+    ) {
+        let first = Motor::from_se3(&poses[0]);
+        let mut sum = Motor::ZERO;
+        for (pose, w) in poses.iter().zip(&weights) {
+            let m = Motor::from_se3(pose);
+            let sign = if first.rotor_dot(&m) < 0.0 { -1.0 } else { 1.0 };
+            sum.add_scaled(&m, w * sign);
+        }
+        let Some(blend) = sum.blend_with_jacobian(p) else {
+            return Ok(());
+        };
+        let (applied, _) = sum.blend_apply(p, [0.0, 0.0, 1.0]).expect("the same rotor");
+        prop_assert!(vec_close(blend.point, applied, 1e-11), "{:?} vs {applied:?}", blend.point);
+
+        let dr = [tangent[0], tangent[1], tangent[2], tangent[3]];
+        let dd = [tangent[4], tangent[5], tangent[6], tangent[7]];
+        let jvp = blend.jvp(dr, dd);
+
+        // Central differences along the tangent.
+        let h = 1e-6;
+        let moved = |s: f64| {
+            let mut m = sum;
+            for k in 0..4 {
+                m.r[k] += s * dr[k];
+                m.d[k] += s * dd[k];
+            }
+            m.blend_with_jacobian(p).expect("near the sum").point
+        };
+        let (ahead, behind) = (moved(h), moved(-h));
+        for i in 0..3 {
+            let fd = (ahead[i] - behind[i]) / (2.0 * h);
+            prop_assert!((jvp[i] - fd).abs() <= 1e-6 * (1.0 + fd.abs()), "{i}: {} vs {fd}", jvp[i]);
+        }
+
+        // Forward AD: one Jet64<8> pass seeded on the eight numbers of the sum.
+        let r: [Jet64<8>; 4] = std::array::from_fn(|k| Jet64::variable(sum.r[k], k));
+        let d: [Jet64<8>; 4] = std::array::from_fn(|k| Jet64::variable(sum.d[k], 4 + k));
+        let jets = blend_formula(r, d, p);
+        for (i, jet) in jets.iter().enumerate() {
+            prop_assert!(close(jet.value, blend.point[i], 1e-12));
+            let along: f64 = (0..8).map(|k| jet.grad[k] * tangent[k]).sum();
+            prop_assert!(close(along, jvp[i], 1e-10), "{i}: jet {along} vs jvp {}", jvp[i]);
+        }
+
+        // Reverse: <x̄, J t> = <Jᵀ x̄, t>.
+        let (r_bar, d_bar) = blend.vjp(x_bar);
+        let lhs: f64 = (0..3).map(|i| x_bar[i] * jvp[i]).sum();
+        let rhs: f64 = (0..4).map(|k| r_bar[k] * dr[k] + d_bar[k] * dd[k]).sum();
+        prop_assert!(close(lhs, rhs, 1e-12), "{lhs} vs {rhs}");
+    }
+}
+
+#[test]
+fn a_motor_sum_with_no_rotor_has_no_blend() {
+    assert!(Motor::ZERO.blend_with_jacobian([1.0, 2.0, 3.0]).is_none());
+    let identity = Motor::IDENTITY
+        .blend_with_jacobian([1.0, 2.0, 3.0])
+        .expect("a rotor");
+    assert_eq!(identity.point, [1.0, 2.0, 3.0]);
 }

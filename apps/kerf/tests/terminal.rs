@@ -729,6 +729,125 @@ sequence s1 rate=12 size=160x90
     );
 }
 
+/// A render model's server spoken to in Posterior v2 from a terminal: a key it does not take is
+/// refused with where to set one, and never printed; with its key, `kerf posterior probe` runs a
+/// scene with a cut through it, the server's state flushed at the cut alone and every observed
+/// pixel back as it was sent; and `kerf posterior inspect` reads a `.kpb2` file and refuses one
+/// cut short.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the program it checks, and waits on it"
+)]
+fn a_render_model_is_spoken_to_in_posterior_v2() {
+    let folder = tempfile::tempdir().unwrap();
+    let directory = folder.path();
+    let Some(server) = GenerationServer::start(&directory.join("server")) else {
+        return;
+    };
+    std::fs::write(
+        directory.join("generation.json"),
+        format!(
+            r#"{{"providers": {{"live": {{"url": "{}", "protocol": "posterior-v2"}}}}}}"#,
+            server.url
+        ),
+    )
+    .unwrap();
+    let posterior = |key: &str, words: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+            .env("KERF_GENERATION", directory.join("generation.json"))
+            .env("KERF_GENERATION_KEY", key)
+            .env("KERF_GENERATION_CACHE", directory.join("cache"))
+            .env("KERF_SECRETS", "off")
+            .arg("posterior")
+            .args(words)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("kerf runs");
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            output.status.success(),
+        )
+    };
+
+    let wrong = "kg_not-the-servers-key";
+    let (shown, said, ok) = posterior(wrong, &["check"]);
+    assert!(!ok);
+    assert!(
+        said.contains("did not take the key: set it in Settings ▸ Generation"),
+        "{said}"
+    );
+    assert!(
+        !shown.contains(wrong) && !said.contains(wrong),
+        "{shown}{said}"
+    );
+
+    let (shown, said, ok) = posterior(&server.key, &["check"]);
+    assert!(ok, "{shown}\n{said}");
+    let checked: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(checked["disagreements"], serde_json::json!([]));
+
+    let (shown, said, ok) = posterior(
+        &server.key,
+        &["probe", "--size", "16x8", "--frames", "6", "--cut-at", "3"],
+    );
+    assert!(ok, "{shown}\n{said}");
+    assert!(!shown.contains(&server.key) && !said.contains(&server.key));
+    let probed: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    let sent: Vec<bool> = probed["slabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|slab| slab["sent"].as_bool().unwrap())
+        .collect();
+    assert_eq!(sent, [true, false], "a slab is sent once: {shown}");
+    let frames = probed["session"]["frames"].as_array().unwrap();
+    let flushed: Vec<bool> = frames
+        .iter()
+        .map(|frame| {
+            frame["model_says"]["reference"]["flushed"]
+                .as_bool()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        flushed,
+        [false, false, false, true, false, false],
+        "{shown}"
+    );
+    for frame in frames {
+        assert_eq!(frame["observed_consistency_rms"], 0.0, "{frame}");
+    }
+    assert_eq!(probed["session"]["closed"]["frames"], 6);
+    assert_eq!(probed["batch"]["observed_pixels_kept"], 6 * 32);
+
+    let contract: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../services/kerf-gen/tests/contract_v2.json"
+    ))
+    .unwrap();
+    let hex = contract["kpb2_file"].as_str().unwrap();
+    let file: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect();
+    std::fs::write(directory.join("whole.kpb2"), &file).unwrap();
+    std::fs::write(directory.join("cut.kpb2"), &file[..file.len() - 100]).unwrap();
+    let whole = directory.join("whole.kpb2");
+    let (shown, said, ok) = posterior("", &["inspect", whole.to_str().unwrap()]);
+    assert!(ok, "{shown}\n{said}");
+    let inspected: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(inspected["hashes"], "verified");
+    assert!(
+        inspected["cross_time_holdout"]["targets"].as_u64() > Some(0),
+        "{shown}"
+    );
+    let cut = directory.join("cut.kpb2");
+    let (_, said, ok) = posterior("", &["inspect", cut.to_str().unwrap()]);
+    assert!(!ok);
+    assert!(said.contains("cut short"), "{said}");
+}
+
 /// `kerf --terminal <media>` with no API key imports the file and ends well, saying no agent
 /// session started, so a script can import with no editor and no key. With `-p` there is an
 /// instruction no agent carried out, and that fails. The file is named as a shell in another
@@ -1019,10 +1138,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "view-pose-keys",
             "look",
             "scene-project",
-            "scene-vdtm"
+            "scene-vdtm",
+            "world-block"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"picture\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\", \"look\", \"scene-project\", \"scene-vdtm\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"picture\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\", \"look\", \"scene-project\", \"scene-vdtm\", \"world-block\")".to_owned());
 }
 
 #[test]
