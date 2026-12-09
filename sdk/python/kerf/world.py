@@ -685,31 +685,44 @@ def _track_from_canon(raw: Any) -> list[tuple[float, SE3]]:
     return [(float(t), _pose_from_canon(d)) for t, d in raw]
 
 
-def _said_of_local(local: SE3, by: float, roll: float) -> SE3:
+def _mat3_inv(a: Sequence[Sequence[float]]) -> list[list[float]]:
+    """The inverse of an invertible 3x3 matrix."""
+    (a0, a1, a2), (b0, b1, b2), (c0, c1, c2) = a
+    co = [
+        [b1 * c2 - b2 * c1, a2 * c1 - a1 * c2, a1 * b2 - a2 * b1],
+        [b2 * c0 - b0 * c2, a0 * c2 - a2 * c0, a2 * b0 - a0 * b2],
+        [b0 * c1 - b1 * c0, a1 * c0 - a0 * c1, a0 * b1 - a1 * b0],
+    ]
+    det = a0 * co[0][0] + a1 * co[1][0] + a2 * co[2][0]
+    return [[v / det for v in row] for row in co]
+
+
+def _said_of_local(local: SE3, across: Sequence[Sequence[float]], roll: float) -> SE3:
     """The pose a child's clip says, for its pose `local` in its parent's frame.
 
-    The engine moves a child's place across the frame with its parents as it moves any clip,
-    scaled by their `scale` (`by`), and holds its place in depth as they hold it, unscaled
-    (`kerf_geom::place::Taken`): so the child says its place across `by` times nearer, and in
-    depth as it is. A title (any clip but a mesh that holds a rigid pose) is turned in depth by
-    its own `rotate_x` and `rotate_y` before its parents' `rotation` (`roll`, in degrees) turns
-    it on the frame: so it says its turn seen from a frame turned back by `roll`. The inverse
-    of [`_local_of_said`]."""
+    The engine takes a child's place with its parents otherwise than the world composes it, by
+    `across`: the place a child says is `across` of where it is in its parent's frame
+    ([`World._carry_frame`]). A parent's `scale` moves a child farther across the frame but
+    not in depth, and a mesh on one path is moved through each parent in turn
+    (`kerf_geom::place::Rigid`). A title (any clip but a mesh that holds a rigid pose) is turned
+    in depth by its own `rotate_x` and `rotate_y` before its parents' `rotation` (`roll`, in
+    degrees) turns it on the frame: so it says its turn seen from a frame turned back by `roll`.
+    The inverse of [`_local_of_said`]."""
     R = local.R
     if roll:
         turn = _rot_z(math.radians(roll))
         R = _mat3_mul(_mat3_mul(turn, R), _mat3_t(turn))
-    return SE3(R=tuple(tuple(row) for row in R), t=(local.t[0] / by, local.t[1] / by, local.t[2]))
+    return SE3(R=tuple(tuple(row) for row in R), t=_mat3_vec(_mat3_inv(across), local.t))
 
 
-def _local_of_said(said: SE3, by: float, roll: float) -> SE3:
+def _local_of_said(said: SE3, across: Sequence[Sequence[float]], roll: float) -> SE3:
     """Where the pose a child's clip says puts it in its parent's frame: [`_said_of_local`]
     undone."""
     R = said.R
     if roll:
         turn = _rot_z(math.radians(roll))
         R = _mat3_mul(_mat3_mul(_mat3_t(turn), R), turn)
-    return SE3(R=tuple(tuple(row) for row in R), t=(said.t[0] * by, said.t[1] * by, said.t[2]))
+    return SE3(R=tuple(tuple(row) for row in R), t=_mat3_vec(across, said.t))
 
 
 # ---------------------------------------------------------------------------
@@ -1681,34 +1694,85 @@ class World:
         """How many times larger the engine draws what `obj` carries, and how much farther
         across the frame it moves its place: the product of the `scale`s its clip and the clips
         it is composed with say. A mesh says its own size over its parents' (so this is its
-        `scale` in the world), a title says none. A world's object is as large as its `scale`
-        says whatever carries it; a parent's is not handed down."""
-        if obj is None:
+        `scale` in the world); a title says `scale` one over its parents' (so this is one). A
+        world's object is as large as its `scale` says whatever carries it; a parent's is not
+        handed down."""
+        if obj is None or obj.kind == "title_3d":
             return 1.0
-        if obj.kind != "title_3d":
-            return obj.scale
-        return self._carry_scale(self._composed_parent(obj))
+        return obj.scale
+
+    def _said_scale(self, obj: WorldObject) -> float:
+        """The `scale` `obj`'s clip says: its own over what carries it ([`_carry_scale`])."""
+        return self._carry_scale(obj) / self._carry_scale(self._composed_parent(obj))
+
+    def _drawn_local(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> SE3:
+        """The pose `obj`'s clip says at `frame`, in its composed parent's frame, as the engine
+        draws it and so carries its children: a mesh along the geodesic between the keys on
+        either side, a title each number on its own, straight on."""
+        rec = self._emit(obj, cache)
+        frames, nums = rec["frames"], rec["local"]
+        if len(frames) == 1 or frame <= frames[0]:
+            return self._said_pose(nums[0])
+        if frame >= frames[-1]:
+            return self._said_pose(nums[-1])
+        i = next(i for i in range(1, len(frames)) if frame <= frames[i])
+        alpha = (frame - frames[i - 1]) / (frames[i] - frames[i - 1])
+        if obj.kind == "title_3d":
+            return self._said_pose([a + (b - a) * alpha for a, b in zip(nums[i - 1], nums[i])])
+        return self._said_pose(nums[i - 1]).interpolate(self._said_pose(nums[i]), alpha)
+
+    def _said_pose(self, nums: Sequence[float]) -> SE3:
+        """The pose six numbers a clip says (`x y z rotate_x rotate_y rotation`) put it at."""
+        return SE3.from_kerf_euler_deg(nums[3], nums[4], nums[5], place_in_world(nums[:3], self.aspect))
 
     def _carry_roll(self, obj: WorldObject | None, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> float:
         """How far, in degrees, the engine turns what `obj` carries on the frame at `frame`: the
-        `rotation` its clip and the clips it is composed with say there, added. Between two of
-        their keys it is taken as a straight line from one to the other."""
+        `rotation` its clip and the clips it is composed with say there, as each is drawn, added."""
         roll = 0.0
         seen: set[str] = set()
         while obj is not None and obj.id not in seen:
             seen.add(obj.id)
-            rec = self._emit(obj, cache)
-            frames, said = rec["frames"], [nums[5] for nums in rec["local"]]
-            if len(frames) == 1 or frame <= frames[0]:
-                roll += said[0]
-            elif frame >= frames[-1]:
-                roll += said[-1]
-            else:
-                i = next(i for i in range(1, len(frames)) if frame <= frames[i])
-                alpha = (frame - frames[i - 1]) / (frames[i] - frames[i - 1])
-                roll += said[i - 1] + (said[i] - said[i - 1]) * alpha
+            roll += self._drawn_local(obj, frame, cache).to_kerf_euler_deg()[2]
             obj = self._composed_parent(obj)
         return roll
+
+    def _carry_frame(
+        self, obj: WorldObject, parent: WorldObject | None, parent_w: SE3 | None, frame: float, cache: dict[str, dict[str, Any]] | None = None
+    ) -> tuple[SE3 | None, list[list[float]]]:
+        """The frame the engine takes the pose `obj`'s clip says at `frame` from, and how it
+        takes its place there (`across`): `obj` is at `frame_pose @ _local_of_said(said, across,
+        roll)` ([`_local_of_said`]); `parent_w` is its parent's world pose.
+
+        A parent's `scale` moves what it carries farther across the frame but not in depth:
+        `S = diag(s, s, 1)` of the `scale` its clip says. A title is taken across the frame by all
+        of its parents at once, from its parent's world pose: the product of their scales. A
+        mesh, held on one path, is taken through each parent in turn as one rigid thing
+        (`kerf_geom::place::Rigid`), each by the numbers its clip says as it is drawn there: a
+        place `x` goes to `A x + b`, `A = R_n S_n ... R_1 S_1` and `b` where those parents put
+        the innermost one's place, and a turn `R` to `Q R`, `Q = R_n ... R_1`; the one it names
+        first last. That is the frame `(Q, b)` and `across = Q^T A`. Under meshes alone `(Q, b)`
+        is the parent's world pose; a title among them is not where its numbers say in SE(3),
+        and what it carries goes by its numbers."""
+        eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        if parent is None or parent_w is None:
+            return parent_w, eye
+        if obj.kind == "title_3d":
+            by = self._carry_scale(parent)
+            return parent_w, [[by, 0.0, 0.0], [0.0, by, 0.0], [0.0, 0.0, 1.0]]
+        chain: list[WorldObject] = []
+        cur: WorldObject | None = parent
+        while cur is not None and all(cur.id != c.id for c in chain):
+            chain.append(cur)
+            cur = self._composed_parent(cur)
+        Q, A, b = eye, eye, (0.0, 0.0, 0.0)
+        for anc in reversed(chain):
+            drawn = self._drawn_local(anc, frame, cache)
+            s = self._said_scale(anc)
+            moved = _mat3_vec(A, drawn.t)
+            b = (b[0] + moved[0], b[1] + moved[1], b[2] + moved[2])
+            Q = _mat3_mul(Q, drawn.R)
+            A = _mat3_mul(_mat3_mul(A, drawn.R), [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, 1.0]])
+        return SE3(R=tuple(tuple(row) for row in Q), t=b), _mat3_mul(_mat3_t(Q), A)
 
     def _snapped_base(self, obj: WorldObject) -> list[tuple[float, SE3]]:
         """`obj`'s base keys on the world timeline as `(frame, pose)`: source times mapped through
@@ -1759,7 +1823,6 @@ class World:
         local: list[tuple[float, float, float, float, float, float]] = []
         world: list[tuple[float, SE3]] = []
         prev: tuple[float, float, float] | None = None
-        by = self._carry_scale(parent)
         for frame in ordered:
             raw = _compose_direct(
                 WorldObject._eval_track(delta, float(frame)), WorldObject._eval_track(base, float(frame))
@@ -1768,7 +1831,8 @@ class World:
             # Kerf composes `parent_world * child_local`, from what the child's clip says
             # (`_said_of_local`).
             roll = self._carry_roll(parent, float(frame), cache) if obj.kind == "title_3d" else 0.0
-            loc = _said_of_local(parent_w.inverse() @ raw, by, roll) if parent_w is not None else raw
+            took_w, across = self._carry_frame(obj, parent, parent_w, float(frame), cache)
+            loc = _said_of_local(took_w.inverse() @ raw, across, roll) if took_w is not None else raw
             e = _canon_euler(loc)
             if prev is not None:
                 e = (_continue_deg(prev[0], e[0]), _continue_deg(prev[1], e[1]), _continue_deg(prev[2], e[2]))
@@ -1784,7 +1848,7 @@ class World:
             local.append(nums)
             written = SE3.from_kerf_euler_deg(nums[3], nums[4], nums[5], place_in_world(nums[:3], self.aspect))
             world.append(
-                (float(frame), (parent_w @ _local_of_said(written, by, roll)) if parent_w is not None else written)
+                (float(frame), (took_w @ _local_of_said(written, across, roll)) if took_w is not None else written)
             )
         if len(ordered) == 1:
             # One key is a still pose: the clip writes plain numbers, on no frame in particular.
@@ -2055,7 +2119,7 @@ class World:
                 "rotate_y": pose["rotate_y"],
                 "rotation": pose["rotation"],
                 # Its own size in the world: the engine draws it as large again as what carries it.
-                "scale": obj.scale / self._carry_scale(parent_obj),
+                "scale": self._said_scale(obj),
                 "opacity": obj.opacity,
                 "three_d": True,
                 "unlit": "true" if obj.material_mode == "unlit_footage" else "false",
@@ -3125,7 +3189,8 @@ class World:
                     cur_w = WorldObject._eval_track(cur_track, float(frame))
                     # What the clip says, and so what it does not say keeps (`_said_of_local`).
                     roll = self._carry_roll(parent_obj, float(frame)) if obj.kind == "title_3d" else 0.0
-                    cur_local = _said_of_local(parent_w.inverse() @ cur_w, by, roll) if parent_w is not None else cur_w
+                    took_w, across = self._carry_frame(obj, parent_obj, parent_w, float(frame))
+                    cur_local = _said_of_local(took_w.inverse() @ cur_w, across, roll) if took_w is not None else cur_w
                     cur_rx, cur_ry, cur_rz = cur_local.to_kerf_euler_deg()
 
                     def said(key: str, current: float) -> float:
@@ -3139,7 +3204,7 @@ class World:
                         (lx, said("y", cur_local.t[1]), said("z", cur_local.t[2])),
                     )
                     world_poses.append(
-                        (frame, (parent_w @ _local_of_said(local_pose, by, roll)) if parent_w is not None else local_pose)
+                        (frame, (took_w @ _local_of_said(local_pose, across, roll)) if took_w is not None else local_pose)
                     )
                 poses_by_cid[cid] = world_poses
 

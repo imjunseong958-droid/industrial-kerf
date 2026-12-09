@@ -1452,10 +1452,12 @@ class WithKerf(WorldCase):
         """A parent's `scale` is its own size, as an object's is: a mesh and a 3D title it
         carries are drawn on the very pixels a copy of them with no parent is drawn on, set at
         their world poses in a world of their own, as large as their own `scale` and `size`
-        say; and a title is turned as the world turns it, under a parent turned every way. The
-        mesh on its keys and between them, the title on its keys (a title eases each of its
-        numbers on its own), on wide, tall and square frames, whether the parent moves or holds
-        still."""
+        say; and a title is turned as the world turns it, under a parent turned every way. So is
+        a mesh two parents down, under a scaled mesh, whether the parent between is a mesh of a
+        scale of its own or a title. The mesh on its keys and between them where what it says
+        holds still in what carries it, a title and what one carries on their keys (a title
+        eases each of its numbers on its own), on wide, tall and square frames, whether the
+        parent moves or holds still."""
         self.need_kerf()
 
         def model(kind: str) -> Scene3D:
@@ -1474,9 +1476,10 @@ class WithKerf(WorldCase):
             "thing": SE3.from_kerf_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05)),
             "sign": SE3.from_kerf_euler_deg(-25.0, 40.0, 10.0, (-0.1, -0.15, 0.08)),
         }
+        between = SE3.from_kerf_euler_deg(60.0, 25.0, -10.0, (-0.1, 0.12, 0.08))
         for size in ((320, 180), (180, 320), (240, 240)):
             for name, parent_keys in (("moving", moving), ("still", still)):
-                for target in ("thing", "sign"):
+                for target in ("thing", "sign", "deep", "under_sign"):
                     with self.subTest(size=size, parent=name, carried=target):
                         folder = self.tmp / f"{target}_{name}_{size[0]}x{size[1]}"
                         held = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
@@ -1484,21 +1487,33 @@ class WithKerf(WorldCase):
                         parent = held.add_scene3d("rig", model("rig"), height=0.2).set_scale(1.6)
                         # Nothing to hide behind, which its copy with no parent does not have.
                         parent.opacity = 0.0
-                        if target == "thing":
-                            child = held.add_scene3d("thing", model("thing"), height=0.15, parent=parent).set_scale(0.8)
-                            alone = free.add_scene3d("thing", model("thing"), height=0.15).set_scale(0.8)
-                        else:
+                        middle = None
+                        if target == "deep":
+                            middle = held.add_scene3d("arm", model("arm"), height=0.1, parent=parent).set_scale(0.7)
+                        elif target == "under_sign":
+                            middle = held.add_title("arm", "HELLO", size=0.3, parent=parent)
+                        if middle is not None:
+                            middle.opacity = 0.0
+                        if target == "sign":
                             child = held.add_title("sign", "HELLO", size=0.3, parent=parent)
                             alone = free.add_title("sign", "HELLO", size=0.3)
+                        else:
+                            child = held.add_scene3d(target, model("thing"), height=0.15, parent=middle or parent).set_scale(0.8)
+                            alone = free.add_scene3d(target, model("thing"), height=0.15).set_scale(0.8)
                         for t, pos, rot in parent_keys:
                             parent.set_pose(*pos, rx=rot[0], ry=rot[1], rz=rot[2], at=t)
-                            there = parent.effective_pose_at(t) @ places[target]
+                            there = parent.effective_pose_at(t)
+                            if middle is not None:
+                                there = there @ between
+                                rx, ry, rz = there.to_kerf_euler_deg()
+                                middle.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+                            there = there @ places["sign" if target == "sign" else "thing"]
                             rx, ry, rz = there.to_kerf_euler_deg()
                             for obj in (child, alone):
                                 obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
                         held.save()
                         free.save()
-                        frames = (0, 5, 10, 15, 20) if target == "thing" else (0, 10, 20)
+                        frames = (0, 5, 10, 15, 20) if target in ("thing", "deep") else (0, 10, 20)
                         for frame in frames if name == "moving" else (0,):
                             mattes = []
                             for world in ("held", "free"):
