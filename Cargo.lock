@@ -3925,6 +3925,7 @@ dependencies = [
  "kerf-generate-api",
  "kerf-lang",
  "kerf-model",
+ "kerf-oracle",
  "kerf-paths",
  "kerf-secrets",
  "kerf-sidecar",

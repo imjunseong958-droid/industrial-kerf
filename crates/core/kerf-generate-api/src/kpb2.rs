@@ -891,3 +891,243 @@ pub fn manifest_object<M: Serialize>(value: &M) -> std::io::Result<Map<String, V
         Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error)),
     }
 }
+
+/// A tensor of a frame, owned: its bytes, or a slab sent before.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PacketTensor {
+    pub name: String,
+    pub dtype: Dtype,
+    pub shape: [u32; 4],
+    pub data: PacketData,
+}
+
+/// Where an owned tensor's bytes are.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PacketData {
+    Inline(Vec<u8>),
+    Slab(Sha256),
+}
+
+impl PacketTensor {
+    /// A float tensor of `values`, as `f16` (nearest, ties to even) or `f32`.
+    pub fn floats(name: &str, dtype: Dtype, shape: [u32; 4], values: &[f32]) -> Self {
+        let bytes = match dtype {
+            Dtype::F16 => values
+                .iter()
+                .flat_map(|value| crate::posterior::f16_from_f32(*value).to_le_bytes())
+                .collect(),
+            _ => values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+        };
+        Self {
+            name: name.to_owned(),
+            dtype,
+            shape,
+            data: PacketData::Inline(bytes),
+        }
+    }
+
+    /// An integer tensor of `values`, each as `dtype` holds it (wrapping where it does not).
+    pub fn integers(name: &str, dtype: Dtype, shape: [u32; 4], values: &[i64]) -> Self {
+        let bytes = values
+            .iter()
+            .flat_map(|value| match dtype {
+                Dtype::U8 => vec![*value as u8],
+                Dtype::U16 => (*value as u16).to_le_bytes().to_vec(),
+                Dtype::I32 => (*value as i32).to_le_bytes().to_vec(),
+                _ => (*value as u32).to_le_bytes().to_vec(),
+            })
+            .collect();
+        Self {
+            name: name.to_owned(),
+            dtype,
+            shape,
+            data: PacketData::Inline(bytes),
+        }
+    }
+
+    /// The bytes it holds, where it holds them here.
+    pub fn bytes(&self) -> Option<&[u8]> {
+        match &self.data {
+            PacketData::Inline(bytes) => Some(bytes),
+            PacketData::Slab(_) => None,
+        }
+    }
+
+    /// The elements of a float tensor held here, as `f32`s.
+    pub fn to_floats(&self) -> Option<Vec<f32>> {
+        let bytes = self.bytes()?;
+        match self.dtype {
+            Dtype::F16 => Some(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|half| crate::posterior::f32_from_f16(u16::from_le_bytes(*half)))
+                    .collect(),
+            ),
+            Dtype::F32 => Some(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| f32::from_le_bytes(*word))
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    fn out(&self) -> TensorOut<'_> {
+        TensorOut {
+            name: &self.name,
+            dtype: self.dtype,
+            shape: self.shape,
+            data: match &self.data {
+                PacketData::Inline(bytes) => Data::Inline(bytes),
+                PacketData::Slab(slab) => Data::Slab(slab),
+            },
+        }
+    }
+}
+
+/// One frame a session is sent: its sequence number, its whole Stream C (whose clock says its
+/// continuity), and its tensors of Streams A and B, each `[1, H, W, C]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameRequest {
+    pub seq_id: u64,
+    pub stream_c: StreamC,
+    pub tensors: Vec<PacketTensor>,
+}
+
+/// One frame a session answers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameResponse {
+    pub seq_id: u64,
+    pub manifest: ResponseManifest,
+    pub tensors: Vec<PacketTensor>,
+}
+
+impl FrameResponse {
+    /// The tensor of `name`.
+    pub fn tensor(&self, name: &str) -> Option<&PacketTensor> {
+        self.tensors.iter().find(|tensor| tensor.name == name)
+    }
+}
+
+/// The frames of one session as they are sent: each Stream C a merge patch over the one
+/// before it ([`crate::posterior::merge_diff`]), the first whole.
+#[derive(Clone, Debug, Default)]
+pub struct FrameEncoder {
+    last: Option<Value>,
+}
+
+impl FrameEncoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A body of `frames`, one after the other.
+    pub fn encode(&mut self, frames: &[FrameRequest]) -> std::io::Result<Vec<u8>> {
+        let mut body = Vec::new();
+        for frame in frames {
+            let now = serde_json::to_value(&frame.stream_c)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+            let patch = match &self.last {
+                Some(last) => crate::posterior::merge_diff(last, &now),
+                None => now.clone(),
+            };
+            let manifest = RequestManifest {
+                stream_c: patch,
+                tensors: Vec::new(),
+                extra: Map::new(),
+            };
+            let tensors: Vec<TensorOut<'_>> = frame.tensors.iter().map(PacketTensor::out).collect();
+            write(
+                &mut body,
+                Kind::Request,
+                frame.seq_id,
+                frame.stream_c.clock.continuity,
+                manifest_object(&manifest)?,
+                &tensors,
+                false,
+            )?;
+            self.last = Some(now);
+        }
+        Ok(body)
+    }
+}
+
+/// The response frames of `body`, each tensor's bytes copied out and checked against its
+/// SHA-256 where it has one.
+pub fn decode_responses(body: &[u8]) -> Result<Vec<FrameResponse>> {
+    split(body, Kind::Response)?
+        .into_iter()
+        .map(|frame| {
+            frame.verify_hashes()?;
+            let manifest: ResponseManifest = frame.manifest_as()?;
+            let tensors = frame
+                .tensors()
+                .map(|view| {
+                    let data = match (view.data, &view.entry.slab) {
+                        (Some(bytes), _) => PacketData::Inline(bytes.to_vec()),
+                        (None, Some(slab)) => PacketData::Slab(slab.clone()),
+                        (None, None) => unreachable_entry(&view.entry.name)?,
+                    };
+                    Ok(PacketTensor {
+                        name: view.entry.name.clone(),
+                        dtype: view.entry.dtype,
+                        shape: view.entry.shape,
+                        data,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(FrameResponse {
+                seq_id: frame.header.seq_id,
+                manifest,
+                tensors,
+            })
+        })
+        .collect()
+}
+
+/// A parsed entry has bytes here or a slab; one with neither was refused when it was read.
+fn unreachable_entry(name: &str) -> Result<PacketData> {
+    Err(tensor_error(name, "it has neither bytes nor a slab"))
+}
+
+/// Check that a model kept what the policy says is observed: every pixel whose `precision` is
+/// `min_precision` or more is, in `made` (`hdr_linear_rgb`), the `footage_rgb` it was sent, bit
+/// for bit. Both are `f16` RGB of the same pixels, `precision` one `f32` a pixel. Gives back
+/// how many pixels were observed; what is wrong is the first pixel that is.
+pub fn verify_posterior_consistency(
+    footage_rgb: &[u8],
+    precision: &[f32],
+    min_precision: f64,
+    made: &[u8],
+) -> std::result::Result<u64, String> {
+    if footage_rgb.len() != precision.len() * 6 || made.len() != footage_rgb.len() {
+        return Err(format!(
+            "the footage ({} bytes), the precision ({} pixels) and what was made ({} bytes) are not of the same pixels",
+            footage_rgb.len(),
+            precision.len(),
+            made.len()
+        ));
+    }
+    let mut observed = 0;
+    for (pixel, known) in precision.iter().enumerate() {
+        if f64::from(*known) < min_precision {
+            continue;
+        }
+        let at = pixel * 6..pixel * 6 + 6;
+        if footage_rgb[at.clone()] != made[at] {
+            return Err(format!(
+                "pixel {pixel} is observed (precision {known}) and the model changed it"
+            ));
+        }
+        observed += 1;
+    }
+    Ok(observed)
+}
