@@ -14,17 +14,11 @@
 //! - [`effect`]: how an area's effect runs on a clip's picture.
 //! - [`mask`]: a clip's masks as coverage, from the distance to each
 //!   outline.
-//! - [`blur`]: Gaussian blur by box passes.
-//! - [`correct`]: `color.basic`, with the arithmetic of the graph's
-//!   filters.
 //! - `text` (feature `text`): titles and captions, laid out and drawn by FilmCraft's text
 //!   engine.
-//! - [`wipe`]: the coverage of a linear wipe.
 
 pub mod blend;
-pub mod blur;
 pub mod color;
-pub mod correct;
 pub mod effect;
 pub mod flow;
 pub mod image;
@@ -32,7 +26,6 @@ pub mod mask;
 pub mod source;
 #[cfg(feature = "text")]
 pub mod text;
-pub mod wipe;
 
 pub use blend::Blend;
 pub use image::{ColorEncoding, FrameBuffer, Image, Landing};
