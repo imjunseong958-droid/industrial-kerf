@@ -1439,6 +1439,71 @@ class WithKerf(WorldCase):
                             f"frame {frame}: {len(drawn)} px drawn against {len(put)} where the world puts it",
                         )
 
+    def test_what_a_scaled_parent_carries_is_as_large_and_where_the_world_puts_it_and_a_title_turned_so(self):
+        """A parent's `scale` is its own size, as an object's is: a mesh and a 3D title it
+        carries are drawn on the very pixels a copy of them with no parent is drawn on, set at
+        their world poses in a world of their own, as large as their own `scale` and `size`
+        say; and a title is turned as the world turns it, under a parent turned every way. The
+        mesh on its keys and between them, the title on its keys (a title eases each of its
+        numbers on its own), on wide, tall and square frames, whether the parent moves or holds
+        still."""
+        self.need_kerf()
+
+        def model(kind: str) -> Scene3D:
+            scene = Scene3D(kind)
+            scene.box((1.0, 0.3, 0.3), pos=(0.2, 0.0, 0.0))
+            scene.sphere(0.3, pos=(-0.4, 0.3, 0.2))
+            return scene
+
+        moving = [
+            (0.0, (-0.25, 0.05, 0.0), (0.0, 0.0, 0.0)),
+            (1.0, (0.15, -0.1, 0.3), (20.0, 35.0, 40.0)),
+            (2.0, (0.3, 0.1, -0.1), (-15.0, 60.0, 90.0)),
+        ]
+        still = [(0.0, (0.1, -0.05, 0.1), (25.0, 30.0, 50.0))]
+        places = {
+            "thing": SE3.from_kerf_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05)),
+            "sign": SE3.from_kerf_euler_deg(-25.0, 40.0, 10.0, (-0.1, -0.15, 0.08)),
+        }
+        for size in ((320, 180), (180, 320), (240, 240)):
+            for name, parent_keys in (("moving", moving), ("still", still)):
+                for target in ("thing", "sign"):
+                    with self.subTest(size=size, parent=name, carried=target):
+                        folder = self.tmp / f"{target}_{name}_{size[0]}x{size[1]}"
+                        held = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
+                        free = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "free")
+                        parent = held.add_scene3d("rig", model("rig"), height=0.2).set_scale(1.6)
+                        # Nothing to hide behind, which its copy with no parent does not have.
+                        parent.opacity = 0.0
+                        if target == "thing":
+                            child = held.add_scene3d("thing", model("thing"), height=0.15, parent=parent).set_scale(0.8)
+                            alone = free.add_scene3d("thing", model("thing"), height=0.15).set_scale(0.8)
+                        else:
+                            child = held.add_title("sign", "HELLO", size=0.3, parent=parent)
+                            alone = free.add_title("sign", "HELLO", size=0.3)
+                        for t, pos, rot in parent_keys:
+                            parent.set_pose(*pos, rx=rot[0], ry=rot[1], rz=rot[2], at=t)
+                            there = parent.effective_pose_at(t) @ places[target]
+                            rx, ry, rz = there.to_kerf_euler_deg()
+                            for obj in (child, alone):
+                                obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+                        held.save()
+                        free.save()
+                        frames = (0, 5, 10, 15, 20) if target == "thing" else (0, 10, 20)
+                        for frame in frames if name == "moving" else (0,):
+                            mattes = []
+                            for world in ("held", "free"):
+                                doc, out = folder / world / "project.kerf", folder / f"{world}_{frame}.png"
+                                self.kerf("frame", str(doc), "--at", f"{frame}f", "--matte", target, "--out", str(out))
+                                mattes.append(_lit(out))
+                            drawn, put = mattes
+                            self.assertGreater(len(put), 30, f"frame {frame}")
+                            self.assertGreater(
+                                len(drawn & put) / len(drawn | put),
+                                0.97,
+                                f"frame {frame}: {len(drawn)} px drawn against {len(put)} where the world puts it",
+                            )
+
     def test_relight_puts_each_light_where_light_rig_puts_it_whatever_the_frames_shape(self):
         """`World.relight` and `Sequence.light_rig` place one rig: in a frame of any shape the
         engine reads each light of either at the same place in the world (a light clip's `x`
