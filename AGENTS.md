@@ -2,14 +2,14 @@
 ## Verification
 
 1. Done means you ran the change once the way a user would (the CLI with real arguments, the changed endpoint, the changed page, a library called from a scratch program) and saw it do what the task asked. Passing unit tests alone is not done.
-2. Never weaken a check to get a pass: no changing tests, snapshots, golden files, lint settings, or CI config, and no rerunning, skipping, or loosening a flaky test. Change a test or regenerate a snapshot only when the task changes the behavior it checks, and list those files in your reply or PR.
-3. If a check still fails after 3 fix attempts, stop and report what fails, what you tried, and your best guess why.
-4. Final check: when the change is finished, launch subagents in parallel to investigate it, then fix what they find.
+2. Keep test runs light: while iterating, run only the narrow tests directly affected, and do not re-run tests after every small edit. Let CI run the full suite, build, and linter; without CI, run them once at the end.
+3. Never weaken a check to get a pass: no changing tests, snapshots, golden files, lint settings, or CI config, and no rerunning, skipping, or loosening a flaky test. Change a test or regenerate a snapshot only when the task changes the behavior it checks, and list those files in your reply or PR. If a check still fails after 3 fix attempts, stop and report what fails, what you tried, and your best guess why.
+4. Final check: for non-trivial changes, have a subagent (or parallel subagents split by area on large changes) review the diff against the task for concrete mistakes (bugs, missed requirements, regressions) without running tests or builds. Fix only real in-scope defects; ignore style nits, speculative edge cases, and scope creep.
 
 ## Tests
 
 1. Add a test only for behavior the task adds or changes, or to reproduce a bug you fixed. Not for coverage or to show work. Test through the public interface (CLI, endpoint, public API) and extend existing test files.
-2. A test must be able to fail, and it states what the task asked, not what the code does. No tests that mirror the implementation or check only mocks, getters, constructors, or the framework.
+2. A test states what the task asked so breaking that behavior makes it fail. No tests that mirror the implementation or check only mocks, getters, constructors, or the framework.
 3. One-off checks are scratch commands, deleted afterwards, not tests.
 4. Where a property exists (round-trip, old versus new output, an invariant that must never break), check the property instead of adding examples.
 
@@ -21,7 +21,7 @@
 
 ## Git
 
-1. New work: a short-lived branch from the latest default branch. Continuing a task or PR: its branch. Never push directly to the default branch.
+1. Never push directly to the default branch. Branch from the latest default branch for independent work, from an open PR branch for stacked (dependent) work, or reuse the existing branch when continuing a PR. Do not wait on an open PR before starting the next branch.
 2. Never discard uncommitted work. Commit only the task's changes. Ask before force-pushing.
 3. When opening or updating a PR, keep the description short: what changed, what you ran to verify it and what you saw, what you did not check and why, and any tests or config you changed.
 
@@ -50,14 +50,9 @@
 
 ## Autonomous PRs and merging
 
-1. Order of work: implement while running related tests, verify the change (Verification 1 and 4), then commit, push, open or update the PR, and merge it without asking. For follow-up fixes on an open PR, make the change, run the related tests, commit, and push.
-2. Merge only the PRs you opened for the task and those the user asks you to merge. No others.
-3. Merge once CI on the PR has passed (without CI, once the PR is open). If the default branch moved on since, do not merge it into the PR branch or wait for CI again: merge as long as the host shows no conflicts.
-4. On a conflict, merge the latest default branch into the PR branch (do not rebase: that needs a force-push), keep what both sides meant, run the tests related to the conflicting files, push, and merge. Never drop a side to make a conflict go away. If both changed the same behavior differently and you cannot tell which is right, ask the user.
-5. If the host will not merge until required checks pass on the new commit, or until the branch is up to date, do what it asks, then merge. Never bypass branch protection or required checks.
-6. If CI fails, fix it on the PR branch and push (Verification 3).
-7. Do not merge, and tell the user instead, if a person requested changes or left unresolved comments, or the PR deletes a flaky test.
-8. Use the repo's merge method (squash, merge commit, or rebase).
+1. Once verified, commit, push, and open or update the PR without asking, then move on without waiting on CI (stack or branch next work per Git 1). For PRs targeting the default branch, enable auto-merge (`gh pr merge --auto` with the repo's merge method) or merge once CI passes (immediately without CI); retarget stacked PRs once their base merges.
+2. Merge only your task's PRs or ones the user asks to merge. Never bypass branch protection or required checks; stop and tell the user if a human requested changes or left unresolved comments.
+3. Ignore default-branch drift unless there is a conflict or the host requires an update. On a conflict, merge the default branch in (no rebase), keep both sides' intent (ask if ambiguous), run only tests for the conflicting files, and push. On CI failure, fix on the PR branch (Verification 3).
 <!-- END lim_agent -->
 
 ## Editor
