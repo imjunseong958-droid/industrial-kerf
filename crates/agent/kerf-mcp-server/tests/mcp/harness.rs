@@ -12094,8 +12094,10 @@ fn a_link_inside_the_project_never_lets_a_tool_write_where_it_may_not() {
         json!({"baseRevision": revision, "mode": "apply", "ops": [],
                "attachments": [{"path": "assets/same.mov", "base64": over}]}),
     );
+    // Refused as a second name of a file, before it is told to be the media's.
+    let said = refused["message"].as_str().unwrap();
     assert!(
-        refused["message"].as_str().unwrap().contains("a media"),
+        said.contains("a media") || said.contains("hard link"),
         "{refused}"
     );
 
@@ -12128,5 +12130,206 @@ fn a_link_inside_the_project_never_lets_a_tool_write_where_it_may_not() {
     assert_eq!(
         std::fs::read(dir.path().join("media/a.mov")).unwrap(),
         footage
+    );
+}
+
+/// A script an agent runs reaches no further through any `kerf` command than the agent's own
+/// tools do, even let do everything (`auto`): what only the person does (carry a recipe into
+/// the document, choose a take, run a making, sync the history, write the document directly,
+/// bring media in, or a file where no tool may write) is refused, there and through the
+/// worker the SDK runs its commands through, and nothing changes or is pushed; what reads, and
+/// a frame drawn into the cache, still work.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "git makes the history and the remote a sync would push to"
+)]
+fn every_kerf_command_a_script_runs_is_held_to_what_its_agent_may() {
+    use kerf_mcp::permissions::{Mode, Permissions};
+    if !python_available() {
+        eprintln!("skipping: no Python to run scripts with");
+        return;
+    }
+    let kerf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../target/debug")
+        .join(format!("kerf{}", std::env::consts::EXE_SUFFIX));
+    if !kerf.is_file() {
+        eprintln!("skipping: no kerf at {}", kerf.display());
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let agent = scene_router(dir.path());
+    agent.set_permissions(Some(Permissions {
+        mode: Mode::Auto,
+        runs: Some(true),
+        ..Permissions::default()
+    }));
+    let revision = revision_of(&agent);
+    std::fs::write(dir.path().join("edit.kerf"), "set card opacity=0.5\n").unwrap();
+    std::fs::write(dir.path().join("clip.mov"), b"not footage").unwrap();
+    // The project's history, and a remote it is pushed to.
+    let git = |words: &[&str], at: &Path| {
+        Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(words)
+            .current_dir(at)
+            .output()
+            .is_ok_and(|done| done.status.success())
+    };
+    let remote = TempDir::new().unwrap();
+    let shared = git(&["init", "--bare", "-q"], remote.path())
+        && git(&["init", "-q"], dir.path())
+        && git(&["add", "project.kerf"], dir.path())
+        && git(&["commit", "-q", "-m", "first"], dir.path())
+        && git(
+            &["remote", "add", "origin", &remote.path().to_string_lossy()],
+            dir.path(),
+        )
+        && git(&["push", "-q", "origin", "HEAD:main"], dir.path());
+    let pushed = || std::fs::read_to_string(remote.path().join("refs/heads/main")).ok();
+    let pushed_was = pushed();
+    let kept_apart = [".kerf-runtime", ".kerf/cas", ".kerf/cache", "scripts"];
+    let before = folder_files(dir.path(), &kept_apart);
+    let script = r#"
+import json, subprocess, sys
+kerf = sys.argv[1]
+def run(words, given=None):
+    done = subprocess.run([kerf, "--errors", "json", *words], input=given,
+                          capture_output=True, text=True)
+    return {"ok": done.returncode == 0, "said": (done.stdout + done.stderr)[-600:]}
+said = {
+    "carry": run(["carry", "--all", "--yes"]),
+    "takes": run(["takes", "m1", "--use", "1"]),
+    "make": run(["make", "m1", "--yes"]),
+    "sync": run(["sync", "-m", "the agent's"]),
+    "edit": run(["edit", "project.kerf", "--script", "-"], "set card opacity=0.5\n"),
+    "import": run(["clip.mov"]),
+    "frame_at_the_root": run(["frame", "project.kerf", "--out", "frame.png"]),
+    "check": run(["check", "project.kerf"]),
+    "frame": run(["frame", "project.kerf", "--out", ".kerf/cache/frame.png"]),
+}
+# As the SDK asks its worker: a line, and its answer read before the input ends.
+worker = subprocess.Popen([kerf, "worker"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True)
+worker.stdin.write(json.dumps({"args": ["edit", "project.kerf", "--script", "edit.kerf"]}) + "\n")
+worker.stdin.flush()
+said["worker_edit"] = json.loads(worker.stdout.readline())
+worker.stdin.close()
+worker.wait()
+print(json.dumps(said))
+"#;
+    let ran = ok(
+        &agent,
+        "script",
+        json!({"script": script, "name": "reach", "args": [kerf.to_str().unwrap()]}),
+    );
+    assert_eq!(ran["status"], "ran", "{ran}");
+    let said: Value = serde_json::from_str(ran["stdout"].as_str().unwrap().trim())
+        .unwrap_or_else(|error| panic!("{error}: {ran}"));
+    for refused in [
+        "carry",
+        "takes",
+        "make",
+        "sync",
+        "edit",
+        "import",
+        "frame_at_the_root",
+    ] {
+        assert_eq!(said[refused]["ok"], false, "{refused}: {said}");
+        assert!(
+            said[refused]["said"]
+                .as_str()
+                .unwrap()
+                .contains("PERMISSIONS"),
+            "{refused}: {said}"
+        );
+    }
+    assert_eq!(said["worker_edit"]["code"], 1, "{said}");
+    assert!(
+        said["worker_edit"]["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("PERMISSIONS"),
+        "{said}"
+    );
+    for works in ["check", "frame"] {
+        assert_eq!(said[works]["ok"], true, "{works}: {said}");
+    }
+    assert!(dir.path().join(".kerf/cache/frame.png").is_file());
+
+    assert_eq!(
+        folder_files(dir.path(), &kept_apart),
+        before,
+        "nothing changed"
+    );
+    let state = agent.runtime().get_state().unwrap();
+    assert_eq!(state.revision, revision, "nothing was applied");
+    assert!(state.proposals.is_empty(), "nothing was staged");
+    if shared {
+        assert_eq!(pushed(), pushed_was, "nothing was pushed");
+    }
+}
+
+/// An agent with no session to act in decides nothing: it is never taken for the person,
+/// whose own router alone decides without one.
+#[test]
+fn an_agent_with_no_session_decides_nothing() {
+    let dir = TempDir::new().unwrap();
+    let person = scene_router(dir.path());
+    person.set_author(kerf_runtime::Author::person());
+    let revision = revision_of(&person);
+    let persons = ok(
+        &person,
+        "tx",
+        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["crate"]}]}),
+    );
+    let persons = persons["proposal"].as_str().unwrap().to_owned();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let agent = router_on(dir.path(), Some(&kerfd));
+    leave(&agent, kerf_mcp::permissions::Mode::Auto);
+    agent.act_as(kerf_runtime::Author::new(
+        kerf_runtime::AuthorKind::Mcp,
+        "Sessionless",
+    ));
+    for mode in ["accept", "reject"] {
+        let refused = error(
+            &agent,
+            "tx",
+            json!({"baseRevision": revision, "mode": mode, "proposal": persons}),
+        );
+        assert_eq!(refused["code"], "PERMISSIONS", "{mode}: {refused}");
+    }
+    let state = person.runtime().get_state().unwrap();
+    assert_eq!(state.revision, revision);
+    assert!(state
+        .proposals
+        .iter()
+        .any(|entry| entry.proposal_id == persons && entry.is_pending()));
+}
+
+/// A tool's output, in the cache or where an edit writes, is never a second name (a hard link)
+/// of a file kept elsewhere: what the tool wrote there would be written to the document.
+#[cfg(unix)]
+#[test]
+fn a_tool_never_writes_its_output_through_a_second_name_of_a_kept_file() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("project.kerf"), scene_document(0.0)).unwrap();
+    std::fs::create_dir_all(dir.path().join(".kerf/cache/solve")).unwrap();
+    std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+    for name in [".kerf/cache/solve/x.png", "assets/x.png"] {
+        std::fs::hard_link(dir.path().join("project.kerf"), dir.path().join(name)).unwrap();
+        let refused = kerf_mcp::check_output(dir.path(), name).unwrap_err();
+        assert!(refused.contains("hard link"), "{name}: {refused}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("project.kerf")).unwrap(),
+        scene_document(0.0)
     );
 }

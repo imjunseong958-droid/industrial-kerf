@@ -698,7 +698,7 @@ impl KerfMcpRouter {
                     self.actor(),
                     &super::operation_key("agent-reject"),
                     revision,
-                    self.decider().as_deref(),
+                    self.decider()?.as_deref(),
                 )?;
                 json!({"proposal": id, "status": "rejected", "revision": state.revision})
             }
@@ -719,7 +719,7 @@ impl KerfMcpRouter {
     /// another agent's of whatever name, is the person's to decide. kerfd checks it again
     /// under its lock as it decides; a router of the person's own decides any.
     pub(super) fn own_proposal(&self, id: &str, what: &str) -> Result<String, McpError> {
-        let Some(session) = self.decider() else {
+        let Some(session) = self.decider()? else {
             return Ok(id.to_owned());
         };
         let entry = self.proposal_entry(id)?;
@@ -777,7 +777,7 @@ impl KerfMcpRouter {
     /// its lock as it accepts.
     pub(super) fn may_accept(&self, id: &str) -> Result<(), McpError> {
         self.own_proposal(id, "accepting")?;
-        if self.decider().is_some()
+        if self.decider()?.is_some()
             && self
                 .proposal_entry(id)?
                 .versions
@@ -802,7 +802,7 @@ impl KerfMcpRouter {
             self.actor(),
             &super::operation_key("agent-accept"),
             revision,
-            self.decider().as_deref(),
+            self.decider()?.as_deref(),
         )?;
         Ok(json!({"proposal": id, "status": "accepted", "revision": state.revision}))
     }
@@ -814,7 +814,7 @@ impl KerfMcpRouter {
     fn tx_history(&self, undo: bool, revision: u64) -> Result<Value, McpError> {
         self.edits_accepted(if undo { "undoing" } else { "redoing" })?;
         let key = super::operation_key(if undo { "agent-undo" } else { "agent-redo" });
-        let by = self.decider();
+        let by = self.decider()?;
         let stepped = if undo {
             self.runtime
                 .undo_request_by(self.actor(), &key, revision, by.as_deref())

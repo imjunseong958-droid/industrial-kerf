@@ -137,6 +137,18 @@ fn answer(line: &str) -> serde_json::Value {
         Err(_) => return serde_json::json!({ "unsupported": true }),
     };
     let requested = requested_project(&args, std::env::var_os("KERF_PROJECT_DIR"));
+    // Where an agent's script asks, only what that agent may, as `kerf` by itself allows.
+    if let Some(cwd) = &cwd
+        && let Err(error) = std::env::set_current_dir(cwd)
+    {
+        return failure(
+            1,
+            &error_json(&anyhow::anyhow!("entering {}: {error}", cwd.display())),
+        );
+    }
+    if let Err(error) = crate::acting::may_run(&args, requested.as_deref()) {
+        return failure(1, &error_json(&error));
+    }
     let supported = match &args.command {
         Some(
             Command::Scene { .. }

@@ -428,12 +428,12 @@ impl KerfMcpRouter {
     /// session, and the mode it is in. A program the person's own router starts is told
     /// nothing, and acts as the person. Each pair is a variable and its value; no value
     /// removes the variable.
-    pub(crate) fn acting_env(&self) -> Vec<(&'static str, Option<String>)> {
-        let author = self.author();
-        if author.kind == AuthorKind::Person || author.session.is_none() {
-            return vec![(ACTING_AS, None)];
+    pub(crate) fn acting_env(&self) -> Result<Vec<(&'static str, Option<String>)>, McpError> {
+        // An agent with no session is refused here, never told on as the person.
+        if self.decider()?.is_none() {
+            return Ok(vec![(ACTING_AS, None)]);
         }
-        let mut told = vec![(ACTING_AS, serde_json::to_string(&author).ok())];
+        let mut told = vec![(ACTING_AS, serde_json::to_string(&self.author()).ok())];
         if let Ok(permissions) = self.permissions() {
             told.push((
                 permissions::MODE_VARIABLE,
@@ -444,17 +444,26 @@ impl KerfMcpRouter {
                 Some(permissions.runs_scripts().to_string()),
             ));
         }
-        told
+        Ok(told)
     }
 
     /// The session kerfd holds this router's agent to, or none where the router is the
-    /// person's own.
-    pub(crate) fn decider(&self) -> Option<String> {
+    /// person's own. None is the person's authority, so an agent with no session is refused,
+    /// never taken for them.
+    pub(crate) fn decider(&self) -> Result<Option<String>, McpError> {
         let author = self.author();
         if author.kind == AuthorKind::Person {
-            None
-        } else {
-            author.session
+            return Ok(None);
+        }
+        match author.session {
+            Some(session) if !session.is_empty() => Ok(Some(session)),
+            _ => Err(McpError::new(
+                McpCode::Permissions,
+                format!(
+                    "{} has no session to act in, so it decides nothing",
+                    author.name
+                ),
+            )),
         }
     }
 
@@ -775,14 +784,18 @@ pub fn load_project_skills(dir: &Path) -> io::Result<Vec<Skill>> {
 }
 
 /// The variable a program an agent's `script` runs is started with: that agent's author and
-/// session, as JSON. The `kerf` such a program calls acts as that agent ([`acting_as`]): what
-/// it stages is the agent's, and it decides, accepts and undoes only what the agent's own
-/// tools would let it, in the mode the agent is in (`KERF_AGENT_PERMISSIONS`, which is set
-/// beside it).
+/// session, as JSON, beside the agent's mode (`KERF_AGENT_PERMISSIONS`). The `kerf` such a
+/// program calls acts as that agent ([`acting_as`]): what it stages is the agent's; it
+/// decides only what the agent's own tools would let it, in that mode; it writes into the
+/// project only where those tools may; and every command of it that only the person runs (the
+/// history, the remote, a making, a direct write of the document) is refused, each command
+/// classed by name where `kerf` dispatches it.
 ///
-/// This binds Kerf's own tools and the programs they start. It cannot bind code running as
-/// the same user that removes the variable, or that writes the project's files itself: that
-/// is why a script runs only where the person lets it (`runs`, or `auto`).
+/// What holds is that: Kerf's own tools, and the `kerf` CLI where it is started with the
+/// variables a script inherits. A script runs as the person's OS user, so one that drops the
+/// variables, or speaks to kerfd or writes the project's files itself, has the person's
+/// authority. That is why running scripts is a permission the person grants (`runs`, or
+/// `auto`).
 pub const ACTING_AS: &str = "KERF_ACTING_AS";
 
 /// The agent this program acts as, where an agent's `script` started it ([`ACTING_AS`]);
@@ -802,6 +815,14 @@ pub fn acting_as() -> Result<Option<Author>, String> {
     }
     author.validate().map_err(|error| error.message)?;
     Ok(Some(author))
+}
+
+/// Where a tool may write the file `path` of the project in `dir` (from its folder, with
+/// `/`), as it checks the files an agent names it: in the cache, or where an edit may write,
+/// never through a link out of the project nor over its media. For a program an agent's
+/// script runs, which writes in the project only where the agent's tools may.
+pub fn check_output(dir: &Path, path: &str) -> Result<PathBuf, String> {
+    harness::safe_project_output(dir, "output", path).map_err(|error| error.message)
 }
 
 /// What an MCP client's proposals and notes are by: `{kind: mcp, name,

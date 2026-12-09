@@ -164,6 +164,10 @@ struct Runtime {
     journal_records_since_checkpoint: u64,
     projection_status: ProjectionStatus,
     projection_digest: Option<String>,
+    /// Whether the journal may hold a record this process does not know it holds: an append
+    /// failed, and cutting the journal back did too, whatever the change carried. Only a
+    /// start, which reads the journal, can tell; until then nothing is committed.
+    journal_unsure: bool,
 }
 
 pub(crate) fn runtime_actor(
@@ -306,6 +310,14 @@ impl Runtime {
         event: JournalEvent,
         allow_diverged_projection: bool,
     ) -> Result<StateSnapshot, RuntimeError> {
+        if self.journal_unsure {
+            return Err(RuntimeError::new(
+                ErrorCode::IoError,
+                "the journal may or may not keep the last change: its record could not be \
+                 written whole, nor cut back. Nothing is written until kerfd starts again and \
+                 reads the journal, which keeps that change or drops it whole",
+            ));
+        }
         let preserve_operation = match &event {
             JournalEvent::Mutation { operation, .. }
             | JournalEvent::ProjectionImport { operation, .. } => {
@@ -374,7 +386,7 @@ impl Runtime {
         // The files an edit writes are written beside where they go, then put in place, before
         // the journal keeps the edit: one that cannot be refuses the edit, with every file as
         // it was and nothing journaled. What they held is noted first, for a start to put back
-        // what a stop on the way left (`cas::recover`).
+        // what a stop on the way left (`cas::settle_intent`).
         let mut staged = cas::stage(
             self.directory(),
             &self.state.project,
@@ -391,6 +403,9 @@ impl Runtime {
             append_journal_record_or_cut(&self.journal_path, &record)
         {
             if !surely_absent {
+                // A record cut short, or whole and not known to be, may sit at the journal's
+                // end: another appended after it, or by its sequence, would not read.
+                self.journal_unsure = true;
                 // The record may be in the journal after all: the files are left as written,
                 // with what they held noted, for the next start to keep or put back by what
                 // the journal holds. Nothing more is written until then (`cas::stage`).

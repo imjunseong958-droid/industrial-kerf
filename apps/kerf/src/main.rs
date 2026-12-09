@@ -11,6 +11,7 @@
 //! timeline file another editor opens, and says what the file leaves out.
 //! `kerf posterior` speaks to a render model's server in Posterior v2.
 
+mod acting;
 mod agent;
 mod direct;
 mod editor;
@@ -566,6 +567,8 @@ fn run() -> Result<()> {
     };
     let _ = ERRORS.set(args.errors);
     let requested = requested_project(&args, env::var_os("KERF_PROJECT_DIR"));
+    // Where an agent's script runs this, only what that agent may.
+    acting::may_run(&args, requested.as_deref())?;
     let current = || PathBuf::from(".");
 
     match &args.command {

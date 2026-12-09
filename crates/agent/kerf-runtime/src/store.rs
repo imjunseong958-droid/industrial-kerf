@@ -546,6 +546,18 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
+thread_local! {
+    static TEAR_NEXT_APPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Have the next journal append on this thread write half its record, then fail, and fail to
+/// cut the journal back too: what a full disk or a pulled cable may leave.
+#[cfg(test)]
+pub(crate) fn tear_next_append() {
+    TEAR_NEXT_APPEND.with(|tear| tear.set(true));
+}
+
+#[cfg(test)]
 pub(crate) fn append_journal_record(
     path: &Path,
     record: &JournalRecord,
@@ -576,6 +588,15 @@ pub(crate) fn append_journal_record_or_cut(
         .metadata()
         .map_err(|error| (io_error(error), true))?
         .len();
+    #[cfg(test)]
+    if TEAR_NEXT_APPEND.with(|tear| tear.replace(false)) {
+        let _ = file.write_all(&bytes[..bytes.len() / 2]);
+        let _ = file.sync_all();
+        return Err((
+            io_error(std::io::Error::other("the record was torn by a test")),
+            false,
+        ));
+    }
     let appended = (|| {
         file.write_all(&bytes)?;
         file.write_all(b"\n")?;

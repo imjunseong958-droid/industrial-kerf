@@ -14,6 +14,10 @@
 //! project's files itself, and nothing in Kerf can stop it. That is why `runs` is the person's
 //! explicit grant.
 //!
+//! A script an agent runs is started without the variables a provider's key is read from
+//! ([`KEY_VARIABLES`]), and with the keychain off for the `kerf` it calls: a key it printed
+//! would be in the agent's transcript. The person's own `/run` keeps their environment.
+//!
 //! How Python and the SDK are found is here too, and `kerf run` uses the same.
 
 use super::harness::{input, input_schema};
@@ -37,6 +41,30 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The folder of a project its scripts are kept in.
 const SCRIPTS: &str = "scripts";
+
+/// The variables Kerf reads a provider's key from: the agent providers' (`kerf-providers`, and
+/// the editor's settings), the account token Claude Code would take, and the generation key
+/// (`kerf-generate`). A script an agent runs is started without them, so that printing its
+/// environment puts no key in a tool's answer and the transcript.
+pub const KEY_VARIABLES: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    kerf_generate::KEY_ENV,
+];
+
+impl KerfMcpRouter {
+    /// What a script this router's agent runs is started with: who it acts as
+    /// ([`Self::acting_env`]), no provider key ([`KEY_VARIABLES`]), and the keychain off for
+    /// the `kerf` it calls (`KERF_SECRETS=off`). What would need a key there (a making, a
+    /// render model) is the agent's to ask with its own tools, whose host holds the key.
+    fn agents_env(&self) -> Result<Vec<(&'static str, Option<String>)>, McpError> {
+        let mut told = self.acting_env()?;
+        told.extend(KEY_VARIABLES.iter().map(|name| (*name, None)));
+        told.push(("KERF_SECRETS", Some("off".to_owned())));
+        Ok(told)
+    }
+}
 const DEFAULT_TIMEOUT_SECONDS: u64 = 300;
 const MAX_TIMEOUT_SECONDS: u64 = 1800;
 /// The end of what a script printed that an agent is shown, of each stream.
@@ -139,7 +167,7 @@ impl KerfMcpRouter {
             &input.args,
             input.timeout_seconds,
             Some(&self.cancel),
-            &self.acting_env(),
+            &self.agents_env()?,
         )
     }
 

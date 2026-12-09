@@ -324,7 +324,7 @@ impl KerfMcpRouter {
                 author,
                 replaced,
                 files,
-                self.decider().as_deref(),
+                self.decider()?.as_deref(),
             )
             .map_err(|error| match error.code {
                 ErrorCode::ProposalPending => McpError::new(
@@ -407,7 +407,7 @@ impl KerfMcpRouter {
                             self.actor(),
                             &operation_key("agent-accept"),
                             revision,
-                            self.decider().as_deref(),
+                            self.decider()?.as_deref(),
                         )
                         .map_err(McpError::from)
                 });
@@ -451,7 +451,7 @@ impl KerfMcpRouter {
                 &operation_key("agent-forward"),
                 revision,
                 id,
-                self.decider().as_deref(),
+                self.decider()?.as_deref(),
             )
             .map_err(|error| match error.code {
                 ErrorCode::ProposalNotPending | ErrorCode::ProposalNotFound => not_pending(id),

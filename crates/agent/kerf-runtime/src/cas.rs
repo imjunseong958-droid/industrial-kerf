@@ -102,6 +102,16 @@ fn on_its_way(path: &Path) -> PathBuf {
 /// project folder. A project comes from anywhere, and a store that leads out of it would have
 /// what an agent attaches written wherever it points, before anyone reviews it.
 fn store_folder(directory: &Path) -> Result<PathBuf, RuntimeError> {
+    store_folder_made(directory, true)
+}
+
+/// The store folder, as [`store_folder`] checks it, to read or let go of a blob in: never
+/// made, and refused where it is not there.
+fn store_folder_there(directory: &Path) -> Result<PathBuf, RuntimeError> {
+    store_folder_made(directory, false)
+}
+
+fn store_folder_made(directory: &Path, make: bool) -> Result<PathBuf, RuntimeError> {
     let refused = |why: &str| {
         RuntimeError::new(
             ErrorCode::InvalidRequest,
@@ -120,6 +130,7 @@ fn store_folder(directory: &Path) -> Result<PathBuf, RuntimeError> {
                 return Err(refused(&format!("`{}` is no folder", folder.display())))
             }
             Ok(_) => {}
+            Err(error) if absent(&error) && !make => return Err(io_error(error)),
             Err(error) if absent(&error) => match fs::create_dir(&folder) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -271,21 +282,28 @@ pub fn preimage(directory: &Path, path: &str) -> Result<Preimage, RuntimeError> 
 /// How many bytes the blob `name` holds, where the store has it.
 pub fn blob_len(directory: &Path, name: &str) -> Option<u64> {
     check_name(name).ok()?;
-    fs::metadata(cas_dir(directory).join(name))
+    fs::symlink_metadata(store_folder_there(directory).ok()?.join(name))
         .ok()
-        .filter(fs::Metadata::is_file)
+        .filter(|meta| meta.file_type().is_file())
         .map(|meta| meta.len())
 }
 
 /// What the blob `name` holds, read back and checked against its name.
 pub fn get(directory: &Path, name: &str) -> Result<Vec<u8>, RuntimeError> {
     check_name(name)?;
-    let bytes = fs::read(cas_dir(directory).join(name)).map_err(|error| {
+    let no_blob = |why: String| {
         RuntimeError::new(
             ErrorCode::InvalidRequest,
-            format!("the content store has no blob {name}: {error}"),
+            format!("the content store has no blob {name}: {why}"),
         )
-    })?;
+    };
+    let path = store_folder_there(directory)
+        .map_err(|error| no_blob(error.message))?
+        .join(name);
+    if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.file_type().is_file()) {
+        return Err(no_blob("what is there by its name is no file".into()));
+    }
+    let bytes = fs::read(&path).map_err(|error| no_blob(error.to_string()))?;
     if blob_name(&bytes) != name {
         return Err(RuntimeError::new(
             ErrorCode::InvalidJournal,
@@ -297,7 +315,10 @@ pub fn get(directory: &Path, name: &str) -> Result<Vec<u8>, RuntimeError> {
 
 /// Whether the store holds the blob `name`.
 pub fn has(directory: &Path, name: &str) -> bool {
-    check_name(name).is_ok() && cas_dir(directory).join(name).is_file()
+    check_name(name).is_ok()
+        && store_folder_there(directory).is_ok_and(|folder| {
+            fs::symlink_metadata(folder.join(name)).is_ok_and(|meta| meta.file_type().is_file())
+        })
 }
 
 fn check_name(name: &str) -> Result<(), RuntimeError> {
@@ -494,8 +515,9 @@ pub fn real_path(directory: &Path, path: &str) -> Result<String, RuntimeError> {
 /// the project folder, or to a place in it an edit may not write. Where a link inside the
 /// project lies on its way (`assets` a link to `.git`), the file it really is must be one an
 /// edit may write as well ([`check_path`] of [`real_path`]): an allowed name does not make the
-/// file it leads to allowed.
+/// file it leads to allowed. Nor is a file with another name ([`check_one_name`]).
 pub fn check_on_disk(directory: &Path, path: &str) -> Result<(), RuntimeError> {
+    check_one_name(directory, path)?;
     let real = real_path(directory, path)?;
     if real != path
         && let Err(error) = check_path(&real)
@@ -513,6 +535,32 @@ pub fn check_on_disk(directory: &Path, path: &str) -> Result<(), RuntimeError> {
             ),
         ));
     }
+    Ok(())
+}
+
+/// Refuses a file `path` of the project in `directory` that is there by another name as well
+/// (a hard link): what is written to it is written to that other name too, which may be the
+/// document, kerfd's journal or its note, a file under `.git`, or one outside the project, and
+/// no name says which. Kerf makes no such file; the store's blobs are written by content and
+/// are never checked here. Told by the count of a file's names, on Unix; a system that does
+/// not tell it (Windows, to the standard library) is not checked.
+pub fn check_one_name(directory: &Path, path: &str) -> Result<(), RuntimeError> {
+    #[cfg(unix)]
+    if let Ok(meta) = fs::symlink_metadata(directory.join(path)) {
+        use std::os::unix::fs::MetadataExt;
+        if meta.file_type().is_file() && meta.nlink() > 1 {
+            return Err(RuntimeError::new(
+                ErrorCode::InvalidRequest,
+                format!(
+                    "an edit cannot write `{}`: the file has another name as well (a hard \
+                     link), and what is written to it would be written there too",
+                    path.escape_debug()
+                ),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (directory, path);
     Ok(())
 }
 
@@ -778,31 +826,15 @@ pub fn stage(
 }
 
 /// Put back what an earlier change noted in [`INTENT_FILE`] and could not, where the journal,
-/// holding records to `journaled`, does not keep it; refused while that cannot be done, or
-/// while only a start can tell whether the journal keeps it.
+/// holding records to `journaled`, does not keep it ([`settle_intent`]); refused while only a
+/// start can tell whether the journal keeps it.
 fn settle_waiting(
     directory: &Path,
     project: &kerf_model::Project,
     journaled: u64,
 ) -> Result<(), RuntimeError> {
-    let path = directory.join(INTENT_FILE);
-    if fs::symlink_metadata(&path).is_err() {
-        return Ok(());
-    }
-    let unsure = fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Intent>(&bytes).ok())
-        .is_none_or(|intent| intent.unsure);
-    if unsure || !recover(directory, journaled, Some(project)) {
-        return Err(RuntimeError::new(
-            ErrorCode::IoError,
-            "the files of an earlier change wait to be put back, which the next start of kerfd \
-             does by what the journal keeps; nothing is written until then",
-        ));
-    }
-    Ok(())
+    settle_intent(directory, journaled, Some(project), false)
 }
-
 fn write_intent(directory: &Path, intent: &Intent) -> Result<(), RuntimeError> {
     let bytes = serde_json::to_vec(intent)
         .map_err(|error| RuntimeError::new(ErrorCode::SerializeError, error.to_string()))?;
@@ -829,12 +861,19 @@ fn write_on_its_way(
     // Made now, a folder on its way may not be a link out.
     check_on_disk(directory, relative)?;
     let copied = (|| {
-        let mut from = File::open(cas_dir(directory).join(name)).map_err(|error| {
+        let no_blob = |why: String| {
             RuntimeError::new(
                 ErrorCode::InvalidRequest,
-                format!("the content store has no blob {name}: {error}"),
+                format!("the content store has no blob {name}: {why}"),
             )
-        })?;
+        };
+        let blob = store_folder_there(directory)
+            .map_err(|error| no_blob(error.message))?
+            .join(name);
+        if fs::symlink_metadata(&blob).is_ok_and(|meta| !meta.file_type().is_file()) {
+            return Err(no_blob("what is there by its name is no file".into()));
+        }
+        let mut from = File::open(&blob).map_err(|error| no_blob(error.to_string()))?;
         let mut to = create_new(temporary)?;
         let (written, _) = copy_hashing(&mut from, &mut to)?;
         to.sync_all().map_err(io_error)?;
@@ -931,6 +970,11 @@ impl Staged {
     /// those few calls and not closed. That is accepted: it takes a process racing kerfd as
     /// the same user, which could write the file itself anyway; what it guards against is the
     /// person's own app saving the file while an edit is written, which is not that fast.
+    ///
+    /// This narrowing is this function's, for the files an edit writes. A tool's output is
+    /// checked once, as the tool takes its name (`safe_project_output` in kerf-tools), and then
+    /// written, often in place by a renderer, with no check just before: its window is that
+    /// whole write.
     fn place(&self, path: &str, temporary: Option<&Path>) -> Result<(), RuntimeError> {
         let target = self.directory.join(path);
         #[cfg(test)]
@@ -1071,52 +1115,122 @@ pub fn materialize(directory: &Path, files: &[FileChange]) -> Result<(), Runtime
     write_now(directory, files, None)
 }
 
-/// What a start does of a change a stop left on its way, by [`INTENT_FILE`]: its files written
-/// on their way are taken away, and unless the journal, which holds records to `journaled`,
-/// kept the change, each of its files is put back as it was before it, checked as an edit's
-/// file is and never over a media of `project`. Says whether nothing is left to put back: the
-/// note stays where its files could not all be put back, for a later try.
-pub(crate) fn recover(
+/// What is done with a note in [`INTENT_FILE`], at a start (`starting`) or before a change is
+/// written, where the journal holds records to `journaled`:
+/// - none there: nothing;
+/// - one that matches no change kerfd could have left (not a plain file, not read as a note,
+///   of a record neither the journal's last nor its next, or naming a file an edit may not
+///   write or a blob the store does not hold): set aside by a name of its own, never followed
+///   nor deleted, with a warning that names it, and the project opens as its journal says;
+/// - the note of the change the journal keeps (its last record): its files stay as they are;
+/// - the note of the next record, which the journal does not keep: each file is put back as it
+///   was before, checked as an edit's file is and never over a media of `project`. One that
+///   cannot be is refused with what the person can do, and the note stays: nothing is written
+///   until a later try puts them back.
+///
+/// Its files written on their way are taken away, through no link. A note whose journal append
+/// may have landed (`unsure`) is decided only by a start, which reads the journal.
+pub(crate) fn settle_intent(
     directory: &Path,
     journaled: u64,
     project: Option<&kerf_model::Project>,
-) -> bool {
+    starting: bool,
+) -> Result<(), RuntimeError> {
     let path = directory.join(INTENT_FILE);
-    let Ok(bytes) = fs::read(&path) else {
-        return fs::symlink_metadata(&path).is_err();
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return Ok(());
     };
-    match serde_json::from_slice::<Intent>(&bytes) {
-        Ok(intent) => {
-            for temporary in &intent.temporaries {
-                let named_so = Path::new(temporary)
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with('.') && name.contains(STAGED_MARK));
-                if named_so
-                    && Path::new(temporary)
-                        .components()
-                        .all(|part| matches!(part, Component::Normal(_)))
-                {
-                    let _ = fs::remove_file(directory.join(temporary));
-                }
-            }
-            if intent.sequence > journaled {
-                if let Err(error) = write_now(directory, &intent.before, project) {
-                    log::warn!(
-                        "the files of a change a stop left unjournaled were not all put back: {}",
-                        error.message
-                    );
-                    return false;
-                }
-                log::info!(
-                    "the files of a change a stop left unjournaled were put back as they were"
-                );
-            }
+    let read = meta
+        .file_type()
+        .is_file()
+        .then(|| fs::read(&path).ok())
+        .flatten()
+        .and_then(|bytes| serde_json::from_slice::<Intent>(&bytes).ok());
+    let Some(intent) = read.filter(|intent| of_this_journal(directory, intent, journaled)) else {
+        set_aside(directory, &path);
+        return Ok(());
+    };
+    if intent.unsure && !starting {
+        return Err(RuntimeError::new(
+            ErrorCode::IoError,
+            format!(
+                "the files of an earlier change, noted in `{INTENT_FILE}`, wait for the next \
+                 start of kerfd to keep or put back by what the journal keeps; nothing is \
+                 written until then"
+            ),
+        ));
+    }
+    for temporary in &intent.temporaries {
+        let named_so = Path::new(temporary)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with('.') && name.contains(STAGED_MARK));
+        // Only where the name leads to itself: no link on its way, nor at it.
+        if named_so && real_path(directory, temporary).is_ok_and(|real| real == *temporary) {
+            let _ = fs::remove_file(directory.join(temporary));
         }
-        Err(error) => log::warn!("{}: not read: {error}", path.display()),
+    }
+    if intent.sequence > journaled {
+        if let Err(error) = write_now(directory, &intent.before, project) {
+            log::warn!(
+                "the files of a change a stop left unjournaled were not all put back: {}",
+                error.message
+            );
+            return Err(RuntimeError::new(
+                ErrorCode::IoError,
+                format!(
+                    "the files of a change the journal does not keep, noted in \
+                     `{INTENT_FILE}`, could not all be put back as they were ({}); nothing is \
+                     written until they are. Clear what stops it and the next change puts \
+                     them back; or, to keep the files as they are now, move `{INTENT_FILE}` \
+                     out of the project folder",
+                    error.message
+                ),
+            ));
+        }
+        log::info!("the files of a change a stop left unjournaled were put back as they were");
     }
     remove_intent(directory);
-    true
+    Ok(())
+}
+
+/// Whether `intent` could be the note of a change kerfd left, with the journal holding
+/// records to `journaled`: of its last record or its next, naming only files an edit writes
+/// and blobs the store holds (a change keeps in the store what its files held before it
+/// notes them).
+fn of_this_journal(directory: &Path, intent: &Intent, journaled: u64) -> bool {
+    (intent.sequence == journaled || intent.sequence == journaled.saturating_add(1))
+        && intent.before.iter().all(|change| {
+            check_path(&change.path).is_ok()
+                && change
+                    .sha256
+                    .as_deref()
+                    .is_none_or(|name| check_name(name).is_ok() && has(directory, name))
+        })
+}
+
+/// Move the note at `path` aside, by a name that says what it is, and warn where it went: it
+/// is no note of a change of this journal's, and is never followed, put back, or deleted.
+fn set_aside(directory: &Path, path: &Path) {
+    let aside = directory.join(format!(
+        "{INTENT_FILE}.set-aside-{}",
+        crate::author::random_id()
+    ));
+    match fs::rename(path, &aside) {
+        Ok(()) => {
+            crate::store::sync_parent_dir(directory);
+            log::warn!(
+                "`{INTENT_FILE}` is no note of a change this project's journal could have left; \
+                 it was set aside, unread and unfollowed, as `{}`, and the project opens as its \
+                 journal says",
+                aside.display()
+            );
+        }
+        Err(error) => log::warn!(
+            "`{INTENT_FILE}` is no note of a change this project's journal could have left, \
+             and could not be set aside: {error}"
+        ),
+    }
 }
 
 /// The blobs named by `files`.
@@ -1130,8 +1244,23 @@ pub(crate) fn names<'a>(files: impl IntoIterator<Item = &'a FileChange>) -> BTre
 /// Let go of each blob `before` named and `after` does not: what nothing kerfd keeps names
 /// any longer. A blob no reference ever named, such as one an agent kept to attach, is left.
 pub(crate) fn release(directory: &Path, before: &BTreeSet<String>, after: &BTreeSet<String>) {
-    for name in before.difference(after) {
-        let path = cas_dir(directory).join(name);
+    let mut gone = before.difference(after).peekable();
+    if gone.peek().is_none() {
+        return;
+    }
+    // Never through a link: a store that leads out of the project lets go of nothing there.
+    let folder = match store_folder_there(directory) {
+        Ok(folder) => folder,
+        Err(error) => {
+            log::warn!("no blob let go: {}", error.message);
+            return;
+        }
+    };
+    for name in gone {
+        if check_name(name).is_err() {
+            continue;
+        }
+        let path = folder.join(name);
         if let Err(error) = fs::remove_file(&path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -1516,17 +1645,86 @@ mod tests {
         .unwrap()
         .project;
         let name = put(directory.path(), b"over").unwrap();
-        for before in [
-            serde_json::json!({"path": "media/a.mov", "sha256": name}),
-            serde_json::json!({"path": "Media/A.MOV"}),
+        // The first is put back where it was and refused there; the second, named as no edit
+        // names a file, is no note of a change of this journal's, and is set aside unread.
+        for (before, refused) in [
+            (
+                serde_json::json!({"path": "media/a.mov", "sha256": name}),
+                true,
+            ),
+            (serde_json::json!({"path": "Media/A.MOV"}), false),
         ] {
-            let note = serde_json::json!({"sequence": 9, "temporaries": [], "before": [before]});
+            let note = serde_json::json!({"sequence": 1, "temporaries": [], "before": [before]});
             fs::write(directory.path().join(INTENT_FILE), note.to_string()).unwrap();
-            assert!(!recover(directory.path(), 0, Some(&project)));
+            assert_eq!(
+                settle_intent(directory.path(), 0, Some(&project), true).is_err(),
+                refused
+            );
             assert_eq!(
                 fs::read(directory.path().join("media/a.mov")).unwrap(),
                 b"footage"
             );
         }
+    }
+
+    /// A file under a place an edit writes that is another name (a hard link) of the document,
+    /// kerfd's journal or its note, or a file under `.git`, is no file to write: writing it would
+    /// write that file too.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_name_of_a_file_an_edit_may_not_write_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        for (kept, name) in [
+            ("project.kerf", "assets/doc.kerf"),
+            (".kerf-runtime.journal", "assets/journal"),
+            (INTENT_FILE, "assets/note"),
+            (".git/config", "assets/config"),
+        ] {
+            fs::write(dir.join(kept), b"kept").unwrap();
+            fs::hard_link(dir.join(kept), dir.join(name)).unwrap();
+            let over = [FileChange {
+                path: name.to_owned(),
+                sha256: Some(put(dir, b"over").unwrap()),
+                ..FileChange::default()
+            }];
+            let refused = check_changes(dir, &over).unwrap_err();
+            assert!(
+                refused.message.contains("hard link"),
+                "{name}: {}",
+                refused.message
+            );
+            assert!(materialize(dir, &over).is_err(), "{name}");
+            assert!(
+                stage(dir, &kerf_model::Project::default(), &over, &[], 1).is_err(),
+                "{name}"
+            );
+            // Read by its second name: a note that is no note is set aside by `stage`.
+            assert_eq!(fs::read(dir.join(name)).unwrap(), b"kept", "{name}");
+        }
+    }
+
+    /// A store a project brought as a link out of it is never read from nor let go of: what
+    /// lies where it leads, by a blob's name, stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_that_links_out_of_the_project_is_never_read_or_let_go_of() {
+        let directory = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let name = blob_name(b"theirs");
+        fs::write(outside.path().join(&name), b"theirs").unwrap();
+        fs::create_dir_all(directory.path().join(".kerf")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), cas_dir(directory.path())).unwrap();
+        assert!(!has(directory.path(), &name));
+        assert!(get(directory.path(), &name).is_err());
+        assert_eq!(blob_len(directory.path(), &name), None);
+        release(
+            directory.path(),
+            &BTreeSet::from([name.clone()]),
+            &BTreeSet::new(),
+        );
+        assert_eq!(fs::read(outside.path().join(&name)).unwrap(), b"theirs");
     }
 }

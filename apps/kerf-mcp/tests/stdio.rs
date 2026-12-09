@@ -64,3 +64,90 @@ sequence s1 rate=30 size=320x180
     assert_eq!(ids, [1, 2], "{stdout}");
     assert!(answers[1]["result"].is_object(), "{stdout}");
 }
+
+/// A script the agent runs is started without the provider keys kerf-mcp was given, and with
+/// the keychain off for the `kerf` it calls, so a script that prints its environment puts no
+/// key in the tool's answer; the rest of its environment it keeps.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Python looked for, and kerf-mcp under test talked to over its pipes and waited on"
+)]
+fn a_script_the_agent_runs_is_given_no_provider_key() {
+    let python = ["python3", "python"]
+        .into_iter()
+        .find(|python| Command::new(python).arg("--version").output().is_ok());
+    if python.is_none() {
+        eprintln!("skipping: no Python to run scripts with");
+        return;
+    }
+    let directory = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        directory.path().join("project.kerf"),
+        "kerf 1\nproject name=\"Keys\"\nsequence s1 rate=30 size=320x180\n",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/kerfd");
+    let keys = [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "OPENAI_API_KEY",
+        "KERF_GENERATION_KEY",
+    ];
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_kerf-mcp"));
+    mcp.arg("--dir")
+        .arg(directory.path())
+        .env("KERFD_BIN", &kerfd)
+        .env("KERF_AGENT", directory.path().join("no-agent.json"))
+        .env("KERF_AGENT_PERMISSIONS", "auto")
+        .env("KERF_AGENT_RUN_SCRIPTS", "true")
+        .env("KERF_TEST_PLAIN", "kept")
+        .env_remove("KERF_SECRETS");
+    for key in keys {
+        mcp.env(key, format!("secret-{key}"));
+    }
+    let mut mcp = mcp
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // What a script that prints its environment would show of these, and every name whose
+    // value is one of the keys.
+    let script = "import json, os\n\
+        said = {name: os.environ.get(name) for name in \
+            ['KERF_SECRETS', 'KERF_TEST_PLAIN', 'KERF_ACTING_AS']}\n\
+        said['keys'] = sorted(k for k, v in os.environ.items() if v.startswith('secret-'))\n\
+        print(json.dumps(said))\n";
+    let call = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "script", "arguments": {"script": script, "name": "environment"}}});
+    let mut input = mcp.stdin.take().unwrap();
+    for message in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"stdio-test","version":"0"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned(),
+        call.to_string(),
+    ] {
+        writeln!(input, "{message}").unwrap();
+    }
+    drop(input);
+    let output = mcp.wait_with_output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let answer: Value = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|answer| answer["id"] == 2)
+        .unwrap_or_else(|| panic!("no answer: {stdout}"));
+    let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+    for key in keys {
+        assert!(!text.contains(&format!("secret-{key}")), "{key}: {text}");
+    }
+    let body: Value = serde_json::from_str(text).unwrap();
+    let ran = &body["result"];
+    assert_eq!(ran["status"], "ran", "{text}");
+    let environment: Value = serde_json::from_str(ran["stdout"].as_str().unwrap().trim())
+        .unwrap_or_else(|error| panic!("{error}: {text}"));
+    assert_eq!(environment["keys"], serde_json::json!([]), "{environment}");
+    assert_eq!(environment["KERF_SECRETS"], "off", "{environment}");
+    assert_eq!(environment["KERF_TEST_PLAIN"], "kept", "{environment}");
+    assert!(environment["KERF_ACTING_AS"].is_string(), "{environment}");
+}

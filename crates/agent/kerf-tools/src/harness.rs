@@ -67,7 +67,14 @@ pub use kerf_protocol::{FORMER_TOOL_NAMES, TOOL_NAMES};
 /// never through a link out of the project folder, and never over a file of the project's
 /// media, however its name is spelled. What is checked is the file the name really leads to,
 /// through every link inside the project too: a cache whose folder is a link to the project
-/// folder is no cache, and an `assets` that is a link to `.git` no place for assets.
+/// folder is no cache, and an `assets` that is a link to `.git` no place for assets; and a
+/// file with another name (a hard link) is no file to write, on Unix.
+///
+/// This checks the name once, as the tool takes it. The tool then writes the file itself,
+/// most in place, some through a renderer that opens it by name: a folder on its way swapped
+/// for a link between this check and that write is not seen. What an edit writes is narrower
+/// ([`kerf_runtime::cas::Staged`] checks again just before each rename); a tool's output is
+/// not, and is held to the cache or an edit's places so that what it can reach there is little.
 pub(super) fn safe_project_output(dir: &Path, field: &str, rel: &str) -> Result<PathBuf, McpError> {
     const CACHE: &str = ".kerf/cache/";
     let refused = |why: String| {
@@ -92,6 +99,7 @@ pub(super) fn safe_project_output(dir: &Path, field: &str, rel: &str) -> Result<
     }
     let real = kerf_runtime::cas::real_path(dir, normal).map_err(|error| refused(error.message))?;
     if in_cache {
+        kerf_runtime::cas::check_one_name(dir, normal).map_err(|error| refused(error.message))?;
         if !(real.starts_with(CACHE) && real.len() > CACHE.len() && plain(&real)) {
             return Err(refused(format!(
                 "a link on its way makes it `{}`, outside the cache",

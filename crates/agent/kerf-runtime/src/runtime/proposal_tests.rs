@@ -1046,3 +1046,122 @@ fn an_agent_never_accepts_a_proposal_brought_forward_onto_a_later_project() {
         .accept_proposal(&newest, "ui", "person-accept", 1)
         .unwrap();
 }
+
+/// A note of a change that no change of this project's journal could have left (of a record
+/// far past the journal's, naming a blob the store does not hold, or a folder by the note's
+/// name) never holds the project: the start sets it aside by a name of its own, never deleted
+/// nor followed, and the project opens as its journal says and takes an edit.
+#[test]
+fn a_note_no_change_of_this_journal_left_is_set_aside_and_edits_go_on() {
+    let note = crate::cas::INTENT_FILE;
+    for name in ["far", "blob", "folder"] {
+        let project = Project::new(&format!("note-{name}"));
+        let dir = project.0.clone();
+        fs::create_dir_all(&dir).unwrap();
+        match name {
+            "far" => fs::write(
+                dir.join(note),
+                r#"{"sequence":999999,"temporaries":[],"before":[{"path":"project.kerf"}]}"#,
+            )
+            .unwrap(),
+            "blob" => fs::write(
+                dir.join(note),
+                json!({"sequence": 1, "temporaries": [],
+                    "before": [{"path": "assets/a.glb", "sha256": "ab".repeat(32)}]})
+                .to_string(),
+            )
+            .unwrap(),
+            _ => fs::create_dir_all(dir.join(note).join("inside")).unwrap(),
+        }
+        let mut runtime = project.open();
+        runtime
+            .apply_script_request("ui", "next", "marker add at=0f as=m1", 0)
+            .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+        assert!(dir.join(PROJECT_FILE).is_file(), "{name}");
+        assert!(
+            fs::symlink_metadata(dir.join(crate::cas::INTENT_FILE)).is_err(),
+            "{name}"
+        );
+        let aside: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".kerf-runtime.files.set-aside-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1, "{name}: set aside, not deleted");
+    }
+}
+
+/// The note of a change the journal does not keep, whose files cannot be put back yet, holds
+/// every change, saying which file holds it and what the person can do; once what stopped it
+/// is cleared, the next change puts them back and goes on.
+#[test]
+fn a_change_whose_files_cannot_be_put_back_refuses_the_next_saying_what_to_do() {
+    let project = Project::new("note-stuck");
+    let dir = project.0.clone();
+    // The change wrote `assets/a/x.glb`, which was not there before; where it is now stands a
+    // folder, which cannot be removed as the file was.
+    fs::create_dir_all(dir.join("assets/a/x.glb/in")).unwrap();
+    let note = json!({"sequence": 1, "temporaries": [], "before": [{"path": "assets/a/x.glb"}]});
+    fs::write(dir.join(crate::cas::INTENT_FILE), note.to_string()).unwrap();
+    let mut runtime = project.open();
+    let refused = runtime
+        .apply_script_request("ui", "next", "marker add at=0f as=m1", 0)
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::IoError, "{}", refused.message);
+    assert!(
+        refused.message.contains(crate::cas::INTENT_FILE)
+            && refused.message.contains("out of the project folder"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(runtime.snapshot().revision, 0);
+    assert!(
+        dir.join(crate::cas::INTENT_FILE).is_file(),
+        "the note stays"
+    );
+    fs::remove_dir_all(dir.join("assets/a/x.glb")).unwrap();
+    runtime
+        .apply_script_request("ui", "next", "marker add at=0f as=m1", 0)
+        .unwrap();
+    assert!(!dir.join(crate::cas::INTENT_FILE).exists());
+}
+
+/// An append that tore the journal's last record, and could not cut it back, holds every
+/// commit after it, one with no files too, until a start reads the journal: it drops the torn
+/// record whole, and edits go on from what the journal keeps.
+#[test]
+fn a_torn_journal_holds_every_commit_until_a_start_reads_it() {
+    let project = Project::new("torn");
+    let mut runtime = project.open();
+    crate::store::tear_next_append();
+    runtime
+        .apply_script_request("ui", "torn", "marker add at=0f as=torn", 0)
+        .unwrap_err();
+    let held = runtime
+        .apply_script_request("ui", "next", "marker add at=1f as=next", 0)
+        .unwrap_err();
+    assert_eq!(held.code, ErrorCode::IoError, "{}", held.message);
+    assert!(held.message.contains("starts again"), "{}", held.message);
+    assert_eq!(runtime.snapshot().revision, 0);
+    drop(runtime);
+
+    let mut reopened = project.open();
+    assert_eq!(
+        reopened.snapshot().revision,
+        0,
+        "the torn record is dropped"
+    );
+    reopened
+        .apply_script_request("ui", "next", "marker add at=1f as=next", 0)
+        .unwrap();
+    drop(reopened);
+    let again = project.open();
+    assert_eq!(again.snapshot().revision, 1);
+    assert!(again.snapshot().document.contains("marker next"));
+    assert!(!again.snapshot().document.contains("marker torn"));
+}

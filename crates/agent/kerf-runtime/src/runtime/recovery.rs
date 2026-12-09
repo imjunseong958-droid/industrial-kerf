@@ -100,6 +100,7 @@ impl Runtime {
                 journal_records_since_checkpoint: 0,
                 projection_status: ProjectionStatus::Missing,
                 projection_digest: checkpoint.projection_digest,
+                journal_unsure: false,
             }
         } else {
             let project = load_bootstrap_project(directory, catalog)?;
@@ -124,6 +125,7 @@ impl Runtime {
                 journal_records_since_checkpoint: 0,
                 projection_status: ProjectionStatus::Missing,
                 projection_digest: None,
+                journal_unsure: false,
             }
         };
         bound_receipts(
@@ -153,12 +155,18 @@ impl Runtime {
             }
         }
 
-        // A change whose files a stop left written but not journaled has them put back.
-        crate::cas::recover(
+        // A change whose files a stop left written but not journaled has them put back. One
+        // that cannot be yet keeps its note, and each change refuses, naming it, until a try
+        // puts them back; a note no change of this journal's left is set aside. Either way
+        // the project opens as its journal says.
+        if let Err(error) = crate::cas::settle_intent(
             runtime.directory(),
             runtime.journal_sequence,
             Some(&runtime.state.project),
-        );
+            true,
+        ) {
+            log::warn!("{}", error.message);
+        }
 
         if recognized_projection {
             // The projection was known to equal an authoritative state before
