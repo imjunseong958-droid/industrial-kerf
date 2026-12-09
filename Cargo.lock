@@ -4116,6 +4116,8 @@ version = "0.1.8"
 dependencies = [
  "kerf-generate-api",
  "kerf-geom",
+ "kerf-lang",
+ "kerf-model",
  "kerf-sidecar",
  "serde",
  "thiserror 2.0.21",

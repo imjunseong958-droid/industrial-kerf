@@ -8,14 +8,19 @@ description = "Pluggable neural and zero-model oracle contracts for variational 
 
 [features]
 default = ["render"]
-render = ["dep:kerf-generate-api", "dep:kerf-sidecar"]
+render = ["dep:kerf-generate-api", "dep:kerf-model", "dep:kerf-sidecar"]
 
 [dependencies]
 kerf-generate-api = { path = "../kerf-generate-api", optional = true }
 kerf-geom = { path = "../kerf-geom" }
+# A frame's clock in Stream C is the document's: its shot, its speed, the step from the last.
+kerf-model = { path = "../kerf-model", optional = true }
 kerf-sidecar = { path = "../kerf-sidecar", optional = true }
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+kerf-lang = { path = "../kerf-lang" }
