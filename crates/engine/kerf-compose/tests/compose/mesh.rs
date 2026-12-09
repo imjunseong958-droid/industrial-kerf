@@ -352,6 +352,38 @@ fn a_mesh_is_keyed_and_parented_as_a_clip_is() {
         "      set kind=ball width=0.2 height=0.2 length=0.2\n",
     );
     assert!(reach(&frame(carried, Pass::Ids))[0] > 160);
+    // Holding a rigid pose of its own between its keys (`geodesic=true`), it is carried across
+    // the frame all the same, and so it is past its last key.
+    let rigid = concat!(
+        "  track V1 video\n    clip rig gen=null@1 at=0f dur=24f\n      set x=0.25\n",
+        "  track V2 video\n    clip thing gen=mesh@1 at=0f dur=24f parent=rig\n",
+        "      set kind=ball width=0.2 height=0.2 length=0.2 y={0f:0 12f:0.01} geodesic=true\n",
+    );
+    assert!(reach(&frame_at(rigid, Pass::Ids, 6))[0] > 160);
+    assert!(reach(&frame_at(rigid, Pass::Ids, 18))[0] > 160);
+    // A parent that flips a picture across or down the frame flips it, rolled on the frame, as
+    // it flips one that holds no pose of its own: the same pixels, but for an edge's last bits.
+    for flip in ["scale_x=-1", "scale_y=-1", "scale_x=-1 rotation=30"] {
+        let under = |held: &str| {
+            let body = format!(
+                "  track V1 video\n    clip rig gen=null@1 at=0f dur=24f\n      set x=0.1 {flip}\n\
+                 \x20 track V2 video\n    clip thing gen=mesh@1 at=0f dur=24f parent=rig\n\
+                 \x20     set kind=car width=0.3 height=0.2 length=0.4 x=0.2 rotation=20{held}\n"
+            );
+            frame(&body, Pass::Ids)
+        };
+        let (plain, rigid) = (under(""), under(" geodesic=true"));
+        let there = (0..180)
+            .flat_map(|y| (0..320).map(move |x| (x, y)))
+            .filter(|&(x, y)| lit(&plain, x, y))
+            .count();
+        let apart = (0..180)
+            .flat_map(|y| (0..320).map(move |x| (x, y)))
+            .filter(|&(x, y)| lit(&plain, x, y) != lit(&rigid, x, y))
+            .count();
+        assert!(there > 1000, "{flip}: {there} pixels drawn");
+        assert!(apart <= 16, "{flip}: {apart} of {there} pixels apart");
+    }
     // Its opacity is its own, and at none it is not there.
     let clear = mesh("thing", 1, "kind=box opacity=0");
     assert_eq!(reach(&frame(&clear, Pass::Picture))[2], 0);

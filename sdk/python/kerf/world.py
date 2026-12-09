@@ -31,6 +31,7 @@ saying a place meet it at its edges, each turned into world units in one place:
 
 from __future__ import annotations
 
+import bisect
 import functools
 import hashlib
 import json
@@ -701,6 +702,46 @@ def _track_from_canon(raw: Any) -> list[tuple[float, SE3]]:
     return [(float(t), _pose_from_canon(d)) for t, d in raw]
 
 
+def _mat3_inv(a: Sequence[Sequence[float]]) -> list[list[float]]:
+    """The inverse of an invertible 3x3 matrix."""
+    (a0, a1, a2), (b0, b1, b2), (c0, c1, c2) = a
+    co = [
+        [b1 * c2 - b2 * c1, a2 * c1 - a1 * c2, a1 * b2 - a2 * b1],
+        [b2 * c0 - b0 * c2, a0 * c2 - a2 * c0, a2 * b0 - a0 * b2],
+        [b0 * c1 - b1 * c0, a1 * c0 - a0 * c1, a0 * b1 - a1 * b0],
+    ]
+    det = a0 * co[0][0] + a1 * co[1][0] + a2 * co[2][0]
+    return [[v / det for v in row] for row in co]
+
+
+def _said_of_local(local: SE3, across: Sequence[Sequence[float]], roll: float) -> SE3:
+    """The pose a child's clip says, for its pose `local` in its parent's frame.
+
+    The engine takes a child's place with its parents otherwise than the world composes it, by
+    `across`: the place a child says is `across` of where it is in its parent's frame
+    ([`World._carry_frame`]). A parent's `scale` moves a child farther across the frame but
+    not in depth, and a mesh on one path is moved through each parent in turn
+    (`kerf_geom::place::Rigid`). A title (any clip but a mesh that holds a rigid pose) is turned
+    in depth by its own `rotate_x` and `rotate_y` before its parents' `rotation` (`roll`, in
+    degrees) turns it on the frame: so it says its turn seen from a frame turned back by `roll`.
+    The inverse of [`_local_of_said`]."""
+    R = local.R
+    if roll:
+        turn = _rot_z(math.radians(roll))
+        R = _mat3_mul(_mat3_mul(turn, R), _mat3_t(turn))
+    return SE3(R=tuple(tuple(row) for row in R), t=_mat3_vec(_mat3_inv(across), local.t))
+
+
+def _local_of_said(said: SE3, across: Sequence[Sequence[float]], roll: float) -> SE3:
+    """Where the pose a child's clip says puts it in its parent's frame: [`_said_of_local`]
+    undone."""
+    R = said.R
+    if roll:
+        turn = _rot_z(math.radians(roll))
+        R = _mat3_mul(_mat3_mul(_mat3_t(turn), R), turn)
+    return SE3(R=tuple(tuple(row) for row in R), t=_mat3_vec(across, said.t))
+
+
 # ---------------------------------------------------------------------------
 # Exact Kerf Camera Key & WorldCamera
 # ---------------------------------------------------------------------------
@@ -1118,6 +1159,16 @@ class WorldObject:
     # then by name, where its document says other than a straight line: written back as it
     # was read.
     _pose_easing: dict[int, dict[str, str]] = field(default_factory=dict, repr=False, compare=False)
+    # The six numbers its document said on each frame the world keys only because the object is
+    # carried (`World._emit`), as it said them: written so again while they still put it where
+    # the world has it there, as a loaded world's rounded numbers would not quite.
+    _said_between: dict[int, tuple[float, ...]] = field(default_factory=dict, repr=False, compare=False)
+    _said_straight: set[int] = field(default_factory=set, repr=False, compare=False)
+    # `(_said_between, its items in frame order)` as `World._emit_state` last read them: that
+    # map is only ever replaced, never changed in place, so while it is the same one so is this.
+    _said_between_held: tuple[dict[int, tuple[float, ...]], tuple[Any, ...]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         _validate_object_id(self.id)
@@ -1179,6 +1230,7 @@ class WorldObject:
         target = SE3.from_kerf_euler_deg(rx, ry, rz, (x, y, z))
         # A pose set here is a new motion: it does not ease as the document's did.
         self._pose_easing = {}
+        self._forget_said_between()
         t_src = t_world * self.time_scale + self.time_offset
         base = self._eval_track(self.base_track, t_src)
         # Solve object-centered direct product:
@@ -1276,12 +1328,14 @@ class WorldObject:
 
     def retime(self, speed: float = 1.0, offset: float = 0.0) -> WorldObject:
         self._pose_easing = {}
+        self._forget_said_between()
         self.time_scale = max(1e-4, float(speed))
         self.time_offset = float(offset)
         return self
 
     def parent_to(self, parent: WorldObject | str | None) -> WorldObject:
         self.parent_id = parent.id if isinstance(parent, WorldObject) else parent
+        self._forget_said_between()
         return self
 
     def hide(self) -> WorldObject:
@@ -1295,6 +1349,7 @@ class WorldObject:
     def reset_edits(self) -> WorldObject:
         """Take every edit off: the object is where it was placed, and its clip's `handles` go."""
         self._pose_easing = {}
+        self._forget_said_between()
         self.delta_track = [(0.0, SE3.identity())]
         self._handles = None
         return self
@@ -1307,6 +1362,13 @@ class WorldObject:
             return track[0][1]
         if t >= track[-1][0]:
             return track[-1][1]
+        # The first stretch that holds `t`, found by halving in a track in time order (every
+        # one the SDK makes is), and by looking at each in turn in one that is not.
+        i = bisect.bisect_left(track, t, key=lambda key: key[0]) - 1
+        if i >= 0 and track[i][0] <= t <= track[i + 1][0]:
+            t0, p0 = track[i]
+            t1, p1 = track[i + 1]
+            return p0.interpolate(p1, (t - t0) / max(t1 - t0, 1e-9))
         for i in range(len(track) - 1):
             t0, p0 = track[i]
             t1, p1 = track[i + 1]
@@ -1326,6 +1388,12 @@ class WorldObject:
             R=((R[0][0], R[0][1], R[0][2]), (R[1][0], R[1][1], R[1][2]), (R[2][0], R[2][1], R[2][2])),
             t=(base.t[0] + delta.t[0], base.t[1] + delta.t[1], base.t[2] + delta.t[2]),
         )
+
+    def _forget_said_between(self) -> None:
+        """Its motion is the world's own again: what its document said between its keys no
+        longer holds."""
+        self._said_between = {}
+        self._said_straight = set()
 
     def has_se3_edit(self) -> bool:
         return any(not d.is_identity() for _, d in self.delta_track)
@@ -1372,8 +1440,8 @@ class WorldObject:
         it by the object's pose: `pose(t) · (s · C · (point − middle))`. The pose is the one the
         engine draws: the clip this object's world writes, its keys on whole frames, followed
         between them on the path the engine takes (a geodesic, or a cubic through three keys
-        or more, eased as each key says). The object must be in a world and on no parent
-        (`ValueError` otherwise)."""
+        or more, eased as each key says), and on a parent, carried through each parent in turn
+        as the engine carries it. The object must be in a world (`ValueError` otherwise)."""
         middle, tall = self._fit()
         s = self.tall_world * self.scale / tall
         local = gltf_to_world([(float(point[a]) - middle[a]) * s for a in range(3)])
@@ -1472,6 +1540,8 @@ class World:
         self._owned_clips: dict[str, str] = {}
         # The last document `_anchor_meta` loaded on trial, and what it loaded as.
         self._trial_memo: tuple[Any, World] | None = None
+        # What `_emit` worked out, and the state of the world it worked it out for.
+        self._emit_memo: dict[str, tuple[Any, dict[str, Any]]] = {}
         # Asset files each staged proposal created: what `discard_proposal()` may remove.
         self._staged_assets: dict[str, list[str]] = {}
 
@@ -1796,6 +1866,102 @@ class World:
             cur = self._objects.get(cur.parent_id) if cur.parent_id else None
         return parent
 
+    def _carry_scale(self, obj: WorldObject | None) -> float:
+        """How many times larger the engine draws what `obj` carries, and how much farther
+        across the frame it moves its place: the product of the `scale`s its clip and the clips
+        it is composed with say. A mesh says its own size over its parents' (so this is its
+        `scale` in the world); a title says `scale` one over its parents' (so this is one). A
+        world's object is as large as its `scale` says whatever carries it; a parent's is not
+        handed down."""
+        if obj is None or obj.kind == "title_3d":
+            return 1.0
+        return obj.scale
+
+    def _said_scale(self, obj: WorldObject) -> float:
+        """The `scale` `obj`'s clip says: its own over what carries it ([`_carry_scale`])."""
+        return self._carry_scale(obj) / self._carry_scale(self._composed_parent(obj))
+
+    def _drawn_local(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> SE3:
+        """The pose `obj`'s clip says at `frame`, in its composed parent's frame, as the engine
+        draws it and so carries its children: a mesh on its one path ([`_clip_pose_at`]), a
+        title each number on its own, eased as its key says."""
+        rec = self._emit(obj, cache)
+        drawn = rec.setdefault("drawn", {})
+        if frame not in drawn:
+            if obj.kind != "title_3d":
+                drawn[frame] = self._clip_pose_at(obj, frame, cache)
+            else:
+                if "eased" not in rec:
+                    rec["eased"] = [rec["easing"].get(int(f), {}) for f in rec["frames"]]
+                drawn[frame] = self._said_pose(_each_number(rec["frames"], rec["local"], rec["eased"], frame))
+        return drawn[frame]
+
+    def _said_pose(self, nums: Sequence[float]) -> SE3:
+        """The pose six numbers a clip says (`x y z rotate_x rotate_y rotation`) put it at."""
+        return SE3.from_kerf_euler_deg(nums[3], nums[4], nums[5], place_in_world(nums[:3], self.aspect))
+
+    def _carry_roll(self, obj: WorldObject | None, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> float:
+        """How far, in degrees, the engine turns what `obj` carries on the frame at `frame`: the
+        `rotation` its clip and the clips it is composed with say there, as each is drawn, added."""
+        roll = 0.0
+        seen: set[str] = set()
+        while obj is not None and obj.id not in seen:
+            seen.add(obj.id)
+            roll += self._drawn_local(obj, frame, cache).to_kerf_euler_deg()[2]
+            obj = self._composed_parent(obj)
+        return roll
+
+    def _carry_frame(
+        self, obj: WorldObject, parent: WorldObject | None, parent_w: SE3 | None, frame: float, cache: dict[str, dict[str, Any]] | None = None
+    ) -> tuple[SE3 | None, list[list[float]]]:
+        """[`_carry_frame_of`], kept with the parent's clip for each frame it is asked for."""
+        if parent is None:
+            return self._carry_frame_of(obj, parent, parent_w, frame, cache)
+        held = self._emit(parent, cache).setdefault("carries", {})
+        key = (obj.kind == "title_3d", frame)
+        if key not in held:
+            held[key] = self._carry_frame_of(obj, parent, parent_w, frame, cache)
+        return held[key]
+
+    def _carry_frame_of(
+        self, obj: WorldObject, parent: WorldObject | None, parent_w: SE3 | None, frame: float, cache: dict[str, dict[str, Any]] | None = None
+    ) -> tuple[SE3 | None, list[list[float]]]:
+        """The frame the engine takes the pose `obj`'s clip says at `frame` from, and how it
+        takes its place there (`across`): `obj` is at `frame_pose @ _local_of_said(said, across,
+        roll)` ([`_local_of_said`]); `parent_w` is its parent's world pose.
+
+        A parent's `scale` moves what it carries farther across the frame but not in depth:
+        `S = diag(s, s, 1)` of the `scale` its clip says. A title is taken across the frame by all
+        of its parents at once, from its parent's world pose: the product of their scales. A
+        mesh, held on one path, is taken through each parent in turn as one rigid thing
+        (`kerf_geom::place::Rigid`), each by the numbers its clip says as it is drawn there: a
+        place `x` goes to `A x + b`, `A = R_n S_n ... R_1 S_1` and `b` where those parents put
+        the innermost one's place, and a turn `R` to `Q R`, `Q = R_n ... R_1`; the one it names
+        first last. That is the frame `(Q, b)` and `across = Q^T A`. Under meshes alone `(Q, b)`
+        is the parent's world pose; a title among them is not where its numbers say in SE(3),
+        and what it carries goes by its numbers. A title is taken from where its parent is drawn
+        ([`_drawn_world`]), on its keys its world pose and between them on its path."""
+        eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        if parent is None:
+            return parent_w, eye
+        if obj.kind == "title_3d":
+            by = self._carry_scale(parent)
+            return self._drawn_world(parent, frame, cache), [[by, 0.0, 0.0], [0.0, by, 0.0], [0.0, 0.0, 1.0]]
+        chain: list[WorldObject] = []
+        cur: WorldObject | None = parent
+        while cur is not None and all(cur.id != c.id for c in chain):
+            chain.append(cur)
+            cur = self._composed_parent(cur)
+        Q, A, b = eye, eye, (0.0, 0.0, 0.0)
+        for anc in reversed(chain):
+            drawn = self._drawn_local(anc, frame, cache)
+            s = self._said_scale(anc)
+            moved = _mat3_vec(A, drawn.t)
+            b = (b[0] + moved[0], b[1] + moved[1], b[2] + moved[2])
+            Q = _mat3_mul(Q, drawn.R)
+            A = _mat3_mul(_mat3_mul(A, drawn.R), [[s, 0.0, 0.0], [0.0, s, 0.0], [0.0, 0.0, 1.0]])
+        return SE3(R=tuple(tuple(row) for row in Q), t=b), _mat3_mul(_mat3_t(Q), A)
+
     def _snapped_base(self, obj: WorldObject) -> list[tuple[float, SE3]]:
         """`obj`'s base keys on the world timeline as `(frame, pose)`: source times mapped through
         the retime and put on the frame the engine would put them on, poses in the rounded form
@@ -1818,12 +1984,28 @@ class World:
         `frames` are the frames the clip keys: those of the base keys, the edit keys and the
         composed parent's keys. `local` holds, per frame, the six numbers exactly as the document
         carries them (`x y z rotate_x rotate_y rotation` at its five decimals, in the composed
-        parent's frame when there is one) and `world` the world pose those written numbers give.
-        A child is placed against where its parent's written numbers put the parent, which is
-        what the engine composes; that is also what makes save -> load -> save print one text.
+        parent's frame when there is one, as the engine reads them there: `_said_of_local`) and
+        `world` the world pose those written numbers give. A child is placed against where its
+        parent's written numbers put the parent, which is what the engine composes; that is also
+        what makes save -> load -> save print one text.
         """
-        if cache is not None and obj.id in cache:
+        if cache is None:
+            cache = {}
+        if obj.id in cache:
             return cache[obj.id]
+        # Worked out before for the world as it is: the many asks of one save, load or
+        # `to_world` write each clip once.
+        state = self._emit_state(obj)
+        known = self._emit_memo.get(obj.id)
+        if known is not None and known[0] == state:
+            cache[obj.id] = known[1]
+            return known[1]
+        rec = self._emit_fresh(obj, cache)
+        self._emit_memo[obj.id] = (state, rec)
+        return rec
+
+    def _emit_fresh(self, obj: WorldObject, cache: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        """[`_emit`], worked out."""
         end = _frame_of(self.duration_s, self.fps)
         base = self._snapped_base(obj)
         delta = self._snapped_delta(obj)
@@ -1835,20 +2017,168 @@ class World:
         if any(f > end for f in keyed):
             frames.add(end)
         parent = self._composed_parent(obj)
-        parent_world = self._emit(parent, cache)["world"] if parent is not None else None
-        if parent_world is not None and len(parent_world) > 1:
-            frames |= {int(f) for f, _ in parent_world}
-        ordered = sorted(frames) or [0]
+        own = sorted(frames) or [0]
+
+        def raw_at(frame: float) -> SE3:
+            return _compose_direct(WorldObject._eval_track(delta, frame), WorldObject._eval_track(base, frame))
+
+        if parent is None:
+            # Alone, the clip says where the world has it on its own keys, and the engine takes
+            # it between them as it takes any clip.
+            local, world = self._said_on(obj, own, raw_at, None, cache)
+            rec = {"frames": own, "local": local, "world": world, "easing": self._own_easing(obj, own, set())}
+            if len(own) == 1:
+                # One key is a still pose: the clip writes plain numbers, on no frame in particular.
+                rec["frames"], rec["world"] = [0], [(0.0, world[0][1])]
+            cache[obj.id] = rec
+            return rec
+
+        # On a parent, the clip is drawn where the engine takes it there; what the world has is
+        # where the same object is drawn on no parent: on its own keys where they put it, and
+        # between them as the engine takes a clip keyed so (its path, eased as each key says).
+        alone_local, _ = self._said_on(obj, own, raw_at, None, cache)
+        alone_eased = [obj._pose_easing.get(f, {}) for f in own]
+        if obj.kind == "title_3d":
+
+            def alone_at(frame: float) -> SE3:
+                return self._said_pose(_each_number(own, alone_local, alone_eased, frame))
+
+        else:
+            alone_keys = [(float(f), self._said_pose(nums)) for f, nums in zip(own, alone_local)]
+
+            alone_times = [float(f) for f in own]
+
+            def alone_at(frame: float) -> SE3:
+                return _on_one_path(alone_keys, alone_eased, frame, alone_times)
+
+        def wanted(frame: float) -> SE3:
+            return raw_at(frame) if frame in own_set else alone_at(frame)
+
+        own_set = set(own)
+        parent_world = self._emit(parent, cache)["world"]
+        keyed_at = set(own) | ({int(f) for f, _ in parent_world} if len(parent_world) > 1 else set())
+        # Frames its document keyed for it between its own keys stay keyed while it is carried.
+        keyed_at |= {f for f in obj._said_between if own[0] <= f <= own[-1] or f in keyed_at}
+        # Its own keys its document said straight because the stretch on from them was keyed on
+        # every frame stay straight while it is.
+        plain: set[int] = {f for f in obj._said_straight if f in own_set} if obj._said_between else set()
+        carry: dict[int, tuple[SE3, list[list[float]], float]] = {}
+
+        def carried(frame: int) -> tuple[SE3, list[list[float]], float]:
+            if frame not in carry:
+                roll = self._carry_roll(parent, float(frame), cache) if obj.kind == "title_3d" else 0.0
+                took_w, across = self._carry_frame(obj, parent, None, float(frame), cache)
+                assert took_w is not None
+                carry[frame] = (took_w, across, roll)
+            return carry[frame]
+
+        for _ in range(8):
+            ordered = sorted(keyed_at)
+            local, world = self._said_on(obj, ordered, wanted, carried, cache, own_set)
+            easing = self._own_easing(obj, ordered, plain | (keyed_at - own_set))
+            eased = [easing.get(f, {}) for f in ordered]
+            keys = [(float(f), self._said_pose(nums)) for f, nums in zip(ordered, local)]
+            times = [float(f) for f in ordered]
+            # Each whole frame between two keys is drawn where the world has it, or the frames
+            # of that stretch are all keyed.
+            missed: set[int] = set()
+            for i in range(len(ordered) - 1):
+                a, b = ordered[i], ordered[i + 1]
+                for frame in range(a + 1, b):
+                    took_w, across, roll = carried(frame)
+                    if obj.kind == "title_3d":
+                        said = self._said_pose(_each_number(ordered, local, eased, float(frame)))
+                    else:
+                        said = _on_one_path(keys, eased, float(frame), times)
+                    if not _poses_close(took_w @ _local_of_said(said, across, roll), wanted(float(frame)), 1e-4):
+                        missed |= set(range(a, b))
+                        break
+            if not missed:
+                break
+            keyed_at |= missed
+            plain |= missed
+        else:
+            ordered = list(range(min(keyed_at), max(keyed_at) + 1))
+            plain |= set(ordered)
+            local, world = self._said_on(obj, ordered, wanted, carried, cache, own_set)
+            easing = self._own_easing(obj, ordered, plain)
+        rec = {"frames": ordered, "local": local, "world": world, "easing": easing}
+        rec["between"] = [f for f in ordered if f not in own_set]
+        rec["straight"] = sorted(f for f in own_set & plain if obj._pose_easing.get(f))
+        if len(ordered) == 1:
+            rec["frames"], rec["world"] = [0], [(0.0, world[0][1])]
+        cache[obj.id] = rec
+        return rec
+
+    def _emit_state(self, obj: WorldObject) -> tuple[Any, ...]:
+        """All `_emit` reads to write `obj`'s clip: the world's frame rate, length and shape, and
+        of `obj` and each parent it names in turn its tracks, easing, parent, scale, retime and
+        showing. While these are as they were, so is its clip."""
+        chain: list[tuple[Any, ...]] = []
+        seen: set[str] = set()
+        cur: WorldObject | None = obj
+        while cur is not None and cur.id not in seen:
+            seen.add(cur.id)
+            chain.append(
+                (
+                    cur.id,
+                    cur.kind,
+                    cur.parent_id,
+                    cur.visible,
+                    cur.scale,
+                    cur.time_scale,
+                    cur.time_offset,
+                    tuple(cur.base_track),
+                    tuple(cur.delta_track),
+                    tuple(sorted((f, tuple(sorted(e.items()))) for f, e in cur._pose_easing.items())),
+                    self._said_between_items(cur),
+                    frozenset(cur._said_straight),
+                )
+            )
+            cur = self._objects.get(cur.parent_id) if cur.parent_id else None
+        return (self.fps, self.duration_s, self.size, tuple(chain))
+
+    @staticmethod
+    def _said_between_items(obj: WorldObject) -> tuple[Any, ...]:
+        """`obj._said_between`'s items in frame order, sorted once for each map it holds."""
+        held = obj._said_between_held
+        if held is None or held[0] is not obj._said_between:
+            held = (obj._said_between, tuple(sorted(obj._said_between.items())))
+            obj._said_between_held = held
+        return held[1]
+
+    def _own_easing(self, obj: WorldObject, frames: Sequence[int], plain: set[int]) -> dict[int, dict[str, Any]]:
+        """How the clip `_emit` writes for `obj` eases on from each of its `frames`: as `obj`'s
+        own key there says, but straight on from a frame in `plain` (a key the world does not
+        have, or one of a stretch keyed on every frame)."""
+        return {f: obj._pose_easing[f] for f in frames if f not in plain and obj._pose_easing.get(f)}
+
+    def _said_on(
+        self,
+        obj: WorldObject,
+        frames: Sequence[int],
+        wanted: Any,
+        carried: Any,
+        cache: dict[str, dict[str, Any]],
+        own: set[int] | None = None,
+    ) -> tuple[list[tuple[float, float, float, float, float, float]], list[tuple[float, SE3]]]:
+        """The six numbers `obj`'s clip says on each of `frames` for it to be drawn at
+        `wanted(frame)` in the world, as the document carries them (at its five decimals, turns
+        kept continuous from key to key), and where those written numbers put it. `carried`
+        gives the frame its parents take it from on a frame, how they take its place there and
+        their roll ([`_carry_frame`], [`_said_of_local`]), or is None for a clip on no parent.
+        On a frame that is not one of its `own` keys, the numbers its document said there
+        (`_said_between`) are said again while they put it within 1e-4 of where it is wanted."""
         local: list[tuple[float, float, float, float, float, float]] = []
         world: list[tuple[float, SE3]] = []
         prev: tuple[float, float, float] | None = None
-        for frame in ordered:
-            raw = _compose_direct(
-                WorldObject._eval_track(delta, float(frame)), WorldObject._eval_track(base, float(frame))
-            )
-            parent_w = WorldObject._eval_track(parent_world, float(frame)) if parent_world is not None else None
-            # Kerf composes `parent_world * child_local`.
-            loc = (parent_w.inverse() @ raw) if parent_w is not None else raw
+        for frame in frames:
+            raw = wanted(float(frame))
+            if carried is not None:
+                took_w, across, roll = carried(frame)
+                loc = _said_of_local(took_w.inverse() @ raw, across, roll)
+            else:
+                loc = raw
             e = _canon_euler(loc)
             if prev is not None:
                 e = (_continue_deg(prev[0], e[0]), _continue_deg(prev[1], e[1]), _continue_deg(prev[2], e[2]))
@@ -1860,67 +2190,68 @@ class World:
                 _text_num(e[1]),
                 _text_num(e[2]),
             )
+            written = self._said_pose(nums)
+            kept = obj._said_between.get(frame) if carried is not None and own is not None and frame not in own else None
+            if kept is not None:
+                was = self._said_pose(kept)
+                if _poses_close(took_w @ _local_of_said(was, across, roll), raw, 1e-4) and all(
+                    abs(a - b) < 1.0 for a, b in zip(nums[3:], kept[3:])
+                ):
+                    nums, written = tuple(kept), was  # type: ignore[assignment]
             prev = (nums[3], nums[4], nums[5])
             local.append(nums)
-            written = SE3.from_kerf_euler_deg(nums[3], nums[4], nums[5], place_in_world(nums[:3], self.aspect))
-            world.append((float(frame), (parent_w @ written) if parent_w is not None else written))
-        if len(ordered) == 1:
-            # One key is a still pose: the clip writes plain numbers, on no frame in particular.
-            ordered = [0]
-            world = [(0.0, world[0][1])]
-        rec = {"frames": ordered, "local": local, "world": world}
-        if cache is not None:
-            cache[obj.id] = rec
-        return rec
+            world.append((float(frame), took_w @ _local_of_said(written, across, roll) if carried is not None else written))
+        return local, world
 
-    def _keyed_at(self, obj: WorldObject, frame: float) -> tuple[int, float, Any] | None:
+    def _keyed_at(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> tuple[int, float, Any] | None:
         """`(key, how far on, easing)` of the stretch between two of the keys `_emit` writes for
         `obj` that `frame` falls in: the index of the key it leaves, how far across in time it
         is, and the easing that key says. None before the first key or from the last on."""
-        frames = self._emit(obj)["frames"]
+        rec = self._emit(obj, cache)
+        frames = rec["frames"]
         if len(frames) < 2 or frame <= frames[0] or frame >= frames[-1]:
             return None
         i = max(k for k, f in enumerate(frames) if f <= frame)
         across = (frame - frames[i]) / (frames[i + 1] - frames[i])
-        return i, across, obj._pose_easing.get(int(frames[i]), {})
+        return i, across, rec["easing"].get(int(frames[i]), {})
 
-    def _written_pose(self, nums: Sequence[float]) -> SE3:
-        """The pose a clip's six written numbers `x y z rotate_x rotate_y rotation` say."""
-        return SE3.from_kerf_euler_deg(nums[3], nums[4], nums[5], place_in_world(nums[:3], self.aspect))
-
-    def _clip_pose_at(self, obj: WorldObject, frame: float) -> SE3:
+    def _clip_pose_at(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> SE3:
         """Where `obj`'s mesh clip puts it at `frame` (fractional between frames), in its
         composed parent's frame, as the engine reads the numbers `_emit` writes: a still pose,
         or the geodesic between the keys on either side, or, with three keys or more, the
         cubic path through them all (`geodesic=true`, `cubic=true`), eased as the key it leaves
         says (`geodesic_mesh_plane`)."""
-        rec = self._emit(obj)
-        keys = [(float(f), self._written_pose(nums)) for f, nums in zip(rec["frames"], rec["local"])]
-        between = self._keyed_at(obj, frame)
-        if between is None:
-            return keys[0][1] if len(keys) == 1 or frame <= keys[0][0] else keys[-1][1]
-        i, across, eased = between
-        easing = next((eased[n] for n in _OBJECT_PATH_KEYS if n in eased), None)
-        alpha = _eased(easing, across)
-        if len(keys) >= 3:
-            (f0, _), (f1, _) = keys[i], keys[i + 1]
-            return _se3_cubic(keys, frame if easing in (None, "linear") else f0 + alpha * (f1 - f0))
-        return _geodesic(keys[i][1], keys[i + 1][1], alpha)
+        rec = self._emit(obj, cache)
+        if "keys" not in rec:
+            rec["keys"] = [(float(f), self._said_pose(nums)) for f, nums in zip(rec["frames"], rec["local"])]
+            rec["eased"] = [rec["easing"].get(int(f), {}) for f in rec["frames"]]
+        return _on_one_path(rec["keys"], rec["eased"], frame, rec["frames"])
 
     def _pose_at(self, obj: WorldObject, t: float) -> SE3:
-        """Where the engine has `obj` in the world at `t` seconds: its clip's pose as the engine
-        reads what this world writes.
-
-        An object on a parent is refused: the engine carries a clip by its parents as layers
-        are carried (across the frame, then held in depth about each parent's middle:
-        `kerf_geom::place::Taken`), which is not the turn-and-move composition this world
-        writes a child's numbers against, so no pose here would be where it is drawn."""
-        if self._composed_parent(obj) is not None:
+        """Where the engine has the mesh `obj` in the world at `t` seconds: its clip's pose as
+        the engine reads what this world writes ([`_clip_pose_at`]), and on a parent, carried
+        as the engine carries it through each parent in turn, each as it is drawn there
+        ([`_carry_frame`]). A mesh says no turn of its parents' roll of its own: it is turned
+        with them as one rigid thing."""
+        if obj.physics in ("dynamic", "cloth"):
             raise ValueError(
-                f"object `{obj.id}` is on a parent, which the engine carries it by as layers are carried: "
-                "where its points are drawn is not worked out here"
+                f"object `{obj.id}` is moved by its physics, which the engine works out as it draws: "
+                "where its points are is not worked out here"
             )
-        return self._clip_pose_at(obj, float(t) * self.fps)
+        return self._drawn_world(obj, float(t) * self.fps)
+
+    def _drawn_world(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> SE3:
+        """Where the engine draws `obj` in the world at `frame` (fractional between frames): the
+        pose its clip says there as the engine reads it ([`_drawn_local`]), taken by its parents
+        as the engine takes it ([`_carry_frame`], a title turned by their roll as well)."""
+        said = self._drawn_local(obj, frame, cache)
+        parent = self._composed_parent(obj)
+        if parent is None:
+            return said
+        roll = self._carry_roll(parent, frame, cache) if obj.kind == "title_3d" else 0.0
+        took_w, across = self._carry_frame(obj, parent, None, frame, cache)
+        assert took_w is not None
+        return took_w @ _local_of_said(said, across, roll)
 
     def _pose_props(self, obj: WorldObject, cache: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
         """The six pose parameters of `obj`'s clip: numbers for a still object, `{frame: number}`
@@ -1934,7 +2265,7 @@ class World:
         one_path = obj.kind != "title_3d"
 
         def keyed(key: str, frame: int, number: float) -> Any:
-            eased = obj._pose_easing.get(frame, {})
+            eased = rec["easing"].get(frame, {})
             easing = next((eased[n] for n in _OBJECT_PATH_KEYS if n in eased), None) if one_path else eased.get(key)
             return number if easing is None else (number, easing)
 
@@ -2138,6 +2469,10 @@ class World:
             owned[obj.id] = "object"
 
             if obj.kind == "title_3d":
+                # Laid out at its own size, its text lands on the pixels of one with no parent,
+                # and says what carries it undone (`_carry_scale`): its size in the world.
+                by = self._carry_scale(parent_obj)
+                undone = {"scale": 1.0 / by} if by != 1.0 else {}
                 title_clip = seq.title(
                     obj.title_text or obj.id,
                     id=obj.id,
@@ -2152,6 +2487,7 @@ class World:
                     rotate_y=pose["rotate_y"],
                     rotation=pose["rotation"],
                     size=obj.title_size,
+                    **undone,
                     color=obj.title_color,
                     opacity=obj.opacity,
                     enabled=obj.visible,
@@ -2177,15 +2513,20 @@ class World:
                 "rotate_x": pose["rotate_x"],
                 "rotate_y": pose["rotate_y"],
                 "rotation": pose["rotation"],
-                "scale": obj.scale,
+                # Its own size in the world: the engine draws it as large again as what carries it.
+                "scale": self._said_scale(obj),
                 "opacity": obj.opacity,
                 "three_d": True,
                 "unlit": "true" if obj.material_mode == "unlit_footage" else "false",
             }
-            if moving:
+            # A mesh with a parent holds its pose as one rigid thing (`geodesic`), still or not:
+            # the engine then takes it with its parents as the world composes it,
+            # `parent_world * child_local`, where a clip that holds none is turned in depth
+            # before its parent's `rotation` turns it on the frame.
+            if moving or parent_obj is not None:
                 props["geodesic"] = True
-                if len(pose["x"]) >= 3:
-                    props["cubic"] = True
+            if moving and len(pose["x"]) >= 3:
+                props["cubic"] = True
             if obj.material_mode == "relightable_pbr":
                 if obj.roughness is not None:
                     props["roughness"] = obj.roughness
@@ -2348,6 +2689,19 @@ class World:
             # No object's `.glb` holds its base: once an edit (or a moving parent) parts it from
             # the pose the clip shows, only the anchor has it. The stored, rounded form is what is
             # compared, so a loaded world decides the same.
+            between = self._emit(obj).get("between", [])
+            if between:
+                # Keys written only because a parent carries it: not the world's own keys; and
+                # its own keys written straight because the stretch on from them is keyed so.
+                rec["between"] = between
+                straight = self._emit(obj).get("straight", [])
+                if straight:
+                    rec["straight"] = straight
+            if obj._pose_easing != got._pose_easing:
+                # A key of a stretch keyed on every frame is written straight: its own easing
+                # is the anchor's to keep.
+                rec["easing"] = {str(f): dict(e) for f, e in sorted(obj._pose_easing.items())}
+                doc["easing"] = {str(f): dict(e) for f, e in sorted(got._pose_easing.items())}
             stored = _canon_track(obj.base_track)
             if not _tracks_close(_track_from_canon(stored), got.base_track) or not _tracks_close(
                 obj.delta_track, got.delta_track
@@ -3126,6 +3480,7 @@ class World:
             _visit(cid)
 
         poses_by_cid: dict[str, list[tuple[int, SE3]]] = {}
+        said_by_cid: dict[str, dict[int, tuple[float, ...]]] = {}
         for cid in ordered_cids:
             obj = self._objects[cid]
             centry = clips[cid]
@@ -3145,8 +3500,13 @@ class World:
                 obj.metallic = _keep_exact(obj.metallic, max(0.0, min(1.0, _eval_kf_float(oprops["metallic"], 0.0, 0.0))))
             if "emissive" in oprops:
                 obj.emissive = _keep_exact(obj.emissive, max(0.0, _eval_kf_float(oprops["emissive"], 0.0, 0.0)))
-            if "scale" in oprops:
-                obj.scale = _keep_exact(obj.scale, max(1e-4, _eval_kf_float(oprops["scale"], 0.0, obj.scale)))
+            # What carries it draws it as large again: a size the clip says is over that.
+            pid = composed.get(cid)
+            by = self._carry_scale(self._objects.get(pid) if pid else None)
+            if obj.kind != "title_3d" and ("scale" in oprops or (is_full_clip and centry.get("gen") == "mesh")):
+                # A whole clip that says no `scale` is at its parents' size.
+                said_scale = max(1e-4, _eval_kf_float(oprops.get("scale", 1.0), 0.0, obj.scale / by))
+                obj.scale = _keep_scaled(obj.scale, said_scale, by)
             if "opacity" in oprops:
                 obj.opacity = _keep_exact(obj.opacity, _eval_kf_float(oprops["opacity"], 0.0, obj.opacity))
             if "height" in oprops:
@@ -3188,8 +3548,16 @@ class World:
                     obj.title_text = str(oprops["text"])
                 if "color" in oprops:
                     obj.title_color = str(oprops["color"])
-                if "size" in oprops:
-                    obj.title_size = _keep_exact(obj.title_size, _eval_kf_float(oprops["size"], 0.0, obj.title_size))
+                if "size" in oprops or "scale" in oprops:
+                    # Its `size` as large again as its `scale` and what carries it (`by`) say;
+                    # what it leaves unsaid is as the world wrote it.
+                    if "scale" in oprops:
+                        said_scale = _eval_kf_float(oprops["scale"], 0.0, 1.0)
+                    else:
+                        said_scale = 1.0 if is_full_clip else 1.0 / by
+                    net = max(1e-9, said_scale * by)
+                    said_size = _eval_kf_float(oprops["size"], 0.0, obj.title_size) if "size" in oprops else obj.title_size
+                    obj.title_size = _keep_scaled(obj.title_size, said_size, net)
 
             if "handles" in oprops:
                 # Kept as the document says them, plain or keyed: the SDK does not read inside.
@@ -3199,36 +3567,58 @@ class World:
                 # A whole clip without `handles=` (or one that resets it) has none.
                 obj._handles = None
 
+            # What the world wrote of it, as it was before this clip is read.
+            had_easing = dict(obj._pose_easing)
+            before = self._emit(obj) if any(k in oprops for k in _POSE_KEYS) else None
             if is_full_clip:
                 # A whole clip says all of its easing again.
                 obj._pose_easing = {}
             if any(k in oprops for k in _POSE_KEYS):
                 pid = composed.get(cid)
                 parent_obj = self._objects.get(pid) if pid else None
-                parent_track = self._emit(parent_obj)["world"] if parent_obj is not None else None
-                cur_track = self._emit(obj)["world"]
+                assert before is not None
+                cur_track = before["world"]
                 frames = sorted({max(0, _frame_of(t, fps)) for t in _collect_kf_times(oprops, _POSE_KEYS)})
                 world_poses: list[tuple[int, SE3]] = []
                 # What the document does not say keeps the easing it had, while the keys stay
                 # on the frames they were on (see the camera's).
-                if frames != [int(f) for f, _ in cur_track]:
+                same_keys = frames == [int(f) for f, _ in cur_track]
+                if not same_keys:
                     obj._pose_easing = {}
+                # How the clip was written to ease: where the document still says that, the world
+                # keeps its own (a stretch keyed on every frame is written straight).
+                wrote = before["easing"] if same_keys else {}
                 # A mesh is saved on one path, where one easing takes all of its pose on: a
                 # whole clip that eases each number on its own has none to give it.
                 on_one_path = obj.kind == "title_3d" or not is_full_clip or oprops.get("geodesic") is True
+                # Its parents are read already: what they write is worked out once for all its keys.
+                carried: dict[str, dict[str, Any]] = {}
                 for frame in frames:
-                    eased = {k: e for k, e in obj._pose_easing.get(frame, {}).items() if k not in oprops}
-                    for k in _POSE_KEYS if on_one_path else ():
-                        said_easing = _easing_at_frame(oprops.get(k), frame, fps)
-                        if said_easing is not None:
-                            eased[k] = said_easing
-                    if eased:
-                        obj._pose_easing[frame] = eased
+                    doc_eased = {
+                        k: e
+                        for k in (_POSE_KEYS if on_one_path else ())
+                        if (e := _easing_at_frame(oprops.get(k), frame, fps)) is not None
+                    }
+                    as_written = {k: e for k, e in wrote.get(frame, {}).items() if k in oprops}
+                    if obj.kind != "title_3d" and wrote.get(frame):
+                        # A mesh writes the easing its pose takes on all six of its numbers.
+                        one = next((wrote[frame][n] for n in _OBJECT_PATH_KEYS if n in wrote[frame]), None)
+                        as_written = {k: one for k in _POSE_KEYS if k in oprops and one not in (None, "linear")}
+                    if same_keys and on_one_path and doc_eased == as_written:
+                        if frame in had_easing:
+                            obj._pose_easing[frame] = had_easing[frame]
                     else:
-                        obj._pose_easing.pop(frame, None)
-                    parent_w = WorldObject._eval_track(parent_track, float(frame)) if parent_track is not None else None
+                        eased = {k: e for k, e in obj._pose_easing.get(frame, {}).items() if k not in oprops}
+                        eased.update(doc_eased)
+                        if eased:
+                            obj._pose_easing[frame] = eased
+                        else:
+                            obj._pose_easing.pop(frame, None)
                     cur_w = WorldObject._eval_track(cur_track, float(frame))
-                    cur_local = (parent_w.inverse() @ cur_w) if parent_w is not None else cur_w
+                    # What the clip says, and so what it does not say keeps (`_said_of_local`).
+                    roll = self._carry_roll(parent_obj, float(frame), carried) if obj.kind == "title_3d" else 0.0
+                    took_w, across = self._carry_frame(obj, parent_obj, None, float(frame), carried)
+                    cur_local = _said_of_local(took_w.inverse() @ cur_w, across, roll) if took_w is not None else cur_w
                     cur_rx, cur_ry, cur_rz = cur_local.to_kerf_euler_deg()
 
                     def said(key: str, current: float) -> float:
@@ -3241,8 +3631,20 @@ class World:
                         said("rotation", cur_rz),
                         (lx, said("y", cur_local.t[1]), said("z", cur_local.t[2])),
                     )
-                    world_poses.append((frame, (parent_w @ local_pose) if parent_w is not None else local_pose))
+                    world_poses.append(
+                        (frame, (took_w @ _local_of_said(local_pose, across, roll)) if took_w is not None else local_pose)
+                    )
                 poses_by_cid[cid] = world_poses
+                # The six numbers the document says on each key: where a clip says only some
+                # of them on the keys the world wrote, the rest are still the ones it wrote.
+                unsaid = dict(zip(before["frames"], before["local"])) if same_keys else {}
+                said_by_cid[cid] = {
+                    frame: tuple(
+                        _kf_at_frame(oprops[k], frame, fps, 0.0) if k in oprops else unsaid[frame][i]
+                        for i, k in enumerate(_POSE_KEYS)
+                    )
+                    for frame in frames
+                } if all(k in oprops for k in _POSE_KEYS) or same_keys else {}
 
                 if cid in new_obj_ids:
                     # Nothing holds a base for this object: where the document puts it is its base.
@@ -3260,19 +3662,17 @@ class World:
                         half = 0.5 * obj.tall_world
                         obj.bbox_min = (p0[0] - half, p0[1] - half, p0[2] - half)
                         obj.bbox_max = (p0[0] + half, p0[1] + half, p0[2] + half)
-                if cid not in new_obj_ids or all(k in oprops for k in _POSE_KEYS):
-                    obj.delta_track = self._settle_delta(obj, self._deltas_to(obj, world_poses), oprops)
+                anchored = cid in new_obj_ids and isinstance(meta_objs.get(cid), dict) and "base_track" in meta_objs[cid]
+                if (cid not in new_obj_ids or all(k in oprops for k in _POSE_KEYS)) and not anchored:
+                    # (One the anchor holds the base of is settled once that base is in.)
+                    between = set(before.get("between", [])) if same_keys else set()
+                    straight = set(before.get("straight", [])) if same_keys else set()
+                    self._settle_carried(obj, world_poses, between, straight, said_by_cid[cid], oprops)
 
         if not fresh:
             return
 
         # A load: finish with what only the anchor knows, on top of what the clips gave.
-        for cid in ordered_cids:
-            rec = meta_objs.get(cid)
-            obj = self._objects[cid]
-            if isinstance(rec, dict) and "base_track" in rec and cid in new_obj_ids and cid in poses_by_cid:
-                obj.base_track = _track_from_canon(rec["base_track"])
-                obj.delta_track = self._settle_delta(obj, self._deltas_to(obj, poses_by_cid[cid]), clips[cid]["props"])
         for cid, rec in meta_objs.items():
             obj = self._objects.get(cid)
             if obj is None or not isinstance(rec, dict):
@@ -3312,6 +3712,22 @@ class World:
                     or (isinstance(was_fields, dict) and key in was_fields and _same_said(says[key], was_fields[key]))
                 ):
                     setattr(obj, key, value)
+        # Then the base only the anchor holds, read against the rest as the anchor has it.
+        for cid in ordered_cids:
+            rec = meta_objs.get(cid)
+            obj = self._objects[cid]
+            said_easing = rec.get("easing") if isinstance(rec, dict) and cid in new_obj_ids else None
+            if isinstance(said_easing, dict):
+                was = rec.get("doc", {}).get("easing") if isinstance(rec.get("doc"), dict) else None
+                now = {str(f): dict(e) for f, e in sorted(obj._pose_easing.items())}
+                if "doc" not in rec or was == now:
+                    obj._pose_easing = {int(f): dict(e) for f, e in said_easing.items() if isinstance(e, dict)}
+            if isinstance(rec, dict) and "base_track" in rec and cid in new_obj_ids and cid in poses_by_cid:
+                obj.base_track = _track_from_canon(rec["base_track"])
+                between = {int(f) for f in rec.get("between") or []}
+                said = said_by_cid.get(cid, {})
+                straight = {int(f) for f in rec.get("straight") or []}
+                self._settle_carried(obj, poses_by_cid[cid], between, straight, said, clips[cid]["props"])
         in_doc = [cid for cid in clip_order if cid in self._objects]
         self._object_order = in_doc + [oid for oid in self._object_order if oid not in in_doc]
         if fresh:
@@ -3331,6 +3747,41 @@ class World:
             ):
                 self._lights.clear()
                 self._light_order.clear()
+
+    def _settle_carried(
+        self,
+        obj: WorldObject,
+        world_poses: Sequence[tuple[int, SE3]],
+        between: set[int],
+        straight: set[int],
+        said: dict[int, tuple[float, ...]],
+        oprops: dict[str, Any],
+    ) -> None:
+        """Settle `obj`'s edit from the poses its document gives (`(frame, pose)`), where the
+        frames in `between` were keyed only because a parent carries it ([`_emit`]): those
+        are not its own keys, and their numbers (`said`) are kept to be written again, as are
+        its own keys written straight there (`straight`), unless the document has them
+        elsewhere than the world would write them, which is an edit like any other."""
+        obj._said_between = {f: said[f] for f in between if f in said}
+        obj._said_straight = set(straight)
+        own = [(f, w) for f, w in world_poses if f not in between] or list(world_poses)
+        obj.delta_track = self._settle_delta(obj, self._deltas_to(obj, own), oprops)
+        if not between:
+            return
+        # A frame the document has elsewhere is its own key; taking one changes the path the
+        # others are worked out on, so until none moves.
+        for _ in range(len(between)):
+            written = {int(f): w for f, w in self._emit(obj)["world"]}
+            moved = [
+                (f, w)
+                for f, w in world_poses
+                if f in obj._said_between and not (f in written and _poses_close(written[f], w, 1e-4))
+            ]
+            if not moved:
+                break
+            obj._said_between = {f: n for f, n in obj._said_between.items() if f not in {m for m, _ in moved}}
+            own = sorted(own + moved)
+            obj.delta_track = self._settle_delta(obj, self._deltas_to(obj, own), oprops)
 
     def _deltas_to(self, obj: WorldObject, world_poses: Sequence[tuple[int, SE3]]) -> list[tuple[float, SE3]]:
         """The edit that takes `obj`'s base to each of `world_poses` (`(frame, pose)`), per key."""
@@ -3360,9 +3811,9 @@ class World:
             if len(per_key) > 1 and all((first.inverse() @ d).is_identity(tol=1e-5) for _, d in per_key[1:]):
                 return [(0.0, first)]
             return per_key
-        candidates: list[SE3] = []
-        if all(_poses_close(d, SE3.identity(), 1e-4) for _, d in per_key):
-            candidates.append(SE3.identity())
+        # No edit is tried first: a parented clip keyed on every frame of a stretch reads as
+        # an edit on each of them, and is none if writing it out again gives the document.
+        candidates: list[SE3] = [SE3.identity()]
         if all(_poses_close(d, first, 1e-4) for _, d in per_key):
             # Five decimals of text blur a constant edit by a few 1e-6 per key: try its round
             # numbers before the first key's own.
@@ -3447,7 +3898,7 @@ _WORLD_PROPS_BY_GEN: dict[str, frozenset[str]] = {
         }
     ),
     "title": frozenset(
-        {"text", "three_d", "x", "y", "z", "rotate_x", "rotate_y", "rotation", "size", "color", "opacity"}
+        {"text", "three_d", "x", "y", "z", "rotate_x", "rotate_y", "rotation", "size", "scale", "color", "opacity"}
     ),
 }
 _WORLD_CLIP_PROPS: frozenset[str] = frozenset().union(*_WORLD_PROPS_BY_GEN.values())
@@ -3540,10 +3991,17 @@ class _Eased(dict):
 def _easing_at_frame(val: Any, frame: int, fps: float) -> str | None:
     """How a keyed pose number eases on from its key on `frame`, where that is not a straight
     line: the last such key's, as the engine has it where two fall on one frame."""
-    said = None
-    for kt, easing in sorted(getattr(val, "easing", {}).items()):
-        if max(0, _frame_of(kt, fps)) == frame:
-            said = easing
+    eased = getattr(val, "easing", None)
+    if not eased:
+        return None
+
+    def by_frame(eased: dict[Any, Any], fps: float) -> dict[int, Any]:
+        out: dict[int, Any] = {}
+        for kt, easing in sorted(eased.items()):
+            out[max(0, _frame_of(kt, fps))] = easing
+        return out
+
+    said = _indexed("easing", eased, fps, by_frame).get(frame)
     return None if said in (None, "linear") else said
 
 
@@ -3563,7 +4021,8 @@ def _eased(easing: Any, t: float) -> float:
         return t * t * (3.0 - 2.0 * t)
     try:
         x1, y1, x2, y2 = (math.copysign(math.floor(abs(float(v)) * 10_000.0 + 0.5), float(v)) / 10_000.0 for v in str(easing).split(","))
-    except ValueError:
+    except (ValueError, OverflowError):
+        # Not a curve's four finite numbers: straight on.
         return t
 
     def cubic(a: float, b: float, s: float) -> float:
@@ -3588,7 +4047,42 @@ def _geodesic(a: SE3, b: SE3, alpha: float) -> SE3:
     return a.compose(SE3.exp(tuple(w * alpha for w in omega), tuple(x * alpha for x in v)))
 
 
-def _se3_cubic(keys: Sequence[tuple[float, SE3]], t: float) -> SE3:
+def _on_one_path(
+    keys: Sequence[tuple[float, SE3]], eased: Sequence[dict[str, Any]], frame: float, times: Sequence[float] | None = None
+) -> SE3:
+    """Where a mesh clip keyed at `keys` (`(frame, pose)`, each key easing on as `eased` of it
+    says) has it at `frame`: held before its first key and from its last, between them on the
+    geodesic, or with three keys or more on the cubic path through them all, eased as the key
+    it leaves says (`geodesic_mesh_plane`). `times` are the keys' frames, where known."""
+    if len(keys) == 1 or frame <= keys[0][0]:
+        return keys[0][1]
+    if frame >= keys[-1][0]:
+        return keys[-1][1]
+    times = times if times is not None else [f for f, _ in keys]
+    i = bisect.bisect_right(times, frame) - 1
+    (f0, p0), (f1, p1) = keys[i], keys[i + 1]
+    easing = next((eased[i][n] for n in _OBJECT_PATH_KEYS if n in eased[i]), None)
+    alpha = _eased(easing, (frame - f0) / (f1 - f0))
+    if len(keys) >= 3:
+        return _se3_cubic(keys, frame if easing in (None, "linear") else f0 + alpha * (f1 - f0), times)
+    return _geodesic(p0, p1, alpha)
+
+
+def _each_number(
+    frames: Sequence[float], nums: Sequence[Sequence[float]], eased: Sequence[dict[str, Any]], frame: float
+) -> list[float]:
+    """The six numbers a clip keyed at `frames` with `nums` says at `frame`, each eased on its
+    own as its key says (a title's)."""
+    if len(frames) == 1 or frame <= frames[0]:
+        return list(nums[0])
+    if frame >= frames[-1]:
+        return list(nums[-1])
+    i = bisect.bisect_right(frames, frame) - 1
+    across = (frame - frames[i]) / (frames[i + 1] - frames[i])
+    return [a + (b - a) * _eased(eased[i].get(key), across) for key, a, b in zip(_POSE_KEYS, nums[i], nums[i + 1])]
+
+
+def _se3_cubic(keys: Sequence[tuple[float, SE3]], t: float, times: Sequence[float] | None = None) -> SE3:
     """The cumulative cubic Hermite path on SE(3) through `keys` (time, pose) at `t`, its
     tangents the time-weighted average of the chords on either side (each end's its chord's):
     `kerf_geom::lie::Se3::eval_cubic_spline`, which a moving mesh with three keys or more is
@@ -3602,7 +4096,7 @@ def _se3_cubic(keys: Sequence[tuple[float, SE3]], t: float) -> SE3:
     if len(keys) == 2:
         span = last_t - first_t
         return first if span <= 1e-12 else _geodesic(first, last, (t - first_t) / span)
-    after = next((i for i, (kt, _) in enumerate(keys) if kt > t), len(keys))
+    after = bisect.bisect_right(times if times is not None else [kt for kt, _ in keys], t)
     seg = min(max(after - 1, 0), len(keys) - 2)
     (t0, p0), (t1, p1) = keys[seg], keys[seg + 1]
     dt = t1 - t0
@@ -3645,19 +4139,37 @@ def _se3_cubic(keys: Sequence[tuple[float, SE3]], t: float) -> SE3:
     return p0.compose(SE3.exp(*scaled(w1, b1))).compose(SE3.exp(*scaled(w2, b2))).compose(SE3.exp(*scaled(w3, b3)))
 
 
+# A keyed parameter's keys by frame, and its easings by frame, as last worked out: a document
+# keyed on every frame asks for each of them in turn. `id(value) -> (value, fps, index)`.
+_KEY_INDEX: dict[tuple[str, int], tuple[Any, float, Any]] = {}
+
+
+def _indexed(kind: str, val: Any, fps: float, build: Any) -> Any:
+    """`build(val, fps)`, kept while `val` is the same object at the same frame rate."""
+    known = _KEY_INDEX.get((kind, id(val)))
+    if known is not None and known[0] is val and known[1] == fps:
+        return known[2]
+    if len(_KEY_INDEX) >= 512:
+        _KEY_INDEX.clear()
+    index = build(val, fps)
+    _KEY_INDEX[(kind, id(val))] = (val, fps, index)
+    return index
+
+
+def _keys_by_frame(val: dict[Any, Any], fps: float) -> tuple[list[int], list[Any]]:
+    keys = sorted((float(kt), kv) for kt, kv in val.items())
+    return [max(0, _frame_of(kt, fps)) for kt, _ in keys], [kv for _, kv in keys]
+
+
 def _kf_at_frame(val: Any, frame: int, fps: float, default: float) -> float:
     """A parameter's number on `frame`: its key there. The engine keys every pose number of a
     clip on each frame one of them has a key, so there is one; a number keyed by other means
     stays, between two keys, as the earlier one left it."""
     if isinstance(val, dict) and val:
-        said = None
-        for kt, kv in sorted((float(kt), kv) for kt, kv in val.items()):
-            at = max(0, _frame_of(kt, fps))
-            # Keys before the clip all count as its first frame: the last of them is the one
-            # on it.
-            if at <= frame or said is None:
-                said = kv
-        return _eval_kf_float(said, 0.0, default)
+        ats, values = _indexed("keys", val, fps, _keys_by_frame)
+        # Keys before the clip all count as its first frame: the last of them is the one on it.
+        at = bisect.bisect_right(ats, frame) - 1
+        return _eval_kf_float(values[max(at, 0)], 0.0, default)
     return _eval_kf_float(val, 0.0, default)
 
 
@@ -3679,6 +4191,14 @@ def _is_world_clip(entry: dict[str, Any]) -> bool:
     """A camera, a light, a mesh, or a title in depth: what a world is made of."""
     gen = entry.get("gen")
     return gen in ("camera", "light", "mesh") or (gen == "title" and _is_true(entry["props"].get("three_d")))
+
+
+def _keep_scaled(current: float, said: float, by: float) -> float:
+    """`current`, a size the document says `by` times smaller, when it says `current` at its
+    precision; else what it says, `by` times larger ([`_keep_exact`])."""
+    if _fmt_num(float(current) / by) == _fmt_num(float(said)):
+        return float(current)
+    return float(said) * by
 
 
 def _keep_exact(current: float | None, incoming: float) -> float:
@@ -3772,6 +4292,72 @@ def _first_wins(*groups: Any) -> dict[str, Any]:
     return out
 
 
+def _easing_text(easing: dict[str, dict[str, Any]]) -> str:
+    """An object's easing by frame (`{"12": {"x": "ease-in"}}`) as one word of a world's `has`
+    or `said` line: `12:x=ease-in;y=hold|30:...`, `-` for none."""
+    return "|".join(
+        f"{frame}:" + ";".join(f"{k}={v}" for k, v in sorted(e.items())) for frame, e in sorted(easing.items(), key=lambda fe: int(fe[0]))
+    ) or "-"
+
+
+def _easing_of_text(text: Any) -> dict[str, dict[str, str]] | None:
+    """[`_easing_text`] read back; None where a frame in it is not a whole number or an
+    easing is neither one the engine names nor a curve's four finite numbers."""
+    out: dict[str, dict[str, str]] = {}
+    for part in str(text).split("|"):
+        if ":" not in part:
+            continue
+        frame, said = part.split(":", 1)
+        at = _whole_frame(frame)
+        eased = dict(kv.split("=", 1) for kv in said.split(";") if "=" in kv)
+        if at is None or not all(_is_easing(e) for e in eased.values()):
+            return None
+        out[str(at)] = eased
+    return out
+
+
+def _is_easing(text: str) -> bool:
+    """Whether `text` is an easing the engine names, or a curve's four finite numbers."""
+    if text in ("linear", "hold", "ease-in", "ease-out", "ease"):
+        return True
+    try:
+        numbers = [float(v) for v in text.split(",")]
+    except ValueError:
+        return False
+    return len(numbers) == 4 and all(math.isfinite(n) for n in numbers)
+
+
+def _frames_of_text(text: Any) -> list[int] | None:
+    """A world block's list of frames (`1,2,3`, as `between` and `straight` say them) read
+    back; None where one of them is not a whole number."""
+    frames = [_whole_frame(part) for part in str(text).split(",") if part.strip()]
+    return None if any(f is None for f in frames) else frames  # type: ignore[return-value]
+
+
+def _whole_frame(text: str) -> int | None:
+    """A frame said as a whole number (`12`, or `12.0` as the engine gives a number it read
+    unquoted); None for anything else."""
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return int(number) if number.is_integer() else None
+
+
+def _warn_unread(oid: Any, word: str, value: Any) -> None:
+    """Warn that a value of an object's line in a world block cannot be read: it is left out,
+    as if the block did not say it."""
+    warnings.warn(
+        f"`{word}={value}` of object `{oid}` in the world block cannot be read; loading as if it were not there",
+        RuntimeWarning,
+        stacklevel=5,
+    )
+
+
 def _world_of_meta(meta: dict[str, Any]) -> dict[str, Any] | None:
     """What [`World._anchor_meta`] found the world must hold, as a sequence's `world` (the
     form `kerf check --view` gives it in and [`world_lines`] writes): None where it holds
@@ -3818,12 +4404,20 @@ def _world_of_meta(meta: dict[str, Any]) -> dict[str, Any] | None:
                 for t, pose in rec["base_track"]
             ]
         has = _first_wins(rec.get("material"), rec.get("physics"), rec.get("fields"))
+        if rec.get("between"):
+            has["between"] = ",".join(str(int(f)) for f in rec["between"])
+        if rec.get("straight"):
+            has["straight"] = ",".join(str(int(f)) for f in rec["straight"])
+        if "easing" in rec:
+            has["easing"] = _easing_text(rec["easing"])
         if has:
             obj["has"] = has
         doc = rec.get("doc") or {}
         said = _first_wins(doc.get("material"), doc.get("physics"), doc.get("fields"))
         if "parent_id" in doc:
             said.setdefault("parent_id", doc["parent_id"])
+        if "easing" in doc:
+            said["easing"] = _easing_text(doc["easing"])
         if said:
             obj["said"] = said
         objects.append(obj)
@@ -3884,6 +4478,22 @@ def _meta_of_world(world: dict[str, Any] | None) -> dict[str, Any]:
         if fields:
             rec["fields"] = fields
             doc["fields"] = {name: said[name] for name in fields if name in said}
+        # A value that cannot be read (written by hand) is left out: the object is then read
+        # from its clip as if its world said nothing of it.
+        for word in ("between", "straight"):
+            if has.get(word):
+                frames = _frames_of_text(has[word])
+                if frames is None:
+                    _warn_unread(obj["id"], word, has[word])
+                else:
+                    rec[word] = frames
+        for kept, said_by in ((rec, has), (doc, said)):
+            if "easing" in said_by:
+                easing = _easing_of_text(said_by["easing"])
+                if easing is None:
+                    _warn_unread(obj["id"], "easing", said_by["easing"])
+                else:
+                    kept["easing"] = easing
         if "parent" in obj:
             rec["parent_id"] = obj["parent"] or None
             if "parent_id" in said:
@@ -3933,17 +4543,18 @@ def _unquote_kerf(tok: str) -> str:
 
 
 def _collect_kf_times(props: dict[str, Any], keys: Sequence[str]) -> list[float]:
-    times: list[float] = []
+    seen: list[float] = []
     for k in keys:
         v = props.get(k)
         if isinstance(v, dict):
-            for t in v:
-                tf = float(t)
-                if not any(abs(tf - prev) < 1e-6 for prev in times):
-                    times.append(tf)
-    if not times:
+            seen.extend(float(t) for t in v)
+    if not seen:
         return [0.0]
-    times.sort()
+    # One time for keys within 1e-6 of one another.
+    times: list[float] = []
+    for tf in sorted(seen):
+        if not times or abs(tf - times[-1]) >= 1e-6:
+            times.append(tf)
     return times
 
 

@@ -120,13 +120,15 @@ struct Stream {
     gone: Arc<AtomicBool>,
 }
 
-/// A file's blocks where nothing is kept: one file of its own, each block added at its end, held
-/// open for as long as the decodes are, so that what tidies the folder cannot take it from them
-/// and a file system that does not leave gaps sparse writes nothing it need not.
+/// The blocks kept where nothing is kept: one file for every media file's, each block added at
+/// its end, held open for as long as the decodes are. So it costs one descriptor however many
+/// files are read, what tidies the folder cannot take it from them, and a file system that does
+/// not leave gaps sparse writes nothing it need not.
 struct Scratch {
     file: tempfile::NamedTempFile,
-    /// The blocks in it: where each starts, and how many samples it is.
-    blocks: HashMap<i64, (u64, usize)>,
+    /// The blocks in it, by the identity of the file each is of and where in it: where each
+    /// starts, and how many samples it is.
+    blocks: HashMap<(String, i64), (u64, usize)>,
     /// Where the blocks in it end, and how long the file is.
     end: u64,
     size: u64,
@@ -135,14 +137,14 @@ struct Scratch {
 /// Media files' sound for the mixer, decoded by FFmpeg a block at a time.
 pub(crate) struct Decodes {
     kept: Option<Kept>,
-    /// The folder for [`Scratch`] files, which go with this (the system's temporary folder
+    /// The folder for the [`Scratch`] file, which goes with this (the system's temporary folder
     /// when `None`).
     scratch: Option<PathBuf>,
     cancellation: CancellationToken,
     /// Blocks read lately, by name, the latest last.
     held: Mutex<VecDeque<(String, Arc<Vec<f32>>)>>,
-    /// The blocks of each file kept where nothing is kept, by identity.
-    scratches: Mutex<HashMap<String, Scratch>>,
+    /// The blocks kept where nothing is kept, once there are any.
+    blocks: Mutex<Option<Scratch>>,
     /// The kept files read, which a render marks as used.
     used: Mutex<BTreeSet<PathBuf>>,
     /// What went wrong first, which the mix reads as silence and the render fails with.
@@ -186,7 +188,7 @@ impl Decodes {
             scratch,
             cancellation: cancellation.clone(),
             held: Mutex::new(VecDeque::new()),
-            scratches: Mutex::new(HashMap::new()),
+            blocks: Mutex::new(None),
             used: Mutex::new(BTreeSet::new()),
             failed: Mutex::new(None),
             decodings: Mutex::new(HashMap::new()),
@@ -411,40 +413,42 @@ impl Decodes {
         block
     }
 
-    /// Whether block `index` of the file `identity` names is kept, or in its scratch file.
+    /// Whether block `index` of the file `identity` names is kept, or in the scratch file.
     fn stored(&self, identity: &str, index: i64, decoding: Decoding) -> bool {
         match &self.kept {
             Some(kept) => kept.has(&block_name(identity, index, decoding), "f32"),
-            None => lock(&self.scratches)
-                .get(identity)
-                .is_some_and(|scratch| scratch.blocks.contains_key(&index)),
+            None => lock(&self.blocks)
+                .as_ref()
+                .is_some_and(|scratch| scratch.blocks.contains_key(&(identity.to_owned(), index))),
         }
     }
 
     /// Block `index` of the file `identity` names, `block`, kept where blocks are kept, and in
-    /// its scratch file where they are not; unless it is already. Not kept, it is decoded again
-    /// if it is read again.
-    fn store(&self, identity: &str, index: i64, decoding: Decoding, block: &[f32]) {
+    /// the scratch file where they are not; unless it is already. Whether it is now: where it
+    /// cannot be written (a full disk, a folder that cannot be written to), it is not, and it
+    /// is decoded again if it is read again.
+    fn store(&self, identity: &str, index: i64, decoding: Decoding, block: &[f32]) -> bool {
         if let Some(kept) = &self.kept {
             let name = block_name(identity, index, decoding);
             if kept.has(&name, "f32") {
-                return;
+                return true;
             }
             let making = kept.making("f32");
             let written = std::fs::write(&making, bytes(block))
                 .and_then(|()| kept.keep(&making, &name, "f32"));
-            match written {
+            return match written {
                 Ok(file) => {
                     lock(&self.used).insert(file);
+                    true
                 }
                 Err(_) => {
                     let _ = std::fs::remove_file(&making);
+                    false
                 }
-            }
-            return;
+            };
         }
-        let mut scratches = lock(&self.scratches);
-        if !scratches.contains_key(identity) {
+        let mut scratch = lock(&self.blocks);
+        if scratch.is_none() {
             let mut file = tempfile::Builder::new();
             file.prefix("kerf-blocks-").suffix(".f32");
             let made = match &self.scratch {
@@ -452,40 +456,42 @@ impl Decodes {
                 None => file.tempfile(),
             };
             let Ok(file) = made else {
-                return;
+                return false;
             };
             sections::count_scratch(1, 0);
-            let scratch = Scratch {
+            *scratch = Some(Scratch {
                 file,
                 blocks: HashMap::new(),
                 end: 0,
                 size: 0,
-            };
-            scratches.insert(identity.to_owned(), scratch);
+            });
         }
-        let Some(scratch) = scratches.get_mut(identity) else {
-            return;
+        let Some(scratch) = scratch.as_mut() else {
+            return false;
         };
-        if scratch.blocks.contains_key(&index) {
-            return;
+        let key = (identity.to_owned(), index);
+        if scratch.blocks.contains_key(&key) {
+            return true;
         }
         // At the end of what it holds; where a write failed partway, over what that left.
         let at = scratch.end;
         let mut file = scratch.file.as_file();
         let written = file
             .seek(SeekFrom::Start(at))
-            .and_then(|_| file.write_all(&bytes(block)));
-        if written.is_ok() {
-            scratch.blocks.insert(index, (at, block.len()));
+            .and_then(|_| file.write_all(&bytes(block)))
+            .is_ok();
+        if written {
+            scratch.blocks.insert(key, (at, block.len()));
             scratch.end = at + block.len() as u64 * 4;
         }
         // Counted as the file grows, as the file system has it.
         let size = file.metadata().map_or(0, |file| file.len());
         sections::count_scratch(0, size.saturating_sub(scratch.size));
         scratch.size = scratch.size.max(size);
+        written
     }
 
-    /// Block `index` of the file `identity` names, where it is kept or in its scratch file.
+    /// Block `index` of the file `identity` names, where it is kept or in the scratch file.
     fn read_stored(&self, identity: &str, index: i64, decoding: Decoding) -> Option<Vec<f32>> {
         if let Some(kept) = &self.kept {
             let file = kept.find(&block_name(identity, index, decoding), "f32")?;
@@ -493,9 +499,9 @@ impl Decodes {
             lock(&self.used).insert(file);
             return Some(floats(&bytes));
         }
-        let scratches = lock(&self.scratches);
-        let scratch = scratches.get(identity)?;
-        let (at, samples) = *scratch.blocks.get(&index)?;
+        let scratch = lock(&self.blocks);
+        let scratch = scratch.as_ref()?;
+        let (at, samples) = *scratch.blocks.get(&(identity.to_owned(), index))?;
         let mut bytes = vec![0u8; samples * 4];
         let mut file = scratch.file.as_file();
         file.seek(SeekFrom::Start(at)).ok()?;
@@ -527,15 +533,15 @@ impl Decodes {
             self.make_room(&mut streams)?;
             let stream = match Stream::start(path, decoding, &self.cancellation) {
                 Ok(stream) => stream,
-                Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
-                // Where the system refuses another process, one fewer runs, and it is tried
-                // once more.
-                Err(error) => {
+                // Where the system has run out of what another process needs, one fewer runs,
+                // and it is tried once more.
+                Err(error) if exhausted(&error) => {
                     if !self.stop_one(&mut streams, true)? {
                         return Err(error);
                     }
                     Stream::start(path, decoding, &self.cancellation)?
                 }
+                Err(error) => return Err(error),
             };
             streams.insert(identity.to_owned(), stream);
         }
@@ -645,8 +651,11 @@ impl Decodes {
                 }
                 return Ok(());
             }
-            if reads.contains_key(&at) {
-                self.store(identity, at, decoding, &block);
+            // What cannot be kept is not read on for: the decode stops, and a block the
+            // program reads that it did not keep is decoded again from the file's start when
+            // it is read.
+            if reads.contains_key(&at) && !self.store(identity, at, decoding, &block) {
+                return Ok(());
             }
         }
         Ok(())
@@ -804,6 +813,34 @@ impl Drop for Stream {
         self.gone.store(true, Ordering::Relaxed);
         sections::count_stream_closed();
     }
+}
+
+/// Whether starting a process failed because the system has run out of what one needs: too
+/// many open files in the process (EMFILE) or the system (ENFILE), or processes or memory
+/// (EAGAIN, ENOMEM), and on Windows too many open files or not enough memory or resources.
+/// Rust has no kind for the first two, so they are told by their numbers, which are the same
+/// on Linux, macOS and the BSDs.
+fn exhausted(error: &EngineError) -> bool {
+    let EngineError::Io(error) = error else {
+        return false;
+    };
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    let codes: &[i32] = if cfg!(windows) {
+        // ERROR_TOO_MANY_OPEN_FILES, ERROR_NOT_ENOUGH_MEMORY, ERROR_NO_SYSTEM_RESOURCES,
+        // ERROR_COMMITMENT_LIMIT.
+        &[4, 8, 1450, 1455]
+    } else {
+        // ENFILE, EMFILE.
+        &[23, 24]
+    };
+    error
+        .raw_os_error()
+        .is_some_and(|code| codes.contains(&code))
 }
 
 /// How `path`'s first sound is decoded, from what FFprobe says of it. It fails where FFprobe
@@ -1024,24 +1061,33 @@ fn ffprobe_version() -> Option<&'static str> {
 }
 
 /// The name a file's decoded sound is kept by, for as long as it is the same file decoded by the
-/// same FFmpeg and probed by the same FFprobe, which says how it is decoded: `None` for one that
-/// cannot be read, or while FFprobe cannot say which it is, which fails the mix as a file
-/// FFprobe cannot read does.
-fn identity(path: &str) -> Option<String> {
-    let file = std::fs::metadata(path).ok()?;
-    let changed = file
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    Some(format!(
-        "{}\n{}\n{}\n{}\n{path}\n{} {}",
+/// same FFmpeg and probed by the same FFprobe, which says how it is decoded. It fails, naming the
+/// file, for one that cannot be read, and while FFprobe cannot say which it is, as a file FFprobe
+/// cannot read does.
+fn identity(path: &str) -> std::result::Result<String, String> {
+    let failed = |why: &str| format!("decoding the sound of {path}: {why}");
+    let Some(version) = ffprobe_version() else {
+        return Err(failed(
+            "FFprobe, which says how it is decoded, does not answer",
+        ));
+    };
+    let read = || {
+        let file = std::fs::metadata(path).ok()?;
+        let changed = file
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some((file.len(), changed.as_nanos()))
+    };
+    let Some((len, changed)) = read() else {
+        return Err(failed("it cannot be read"));
+    };
+    Ok(format!(
+        "{}\n{}\n{}\n{version}\n{path}\n{len} {changed}",
         resolve_ffmpeg_bin(),
         ffmpeg_version(),
         resolve_ffprobe_bin(),
-        ffprobe_version()?,
-        file.len(),
-        changed.as_nanos()
     ))
 }
 
@@ -1050,14 +1096,12 @@ pub(crate) struct Media(pub(crate) Arc<Decodes>);
 
 impl Library for Media {
     fn open(&self, path: &str) -> Option<Box<dyn Reader>> {
-        let Some(identity) = identity(path) else {
-            let why = if ffprobe_version().is_none() {
-                "FFprobe, which says how it is decoded, does not answer"
-            } else {
-                "it cannot be read"
-            };
-            self.0.fail(format!("decoding the sound of {path}: {why}"));
-            return None;
+        let identity = match identity(path) {
+            Ok(identity) => identity,
+            Err(why) => {
+                self.0.fail(why);
+                return None;
+            }
         };
         self.0.opened(&identity);
         Some(Box::new(Blocks {
@@ -1157,13 +1201,13 @@ pub(crate) fn write(
 /// The name a render's mixed sound is kept by: the program's plan (every clip's sound, effect,
 /// bus, crossfade and speed, nested sequences included), each file it reads as it is now and the
 /// FFmpeg and FFprobe that decode it and say how, the mixer, the part of the sequence mixed,
-/// and how it is encoded.
+/// and how it is encoded. It fails as a file it reads fails to open ([`identity`]).
 pub(crate) fn name(
     program: &Program,
     from: i64,
     frames: u64,
     encoded: &[String],
-) -> Option<String> {
+) -> std::result::Result<String, String> {
     let mut hash = Sha256::new();
     hash.update(format!(
         "mixed\n{MIXER}\n{DECODE}\n{program:?}\n{from} {frames}\n{encoded:?}\n{BLOCK} {BEFORE} {}\n",
@@ -1173,7 +1217,7 @@ pub(crate) fn name(
         hash.update(identity(path)?);
         hash.update("\n");
     }
-    Some(hex::encode(&hash.finalize()[..16]))
+    Ok(hex::encode(&hash.finalize()[..16]))
 }
 
 #[cfg(test)]
@@ -1301,5 +1345,56 @@ mod tests {
         assert!(decodes.block(path, &identity, 1).is_none());
         let failed = decodes.check().expect_err("the decode fails").to_string();
         assert!(failed.contains("decoding the sound of"), "{failed}");
+    }
+
+    #[test]
+    fn a_decode_read_on_to_keep_blocks_stops_at_one_it_cannot_keep() {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
+        )]
+        let missing = Command::new(resolve_ffmpeg_bin())
+            .arg("-version")
+            .output()
+            .is_err();
+        if missing {
+            eprintln!("skipping: FFmpeg is unavailable");
+            return;
+        }
+        let directory = tempfile::tempdir().expect("a folder");
+        let path = directory.path().join("noise.mkv");
+        let path = path.to_str().expect("UTF-8");
+        ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=color=pink:sample_rate=48000:seed=9:amplitude=0.3:d=45",
+            "-ac",
+            "2",
+            "-c:a",
+            "flac",
+            path,
+        ]);
+        // Scratch files go in a folder that is not there, so nothing can be kept.
+        let nowhere = directory.path().join("nowhere");
+        let decodes = Decodes::new(None, Some(nowhere), &CancellationToken::new());
+        let identity = identity(path).expect("the file");
+        decodes.decoding(path, &identity).expect("probed");
+        lock(&decodes.needs).insert(
+            path.to_owned(),
+            BTreeMap::from([(0, 1), (1, 1), (2, 1), (3, 1)]),
+        );
+        assert!(decodes.block(path, &identity, 0).is_some());
+        let stream = lock(&decodes.streams)
+            .remove(&identity)
+            .expect("the decode goes on");
+        // Read on to keep blocks 1 to 3, it stops at block 1, which it cannot keep, and does
+        // not decode the two after it for nothing.
+        decodes.drain(&identity, stream).expect("not cancelled");
+        assert_eq!(decodes.reads.load(Ordering::Relaxed), 2);
+        // Read, block 3 is decoded from the start, and is the file's.
+        let block = decodes.block(path, &identity, 3).expect("decoded");
+        assert_eq!(block.len(), BLOCK as usize * CHANNELS);
+        decodes.check().expect("no failure");
     }
 }
