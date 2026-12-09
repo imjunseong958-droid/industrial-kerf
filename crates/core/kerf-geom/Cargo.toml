@@ -11,6 +11,10 @@ workspace = true
 
 [dependencies]
 serde = { workspace = true, features = ["derive", "rc"] }
+# For `glb::json`, which the glTF readers of `kerf-compose` and `kerf-solve` share: its fields
+# read leniently through a JSON value. It is already in the build of every crate that reads a
+# `.glb`, and it builds beside `serde_derive`, which this crate waits on anyway.
+serde_json.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

@@ -3969,6 +3969,7 @@ version = "0.1.8"
 dependencies = [
  "proptest",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
