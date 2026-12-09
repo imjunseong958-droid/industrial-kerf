@@ -848,6 +848,70 @@ fn a_render_model_is_spoken_to_in_posterior_v2() {
     assert!(said.contains("cut short"), "{said}");
 }
 
+/// `kerf posterior pack` packs a document's frames with no key and no server, refuses frames
+/// past its sequence's end and a policy of a mode it does not know, and never writes over the
+/// document; `inspect --verify` reads what it packed.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the program it checks, and waits on it"
+)]
+fn a_document_is_packed_as_posterior_v2_from_a_terminal() {
+    let folder = tempfile::tempdir().unwrap();
+    let directory = folder.path();
+    let document = directory.join("project.kerf");
+    let text = concat!(
+        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=32x18 audio=48000\n",
+        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
+        "      set kind=room width=4 length=4 height=2.5 z=1.0\n",
+        "  track V2 video\n    clip key gen=light@1 at=0f dur=4f\n",
+        "      set kind=directional x=1 y=-1 z=0.5\n",
+    );
+    std::fs::write(&document, text).unwrap();
+    let pack = |words: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+            .env("KERF_GPU", "0")
+            .env("KERF_SECRETS", "off")
+            .args(["posterior", "pack", document.to_str().unwrap(), "--cpu"])
+            .args(words)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("kerf runs");
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            output.status.success(),
+        )
+    };
+    let out = directory.join("shot.kpb2");
+    let out = out.to_str().unwrap();
+    let (shown, said, ok) = pack(&["-o", out]);
+    assert!(ok, "{shown}\n{said}");
+    let packed: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(packed["frames"], 4);
+
+    let (_, said, ok) = pack(&["--frames", "0..100", "-o", out]);
+    assert!(!ok);
+    assert!(said.contains("its frames are 0..4"), "{said}");
+    let (_, said, ok) = pack(&["--policy", r#"{"mode": "dream"}"#, "-o", out]);
+    assert!(!ok);
+    assert!(said.contains("no mode this Kerf knows"), "{said}");
+    let (_, said, ok) = pack(&["-o", document.to_str().unwrap()]);
+    assert!(!ok);
+    assert!(said.contains("which the document is or names"), "{said}");
+    assert_eq!(std::fs::read_to_string(&document).unwrap(), text);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .args(["posterior", "inspect", "--verify", out])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("kerf runs");
+    assert!(output.status.success(), "{output:?}");
+    let inspected: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(inspected["hashes"], "verified");
+    assert_eq!(inspected["frames"], 4);
+}
+
 /// `kerf --terminal <media>` with no API key imports the file and ends well, saying no agent
 /// session started, so a script can import with no editor and no key. With `-p` there is an
 /// instruction no agent carried out, and that fails. The file is named as a shell in another

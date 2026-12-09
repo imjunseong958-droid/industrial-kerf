@@ -10,10 +10,13 @@ description = "Kerf render pipeline: section caching, still/pass rendering, audi
 kerf-color = { path = "../../core/kerf-color" }
 kerf-compose = { path = "../kerf-compose" }
 kerf-core = { path = "../../core/kerf-core" }
+kerf-generate-api = { path = "../../core/kerf-generate-api" }
+kerf-geom = { path = "../../core/kerf-geom" }
 kerf-lang = { path = "../../core/kerf-lang" }
 kerf-media = { path = "../kerf-media" }
 kerf-model = { path = "../../core/kerf-model" }
 kerf-paths = { path = "../../core/kerf-paths" }
+kerf-protocol = { path = "../../core/kerf-protocol" }
 kerf-sidecar = { path = "../../core/kerf-sidecar" }
 kerf-text = { path = "../../core/kerf-text" }
 kerf-track = { path = "../../compute/kerf-track" }

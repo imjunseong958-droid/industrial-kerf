@@ -1133,6 +1133,35 @@ impl Scene {
         }
     }
 
+    /// Its lights as [`Compositor::scene_at`](crate::Compositor::scene_at) gives them: places
+    /// and widths in frame heights, as [`Self::camera_in_frame_heights`] has the camera.
+    pub(super) fn lights_in_frame_heights(&self) -> Vec<crate::SceneLight> {
+        let h = self.camera.height.max(1.0);
+        self.lights
+            .iter()
+            .map(|light| match light {
+                Light::Ambient(color) => crate::SceneLight::Ambient { color: *color },
+                Light::Point(place, color, _, radius) => crate::SceneLight::Point {
+                    place: place.map(|value| value / h),
+                    color: *color,
+                    radius: radius / h,
+                },
+                Light::Directional(way, color, _, _) => crate::SceneLight::Directional {
+                    way: *way,
+                    color: *color,
+                },
+                Light::Environment(color, track, _) => crate::SceneLight::Environment {
+                    color: *color,
+                    track: track.clone(),
+                },
+                Light::Sh { tint, coeffs } => crate::SceneLight::Sh {
+                    tint: *tint,
+                    coeffs: *coeffs,
+                },
+            })
+            .collect()
+    }
+
     /// Spatial camera twist $\xi \in \mathfrak{se}(3)$ over `dt` seconds satisfying
     /// $T_{\text{next}} = \exp(\xi \cdot \Delta t)\,T_{\text{now}}$, in pixel-world coordinates.
     pub(super) fn camera_twist(&self, next: &Scene, dt: f64) -> kerf_geom::lie::Twist {
