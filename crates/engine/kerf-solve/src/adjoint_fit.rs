@@ -1650,14 +1650,25 @@ const NO_CAGE_ASKED: &str = "no cage was asked for";
 /// is told as no cage, and its mesh is fitted rigidly.
 fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
     let bytes = std::fs::read(path)?;
-    let file = glb::Glb::parse(&bytes).map_err(|error| match error {
-        glb::Error::TooShort { .. } | glb::Error::NotGlb => EngineError::msg(format!(
+    if bytes.len() < glb::HEAD || !bytes.starts_with(&glb::MAGIC) {
+        return Err(EngineError::msg(format!(
             "`{}` is not a binary glTF 2.0 (.glb) file",
             path.display()
-        )),
-        error => EngineError::msg(format!("GLB `{}`: {error}", path.display())),
-    })?;
-    let root: Value = serde_json::from_slice(file.json)
+        )));
+    }
+    // By the bytes it has, as it has always been read: its first chunk is its JSON and its
+    // second its buffer, whatever their kinds say, and the header's version and length are
+    // not read. A buffer cut short is none.
+    let mut chunks = glb::chunks(&bytes);
+    let json = match chunks.next() {
+        Some(Ok(chunk)) => chunk.bytes,
+        _ => return Err(EngineError::msg("truncated GLB JSON chunk")),
+    };
+    let bin = match chunks.next() {
+        Some(Ok(chunk)) => chunk.bytes,
+        _ => &[],
+    };
+    let root: Value = serde_json::from_slice(json)
         .map_err(|e| EngineError::msg(format!("invalid GLB JSON: {e}")))?;
     for (list, missing) in [
         ("accessors", "GLB missing accessors"),
@@ -1668,13 +1679,13 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
             return Err(EngineError::msg(missing));
         }
     }
-    let doc = glb::json::Document::of(&root);
-    // A `.glb`'s one buffer is its binary chunk.
-    let buffers = [file.bin.unwrap_or_default()];
-    let elements = |accessor: Named| {
-        doc.elements(accessor, &buffers)
-            .map_err(|error| EngineError::msg(format!("GLB: {error}")))
-    };
+    let mut doc = glb::json::Document::of(&root);
+    // A `.glb`'s one buffer is its binary chunk, which a view that names none is in.
+    for view in &mut doc.buffer_views {
+        view.buffer.get_or_insert(0);
+    }
+    let buffers = [bin];
+    let unread = |error: glb::Error| EngineError::msg(format!("GLB: {error}"));
 
     let nodes = &doc.nodes;
     let mut node_worlds: Vec<[f64; 16]> = Vec::new();
@@ -1686,15 +1697,31 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
             .to_col_major_f64()
     };
     let ident4 = kerf_geom::Mat4::IDENTITY.to_col_major_f64();
-    let local_mat4 = |node: &glb::json::Node| -> [f64; 16] {
-        if let Some(m) = node.matrix {
-            return m;
+    // A node's place a number at a time, each one that is not a number the identity's.
+    let local_mat4 = |node: usize| -> [f64; 16] {
+        let node = &root["nodes"][node];
+        if let Some(m) = node["matrix"].as_array()
+            && m.len() == 16
+        {
+            let mut out = ident4;
+            for (i, v) in m.iter().enumerate() {
+                out[i] = v.as_f64().unwrap_or(ident4[i]);
+            }
+            return out;
         }
-        let t = node.translation.unwrap_or([0.0; 3]);
-        let r = node.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]);
-        let s = node.scale.unwrap_or([1.0; 3]);
+        let told = |name: &str, rest: [f64; 4]| {
+            let told = node[name].as_array();
+            std::array::from_fn::<f64, 4, _>(|at| {
+                told.map_or(rest[at], |told| {
+                    told.get(at).and_then(Value::as_f64).unwrap_or(rest[at])
+                })
+            })
+        };
+        let [tx, ty, tz, _] = told("translation", [0.0; 4]);
+        let r = told("rotation", [0.0, 0.0, 0.0, 1.0]);
+        let [sx, sy, sz, _] = told("scale", [1.0; 4]);
         let rot = kerf_geom::lie::Quat::new(r[3], r[0], r[1], r[2]).normalized();
-        kerf_geom::Mat4::from_trs(t, rot, s).to_col_major_f64()
+        kerf_geom::Mat4::from_trs([tx, ty, tz], rot, [sx, sy, sz]).to_col_major_f64()
     };
     if !nodes.is_empty() {
         let mut parent_of = vec![None::<usize>; nodes.len()];
@@ -1720,7 +1747,7 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
                 steps += 1;
             }
             for &k in chain.iter().rev() {
-                let loc = local_mat4(&nodes[k]);
+                let loc = local_mat4(k);
                 node_worlds[k] = match parent_of[k] {
                     Some(p) => mul_mat4(node_worlds[p], loc),
                     None => loc,
@@ -1755,16 +1782,22 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
             let Some(pos_idx) = prim.attributes.position.filter(|named| named.0.is_some()) else {
                 continue;
             };
-            // Corners that are not three floats each, or that run past their view, are passed
-            // over with their primitive.
-            let corners = match doc.elements(pos_idx, &buffers) {
-                Ok(corners)
-                    if corners.component() == glb::Component::F32 && corners.across() == 3 =>
-                {
-                    corners
-                }
-                Ok(_) | Err(glb::Error::PastView | glb::Error::NoComponentType) => continue,
-                Err(error) => return Err(EngineError::msg(format!("GLB: {error}"))),
+            // Each corner is read as three floats, whatever its accessor's type says. Corners
+            // that are not floats, or that run past their view, are passed over with their
+            // primitive.
+            let (accessor, pdata, pstride) = bytes_of(&doc, &buffers, pos_idx).map_err(unread)?;
+            if glb::Component::of(accessor.component_type) != Some(glb::Component::F32) {
+                continue;
+            }
+            let Ok(corners) = glb::Elements::new(
+                pdata,
+                accessor.count,
+                pstride,
+                glb::Component::F32,
+                3,
+                false,
+            ) else {
+                continue;
             };
             let pcount = corners.len();
             if no_cage.is_none() {
@@ -1799,12 +1832,21 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
                 positions.push([wx as f32, wy as f32, wz as f32]);
             }
             if let Some(ind_idx) = prim.indices.filter(|named| named.0.is_some()) {
-                let told = elements(ind_idx)?;
-                let component = told.component();
-                let flat: Vec<u32> = told
-                    .iter()
-                    .filter_map(|element| component.index(element))
-                    .collect();
+                // One whole number after another, whatever the accessor's type says; of any
+                // other kind, none.
+                let (accessor, idata, istride) =
+                    bytes_of(&doc, &buffers, ind_idx).map_err(unread)?;
+                let flat: Vec<u32> = match glb::Component::of(accessor.component_type) {
+                    Some(
+                        component
+                        @ (glb::Component::U8 | glb::Component::U16 | glb::Component::U32),
+                    ) => glb::Elements::new(idata, accessor.count, istride, component, 1, false)
+                        .map_err(unread)?
+                        .iter()
+                        .filter_map(|element| component.index(element))
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 if flat.iter().any(|&index| index as usize >= pcount) {
                     return Err(EngineError::msg("GLB: an index is past its points"));
                 }
@@ -1825,6 +1867,8 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
             "GLB contained no readable triangle primitives",
         ));
     }
+    // Whether a joint hangs under a ring of nodes, which has no top to read it from.
+    let mut ring = false;
     let cage = match (no_cage, cage_skin) {
         (Some(why), _) => Err(why),
         (None, None) => Err("its mesh has no skin"),
@@ -1848,17 +1892,23 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
             if binds.len() < joint_nodes.len() {
                 return Err("its skin has fewer binds than joints");
             }
+            let mut is_joint = vec![false; nodes.len()];
+            for &node in &joint_nodes {
+                is_joint[node] = true;
+            }
+            let above = above_each(&node_parents, &is_joint);
             let mut anchors = Vec::with_capacity(joint_nodes.len());
             let mut names = Vec::with_capacity(joint_nodes.len());
             for (&node, bind) in joint_nodes.iter().zip(&binds) {
                 let world = node_worlds[node];
                 let anchor = [world[12], world[13], world[14]];
-                let mut under = node_parents[node];
-                while let Some(above) = under {
-                    if joint_nodes.contains(&above) {
-                        return Err("its handles hang on one another");
+                match above[node] {
+                    Above::Nothing => {}
+                    Above::Joint => return Err("its handles hang on one another"),
+                    Above::Ring => {
+                        ring = true;
+                        return Err("its nodes hang in a ring");
                     }
-                    under = node_parents[above];
                 }
                 // A handle moves and turns its joint's own place: with a turned or sized joint,
                 // or one under a turned node, that is not a turn about the anchor in the mesh's
@@ -1868,7 +1918,7 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
                 let off = 1e-5 * (1.0 + anchor.iter().fold(0.0f64, |most, a| most.max(a.abs())));
                 let bound_there = (0..3).all(|axis| (bind[12 + axis] + anchor[axis]).abs() <= off);
                 if !near_identity3(&world)
-                    || !near_identity3(&local_mat4(&nodes[node]))
+                    || !near_identity3(&local_mat4(node))
                     || !near_identity3(bind)
                     || !bound_there
                 {
@@ -1900,11 +1950,60 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
             })
         })(),
     };
+    if ring {
+        return Err(EngineError::msg(
+            "GLB: a joint hangs under a ring of nodes, each under the next",
+        ));
+    }
     Ok(GlbRead {
         positions,
         indices,
         cage,
     })
+}
+
+/// What a node hangs under, up its parents: a joint, nothing, or a ring of nodes with no joint
+/// in it, which goes on without end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Above {
+    Nothing,
+    Joint,
+    Ring,
+}
+
+/// [`Above`] for each node, by `parents` (each within them) and which nodes are joints: each
+/// node's parents walked once, in all.
+fn above_each(parents: &[Option<usize>], is_joint: &[bool]) -> Vec<Above> {
+    let mut above: Vec<Option<Above>> = vec![None; parents.len()];
+    // The walk that last passed each node, by the node it started from.
+    let mut walked = vec![usize::MAX; parents.len()];
+    let mut path = Vec::new();
+    for start in 0..parents.len() {
+        path.clear();
+        let mut at = start;
+        let found = loop {
+            if let Some(known) = above[at] {
+                break known;
+            }
+            if walked[at] == start {
+                break Above::Ring;
+            }
+            walked[at] = start;
+            path.push(at);
+            match parents[at] {
+                None => break Above::Nothing,
+                Some(parent) if is_joint[parent] => break Above::Joint,
+                Some(parent) => at = parent,
+            }
+        };
+        for &node in &path {
+            above[node] = Some(found);
+        }
+    }
+    above
+        .into_iter()
+        .map(|above| above.unwrap_or(Above::Nothing))
+        .collect()
 }
 
 /// Whether the upper-left 3x3 of a column-major 4x4 is the identity: no turn, size or shear.
@@ -1923,32 +2022,49 @@ fn near_identity4(m: &[f64; 16]) -> bool {
     near_identity3(m) && [12usize, 13, 14].iter().all(|&at| m[at].abs() <= 1e-6)
 }
 
+/// Accessor `told` of a `.glb`, and the bytes of its view from its first element with the
+/// stride its view says: its view lies within the file's buffer, and it starts within its view
+/// ([`glb::json::Bound::View`]). A sparse accessor is not read: its view's numbers are not its.
+fn bytes_of<'a, 'd>(
+    doc: &'d glb::json::Document,
+    buffers: &'a [&'a [u8]],
+    told: Named,
+) -> std::result::Result<(&'d glb::json::Accessor, &'a [u8], usize), glb::Error> {
+    let accessor = doc.accessor(told)?;
+    if accessor.sparse.is_some() {
+        return Err(glb::Error::Sparse);
+    }
+    let (bytes, stride) = doc.bytes(accessor, buffers, glb::json::Bound::View)?;
+    Ok((accessor, bytes, stride))
+}
+
 /// Each corner's joints and how much of it each holds.
 type VertexBones = (Vec<[u16; 4]>, Vec<[f32; 4]>);
 
-/// `JOINTS_0` and `WEIGHTS_0` of one primitive of `count` corners. Weights written as bytes or
-/// shorts are shares of the largest the type holds, as glTF says.
+/// `JOINTS_0` and `WEIGHTS_0` of one primitive of `count` corners, four to a corner whatever
+/// their accessors' types say. Weights written as bytes or shorts are shares of the largest the
+/// type holds, as glTF says.
 fn read_vertex_bones(
     doc: &glb::json::Document,
     buffers: &[&[u8]],
     prim: &glb::json::Primitive,
     count: usize,
 ) -> std::result::Result<VertexBones, &'static str> {
+    use glb::Component::{F32, U16, U8};
     const UNREAD: &str = "its skin's joints and weights do not read";
-    let attribute = |told: Option<Named>| {
+    let attribute = |told: Option<Named>, kinds: &[glb::Component]| {
         let told = told.filter(|named| named.0.is_some()).ok_or(UNREAD)?;
-        let elements = doc.elements(told, buffers).map_err(|_| UNREAD)?;
-        if elements.len() != count || elements.across() != 4 {
+        let (accessor, bytes, stride) = bytes_of(doc, buffers, told).map_err(|_| UNREAD)?;
+        let component = glb::Component::of(accessor.component_type)
+            .filter(|component| kinds.contains(component))
+            .ok_or(UNREAD)?;
+        if accessor.count != count {
             return Err(UNREAD);
         }
-        Ok(elements)
+        glb::Elements::new(bytes, count, stride, component, 4, false).map_err(|_| UNREAD)
     };
-    let joints = attribute(prim.attributes.joints)?;
-    let weights = attribute(prim.attributes.weights)?;
-    use glb::Component::{F32, U16, U8};
-    if !matches!(joints.component(), U8 | U16) || !matches!(weights.component(), F32 | U8 | U16) {
-        return Err(UNREAD);
-    }
+    let joints = attribute(prim.attributes.joints, &[U8, U16])?;
+    let weights = attribute(prim.attributes.weights, &[F32, U8, U16])?;
     let joints = joints
         .numbers(false)
         .as_chunks::<4>()
@@ -1966,16 +2082,26 @@ fn read_vertex_bones(
     Ok((joints, weights))
 }
 
-/// An accessor of 4x4 float matrices, column-major as glTF writes them.
+/// An accessor of 4x4 float matrices, column-major as glTF writes them, sixteen floats to an
+/// element whatever its type says.
 fn read_mat4s(
     doc: &glb::json::Document,
     buffers: &[&[u8]],
     accessor: Named,
 ) -> Option<Vec<[f64; 16]>> {
-    let elements = doc.elements(accessor, buffers).ok()?;
-    if elements.component() != glb::Component::F32 || elements.across() != 16 {
+    let (accessor, bytes, stride) = bytes_of(doc, buffers, accessor).ok()?;
+    if glb::Component::of(accessor.component_type) != Some(glb::Component::F32) {
         return None;
     }
+    let elements = glb::Elements::new(
+        bytes,
+        accessor.count,
+        stride,
+        glb::Component::F32,
+        16,
+        false,
+    )
+    .ok()?;
     Some(elements.numbers(false).as_chunks::<16>().0.to_vec())
 }
 
@@ -3721,5 +3847,199 @@ mod tests {
             assert!(read_glb_geometry(&path).is_err(), "{what} was read");
             assert!(local_mesh_from_glb(&path).is_err(), "{what} was read");
         }
+    }
+
+    /// A triangle of three float corners and its three indices, in `.glb`'s JSON and buffer,
+    /// with each corner on joint 0 of a skin: what `change` makes of it.
+    fn triangle(change: impl FnOnce(&mut Value)) -> (Value, Vec<u8>) {
+        let mut bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        for index in [0u16, 1, 2, 0] {
+            bin.extend(index.to_le_bytes());
+        }
+        // Joints, four bytes a corner, then weights, four floats a corner.
+        bin.extend([0u8; 12]);
+        for _ in 0..3 {
+            for weight in [1.0f32, 0.0, 0.0, 0.0] {
+                bin.extend(weight.to_le_bytes());
+            }
+        }
+        let mut gltf = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "JOINTS_0": 2, "WEIGHTS_0": 3},
+                "indices": 1,
+            }]}],
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": [
+                {"buffer": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 6},
+                {"buffer": 0, "byteOffset": 44, "byteLength": 12},
+                {"buffer": 0, "byteOffset": 56, "byteLength": 48},
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"},
+                {"bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4"},
+                {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4"},
+            ],
+        });
+        change(&mut gltf);
+        (gltf, bin)
+    }
+
+    /// The `.glb` of [`triangle`] as written.
+    fn triangle_glb(change: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let (gltf, bin) = triangle(change);
+        kerf_geom::glb::write(gltf.to_string().as_bytes(), &bin)
+    }
+
+    /// `bytes` with the word at `at` said otherwise.
+    fn said(mut bytes: Vec<u8>, at: usize, word: u32) -> Vec<u8> {
+        bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_glb_is_fitted_by_the_bytes_it_has_whatever_its_header_says() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("model.glb");
+        let read = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            read_glb_geometry(&path).map_err(|error| error.to_string())
+        };
+        let whole = triangle_glb(|_| {});
+        let twin = read(&whole).unwrap();
+        assert_eq!(twin.1, [[0, 1, 2]]);
+        let json_end = 20 + u32::from_le_bytes(whole[12..16].try_into().unwrap()) as usize;
+        let mut trailing = whole.clone();
+        trailing.extend([0xFF; 8]);
+        for (what, bytes) in [
+            ("a length past its end", said(whole.clone(), 8, u32::MAX)),
+            (
+                "a length that ends before its buffer's chunk",
+                said(whole.clone(), 8, json_end as u32),
+            ),
+            (
+                "a length that ends inside its buffer",
+                said(whole.clone(), 8, json_end as u32 + 12),
+            ),
+            (
+                "a length short of its header and JSON",
+                said(whole.clone(), 8, 4),
+            ),
+            ("version 1", said(whole.clone(), 4, 1)),
+            (
+                "its first chunk not said to be JSON",
+                said(whole.clone(), 16, 0),
+            ),
+            ("a chunk past its end after its buffer", trailing),
+        ] {
+            assert_eq!(read(&bytes), Ok(twin.clone()), "{what}");
+        }
+        let not_glb = |error: std::result::Result<GlbGeometry, String>| {
+            error.is_err_and(|error| error.contains("is not a binary glTF 2.0"))
+        };
+        assert!(not_glb(read(&whole[..19])), "too short");
+        assert!(not_glb(read(&said(whole.clone(), 0, 0))), "not glTF");
+        assert_eq!(
+            read(&said(whole.clone(), 12, u32::MAX)),
+            Err("truncated GLB JSON chunk".to_owned()),
+            "a JSON chunk past its end"
+        );
+        // A buffer cut short is none, and its corners are nowhere.
+        assert!(
+            read(&whole[..whole.len() - 1]).is_err(),
+            "a buffer cut short"
+        );
+    }
+
+    #[test]
+    fn a_glb_is_fitted_as_it_always_was_where_that_reads_within_its_bytes() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("model.glb");
+        let read = |change: &dyn Fn(&mut Value)| {
+            std::fs::write(&path, triangle_glb(change)).unwrap();
+            read_glb_geometry(&path).map_err(|error| error.to_string())
+        };
+        let twin = read(&|_| {}).unwrap();
+        // Its view of its corners names no buffer: the file's one.
+        assert_eq!(
+            read(&|gltf| gltf["bufferViews"][0] = serde_json::json!({"byteLength": 36})),
+            Ok(twin.clone())
+        );
+        // Its corners have no type: they are three floats each all the same.
+        assert_eq!(
+            read(&|gltf| gltf["accessors"][0]["type"] = Value::Null),
+            Ok(twin.clone())
+        );
+        // Its indices said as one element of three: read a number at a time, as they always
+        // were.
+        assert_eq!(
+            read(&|gltf| gltf["accessors"][1]["type"] = "VEC3".into()),
+            Ok(twin.clone())
+        );
+        // A node's place read a number at a time: a matrix with a number left out has the
+        // identity's there, and a translation of two numbers moves by them.
+        let mut matrix: Vec<Value> = [2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0]
+            .map(Value::from)
+            .to_vec();
+        matrix.extend([Value::Null, 5.0.into(), 0.0.into(), 1.0.into()]);
+        let (positions, _) = read(&|gltf| {
+            gltf["nodes"] = serde_json::json!([{"mesh": 0, "matrix": matrix}]);
+        })
+        .unwrap();
+        assert_eq!(positions[1], [2.0, 5.0, 0.0]);
+        let (positions, _) = read(&|gltf| {
+            gltf["nodes"] = serde_json::json!([{"mesh": 0, "translation": [3.0, 4.0]}]);
+        })
+        .unwrap();
+        assert_eq!(positions[1], [4.0, 4.0, 0.0]);
+        // Corners that start past their view are refused, as they always were.
+        assert!(
+            read(&|gltf| gltf["accessors"][0]["byteOffset"] = 40.into()).is_err(),
+            "corners past their view"
+        );
+        // A view of a buffer the file does not have is refused: there is no telling what its
+        // numbers are.
+        assert!(
+            read(&|gltf| gltf["bufferViews"][0]["buffer"] = 1.into()).is_err(),
+            "a view of a second buffer"
+        );
+    }
+
+    #[test]
+    fn a_cage_under_a_ring_of_nodes_is_refused_and_does_not_hang() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("ring.glb");
+        let mesh = |nodes: Value| {
+            triangle_glb(|gltf| {
+                gltf["nodes"] = nodes;
+                gltf["skins"] = serde_json::json!([{"joints": [2, 3]}]);
+            })
+        };
+        // Nodes 0 and 1 each hang under the other, and joint 2 under them.
+        let ring = serde_json::json!([
+            {"children": [1, 2]}, {"children": [0]}, {}, {}, {"mesh": 0, "skin": 0},
+        ]);
+        std::fs::write(&path, mesh(ring)).unwrap();
+        let (sent, read) = std::sync::mpsc::channel();
+        let reading = path.clone();
+        std::thread::spawn(move || {
+            let _ = sent.send(local_mesh_from_glb(&reading).map(|_| ()));
+        });
+        let read = read
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("a ring of nodes is read without end");
+        assert!(read.is_err(), "a cage under a ring of nodes was read");
+        // The same nodes with no ring hang the cage nowhere it cannot read.
+        let tree = serde_json::json!([
+            {"children": [1, 2]}, {}, {}, {}, {"mesh": 0, "skin": 0},
+        ]);
+        std::fs::write(&path, mesh(tree)).unwrap();
+        let (_, no_cage) = local_mesh_from_glb(&path).unwrap();
+        assert_eq!(no_cage, None);
     }
 }

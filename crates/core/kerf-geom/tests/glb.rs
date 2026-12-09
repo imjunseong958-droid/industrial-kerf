@@ -2,7 +2,7 @@
 //! accessors that do not read, each refused with why and none read by a length it does not
 //! have.
 
-use kerf_geom::glb::json::{Document, Named};
+use kerf_geom::glb::json::{Bound, Document, Named};
 use kerf_geom::glb::{self, Component, Elements, Error, Glb};
 use proptest::prelude::*;
 use serde_json::json;
@@ -119,6 +119,85 @@ fn a_glb_gives_its_json_its_first_buffer_and_nothing_past_its_length() {
     assert_eq!(Glb::parse(&none).unwrap().bin, None);
 }
 
+#[test]
+fn a_glb_read_by_its_bytes_reads_whatever_its_header_says_while_its_chunks_are_within_them() {
+    let json = br#"{"a":1} "#;
+    let whole = glb::write(br#"{"a":1}"#, &[1, 2, 3, 4]);
+    let with = |at: usize, word: &[u8; 4]| {
+        let mut bytes = whole.clone();
+        bytes[at..at + 4].copy_from_slice(word);
+        bytes
+    };
+    let read = Glb {
+        json,
+        bin: Some(&[1, 2, 3, 4]),
+    };
+    for (what, bytes) in [
+        ("whole", whole.clone()),
+        ("a length past its end", with(8, &u32::MAX.to_le_bytes())),
+        (
+            "a length short of its buffer",
+            with(8, &28u32.to_le_bytes()),
+        ),
+        ("a length inside its buffer", with(8, &38u32.to_le_bytes())),
+        ("a length inside its JSON", with(8, &4u32.to_le_bytes())),
+        ("version 1", with(4, &1u32.to_le_bytes())),
+    ] {
+        assert_eq!(Glb::by_file(&bytes), Ok(read), "{what}");
+    }
+    // The last of each kind is the one read, past any of another kind.
+    let twice = by_hand(
+        0,
+        b"JSON",
+        b"{}  ",
+        &[
+            (4, b"BIN\0", &[1, 2, 3, 4]),
+            (4, b"XTRA", &[9; 4]),
+            (8, b"JSON", json),
+            (4, b"BIN\0", &[5, 6, 7, 8]),
+        ],
+    );
+    assert_eq!(
+        Glb::by_file(&twice),
+        Ok(Glb {
+            json,
+            bin: Some(&[5, 6, 7, 8]),
+        })
+    );
+    let refused: Vec<(&str, Vec<u8>, Error)> = vec![
+        (
+            "another file's first bytes",
+            with(0, b"PK\x03\x04"),
+            Error::NotGlb,
+        ),
+        (
+            "its header and no chunk",
+            whole[..16].to_vec(),
+            Error::NoJson,
+        ),
+        ("no JSON chunk", with(16, b"XTRA"), Error::NoJson),
+        (
+            "a JSON chunk past its end",
+            with(12, &u32::MAX.to_le_bytes()),
+            Error::EndsEarly,
+        ),
+        (
+            "a buffer chunk cut short",
+            whole[..whole.len() - 1].to_vec(),
+            Error::EndsEarly,
+        ),
+    ];
+    for (what, bytes, why) in refused {
+        assert_eq!(Glb::by_file(&bytes), Err(why), "{what}");
+    }
+    // Its chunks one by one, to the one cut short, and none after.
+    let cut = &whole[..whole.len() - 1];
+    let kinds: Vec<_> = glb::chunks(cut)
+        .map(|chunk| chunk.map(|chunk| chunk.kind))
+        .collect();
+    assert_eq!(kinds, [Ok(glb::JSON), Err(Error::EndsEarly)]);
+}
+
 /// A file's buffers, in order.
 type Buffers<'a> = &'a [&'a [u8]];
 
@@ -178,7 +257,7 @@ fn an_accessor_that_does_not_read_is_refused_and_says_why() {
             document(view.clone(), floats(json!({"byteOffset": 1_000_000}))),
             one,
             Named(Some(0)),
-            Error::PastView,
+            Error::StartPastView,
         ),
         (
             "so many that count times stride overflows",
@@ -266,7 +345,103 @@ fn an_accessor_that_does_not_read_is_refused_and_says_why() {
         ),
     ];
     for (what, doc, buffers, accessor, why) in cases {
-        assert_eq!(doc.elements(accessor, buffers).err(), Some(why), "{what}");
+        assert_eq!(
+            doc.elements(accessor, buffers, Bound::View).err(),
+            Some(why),
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn an_accessor_held_to_its_buffer_reads_past_its_view_and_not_past_its_buffer() {
+    let bin = [0u8; 64];
+    let one: Buffers = &[&bin];
+    let doc = |view: serde_json::Value, more: serde_json::Value| {
+        let mut accessor =
+            json!({"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"});
+        for (key, value) in more.as_object().unwrap() {
+            accessor[key] = value.clone();
+        }
+        document(json!([view]), json!([accessor]))
+    };
+    let view = json!({"buffer": 0, "byteLength": 48});
+    let reads = [
+        ("within its view", doc(view.clone(), json!({})), 4),
+        (
+            "longer than its view",
+            doc(view.clone(), json!({"count": 5})),
+            5,
+        ),
+        (
+            "within its buffer, its view past it",
+            doc(
+                json!({"buffer": 0, "byteOffset": 16, "byteLength": 64}),
+                json!({}),
+            ),
+            4,
+        ),
+        (
+            "its view of no length",
+            doc(json!({"buffer": 0}), json!({})),
+            4,
+        ),
+        (
+            "none, past its view",
+            doc(view.clone(), json!({"count": 0, "byteOffset": 1_000})),
+            0,
+        ),
+        (
+            "none, its view past its buffer",
+            doc(
+                json!({"buffer": 0, "byteOffset": u64::MAX}),
+                json!({"count": 0}),
+            ),
+            0,
+        ),
+    ];
+    for (what, doc, count) in reads {
+        let read = doc.elements(Named(Some(0)), one, Bound::Buffer);
+        assert_eq!(read.map(|read| read.len()), Ok(count), "{what}");
+    }
+    let refused = [
+        (
+            "one element past its buffer",
+            doc(view.clone(), json!({"count": 6})),
+            Error::BufferEndsEarly,
+        ),
+        (
+            "a start past its buffer",
+            doc(view.clone(), json!({"byteOffset": 64})),
+            Error::BufferEndsEarly,
+        ),
+        (
+            "a start that overflows",
+            doc(
+                json!({"buffer": 0, "byteOffset": u64::MAX}),
+                json!({"byteOffset": 1}),
+            ),
+            Error::BufferEndsEarly,
+        ),
+        (
+            "so many that count times stride overflows",
+            doc(view.clone(), json!({"count": u64::MAX})),
+            Error::BufferEndsEarly,
+        ),
+        (
+            "no view",
+            doc(view.clone(), json!({"bufferView": 1})),
+            Error::NoView,
+        ),
+        (
+            "no buffer",
+            doc(json!({"buffer": 1}), json!({})),
+            Error::NoBuffer,
+        ),
+    ];
+    for (what, doc, why) in refused {
+        let read = doc.elements(Named(Some(0)), one, Bound::Buffer);
+        assert_eq!(read.err(), Some(why), "{what}");
     }
 }
 
@@ -297,7 +472,7 @@ fn an_accessor_reads_its_elements_at_their_stride_as_its_kind_says() {
     );
     let buffers = [bin.as_slice()];
     let read = |index: usize, normalize: bool| {
-        doc.elements(Named(Some(index)), &buffers)
+        doc.elements(Named(Some(index)), &buffers, Bound::View)
             .unwrap()
             .numbers(normalize)
     };
@@ -306,7 +481,7 @@ fn an_accessor_reads_its_elements_at_their_stride_as_its_kind_says() {
     assert_eq!(read(2, true), [1.0, 0.0]);
     assert_eq!(read(2, false), [65535.0, 0.0]);
     assert_eq!(read(3, true), [-1.0, -1.0]);
-    let shorts = doc.elements(Named(Some(2)), &buffers).unwrap();
+    let shorts = doc.elements(Named(Some(2)), &buffers, Bound::View).unwrap();
     assert!(shorts.normalized() && shorts.component() == Component::U16);
     assert_eq!(
         shorts
@@ -391,6 +566,174 @@ proptest! {
             prop_assert_eq!(elements.iter().count(), count);
             prop_assert!(elements.iter().all(|element| element.len() == component.width() * across));
             prop_assert_eq!(elements.numbers(true).len(), count * across);
+        }
+    }
+}
+
+/// One accessor of a mesh as it is generated: its kind, how many numbers an element is, whether
+/// it is normalized, and its numbers, each as written.
+#[derive(Clone, Debug)]
+struct Generated {
+    component: Component,
+    across: usize,
+    normalized: bool,
+    /// Each number's bits, as many as its kind holds.
+    bits: Vec<u32>,
+}
+
+impl Generated {
+    /// The number `bits` are, as glTF says a reader takes it: a float as it is, a whole number
+    /// as it is or, normalized, `max(c / most, -1)`.
+    fn number(&self, bits: u32) -> f64 {
+        let (value, most) = match self.component {
+            Component::I8 => (f64::from(bits as u8 as i8), 127.0),
+            Component::U8 => (f64::from(bits as u8), 255.0),
+            Component::I16 => (f64::from(bits as u16 as i16), 32767.0),
+            Component::U16 => (f64::from(bits as u16), 65535.0),
+            Component::U32 => (f64::from(bits), 4294967295.0),
+            Component::F32 => return f64::from(f32::from_bits(bits)),
+        };
+        if self.normalized {
+            (value / most).max(-1.0)
+        } else {
+            value
+        }
+    }
+
+    fn gl(&self) -> u32 {
+        match self.component {
+            Component::I8 => 5120,
+            Component::U8 => 5121,
+            Component::I16 => 5122,
+            Component::U16 => 5123,
+            Component::U32 => 5125,
+            Component::F32 => 5126,
+        }
+    }
+}
+
+/// glTF's name for an element of `across` numbers.
+fn shape(across: usize) -> &'static str {
+    match across {
+        1 => "SCALAR",
+        2 => "VEC2",
+        3 => "VEC3",
+        4 => "VEC4",
+        _ => "MAT4",
+    }
+}
+
+/// Up to three accessors of one count (at least one) of elements, each of any kind, across and
+/// normalization; finite floats.
+fn generated() -> impl Strategy<Value = (usize, Vec<Generated>)> {
+    let kind = prop_oneof![
+        Just(Component::I8),
+        Just(Component::U8),
+        Just(Component::I16),
+        Just(Component::U16),
+        Just(Component::U32),
+        Just(Component::F32),
+    ];
+    let across = prop_oneof![Just(1usize), Just(2), Just(3), Just(4), Just(16)];
+    (1usize..6).prop_flat_map(move |count| {
+        let one = (kind.clone(), across.clone(), any::<bool>()).prop_flat_map(
+            move |(component, across, normalized)| {
+                let number = match component {
+                    Component::F32 => (-1e6f32..1e6).prop_map(f32::to_bits).boxed(),
+                    _ => any::<u32>().boxed(),
+                };
+                proptest::collection::vec(number, count * across).prop_map(move |bits| Generated {
+                    component,
+                    across,
+                    normalized: normalized && component != Component::F32,
+                    bits,
+                })
+            },
+        );
+        (Just(count), proptest::collection::vec(one, 1..4))
+    })
+}
+
+proptest! {
+    /// Any bytes give chunks within them, or are refused: none panic.
+    #[test]
+    fn any_bytes_read_by_their_chunks_or_are_refused(
+        bytes in proptest::collection::vec(any::<u8>(), 0..96),
+    ) {
+        let mut bytes = bytes;
+        bytes.splice(0..0, *b"glTF");
+        let _ = glb::chunks(&bytes).count();
+        let _ = Glb::by_file(&bytes);
+    }
+
+    /// A mesh written as glTF writes one, its accessors packed side by side in one view at a
+    /// stride padded to four bytes and more, or each in a view of its own after padding,
+    /// reads back as exactly the numbers written, by a `.glb` read either way and an accessor
+    /// held to either bound.
+    #[test]
+    fn a_mesh_written_well_reads_back_as_its_numbers(
+        (count, accessors) in generated(),
+        interleaved in any::<bool>(),
+        pad in 0usize..3,
+        lead in 0usize..3,
+    ) {
+        let size = |told: &Generated| told.component.width() * told.across;
+        let write = |bin: &mut Vec<u8>, told: &Generated, element: usize| {
+            for &bits in &told.bits[element * told.across..][..told.across] {
+                bin.extend(&bits.to_le_bytes()[..told.component.width()]);
+            }
+        };
+        let mut bin = vec![0xAB; lead * 4];
+        let (mut views, mut json) = (Vec::new(), Vec::new());
+        if interleaved {
+            let mut offsets = Vec::new();
+            let mut stride = 0usize;
+            for told in &accessors {
+                // Each element starts on its kind's width, as glTF says.
+                stride = stride.next_multiple_of(told.component.width());
+                offsets.push(stride);
+                stride += size(told);
+            }
+            let stride = stride.next_multiple_of(4) + 4 * pad;
+            let start = bin.len();
+            for element in 0..count {
+                for (told, offset) in accessors.iter().zip(&offsets) {
+                    bin.resize(start + element * stride + offset, 0xCD);
+                    write(&mut bin, told, element);
+                }
+            }
+            bin.resize(start + count * stride, 0xCD);
+            views.push(json!({"buffer": 0, "byteOffset": start, "byteLength": count * stride, "byteStride": stride}));
+            for (told, offset) in accessors.iter().zip(&offsets) {
+                json.push(json!({"bufferView": 0, "byteOffset": offset, "componentType": told.gl(), "count": count, "type": shape(told.across), "normalized": told.normalized}));
+            }
+        } else {
+            for told in &accessors {
+                bin.resize(bin.len().next_multiple_of(4) + 4 * pad, 0xCD);
+                let start = bin.len();
+                for element in 0..count {
+                    write(&mut bin, told, element);
+                }
+                views.push(json!({"buffer": 0, "byteOffset": start, "byteLength": bin.len() - start}));
+                json.push(json!({"bufferView": views.len() - 1, "componentType": told.gl(), "count": count, "type": shape(told.across), "normalized": told.normalized}));
+            }
+        }
+        let text = json!({"buffers": [{"byteLength": bin.len()}], "bufferViews": views, "accessors": json}).to_string();
+        let file = glb::write(text.as_bytes(), &bin);
+        for read in [Glb::parse(&file).unwrap(), Glb::by_file(&file).unwrap()] {
+            let doc = Document::of(&serde_json::from_slice(read.json).unwrap());
+            let buffers = [read.bin.unwrap_or_default()];
+            for bound in [Bound::View, Bound::Buffer] {
+                for (index, told) in accessors.iter().enumerate() {
+                    let elements = doc.elements(Named(Some(index)), &buffers, bound).unwrap();
+                    prop_assert_eq!(elements.len(), count);
+                    prop_assert_eq!(elements.component(), told.component);
+                    prop_assert_eq!(elements.across(), told.across);
+                    let want: Vec<u64> = told.bits.iter().map(|bits| told.number(*bits).to_bits()).collect();
+                    let got: Vec<u64> = elements.numbers(told.normalized).iter().map(|n| n.to_bits()).collect();
+                    prop_assert_eq!(got, want);
+                }
+            }
         }
     }
 }

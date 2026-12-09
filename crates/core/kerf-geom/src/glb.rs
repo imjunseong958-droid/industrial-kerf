@@ -18,9 +18,9 @@ pub const MAGIC: [u8; 4] = *b"glTF";
 pub const HEAD: usize = 20;
 
 /// A chunk's kind: JSON.
-const JSON: u32 = 0x4E4F_534A;
+pub const JSON: u32 = 0x4E4F_534A;
 /// A chunk's kind: the binary buffer.
-const BIN: u32 = 0x004E_4942;
+pub const BIN: u32 = 0x004E_4942;
 /// A chunk's own header: its length and its kind.
 const CHUNK_HEAD: u64 = 8;
 
@@ -41,6 +41,10 @@ pub enum Error {
     JsonPastEnd { chunk: u32, total: u64 },
     /// A chunk after its JSON runs past the length its header says.
     ChunkPastEnd { at: u64, chunk: u32, total: u64 },
+    /// A chunk runs past the bytes the file has.
+    EndsEarly,
+    /// No chunk is its JSON.
+    NoJson,
     /// An accessor named is not in the file, or is named by something other than a number.
     NoAccessor,
     /// An accessor is sparse, which is not read.
@@ -57,6 +61,10 @@ pub enum Error {
     ViewPastBuffer,
     /// An accessor's elements run past its buffer view.
     PastView,
+    /// An accessor starts past the end of its buffer view.
+    StartPastView,
+    /// An accessor's elements run past its buffer.
+    BufferEndsEarly,
 }
 
 impl fmt::Display for Error {
@@ -83,6 +91,8 @@ impl fmt::Display for Error {
                 f,
                 "its chunk at byte {at} of {chunk} bytes runs past its end at {total}"
             ),
+            Self::EndsEarly => f.write_str("it ends early"),
+            Self::NoJson => f.write_str("it has no JSON"),
             Self::NoAccessor => f.write_str("an accessor is missing"),
             Self::Sparse => f.write_str("a sparse accessor is not read"),
             Self::NoComponentType => f.write_str("an accessor has no component type"),
@@ -91,6 +101,8 @@ impl fmt::Display for Error {
             Self::NoBuffer => f.write_str("a buffer is missing"),
             Self::ViewPastBuffer => f.write_str("a buffer view runs past its buffer"),
             Self::PastView => f.write_str("an accessor runs past its buffer view"),
+            Self::StartPastView => f.write_str("an accessor starts past its buffer view's end"),
+            Self::BufferEndsEarly => f.write_str("a buffer ends early"),
         }
     }
 }
@@ -138,18 +150,79 @@ pub fn json_length(head: &[u8; HEAD], length: u64) -> Result<u32, Error> {
     Ok(chunk)
 }
 
-/// A `.glb`'s JSON and, where it has one, its binary buffer: the first `BIN` chunk after the
-/// JSON. Chunks of other kinds are passed over, and bytes past the length its header says are
-/// not its.
+/// A `.glb`'s JSON and, where it has one, its binary buffer.
+///
+/// A file can be read two ways. [`Glb::parse`] holds it to its header, as glTF writes one:
+/// version 2, the length it says, its JSON first. [`Glb::by_file`] reads it by the bytes it
+/// has ([`chunks`]), as Kerf's compositor always has: a header that says the wrong length or
+/// version still reads, where its chunks lie within the file. Neither reads past the bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Glb<'a> {
     pub json: &'a [u8],
     pub bin: Option<&'a [u8]>,
 }
 
+/// One chunk of a `.glb`: its kind and its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chunk<'a> {
+    pub kind: u32,
+    pub bytes: &'a [u8],
+}
+
+/// The chunks of `bytes` from just after a `.glb`'s 12-byte header, each found by the length
+/// its own 8 bytes say, while those 8 bytes are within the file: what the header says of its
+/// version and length is not read. A chunk said to run past the file is [`Error::EndsEarly`],
+/// and nothing is read after it.
+pub fn chunks(bytes: &[u8]) -> impl Iterator<Item = Result<Chunk<'_>, Error>> {
+    let mut at = Some(12usize);
+    std::iter::from_fn(move || {
+        let from = at?;
+        let head = bytes.get(from..from.checked_add(8)?)?;
+        let word =
+            |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+        let (length, kind) = (word(0), word(4));
+        let chunk = usize::try_from(length)
+            .ok()
+            .and_then(|length| (from + 8).checked_add(length))
+            .and_then(|end| Some((end, bytes.get(from + 8..end)?)));
+        Some(match chunk {
+            Some((end, bytes)) => {
+                at = Some(end);
+                Ok(Chunk { kind, bytes })
+            }
+            None => {
+                at = None;
+                Err(Error::EndsEarly)
+            }
+        })
+    })
+}
+
 impl<'a> Glb<'a> {
+    /// `bytes`, which start with [`MAGIC`], read by their [`chunks`]: the last JSON chunk is
+    /// its JSON and the last `BIN` chunk its buffer, as the compositor has always read them.
+    pub fn by_file(bytes: &'a [u8]) -> Result<Self, Error> {
+        if !bytes.starts_with(&MAGIC) {
+            return Err(Error::NotGlb);
+        }
+        let (mut json, mut bin) = (None, None);
+        for chunk in chunks(bytes) {
+            let chunk = chunk?;
+            match chunk.kind {
+                JSON => json = Some(chunk.bytes),
+                BIN => bin = Some(chunk.bytes),
+                _ => {}
+            }
+        }
+        Ok(Self {
+            json: json.ok_or(Error::NoJson)?,
+            bin,
+        })
+    }
+
     /// The chunks of `bytes`, held as [`json_length`] holds its header, with every chunk after
-    /// the JSON ending where the file does or before.
+    /// the JSON ending where the file does or before. The buffer is the first `BIN` chunk after
+    /// the JSON, and bytes past the length its header says are not its.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
         let length = bytes.len() as u64;
         let head = bytes

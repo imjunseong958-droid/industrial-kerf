@@ -474,16 +474,31 @@ impl Read {
                     }
                 }
             }
-            let active_morphs: Vec<(&[Vector], f64)> = run
-                .morphs
-                .iter()
-                .zip(&weights)
-                .filter_map(|(m, &w)| (w != 0.0).then_some((m.as_slice(), w)))
-                .collect();
+            let mut active_morphs: Vec<(Option<&[Vector]>, f64)> = Vec::new();
+            for (morph, &weight) in run.morphs.iter().zip(&weights) {
+                if weight == 0.0 {
+                    continue;
+                }
+                match (morph, active_morphs.last_mut()) {
+                    // Targets that move nothing add only zeros (`0 * weight`: +0, -0, or NaN
+                    // where the weight is not finite), and zeros in a row add as their sum
+                    // does: one stands for them all, so that many cost no more than one.
+                    (None, Some((None, last))) => {
+                        let zero = 0.0 * *last + 0.0 * weight;
+                        *last = if zero.is_nan() {
+                            f64::NAN
+                        } else {
+                            zero.signum()
+                        };
+                    }
+                    _ => active_morphs.push((morph.as_deref(), weight)),
+                }
+            }
             let eval_corner = |corner: usize| -> (Vector, Vector) {
                 let mut at = rig.points[corner];
                 for &(morph, weight) in &active_morphs {
-                    let by = morph[corner - run.corners.0];
+                    // A target that moves nothing adds its zeros all the same, as one read.
+                    let by = morph.map_or([0.0; 3], |morph| morph[corner - run.corners.0]);
                     at = [0, 1, 2].map(|axis| at[axis] + by[axis] * weight);
                 }
                 let nrm = rig.normals[corner];
@@ -1009,8 +1024,8 @@ struct Run {
     /// Whether the file told no way its corners face, so that each triangle is flat.
     flat: bool,
     /// Its morph targets: for each, how far it takes each of the run's corners from where
-    /// it is, at a weight of 1.
-    morphs: Vec<Vec<Vector>>,
+    /// it is, at a weight of 1, or none where it takes them nowhere.
+    morphs: Vec<Option<Vec<Vector>>>,
     /// How much of each target it has at rest.
     weights: Vec<f64>,
     /// Optional names for each morph target (from glTF `mesh.extras.targetNames`).
@@ -1601,7 +1616,8 @@ fn parts_of(bytes: &[u8]) -> Result<(json::Gltf, Option<&[u8]>), String> {
     if !bytes.starts_with(&glb::MAGIC) {
         return Ok((typed(bytes)?, None));
     }
-    let file = glb::Glb::parse(bytes).map_err(|error| error.to_string())?;
+    // By the bytes it has: a header that says the wrong length or version has always read.
+    let file = glb::Glb::by_file(bytes).map_err(|error| error.to_string())?;
     Ok((typed(file.json)?, file.bin))
 }
 
@@ -1612,7 +1628,20 @@ struct File<'a> {
     folder: &'a Path,
     /// The pictures read so far: `(image_index, is_srgb)` → index in `Read::textures`.
     pictures: std::cell::RefCell<Vec<((usize, bool), usize)>>,
+    /// How many more corners' morph deltas the file's bytes justify ([`MORPHS_PER_BYTE`]).
+    morphs_left: std::cell::Cell<usize>,
 }
+
+/// How many corners' morph deltas (24 bytes each) a byte the reader holds (the file and its
+/// buffers) justifies, past [`MORPHS_FREE`]: what reading a target takes (the corners it is
+/// drawn at, or its accessor's, where that has more) is charged before it is read, and past it
+/// the file is refused. A target names its deltas in a few bytes of JSON, and many can name one
+/// accessor, so what they ask for is held to the bytes. Targets that each have bytes of their
+/// own ask for less: floats take 12 bytes a corner, so a twelfth of a delta a byte, and with no
+/// normals, where each triangle's corners are its own, about six times that, a half.
+const MORPHS_PER_BYTE: usize = 1;
+/// The morph deltas any file may ask for: no small file is refused by [`MORPHS_PER_BYTE`].
+const MORPHS_FREE: usize = 1 << 16;
 
 /// A material's picture on its part.
 struct Laid {
@@ -1662,11 +1691,12 @@ fn unescaped(uri: &str) -> String {
 }
 
 impl File<'_> {
-    /// The elements of accessor `index`, each within its view of the file's buffers.
+    /// The elements of accessor `index`, each within its buffer: what its view says of its
+    /// length is not held to ([`glb::json::Bound::Buffer`]).
     fn accessor(&self, index: json::Named) -> Result<glb::Elements<'_>, String> {
         self.json
             .doc
-            .elements(index, &self.buffers)
+            .elements(index, &self.buffers, glb::json::Bound::Buffer)
             .map_err(|error| error.to_string())
     }
 
@@ -2076,25 +2106,38 @@ impl File<'_> {
                 .map_or(1.0, |alphas| alphas[corner as usize])
         };
         // Its morph targets: how far each takes each point. One that does not say, or says
-        // it of another number of points, takes none anywhere.
-        let targets: Vec<Vec<Vector>> = primitive
+        // it of another number of points, takes none anywhere: it is none. Each that says is
+        // held to what the file's bytes justify, before it is read.
+        let drawn = if normals.is_some() {
+            points.len()
+        } else {
+            corners.len().saturating_mul(3)
+        };
+        let targets: Vec<Option<Vec<Vector>>> = primitive
             .targets
             .iter()
             .map(|target| match target.position {
-                None => Ok(vec![[0.0; 3]; points.len()]),
-                Some(told) => self.threes(told).map(|moved| {
-                    if moved.len() == points.len() {
-                        moved
-                    } else {
-                        vec![[0.0; 3]; points.len()]
-                    }
-                }),
+                None => Ok(None),
+                Some(told) => {
+                    // What reading it takes, too, where its accessor has more points.
+                    let read = self.json.doc.accessor(told).map_or(0, |told| told.count);
+                    let left =
+                        self.morphs_left.get().checked_sub(drawn.max(read)).ok_or(
+                            "its morph targets ask for more than its bytes hold".to_owned(),
+                        )?;
+                    self.morphs_left.set(left);
+                    self.threes(told)
+                        .map(|moved| (moved.len() == points.len()).then_some(moved))
+                }
             })
             .collect::<Result<_, String>>()?;
         let rig = &mut out.rig;
         let first = rig.points.len();
         let first_triangle = out.triangles.len();
-        let mut morphs: Vec<Vec<Vector>> = vec![Vec::new(); targets.len()];
+        let mut morphs: Vec<Option<Vec<Vector>>> = targets
+            .iter()
+            .map(|target| target.as_ref().map(|_| Vec::new()))
+            .collect();
         let track_alphas = has_vertex_alpha || !out.alphas.is_empty();
         match &normals {
             Some(normals) => {
@@ -2121,7 +2164,9 @@ impl File<'_> {
                     rig.points
                         .extend(three.map(|corner| points[corner as usize]));
                     for (morph, target) in morphs.iter_mut().zip(&targets) {
-                        morph.extend(three.map(|corner| target[corner as usize]));
+                        if let (Some(morph), Some(target)) = (morph, target) {
+                            morph.extend(three.map(|corner| target[corner as usize]));
+                        }
                     }
                     rig.normals.extend([[0.0; 3]; 3]);
                     rig.bones.extend(three.map(bone));
@@ -2321,6 +2366,7 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
         buffers: Vec::new(),
         folder,
         pictures: std::cell::RefCell::new(Vec::new()),
+        morphs_left: std::cell::Cell::new(0),
     };
     for (index, buffer) in json.doc.buffers.iter().enumerate() {
         let bytes = match &buffer.uri {
@@ -2330,6 +2376,15 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
         };
         file.buffers.push(bytes);
     }
+    let held = file
+        .buffers
+        .iter()
+        .map(Vec::len)
+        .fold(bytes.len(), usize::saturating_add);
+    file.morphs_left.set(
+        held.saturating_mul(MORPHS_PER_BYTE)
+            .saturating_add(MORPHS_FREE),
+    );
     let told = &json.doc.nodes;
     let mut nodes: Vec<Node> = told
         .iter()

@@ -70,36 +70,92 @@ impl Document {
             .ok_or(Error::ViewPastBuffer)
     }
 
-    /// The elements of accessor `index`, each within its buffer view, which is within its
-    /// buffer in `buffers`.
+    /// Accessor `index`.
+    pub fn accessor(&self, index: Named) -> Result<&Accessor, Error> {
+        index
+            .0
+            .and_then(|index| self.accessors.get(index))
+            .ok_or(Error::NoAccessor)
+    }
+
+    /// The bytes `accessor`'s elements are read from, from its first, held to `bound`, and how
+    /// far apart its view says they are. A view's or an accessor's offset that sums past what
+    /// a number holds is past any end.
+    pub fn bytes<'a, B: AsRef<[u8]>>(
+        &self,
+        accessor: &Accessor,
+        buffers: &'a [B],
+        bound: Bound,
+    ) -> Result<(&'a [u8], usize), Error> {
+        let view = accessor
+            .buffer_view
+            .and_then(|view| self.buffer_views.get(view))
+            .ok_or(Error::NoView)?;
+        let buffer = view
+            .buffer
+            .and_then(|buffer| buffers.get(buffer))
+            .ok_or(Error::NoBuffer)?
+            .as_ref();
+        let start = view.byte_offset.checked_add(accessor.byte_offset);
+        let bytes = match bound {
+            Bound::View => {
+                let end = view
+                    .byte_offset
+                    .checked_add(view.byte_length)
+                    .ok_or(Error::ViewPastBuffer)?;
+                let start = start
+                    .filter(|start| *start <= end)
+                    .ok_or(Error::StartPastView)?;
+                buffer.get(start..end).ok_or(Error::ViewPastBuffer)?
+            }
+            Bound::Buffer if accessor.count == 0 => &[],
+            Bound::Buffer => start
+                .and_then(|start| buffer.get(start..))
+                .ok_or(Error::BufferEndsEarly)?,
+        };
+        Ok((bytes, view.byte_stride))
+    }
+
+    /// The elements of accessor `index`, each held to `bound` in its buffer in `buffers`.
     pub fn elements<'a, B: AsRef<[u8]>>(
         &self,
         index: Named,
         buffers: &'a [B],
+        bound: Bound,
     ) -> Result<Elements<'a>, Error> {
-        let accessor = index
-            .0
-            .and_then(|index| self.accessors.get(index))
-            .ok_or(Error::NoAccessor)?;
+        let accessor = self.accessor(index)?;
         if accessor.sparse.is_some() {
             return Err(Error::Sparse);
         }
         let component = Component::of(accessor.component_type).ok_or(Error::NoComponentType)?;
         let across = accessor.shape.ok_or(Error::NoShape)?.across();
-        let view = self.view(accessor.buffer_view, buffers)?;
-        let stride = accessor
-            .buffer_view
-            .and_then(|view| self.buffer_views.get(view))
-            .map_or(0, |view| view.byte_stride);
+        let (bytes, stride) = self.bytes(accessor, buffers, bound)?;
         Elements::new(
-            view.get(accessor.byte_offset..).ok_or(Error::PastView)?,
+            bytes,
             accessor.count,
             stride,
             component,
             across,
             accessor.normalized,
         )
+        .map_err(|error| match bound {
+            Bound::View => error,
+            Bound::Buffer => Error::BufferEndsEarly,
+        })
     }
+}
+
+/// What an accessor's elements are held to lie within.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    /// Its buffer view, which lies within its buffer, as glTF has it: an accessor that starts
+    /// past its view's end is [`Error::StartPastView`] and one whose elements run past it
+    /// [`Error::PastView`], and a view that runs past its buffer [`Error::ViewPastBuffer`].
+    View,
+    /// Its buffer alone, from its view's start: the view's length is not read, and an accessor
+    /// of no elements is empty wherever it starts. Past the buffer is
+    /// [`Error::BufferEndsEarly`]. As Kerf's compositor has always read them.
+    Buffer,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -218,7 +274,9 @@ pub struct Named(pub Option<usize>);
 impl<'de> Deserialize<'de> for Named {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let told = Json::deserialize(deserializer)?;
-        Ok(Self(told.as_u64().map(|index| index as usize)))
+        Ok(Self(
+            told.as_u64().and_then(|index| usize::try_from(index).ok()),
+        ))
     }
 }
 
@@ -321,7 +379,7 @@ pub fn indices_said<'de, D: Deserializer<'de>>(
             items
                 .iter()
                 .filter_map(Json::as_u64)
-                .map(|index| index as usize)
+                .filter_map(|index| usize::try_from(index).ok())
                 .collect(),
         ),
         _ => None,
