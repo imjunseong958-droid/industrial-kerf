@@ -18,7 +18,7 @@ pub(super) struct SequencePlan {
     pub(super) captions: Vec<CaptionPlan>,
     /// The clips other clips move with.
     pub(super) rigs: HashMap<Id, Rig>,
-    /// Deterministic 3D rigid-body world for sequences with `physics=dynamic|static` clips.
+    /// Deterministic 3D rigid-body & DEC cloth world for sequences with `physics=dynamic|static|cloth` clips.
     pub(super) physics: Option<std::sync::Mutex<three_d::physics::PhysicsWorld>>,
     pub(super) physics_digest: Option<u64>,
     /// Content digest of precomputed audio-reactive feature curves referenced by expressions.

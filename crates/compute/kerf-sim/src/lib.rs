@@ -23,7 +23,7 @@ pub mod variational;
 pub mod world;
 
 pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
-pub use cache::WorldTimeline;
+pub use cache::{SurfaceTimeline, WorldTimeline};
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
 pub use surface::{

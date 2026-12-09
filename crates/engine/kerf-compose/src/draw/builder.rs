@@ -70,11 +70,16 @@ impl<'a> Builder<'a> {
             }
         }
         let rigs = rigs(sequence, &tracks);
-        let physics_spec =
-            three_d::physics::build_sequence_world(&tracks, &rigs, (width, height), sequence.rate);
-        let physics_digest = physics_spec.as_ref().map(|w| w.digest);
-        let physics = physics_spec
-            .map(|w| std::sync::Mutex::new(three_d::physics::PhysicsWorld::from_spec(w)));
+        let physics_built = three_d::physics::build_sequence_physics(
+            &tracks,
+            &rigs,
+            (width, height),
+            sequence.rate,
+        );
+        let (physics, physics_digest) = match physics_built {
+            Some((world, digest)) => (Some(std::sync::Mutex::new(world)), Some(digest)),
+            None => (None, None),
+        };
         Ok(SequencePlan {
             rigs,
             physics,
@@ -261,7 +266,10 @@ impl<'a> Builder<'a> {
             Content::Caption { .. } => return Ok(None),
         };
         let animated = clip.parent.is_some()
-            || three_d::physics::physics_mode(clip) == three_d::physics::PhysicsMode::Dynamic
+            || matches!(
+                three_d::physics::physics_mode(clip),
+                three_d::physics::PhysicsMode::Dynamic | three_d::physics::PhysicsMode::Cloth
+            )
             || !matches!(param(clip, "path"), Param::Static(Value::Text(text)) if text.is_empty())
             || Geometry::NAMES
                 .iter()

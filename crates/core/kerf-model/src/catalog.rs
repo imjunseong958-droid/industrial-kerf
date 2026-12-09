@@ -652,40 +652,54 @@ fn builtin_catalog() -> Catalog {
             .range(-36000.0, 36000.0)
             .unit("degrees")
             .doc("With `three_d`, turned about the line down its middle."),
-        P::choice("physics", &["none", "dynamic", "static"])
-            .doc("With `three_d` or `gen=mesh@1`, join rigid-body simulation."),
+        P::choice("physics", &["none", "dynamic", "static", "cloth"])
+            .doc("Rigid-body (`dynamic`/`static`) or DEC cloth (`cloth`) physics."),
         P::number("mass", 1.0)
             .range(0.01, 10_000.0)
-            .doc("With `physics=dynamic`, mass of the rigid body."),
+            .doc("Body or cloth mass."),
         P::number("restitution", 0.4)
             .range(0.0, 1.0)
-            .doc("With `physics`, bounciness on contact."),
+            .doc("Contact bounciness."),
         P::number("friction", 0.35)
             .range(0.0, 2.0)
-            .doc("With `physics`, Coulomb friction on contact."),
+            .doc("Contact friction."),
         P::number("world_gravity", 1.8)
             .range(-100.0, 100.0)
-            .unit("frame heights a second a second")
-            .doc("With `physics=dynamic`, downward gravity of the sequence's simulation world."),
+            .unit("frame heights/s²")
+            .doc("Downward world gravity."),
         P::number("vel_x", 0.0)
             .range(-100.0, 100.0)
-            .unit("frame heights a second")
-            .doc("With `physics=dynamic`, initial velocity to the right."),
+            .unit("frame heights/s")
+            .doc("Initial X velocity."),
         P::number("vel_y", 0.0)
             .range(-100.0, 100.0)
-            .unit("frame heights a second")
-            .doc("With `physics=dynamic`, initial velocity downward."),
+            .unit("frame heights/s")
+            .doc("Initial Y velocity."),
         P::number("vel_z", 0.0)
             .range(-100.0, 100.0)
-            .unit("frame heights a second")
-            .doc("With `physics=dynamic`, initial velocity away from the camera."),
+            .unit("frame heights/s")
+            .doc("Initial Z velocity."),
         P::number("linear_drag", 0.0)
             .range(0.0, 50.0)
-            .doc("With `physics=dynamic`, air damping slowing velocity over time."),
+            .doc("Velocity air damping."),
         P::number("pin_distance", 0.0)
             .range(0.0, 100.0)
             .unit("frame heights")
-            .doc("With `physics=dynamic`, rod length pinning the body to its parent (or a pivot above it)."),
+            .doc("Rigid pin rod length."),
+        P::number("stretch", 12.0)
+            .range(0.0, 10_000.0)
+            .doc("Cloth DEC stretch stiffness."),
+        P::number("bending", 0.002)
+            .range(0.0, 1_000.0)
+            .doc("Cloth DEC bending stiffness."),
+        P::choice("cloth_pin", &["top", "corners", "left", "right", "none"])
+            .doc("Cloth pinned boundary."),
+        P::number("wind_x", 0.0)
+            .range(-100.0, 100.0)
+            .doc("Cloth lateral wind."),
+        P::number("wind_z", 0.0)
+            .range(-100.0, 100.0)
+            .doc("Cloth depth wind."),
         P::number("scale", 1.0)
             .range(0.0, 100.0)
             .unit("×")
@@ -1407,7 +1421,7 @@ fn builtin_catalog() -> Catalog {
         .category("Generate")
         .param(P::choice(
             "kind",
-            &["box", "ball", "cylinder", "car", "human", "room"],
+            &["box", "ball", "cylinder", "sheet", "car", "human", "room"],
         ))
         .param(
             P::number("width", 0.25)

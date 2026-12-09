@@ -1192,6 +1192,19 @@ impl Validator<'_> {
     /// 3D silhouette ink).
     fn semantic_clip_warnings(&mut self, sequence: &Sequence, clip: &Clip) {
         let id = &clip.id;
+        if matches!(
+            clip.props.get("physics"),
+            Some(Param::Static(Value::Enum(kind))) if kind == "cloth"
+        ) && !matches!(&clip.content, Content::Generator { fx, .. } if fx == "mesh")
+        {
+            self.warning(
+                "physics.cloth_no_mesh",
+                id,
+                format!(
+                    "clip `{id}`: `physics=cloth` requires a `gen=mesh` clip (e.g. `gen=mesh@1` with `kind=sheet` or a `.glb` `file`)"
+                ),
+            );
+        }
         if let Content::Generator { fx, params, .. } = &clip.content
             && fx == "shape"
         {

@@ -2098,6 +2098,53 @@ class KernelAuthoringTests(unittest.TestCase):
             else:
                 os.environ["KERFD_IDLE_TIMEOUT"] = prev_idle
 
+    def test_cloth_physics_sdk_emits_enum_and_round_trips_world(self):
+        from kerf import Project, Scene3D, World
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Project("cloth_sdk", dir=td)
+            seq = proj.sequence("s1", rate=24, size=(128, 72))
+            seq.mesh(
+                "banner",
+                kind="sheet",
+                track="V1",
+                at="0f",
+                dur="24f",
+                width=0.6,
+                height=0.4,
+                physics="cloth",
+                cloth_pin="corners",
+                stretch=12.0,
+                bending=0.002,
+                wind_z=1.5,
+            )
+            doc_text = proj.to_kerf()
+            self.assertIn("kind=sheet", doc_text)
+            self.assertIn("physics=cloth", doc_text)
+            self.assertIn("cloth_pin=corners", doc_text)
+            self.assertNotIn('cloth_pin="corners"', doc_text)
+
+            root = Path(td) / "world_cloth"
+            w = World(size=(128, 72), fps=24.0, duration_s=1.0, out_dir=root)
+            scene = Scene3D()
+            scene.box(size=(0.3, 0.3, 0.3))
+            obj = w.add_scene3d("curtain", scene, pos=(0.0, 0.0, 0.4))
+            obj.set_cloth(stretch=18.0, bending=0.005, cloth_pin="left", mass=1.5, wind_x=0.8, wind_z=1.2)
+            doc_path = w.save()
+            saved = doc_path.read_text(encoding="utf-8")
+            self.assertIn("physics=cloth", saved)
+            self.assertIn("cloth_pin=left", saved)
+
+            loaded = World.load(root)
+            got = loaded.obj("curtain")
+            self.assertEqual(got.physics, "cloth")
+            self.assertEqual(got.cloth_pin, "left")
+            self.assertAlmostEqual(got.stretch, 18.0, places=3)
+            self.assertAlmostEqual(got.bending, 0.005, places=4)
+            self.assertAlmostEqual(got.mass, 1.5, places=3)
+            self.assertAlmostEqual(got.wind_x, 0.8, places=3)
+            self.assertAlmostEqual(got.wind_z, 1.2, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
