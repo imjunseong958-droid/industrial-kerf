@@ -44,14 +44,18 @@ impl<'a> Builder<'a> {
         let mut captions = Vec::new();
         let mut sounds = Vec::new();
         // The sequence's sound as the mixer plans it, which each sound track's stem is taken
-        // from. A sequence whose sound cannot be planned is silent to the effects that draw it.
+        // from. What cannot be mixed (a clip, a track's transitions) is silent to the effects
+        // that draw it, and leaves the rest heard.
         let heard =
-            kerf_audio::Program::new(self.project, self.catalog, Some(sequence.id.as_str()))
-                .inspect_err(|error| {
-                    log::warn!(
-                        "sequence `{}`'s sound is silent to effects that draw it: {error}",
-                        sequence.id
-                    );
+            kerf_audio::Program::lenient(self.project, self.catalog, Some(sequence.id.as_str()))
+                .map(|(heard, left)| {
+                    for error in left {
+                        log::warn!(
+                            "in sequence `{}`, silent to effects that draw its sound: {error}",
+                            sequence.id
+                        );
+                    }
+                    heard
                 })
                 .ok();
         for track in &sequence.tracks {

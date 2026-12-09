@@ -153,3 +153,26 @@ fn an_audio_reactive_expression_hears_the_track_as_it_is_mixed() {
         "a clip turned down is silent to what reacts to its track"
     );
 }
+
+#[test]
+fn a_clip_whose_sound_cannot_be_mixed_leaves_other_tracks_heard() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let wav_path = tone(dir.path());
+    // Another track holds sequences nested deeper than sound is mixed through.
+    let mut elsewhere = "  track A2 audio\n    clip bad seq=n1 src=0f at=0f dur=24f\n".to_owned();
+    for level in 1..=20 {
+        let source = if level == 20 {
+            "media=a".to_owned()
+        } else {
+            format!("seq=n{}", level + 1)
+        };
+        elsewhere.push_str(&format!(
+            "sequence n{level} rate=24 size=64x64 audio=48000\n  track B1 audio\n    clip n{level}c {source} src=0f at=0f dur=24f\n"
+        ));
+    }
+    let heard = frame(&reacting(&wav_path, "", &elsewhere), 12).rgba[0];
+    assert!(
+        heard > 100,
+        "audio(A1) is heard past a fault on A2, got luma={heard}"
+    );
+}
