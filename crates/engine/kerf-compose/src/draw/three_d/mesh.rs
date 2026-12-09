@@ -808,6 +808,25 @@ impl Mesh {
         mesh
     }
 
+    /// The mesh of a `gen=mesh` clip at rest, where [`PackedMeshTris::canonical`] has its
+    /// places: a file's as the file has it before any animation, skin or morph moves it, and a
+    /// shape as its numbers make it; either fitted and sized as at the clip's first frame. It is
+    /// the same at every frame, and has the triangles [`Mesh::of`] has then, corner for corner.
+    pub(in crate::draw) fn at_rest(clip: &Clip) -> Self {
+        let first = clip.start;
+        let Some(path) = file_of(clip) else {
+            return Self::of(clip, first);
+        };
+        let Ok(read) = loaded(&path) else {
+            return Self::new();
+        };
+        let height = generated(Catalog::builtin().fx("mesh"), clip, "height", first)
+            .and_then(|value| value.as_number())
+            .unwrap_or(0.0)
+            .max(0.0);
+        Self::fitted(&read, height, [1.0; 3], None, None)
+    }
+
     /// Whether its surface closes round it: a file's mesh none of whose edges is open, and a
     /// box, a ball, or a cylinder, which are made closed, unless it has no size one way and
     /// so nothing inside it.
@@ -906,7 +925,7 @@ impl Mesh {
 
     /// Interpolated per-vertex `KernelDomain::Surface` linear RGB color at barycentric `shares`
     /// of `triangle`, multiplied by `part`'s baseColor texture when present (matching GPU
-    /// `depth.wgsl` `raster_lit` interpolation).
+    /// `depth.wgsl` `shade_pbr` interpolation).
     fn surface_color(
         &self,
         part: &Part,
@@ -1137,7 +1156,7 @@ impl BakedSpecular<'_> {
     /// faces, turned toward the eye. None where the part has no such picture or the lobe sends
     /// nothing. It is the shot's own light: what draws the part adds it to the part's color
     /// after the scene's lights, and as it is where the part takes none (`depth.wgsl`'s
-    /// `raster_lit` does the same).
+    /// `shade_pbr` does the same).
     ///
     /// The picture is read where the part's own is, at the size its own texels ask
     /// ([`analytical_mip_lod`]); where a triangle has no area on the screen to ask by, at the
@@ -1742,7 +1761,7 @@ fn reach(corners: &OnScreen, (across, down): (usize, usize)) -> Option<[usize; 4
 }
 
 /// Exact per-pixel perspective-correct screen-space UV Jacobian mipmap LOD matching
-/// `kerf-gpu/src/depth.wgsl::raster_lit` (`1 output pixel = SAMPLES = 2.0 subpixel units`).
+/// `kerf-gpu/src/raster_tex.wgsl::raster_lod` (`1 output pixel = SAMPLES = 2.0 subpixel units`).
 fn analytical_mip_lod(
     screen: &OnScreen,
     tri_uvs: [[f64; 2]; 3],
@@ -4279,10 +4298,16 @@ pub(in crate::draw) struct PackedMeshTris {
     pub max_nodes: u32,
     /// Optional packed mipmapped albedo textures for textured glTF parts in this batch.
     pub textures: Option<PackedRasterTextures>,
-    /// Per-part material table referenced via 1-based `mat_slot = owns >> 4` in `raster_lit`:
+    /// Per-part material table referenced via 1-based `mat_slot = owns >> 4` by the rasterizer:
     /// a lit part's own PBR numbers and any part's baked specular picture, laid out as
     /// [`kerf_gpu::depth::RASTER_MATERIAL_FLOATS`] says.
     pub part_materials: Vec<[f32; kerf_gpu::depth::RASTER_MATERIAL_FLOATS]>,
+    /// Where asked for, [`kerf_raster::zbuf::CANON_FLOATS`] floats for each triangle of `tris`:
+    /// its corners' places on its mesh at rest ([`Mesh::at_rest`]) in the mesh's own space (x
+    /// right, y down, z away, in frame heights, about the middle of its box), then the number of
+    /// the mesh's own triangle it is of, as the bits of a float. A mesh whose rest has other
+    /// corners than it has then has `NaN` places. Empty where not asked for.
+    pub canonical: Vec<f32>,
 }
 
 /// True when `plan`'s mesh can be shaded faithfully through the CPU-G-buffer -> GPU `shade_gbuffer`
@@ -4318,8 +4343,9 @@ pub(in crate::draw) fn can_gpu_gbuffer(scene: &Scene, plan: &ClipPlan, at: Time)
 /// All procedural solids (`box`, `ball`, `cylinder`, `car`, `human`, `room`), flat-colored glTFs,
 /// vertex-colored glTFs, and mipmapped PBR-textured opaque / `alphaMode=MASK` glTFs (without
 /// `COLOR_0` vertex alpha) qualify for GPU `raster_lit`. `alphaMode=BLEND` (sorted transparency),
-/// `MASK` guide passes (`raster_guide.wgsl` does not bind `raster_tex`), and atlases exceeding
-/// `max_storage_bytes` fall back to exact CPU rasterization.
+/// `MASK` guide passes, and atlases exceeding `max_storage_bytes` fall back to exact CPU
+/// rasterization. (The GPU guides read the visibility buffer the picture does, which `MASK` cuts
+/// by alpha, but they have not been checked against the CPU's for `MASK` parts.)
 pub(in crate::draw) fn can_gpu_raster(
     plan: &ClipPlan,
     _at: Time,
@@ -4383,6 +4409,7 @@ pub(in crate::draw) fn pack_gpu_tris(
     (w, h): (usize, usize),
     next_motion: Option<(&Scene, &[Placement])>,
     include_surface: bool,
+    canonical: bool,
 ) -> PackedMeshTris {
     let has_motion = next_motion.is_some();
     if specs.is_empty() || w == 0 || h == 0 {
@@ -4398,6 +4425,7 @@ pub(in crate::draw) fn pack_gpu_tris(
             max_nodes: 0,
             textures: None,
             part_materials: Vec::new(),
+            canonical: Vec::new(),
         };
     }
 
@@ -4423,6 +4451,19 @@ pub(in crate::draw) fn pack_gpu_tris(
             (mesh, space, points, normals)
         })
         .collect();
+    // Each mesh's corners at rest, where it has as many then as it has now.
+    let rests: Vec<Option<Vec<Vector>>> = if canonical {
+        specs
+            .par_iter()
+            .zip(&moments)
+            .map(|((plan, _, _), (mesh, _, _, _))| {
+                let rest = Mesh::at_rest(&plan.clip);
+                (rest.points.len() == mesh.points.len()).then_some(rest.points)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let gpu_for_surface = include_surface
         .then(|| {
             specs
@@ -4622,7 +4663,7 @@ pub(in crate::draw) fn pack_gpu_tris(
         dy < 0.0 || (dy == 0.0 && dx > 0.0)
     };
 
-    let chunks: Vec<(Vec<f32>, [u64; 3])> = specs
+    let chunks: Vec<(Vec<f32>, Vec<f32>, [u64; 3])> = specs
         .par_iter()
         .zip(moments.par_iter())
         .enumerate()
@@ -4632,6 +4673,7 @@ pub(in crate::draw) fn pack_gpu_tris(
                 let par_inner = specs.len() == 1 && mesh_tris.len() >= 1_024;
                 let space_flipped = dot(cross(space.x, space.y), space.z) < 0.0;
                 let spec_surface = surface_colors[spec_i].as_deref();
+                let spec_rest = rests.get(spec_i).and_then(Option::as_deref);
                 let to_seen = |point: &Vector| -> Vector {
                     let from = minus(*point, scene.camera.eye);
                     [
@@ -4673,8 +4715,11 @@ pub(in crate::draw) fn pack_gpu_tris(
                     spec_atlas_idx[spec_i].map(|idx| (&unique_atlases[idx], atlas_level_base[idx]));
                 let part_slots = &spec_part_slots[spec_i];
 
-                let pack_range = |start: usize, tris_slice: &[[u32; 3]]| -> (Vec<f32>, [u64; 3]) {
+                let pack_range = |start: usize,
+                                  tris_slice: &[[u32; 3]]|
+                 -> (Vec<f32>, Vec<f32>, [u64; 3]) {
                     let mut out = Vec::with_capacity(tris_slice.len() * stride as usize);
+                    let mut canon = Vec::new();
                     let mut node_budget = no_nodes;
                     for (offset, tri) in tris_slice.iter().enumerate() {
                         let tri_i = start + offset;
@@ -4883,6 +4928,15 @@ pub(in crate::draw) fn pack_gpu_tris(
                                 area as f32,
                                 owns_f32,
                             ]);
+                            if canonical {
+                                for v in [&v0, &v1, &v2] {
+                                    let at = spec_rest.map_or([f64::NAN; 3], |rest| {
+                                        mix3(&tri.map(|corner| rest[corner as usize]), v.2.of)
+                                    });
+                                    canon.extend(at.map(|value| value as f32));
+                                }
+                                canon.push(f32::from_bits(tri_i as u32));
+                            }
                             if has_motion {
                                 if let Some(ref tl) = tri_later {
                                     let l0 = mix3(tl, v0.2.of);
@@ -4950,25 +5004,27 @@ pub(in crate::draw) fn pack_gpu_tris(
                             }
                         }
                     }
-                    (out, node_budget)
+                    (out, canon, node_budget)
                 };
 
                 if par_inner {
                     const CHUNK: usize = 512;
-                    let sub_chunks: Vec<(Vec<f32>, [u64; 3])> = mesh_tris
+                    let sub_chunks: Vec<(Vec<f32>, Vec<f32>, [u64; 3])> = mesh_tris
                         .par_chunks(CHUNK)
                         .enumerate()
                         .map(|(chunk_i, slice)| pack_range(chunk_i * CHUNK, slice))
                         .collect();
-                    let total_f: usize = sub_chunks.iter().map(|(v, _)| v.len()).sum();
+                    let total_f: usize = sub_chunks.iter().map(|(v, _, _)| v.len()).sum();
                     let total_n = sub_chunks
                         .iter()
-                        .fold(no_nodes, |all, (_, n)| summed(all, *n));
+                        .fold(no_nodes, |all, (_, _, n)| summed(all, *n));
                     let mut out = Vec::with_capacity(total_f);
-                    for (sub, _) in sub_chunks {
+                    let mut canon = Vec::new();
+                    for (sub, sub_canon, _) in sub_chunks {
                         out.extend_from_slice(&sub);
+                        canon.extend_from_slice(&sub_canon);
                     }
-                    (out, total_n)
+                    (out, canon, total_n)
                 } else {
                     pack_range(0, mesh_tris)
                 }
@@ -4976,8 +5032,10 @@ pub(in crate::draw) fn pack_gpu_tris(
         )
         .collect();
 
-    let total_floats: usize = chunks.iter().map(|(v, _)| v.len()).sum();
-    let nodes = chunks.iter().fold(no_nodes, |all, (_, n)| summed(all, *n));
+    let total_floats: usize = chunks.iter().map(|(v, _, _)| v.len()).sum();
+    let nodes = chunks
+        .iter()
+        .fold(no_nodes, |all, (_, _, n)| summed(all, *n));
     let tile_shift = kerf_gpu::depth::raster_tile_shift(nodes);
     let total_nodes = kerf_gpu::depth::RASTER_TILE_SHIFTS
         .iter()
@@ -4985,8 +5043,10 @@ pub(in crate::draw) fn pack_gpu_tris(
         .find_map(|(shift, nodes)| (*shift == tile_shift).then_some(nodes))
         .unwrap_or(0);
     let mut tris = Vec::with_capacity(total_floats);
-    for (chunk, _) in chunks {
+    let mut canon = Vec::new();
+    for (chunk, chunk_canon, _) in chunks {
         tris.extend_from_slice(&chunk);
+        canon.extend_from_slice(&chunk_canon);
     }
     PackedMeshTris {
         tris,
@@ -4995,6 +5055,7 @@ pub(in crate::draw) fn pack_gpu_tris(
         max_nodes: u32::try_from(total_nodes).unwrap_or(u32::MAX),
         textures,
         part_materials,
+        canonical: canon,
     }
 }
 

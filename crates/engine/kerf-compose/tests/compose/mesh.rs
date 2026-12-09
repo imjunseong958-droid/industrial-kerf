@@ -1,7 +1,7 @@
 //! A clip whose picture is a mesh: a thing with every side it has, placed and seen as a clip in
 //! depth is, in the picture and in its passes.
 
-use kerf_compose::{ComposeOptions, Compositor, Frame, Pass};
+use kerf_compose::{Accel, ComposeOptions, Compositor, Frame, MeshAovs, Pass, SurfacePixel};
 use kerf_lang::parse_document;
 use kerf_model::{Catalog, Rate};
 
@@ -887,6 +887,28 @@ fn posed(
     .map_err(|error| error.to_string())
 }
 
+/// [`posed`] in pictures, drawn where `accel` says.
+fn posed_on(folder: &std::path::Path, name: &str, set: &str, accel: Accel) -> Compositor {
+    let mut project = parse_document(
+        &format!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip thing gen=mesh@1 at=0f dur=48f\n      set file=\"{name}\" height=0.5 {set}\n"
+        ),
+        Catalog::builtin(),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:?}"))
+    .project;
+    project.resolve_paths(Catalog::builtin(), folder);
+    Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel,
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("composes")
+}
+
 const SUN: &str = "  track V2 video\n    clip sun gen=light@1 at=0f dur=24f\n      set kind=directional x=1 y=0 z=0.3\n";
 const SCENE: &str = "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}]";
 
@@ -1161,11 +1183,10 @@ fn a_files_animation_moves_its_nodes_as_the_clip_runs_or_as_its_seconds_say() {
     );
 }
 
-#[test]
-fn a_skin_bends_a_mesh_with_its_bones() {
-    let folder = tempfile::tempdir().expect("a folder");
-    // A sheet whose left corners are one bone's and whose right corners are another's, which
-    // goes up by the sheet's height in a second. Its corners go round from the top left.
+/// `bends.glb` in `folder`: a sheet whose left corners are one bone's and whose right corners
+/// are another's, which goes up by the sheet's height in a second of its animation `lift`. Its
+/// corners go round from the top left.
+fn bending_sheet(folder: &std::path::Path) {
     let mut file = Writing::default();
     let (points, indices) = file.sheet();
     let joints = file.accessor(
@@ -1178,7 +1199,7 @@ fn a_skin_bends_a_mesh_with_its_bones() {
     let times = file.floats(1, &[0.0, 1.0]);
     let places = file.floats(3, &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
     file.glb(
-        folder.path(),
+        folder,
         "bends.glb",
         &format!(
             concat!(
@@ -1191,6 +1212,12 @@ fn a_skin_bends_a_mesh_with_its_bones() {
             points, joints, weights, indices, times, places
         ),
     );
+}
+
+#[test]
+fn a_skin_bends_a_mesh_with_its_bones() {
+    let folder = tempfile::tempdir().expect("a folder");
+    bending_sheet(folder.path());
     for pass in [Pass::Picture, Pass::Ids, Pass::Depth] {
         let drawn = posed(folder.path(), "bends.glb", "animation=\"lift\"", "", pass).unwrap();
         // At rest it is the sheet: 180 across and 90 down about the middle.
@@ -1209,6 +1236,88 @@ fn a_skin_bends_a_mesh_with_its_bones() {
         );
         assert!(lit(&bent, 245, 20) && !lit(&bent, 245, 60));
         assert!(lit(&bent, 75, 120) && !lit(&bent, 75, 30));
+    }
+}
+
+#[test]
+fn a_place_on_a_mesh_at_rest_stays_with_its_surface_where_a_skin_moves_it() {
+    let folder = tempfile::tempdir().expect("a folder");
+    bending_sheet(folder.path());
+    let aovs = |accel: Accel, frame: i64| {
+        posed_on(folder.path(), "bends.glb", "animation=\"lift\"", accel)
+            .mesh_aovs(Rate::FPS_24.time_of(frame), 1.0)
+    };
+    let (rest, bent) = (aovs(Accel::Never, 0), aovs(Accel::Never, 24));
+    assert_eq!(rest.clips, ["thing"]);
+    let covered = |aovs: &MeshAovs| {
+        let pixels = &aovs.pixels;
+        (0..pixels.h)
+            .flat_map(|y| (0..pixels.w).map(move |x| (x, y)))
+            .map(|(x, y)| ((x, y), pixels.at(x, y)))
+            .filter(|(_, pixel)| pixel.triangle.is_some())
+            .collect::<Vec<_>>()
+    };
+    let less = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let far = |a: [f32; 3], b: [f32; 3]| less(a, b).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let (at_rest, now) = (covered(&rest), covered(&bent));
+    // The sheet, 180 by 90 pixels, and both its triangles, each pixel the clip's.
+    assert!(
+        (15_000..17_000).contains(&at_rest.len()),
+        "{}",
+        at_rest.len()
+    );
+    for (_, pixel) in at_rest.iter().chain(&now) {
+        assert_eq!(pixel.entity, Some(0));
+        assert!(pixel.primitive.is_some_and(|primitive| primitive < 2));
+    }
+    // At rest the world has each place on the sheet moved as one: by the same everywhere.
+    let place = |pixel: &SurfacePixel| pixel.canonical.expect("a place at rest");
+    let moved = less(at_rest[0].1.world, place(&at_rest[0].1));
+    for (_, pixel) in &at_rest {
+        assert!(far(less(pixel.world, place(pixel)), moved) < 1e-4);
+    }
+    // Bent, the right side is up in the world, by as much as the sheet is tall, while every
+    // place on the sheet it shows is one the sheet has at rest.
+    let (_, up) = now
+        .iter()
+        .find(|((x, y), _)| (*x, *y) == (245, 20))
+        .expect("the bent sheet's right side");
+    let (_, there) = at_rest
+        .iter()
+        .min_by(|a, b| far(place(&a.1), place(up)).total_cmp(&far(place(&b.1), place(up))))
+        .expect("the sheet at rest");
+    assert!(far(place(there), place(up)) < 0.01);
+    assert!(there.world[1] - up.world[1] > 0.3, "{there:?} {up:?}");
+    let reach = at_rest
+        .iter()
+        .fold([f32::MAX, f32::MIN, f32::MAX, f32::MIN], |r, (_, p)| {
+            let at = place(p);
+            [
+                r[0].min(at[0]),
+                r[1].max(at[0]),
+                r[2].min(at[1]),
+                r[3].max(at[1]),
+            ]
+        });
+    for (_, pixel) in &now {
+        let at = place(pixel);
+        assert!(at[0] >= reach[0] - 0.01 && at[0] <= reach[1] + 0.01);
+        assert!(at[1] >= reach[2] - 0.01 && at[1] <= reach[3] + 0.01);
+    }
+    // The GPU, where there is one, reads its own visibility buffer to the same numbers.
+    if kerf_gpu::shared().is_some() {
+        for (frame, cpu) in [(0, &rest), (24, &bent)] {
+            let gpu = aovs(Accel::Always, frame);
+            assert_eq!(gpu.clips, cpu.clips);
+            let worst = gpu
+                .pixels
+                .words
+                .iter()
+                .zip(&cpu.pixels.words)
+                .filter(|(g, c)| g != c)
+                .count();
+            assert_eq!(worst, 0, "{worst} words differ at frame {frame}");
+        }
     }
 }
 
