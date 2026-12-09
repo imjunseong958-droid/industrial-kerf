@@ -290,6 +290,54 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
         "{did:?}"
     );
 
+    // Forty files of twelve seconds, each read from 11 seconds in and then from 1: the decode
+    // that reaches block 1 of each keeps the block 0 it passes. Forty files' blocks, one
+    // scratch file.
+    let twelve = dir.path().join("twelve.mkv");
+    let source = "anoisesrc=color=pink:sample_rate=48000:seed=13:amplitude=0.3:d=12";
+    let made = run(
+        ffmpeg,
+        &[
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            source,
+            "-ac",
+            "2",
+            "-c:a",
+            "flac",
+            twelve.to_str().expect("UTF-8"),
+        ],
+    );
+    assert!(made.is_some(), "FFmpeg makes the file");
+    let short = decoded(&twelve);
+    let (mut files, mut clips) = (String::new(), "  track A1 audio\n".to_owned());
+    for file in 0..40 {
+        let path = dir.path().join(format!("twelve{file}.mkv"));
+        std::fs::copy(&twelve, &path).expect("a copy");
+        files.push_str(&media(&format!("t{file}"), &path));
+        clips.push_str(&format!(
+            "    clip a{file} media=t{file} src=275f at={}f dur=12f\n\
+             \x20   clip b{file} media=t{file} src=25f at={}f dur=12f\n",
+            24 * file,
+            24 * file + 12
+        ));
+    }
+    let before = sound_decodes();
+    let heard = mixed(&project(&files, &clips), dir.path(), &cancel).expect("the mix");
+    let did = since(before);
+    let piece = |from: usize| &short[from * 2 * RATE / 25..(from + 12) * 2 * RATE / 25];
+    assert!(heard == [piece(275), piece(25)].concat().repeat(40));
+    assert_eq!((did.streams, did.streamed), (40, 80), "{did:?}");
+    assert_eq!(
+        (did.scratch_files, did.scratch_bytes),
+        (1, 40 * BLOCK_BYTES),
+        "{did:?}"
+    );
+
     // Out of order: from 41, 11, 31 and 1 seconds in, two seconds each. The decode that reaches
     // block 4 keeps blocks 0, 1 and 3, one after another in its scratch file, which is as long
     // as they are, with no room left for block 2.
@@ -402,7 +450,7 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     // end, and then five across the third's. Past the eighth file a decode no clip reads now is
     // stopped for the next, once it has read on to keep what its next clip reads, so that it
     // does not start again: each file is decoded once as far as it is read, blocks 0 to 3, forty
-    // in all, however many files take turns. Each has one scratch file, however long it is.
+    // in all, however many files take turns. What they keep is in one scratch file.
     let before = sound_decodes();
     let mut clips = "  track A1 audio\n".to_owned();
     for (round, from) in [7, 27].into_iter().enumerate() {
@@ -422,7 +470,7 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     .concat();
     assert!(heard == turns, "each copy's pieces");
     assert_eq!((did.streams, did.streamed), (10, 40), "{did:?}");
-    assert!(did.scratch_files <= 10, "{did:?}");
+    assert_eq!(did.scratch_files, 1, "{did:?}");
 
     // Kept: a render of three seconds from 45 seconds in keeps the block it reads, not the four
     // its decode passes on the way.

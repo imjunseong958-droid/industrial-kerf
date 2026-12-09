@@ -1179,8 +1179,7 @@ pub fn program_sound(
     let frames = kerf_core::program::samples(duration).max(0) as u64;
     let (scratch, decodes) = decodes_for(&CacheFolder::Default, false, cancellation);
     let file = sound_scratch(scratch.as_deref())?;
-    let name = crate::mixed::name(&program, 0, frames, &[])
-        .ok_or_else(|| EngineError::msg("a file the sound reads cannot be read"))?;
+    let name = crate::mixed::name(&program, 0, frames, &[]).map_err(EngineError::msg)?;
     let mut argv = vec![resolve_ffmpeg_bin().to_owned()];
     argv.extend(crate::kept_sound::raw_input());
     let path = argv.len();
@@ -1487,7 +1486,7 @@ fn composited_render(
                 .to_owned()];
             encoded.extend(codec.iter().cloned());
             encoded.extend(wrap.iter().cloned());
-            crate::mixed::name(&whole.program, whole.from, whole.frames, &encoded)
+            crate::mixed::name(&whole.program, whole.from, whole.frames, &encoded).ok()
         }
         (None, Some(args)) => sound_name(args),
         (None, None) => None,
