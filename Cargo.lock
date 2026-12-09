@@ -4011,7 +4011,6 @@ name = "kerf-kernel"
 version = "0.1.8"
 dependencies = [
  "kerf-geom",
- "kerf-raster",
 ]
 
 [[package]]
@@ -4411,7 +4410,6 @@ name = "kerf-world"
 version = "0.1.8"
 dependencies = [
  "kerf-geom",
- "kerf-kernel",
  "kerf-media",
  "kerf-raster",
  "png 0.18.1",

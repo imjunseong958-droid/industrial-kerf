@@ -11,6 +11,3 @@ workspace = true
 
 [dependencies]
 kerf-geom = { path = "../../core/kerf-geom" }
-
-[dev-dependencies]
-kerf-raster = { path = "../kerf-raster" }

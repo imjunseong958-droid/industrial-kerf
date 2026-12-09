@@ -1,6 +1,6 @@
 [package]
 name = "kerf-raster"
-description = "f32 premultiplied RGBA images for the raster effects (from EffectCraft): sampling, blurs, KLT tracking, and optical flow (rayon-parallel)"
+description = "f32 premultiplied RGBA images for the raster effects (from EffectCraft): sampling, EWA resampling, blurs and blur pyramids, KLT tracking, and optical flow (rayon-parallel)"
 version.workspace = true
 edition.workspace = true
 license = "MIT OR Apache-2.0"

@@ -59,7 +59,7 @@ pub use specular::evaluate_rank2_atlas;
 pub use vdtm::{render_vdtm_view, VdtmConfig, VdtmMeshRef, VdtmResult};
 
 use hole_fill::{fill_holes_anisotropic, fill_holes_isotropic};
-use kerf_kernel::spatial::{sample_ewa_taps, PullbackMetric};
+use kerf_raster::ewa::{sample_ewa_taps, PullbackMetric};
 use math::{
     camera_pullback_jacobian, clamp_metric_f32, compute_trust_u8, cross3, dot3, edge2d,
     fuse_multiview_huber, linear_to_srgb_u8, luma709, metric_from_jacobian, norm3, sub3,
