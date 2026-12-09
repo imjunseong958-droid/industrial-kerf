@@ -1095,6 +1095,38 @@ class WorldJsonOfBefore(WorldCase):
 
 
 class RoundTrips(WorldCase):
+    def test_a_carried_object_keyed_between_its_keys_comes_back_as_it_was(self):
+        """A mesh on a moving parent, keyed off its parent's keys and eased, is written keyed on
+        every frame where the engine would otherwise carry it elsewhere than the world has it:
+        loading that and saving it, or reading it into the world that wrote it and saving that,
+        writes the same document, and the world keeps its own keys and easing."""
+        world = World(size=(320, 180), fps=10, duration_s=2.0, out_dir=self.tmp / "w")
+        box = Scene3D("box")
+        box.box((0.3, 0.3, 0.3))
+        parent = world.add_scene3d("p", box, height=0.2).set_scale(1.3)
+        child = world.add_scene3d("c", box, height=0.1, parent=parent)
+        for t, x, turn in ((0.0, -0.2, 0.0), (1.0, 0.1, 40.0), (2.0, 0.3, 90.0)):
+            parent.set_pose(x, 0.0, 0.2, rx=turn / 2, ry=turn, rz=turn, at=t)
+        for t in (0.0, 0.5, 2.0):
+            there = parent.effective_pose_at(t) @ SE3.from_kerf_euler_deg(10.0 + 20.0 * t, 20.0, 30.0, (0.1, 0.0, 0.0))
+            rx, ry, rz = there.to_kerf_euler_deg()
+            child.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+        child._pose_easing = {0: {"x": "ease-in"}, 5: {"x": "ease-out"}}
+        world.save()
+        doc = world.out_dir / "project.kerf"
+        first = doc.read_text(encoding="utf-8")
+        self.assertGreater(first.count("f:"), 3 * 21, "the carried mesh is keyed between its keys")
+        loaded = World.load(world.out_dir)
+        assert_worlds_equal(world, loaded)
+        got = loaded._objects["c"]
+        self.assertEqual(got._pose_easing, child._pose_easing)
+        self.assertEqual([t for t, _ in got.delta_track], [t for t, _ in child.delta_track])
+        loaded.save()
+        self.assertEqual(doc.read_text(encoding="utf-8"), first)
+        world.sync_from_project(doc)
+        self.assertEqual(child._pose_easing, {0: {"x": "ease-in"}, 5: {"x": "ease-out"}})
+        self.assertEqual(len(child.delta_track), 3)
+
     def test_random_worlds_come_back_equal_and_saving_them_again_changes_nothing(self):
         """For any world, `load(save(w))` equals `w`, and saving the loaded world changes no file."""
         for seed in range(150):
@@ -1405,6 +1437,46 @@ def _normal_zeros(value):
     return value
 
 
+def _lit(png: Path) -> set[tuple[int, int]]:
+    """The pixels of a matte `kerf frame --matte` wrote that are more than half on, as
+    `(x, y)`: an 8-bit grey, grey-and-alpha, RGB or RGBA PNG, read with the standard library."""
+    import struct
+    import zlib
+
+    data = png.read_bytes()
+    pos, chunks = 8, []
+    while pos < len(data):
+        (length,) = struct.unpack(">I", data[pos : pos + 4])
+        chunks.append((data[pos + 4 : pos + 8], data[pos + 8 : pos + 8 + length]))
+        pos += 12 + length
+    width, height, depth, color = struct.unpack(">IIBB", chunks[0][1][:10])
+    assert depth == 8 and color in (0, 2, 4, 6), (depth, color)
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[color]
+    raw = zlib.decompress(b"".join(body for kind, body in chunks if kind == b"IDAT"))
+    stride = width * channels
+    rows: list[bytearray] = []
+    prev = bytearray(stride)
+    for y in range(height):
+        kind, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
+        for i in range(stride):
+            left = row[i - channels] if i >= channels else 0
+            up = prev[i]
+            corner = prev[i - channels] if i >= channels else 0
+            if kind == 1:
+                row[i] = (row[i] + left) & 0xFF
+            elif kind == 2:
+                row[i] = (row[i] + up) & 0xFF
+            elif kind == 3:
+                row[i] = (row[i] + (left + up) // 2) & 0xFF
+            elif kind == 4:
+                p = left + up - corner
+                pa, pb, pc = abs(p - left), abs(p - up), abs(p - corner)
+                row[i] = (row[i] + (left if pa <= pb and pa <= pc else up if pb <= pc else corner)) & 0xFF
+        rows.append(row)
+        prev = row
+    return {(x, y) for y, row in enumerate(rows) for x in range(width) if row[x * channels] > 127}
+
+
 class WithKerf(WorldCase):
     def test_a_videos_cuts_flashes_and_beats_are_the_engines_reading(self):
         """`analyze_video_beats_and_cuts` computes nothing itself: it gives what `kerf index`
@@ -1522,9 +1594,12 @@ class WithKerf(WorldCase):
         """A model whose placed motion moves and turns over two seconds, with an edit keyed at
         one second, is drawn between its keys where `WorldObject.to_world` says: on the path
         the engine takes through the keys the world writes (a cubic through three), not the
-        placed motion and the edit eased each on its own. A red marker of the model is drawn
-        where the same marker, alone and turned as the model is turned there, is drawn when
-        put at that place, in a frame wider than tall and one taller than wide."""
+        placed motion and the edit eased each on its own. So is a model of its own motion on
+        a moving parent, itself on a scaled and turned parent: where the engine carries it
+        through each parent in turn; a model its physics moves has no such place. A red marker
+        of the model is drawn where the same marker, alone and turned as the model is turned
+        there, is drawn when put at that place, in a frame wider than tall and one taller than
+        wide."""
         self.need_kerf()
         if Image is None:
             self.skipTest("Pillow is not installed: a frame cannot be read")
@@ -1537,6 +1612,8 @@ class WithKerf(WorldCase):
         scene.box(size=(0.25, 0.25, 0.25), pos=g, mat=red)
         marker = Scene3D("marker")
         marker.box(size=(0.25, 0.25, 0.25), mat=red)
+        plain = Scene3D("plain")
+        plain.box(size=(0.3, 0.3, 0.3), mat=Material(color="#ffffff", unlit=True))
         for size in ((320, 180), (180, 320)):
             aspect = size[0] / size[1]
             camera = CameraKey.from_eye((0.0, 0.0, -1.4), aspect)
@@ -1549,34 +1626,56 @@ class WithKerf(WorldCase):
                 (2.0, SE3.from_kerf_euler_deg(-20.0, -35.0, 25.0, (0.25, -0.1, 0.9))),
             ]
             marked.offset_se3(0.05, 0.15, -0.15, rx=30.0, ry=20.0, at=1.0)
-            # The engine carries a child by its parent as layers are carried, which is not
-            # worked out: a model on a parent says no place rather than a wrong one.
             rig = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"rig_{size[0]}")
-            holder = rig.add_scene3d("holder", scene, pos=(-0.2, 0.1, 0.4), height=0.35)
-            carried = rig.add_scene3d("carried", marker, pos=(0.3, 0.0, 0.5), height=0.1, parent=holder)
+            rig.camera = WorldCamera([camera], aspect=aspect)
+            base = rig.add_scene3d("base", plain, pos=(0.1, -0.05, 0.6), rot=(15.0, -30.0, 40.0), height=0.2).set_scale(1.3)
+            holder = rig.add_scene3d("holder", plain, height=0.2, parent=base).set_scale(0.8)
+            carried = rig.add_scene3d("carried", scene, height=0.35, parent=holder)
+            for obj in (base, holder):
+                # Nothing for the marker to hide behind.
+                obj.opacity = 0.0
+            for obj in (base, holder, carried):
+                obj.set_material_mode("unlit_footage")
+            for at, (x, y, z, rx, ry, rz) in (
+                (0.0, (-0.15, 0.1, 0.5, 0.0, 20.0, 10.0)),
+                (1.0, (0.05, 0.15, 0.6, -20.0, 10.0, 40.0)),
+                (2.0, (0.2, -0.05, 0.8, 35.0, -25.0, 70.0)),
+            ):
+                holder.set_pose(x, y, z, rx=rx, ry=ry, rz=rz, at=at)
+                there = holder.effective_pose_at(at) @ SE3.from_kerf_euler_deg(25.0 + 30.0 * at, -10.0, 5.0 * at, (0.1, 0.05 * at, -0.05))
+                rx, ry, rz = there.to_kerf_euler_deg()
+                carried.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=at)
+            # A model its physics moves is where the engine works out as it draws: no place.
+            fall = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"fall_{size[0]}")
+            falling = fall.add_scene3d("falling", scene, height=0.35).set_collider("dynamic")
             with self.assertRaises(ValueError):
-                carried.to_world(g)
+                falling.to_world(g)
             moving.save()
+            rig.save()
             least, most = read_glb(marked.glb_path).rest_bounds()
-            for frame in (6, 33):
-                t = frame / 24
-                place = marked.to_world(g, t=t)
-                # Which way the model's own axes point there, said as a turn of the world's.
-                ways = []
-                for axis, sign in ((0, 1.0), (1, -1.0), (2, -1.0)):
-                    step = list(g)
-                    step[axis] += 1.0
-                    d = [b - a for a, b in zip(place, marked.to_world(step, t=t))]
-                    ways.append([sign * v / math.sqrt(sum(c * c for c in d)) for v in d])
-                turn = SE3(R=tuple(tuple(ways[c][r] for c in range(3)) for r in range(3)), t=(0.0, 0.0, 0.0))
-                alone = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"alone_{size[0]}_{frame}")
-                alone.camera = WorldCamera([camera], aspect=aspect)
-                put = alone.add_scene3d("marker", marker, pos=place, rot=turn.to_kerf_euler_deg(), height=0.25 * 0.35 / (most[1] - least[1]))
-                put.set_material_mode("unlit_footage")
-                alone.save()
-                with self.subTest(size=size, frame=frame):
-                    drawn = self.red_middle(moving.out_dir, frame)
-                    self.assertLess(math.dist(drawn, self.red_middle(alone.out_dir)), 1.0)
+            for model, world in ((marked, moving), (carried, rig)):
+                for frame in (6, 33):
+                    t = frame / 24
+                    place = model.to_world(g, t=t)
+                    # Which way the model's own axes point there, said as a turn of the world's.
+                    ways = []
+                    for axis, sign in ((0, 1.0), (1, -1.0), (2, -1.0)):
+                        step = list(g)
+                        step[axis] += 1.0
+                        d = [b - a for a, b in zip(place, model.to_world(step, t=t))]
+                        ways.append([sign * v / math.sqrt(sum(c * c for c in d)) for v in d])
+                    turn = SE3(R=tuple(tuple(ways[c][r] for c in range(3)) for r in range(3)), t=(0.0, 0.0, 0.0))
+                    for point in (g, (0.1, -0.2, 0.3)):
+                        self.assertLess(math.dist(model.from_world(model.to_world(point, t=t), t=t), point), 1e-9)
+                    alone = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"alone_{model.id}_{size[0]}_{frame}")
+                    alone.camera = WorldCamera([camera], aspect=aspect)
+                    tall = 0.25 * 0.35 * model.scale / (most[1] - least[1])
+                    put = alone.add_scene3d("marker", marker, pos=place, rot=turn.to_kerf_euler_deg(), height=tall)
+                    put.set_material_mode("unlit_footage")
+                    alone.save()
+                    with self.subTest(size=size, model=model.id, frame=frame):
+                        drawn = self.red_middle(world.out_dir, frame)
+                        self.assertLess(math.dist(drawn, self.red_middle(alone.out_dir)), 1.0)
 
     def kerf_frame(self, folder: Path, at: int = 0) -> Path:
         """Frame `at` of the project in `folder`, as `kerf frame` draws it."""
@@ -1724,6 +1823,155 @@ class WithKerf(WorldCase):
                     (box, count), (plain_box, plain_count) = drawn["file"], drawn["plain"]
                     self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(box, plain_box)), (box, plain_box))
                     self.assertLess(abs(count - plain_count), 0.03 * plain_count, (count, plain_count))
+
+    def test_a_parented_mesh_is_drawn_where_the_world_composes_it_on_and_between_keys(self):
+        """A mesh with a parent is where the world puts it, `parent_world * child_local`: the
+        engine draws it on the very pixels it draws an object with no parent on, set at those
+        world poses in a world of its own, on its keys and between them, on wide, tall and
+        square frames, whether its parent moves, turning every way, or holds still, and when
+        that parent, tilted and panned, has a parent of its own that rolls."""
+        self.need_kerf()
+
+        def model(kind: str) -> Scene3D:
+            # Lopsided, so that a turn the world and the engine disagree on shows in its matte.
+            scene = Scene3D(kind)
+            scene.box((1.0, 0.3, 0.3), pos=(0.2, 0.0, 0.0))
+            scene.sphere(0.3, pos=(-0.4, 0.3, 0.2))
+            return scene
+
+        moving = [
+            (0.0, (-0.25, 0.05, 0.0), (0.0, 0.0, 0.0)),
+            (1.0, (0.15, -0.1, 0.3), (20.0, 35.0, 40.0)),
+            (2.0, (0.3, 0.1, -0.1), (-15.0, 60.0, 90.0)),
+        ]
+        still = [(0.0, (0.1, -0.05, 0.1), (25.0, 30.0, 50.0))]
+        local = SE3.from_kerf_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05))
+        between = SE3.from_kerf_euler_deg(60.0, 25.0, -10.0, (-0.1, 0.12, 0.08))
+        for size in ((320, 180), (180, 320), (240, 240)):
+            for name, parent_keys in (("moving", moving), ("still", still), ("nested", moving)):
+                with self.subTest(size=size, parent=name):
+                    folder = self.tmp / f"{name}_{size[0]}x{size[1]}"
+                    held = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
+                    free = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "free")
+                    outer = held.add_scene3d("rig", model("rig"), height=0.2)
+                    inner = held.add_scene3d("arm", model("arm"), height=0.1, parent=outer)
+                    parent = inner if name == "nested" else outer
+                    child = held.add_scene3d("thing", model("thing"), height=0.15, parent=parent)
+                    alone = free.add_scene3d("thing", model("thing"), height=0.15)
+                    # Its parents carry it but draw nothing, so that they hide none of it.
+                    outer.opacity = inner.opacity = 0.0
+                    for t, pos, rot in parent_keys:
+                        outer.set_pose(*pos, rx=rot[0], ry=rot[1], rz=rot[2], at=t)
+                        arm = outer.effective_pose_at(t) @ between
+                        arm_turn = arm.to_kerf_euler_deg()
+                        inner.set_pose(*arm.t, rx=arm_turn[0], ry=arm_turn[1], rz=arm_turn[2], at=t)
+                        there = parent.effective_pose_at(t) @ local
+                        rx, ry, rz = there.to_kerf_euler_deg()
+                        for obj in (child, alone):
+                            obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+                    held.save()
+                    free.save()
+                    for frame in (0, 5, 10, 15, 20):
+                        mattes = []
+                        for world in ("held", "free"):
+                            doc, out = folder / world / "project.kerf", folder / f"{world}_{frame}.png"
+                            self.kerf("frame", str(doc), "--at", f"{frame}f", "--matte", "thing", "--out", str(out))
+                            mattes.append(_lit(out))
+                        drawn, put = mattes
+                        self.assertGreater(len(put), 30, f"frame {frame}")
+                        self.assertGreater(
+                            len(drawn & put) / len(drawn | put),
+                            0.97,
+                            f"frame {frame}: {len(drawn)} px drawn against {len(put)} where the world puts it",
+                        )
+
+    def test_what_a_scaled_parent_carries_is_as_large_and_where_the_world_puts_it_and_a_title_turned_so(self):
+        """A parent's `scale` is its own size, as an object's is: a mesh and a 3D title it
+        carries are drawn on the very pixels a copy of them with no parent is drawn on, set at
+        their world poses in a world of their own, as large as their own `scale` and `size`
+        say; and a title is turned as the world turns it, under a parent turned every way. So is
+        a mesh two parents down, under a scaled mesh, whether the parent between is a mesh of a
+        scale of its own or a title. Each moves in what carries it as well, and is drawn where
+        its copy is on its keys and between them, a title keyed between its parent's keys too,
+        on wide, tall and square frames, whether the parent moves or holds still."""
+        self.need_kerf()
+
+        def model(kind: str) -> Scene3D:
+            scene = Scene3D(kind)
+            scene.box((1.0, 0.3, 0.3), pos=(0.2, 0.0, 0.0))
+            scene.sphere(0.3, pos=(-0.4, 0.3, 0.2))
+            return scene
+
+        moving = [
+            (0.0, (-0.25, 0.05, 0.0), (0.0, 0.0, 0.0)),
+            (1.0, (0.15, -0.1, 0.3), (20.0, 35.0, 40.0)),
+            (2.0, (0.3, 0.1, -0.1), (-15.0, 60.0, 90.0)),
+        ]
+        still = [(0.0, (0.1, -0.05, 0.1), (25.0, 30.0, 50.0))]
+        places = {
+            "thing": SE3.from_kerf_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05)),
+            "sign": SE3.from_kerf_euler_deg(-25.0, 40.0, 10.0, (-0.1, -0.15, 0.08)),
+        }
+        between = SE3.from_kerf_euler_deg(60.0, 25.0, -10.0, (-0.1, 0.12, 0.08))
+        for size in ((320, 180), (180, 320), (240, 240)):
+            for name, parent_keys in (("moving", moving), ("still", still)):
+                for target in ("thing", "sign", "deep", "under_sign"):
+                    with self.subTest(size=size, parent=name, carried=target):
+                        folder = self.tmp / f"{target}_{name}_{size[0]}x{size[1]}"
+                        held = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
+                        free = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "free")
+                        parent = held.add_scene3d("rig", model("rig"), height=0.2).set_scale(1.6)
+                        # Nothing to hide behind, which its copy with no parent does not have.
+                        parent.opacity = 0.0
+                        middle = None
+                        if target == "deep":
+                            middle = held.add_scene3d("arm", model("arm"), height=0.1, parent=parent).set_scale(0.7)
+                        elif target == "under_sign":
+                            middle = held.add_title("arm", "HELLO", size=0.3, parent=parent)
+                        if middle is not None:
+                            middle.opacity = 0.0
+                        if target == "sign":
+                            child = held.add_title("sign", "HELLO", size=0.3, parent=parent)
+                            alone = free.add_title("sign", "HELLO", size=0.3)
+                        else:
+                            child = held.add_scene3d(target, model("thing"), height=0.15, parent=middle or parent).set_scale(0.8)
+                            alone = free.add_scene3d(target, model("thing"), height=0.15).set_scale(0.8)
+                        for t, pos, rot in parent_keys:
+                            parent.set_pose(*pos, rx=rot[0], ry=rot[1], rz=rot[2], at=t)
+                            there = parent.effective_pose_at(t)
+                            if middle is not None:
+                                there = there @ between
+                                rx, ry, rz = there.to_kerf_euler_deg()
+                                middle.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+                            # Moving in what carries it, too.
+                            own = SE3.from_kerf_euler_deg(15.0 * t, -10.0 * t, 20.0 * t, (0.01 * t, -0.01 * t, 0.0))
+                            there = there @ places["sign" if target == "sign" else "thing"] @ own
+                            rx, ry, rz = there.to_kerf_euler_deg()
+                            for obj in (child, alone):
+                                obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+                        if target == "sign" and name == "moving":
+                            # A title keyed between its parent's keys, where the parent is on its
+                            # cubic path through all three.
+                            there = parent.effective_pose_at(0.5) @ places["sign"]
+                            rx, ry, rz = there.to_kerf_euler_deg()
+                            for obj in (child, alone):
+                                obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=0.5)
+                        held.save()
+                        free.save()
+                        frames = (0, 3, 5, 8, 10, 13, 15, 18, 20)
+                        for frame in frames if name == "moving" else (0,):
+                            mattes = []
+                            for world in ("held", "free"):
+                                doc, out = folder / world / "project.kerf", folder / f"{world}_{frame}.png"
+                                self.kerf("frame", str(doc), "--at", f"{frame}f", "--matte", target, "--out", str(out))
+                                mattes.append(_lit(out))
+                            drawn, put = mattes
+                            self.assertGreater(len(put), 30, f"frame {frame}")
+                            self.assertGreater(
+                                len(drawn & put) / len(drawn | put),
+                                0.97,
+                                f"frame {frame}: {len(drawn)} px drawn against {len(put)} where the world puts it",
+                            )
 
     def test_relight_puts_each_light_where_light_rig_puts_it_whatever_the_frames_shape(self):
         """`World.relight` and `Sequence.light_rig` place one rig: in a frame of any shape the
