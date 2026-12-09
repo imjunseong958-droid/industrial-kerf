@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use super::math::{luma709, solve_dense, weighted_median_sorted};
+use super::math::{luma709, weighted_median_sorted, PIVOT_FLOOR};
+use kerf_geom::linalg::solve_gepp_dense;
 
 /// How reference-frame exposure / white-balance drift is harmonized across overlaps before fusion.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -497,7 +498,7 @@ fn solve_channel_laplacian(
             for k in 0..m {
                 lap[k * m + k] += 1e-12;
             }
-            if let Some(sol) = solve_dense(lap, rhs, m) {
+            if let Some(sol) = solve_gepp_dense(lap, rhs, m, PIVOT_FLOOR) {
                 for (k, &node) in free_nodes.iter().enumerate() {
                     if sol[k].is_finite() {
                         log_g[node] = sol[k];

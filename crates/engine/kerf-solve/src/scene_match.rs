@@ -1157,7 +1157,7 @@ fn fisher_weighing(
                 gram[i * m + j] = dot(*a, *b);
             }
         }
-        let (values, vectors) = kerf_track::camera::symmetric_eigen(&gram, m);
+        let (values, vectors) = kerf_geom::linalg::symmetric_eigen(&gram, m);
         for (col, value) in values.iter().enumerate() {
             let px = value.max(0.0).sqrt();
             if px >= FLAT_PX {
@@ -1187,7 +1187,7 @@ fn fisher_weighing(
                     sub_gram[si * ma + sj] = gram[ri * m + rj];
                 }
             }
-            let (sub_values, sub_vectors) = kerf_track::camera::symmetric_eigen(&sub_gram, ma);
+            let (sub_values, sub_vectors) = kerf_geom::linalg::symmetric_eigen(&sub_gram, ma);
             for (col, value) in sub_values.iter().enumerate() {
                 let px = value.max(0.0).sqrt();
                 if px >= FLAT_PX {

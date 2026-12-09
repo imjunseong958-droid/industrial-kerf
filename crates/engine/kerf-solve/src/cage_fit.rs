@@ -40,6 +40,7 @@ use std::f64::consts::PI;
 use std::time::Instant;
 
 use kerf_geom::lie::Quat;
+use kerf_geom::linalg::symmetric_eigen_sweeps;
 
 use super::adjoint_fit::{
     cross3, dot3, eval_reynolds_adjoint, fit_rigid_adjoint, kerf_rotate, mask_bbox_norm,
@@ -700,56 +701,11 @@ fn pose_with(clip_height: f64, aspect: f64, motion: &Motion, pose: [f64; 7]) -> 
     ]
 }
 
-/// The unit eigenvector of a symmetric 4×4 matrix's largest eigenvalue (cyclic Jacobi).
-fn top_eigenvector4(mut a: [[f64; 4]; 4]) -> Q {
-    let mut v = [[0.0f64; 4]; 4];
-    for (i, row) in v.iter_mut().enumerate() {
-        row[i] = 1.0;
-    }
-    for _ in 0..64 {
-        let off: f64 = (0..4)
-            .flat_map(|p| (p + 1..4).map(move |q| (p, q)))
-            .map(|(p, q)| a[p][q] * a[p][q])
-            .sum();
-        if off < 1e-30 {
-            break;
-        }
-        for p in 0..4 {
-            for q in p + 1..4 {
-                let apq = a[p][q];
-                if apq.abs() < 1e-300 {
-                    continue;
-                }
-                let theta = (a[q][q] - a[p][p]) / (2.0 * apq);
-                let t = if theta == 0.0 {
-                    1.0
-                } else {
-                    theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt())
-                };
-                let c = 1.0 / (t * t + 1.0).sqrt();
-                let s = t * c;
-                for row in &mut a {
-                    let (akp, akq) = (row[p], row[q]);
-                    row[p] = c * akp - s * akq;
-                    row[q] = s * akp + c * akq;
-                }
-                for k in 0..4 {
-                    let (apk, aqk) = (a[p][k], a[q][k]);
-                    a[p][k] = c * apk - s * aqk;
-                    a[q][k] = s * apk + c * aqk;
-                }
-                for row in &mut v {
-                    let (vkp, vkq) = (row[p], row[q]);
-                    row[p] = c * vkp - s * vkq;
-                    row[q] = s * vkp + c * vkq;
-                }
-            }
-        }
-    }
-    let top = (0..4)
-        .max_by(|&i, &j| a[i][i].total_cmp(&a[j][j]))
-        .unwrap_or(0);
-    let q = [v[0][top], v[1][top], v[2][top], v[3][top]];
+/// The unit eigenvector of a symmetric 4×4 matrix's largest eigenvalue (cyclic Jacobi, at most
+/// 64 sweeps), with its first component not below zero.
+fn top_eigenvector4(a: [[f64; 4]; 4]) -> Q {
+    let (_, vectors) = symmetric_eigen_sweeps(a.as_flattened(), 4, 64);
+    let q = [vectors[3], vectors[7], vectors[11], vectors[15]];
     let length = dot4(q, q).sqrt().max(1e-300);
     let sign = if q[0] < 0.0 { -1.0 } else { 1.0 };
     q.map(|x| sign * x / length)

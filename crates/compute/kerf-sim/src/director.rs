@@ -82,48 +82,6 @@ fn jacobian_is_usable(jac: &[[f64; 3]; 3]) -> bool {
     norm_sq > 1e-24
 }
 
-/// Solve a 3×3 linear system `A x = b` via Gaussian elimination with partial pivoting.
-fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
-    for col in 0..3 {
-        let mut pivot = col;
-        let mut best = a[col][col].abs();
-        for (row, r_vals) in a.iter().enumerate().skip(col + 1) {
-            if r_vals[col].abs() > best {
-                best = r_vals[col].abs();
-                pivot = row;
-            }
-        }
-        if !best.is_finite() || best < 1e-12 {
-            return None;
-        }
-        if pivot != col {
-            a.swap(col, pivot);
-            b.swap(col, pivot);
-        }
-        let diag = a[col][col];
-        for row in (col + 1)..3 {
-            let factor = a[row][col] / diag;
-            for k in col..3 {
-                a[row][k] -= factor * a[col][k];
-            }
-            b[row] -= factor * b[col];
-        }
-    }
-    let mut x = [0.0; 3];
-    for i in (0..3).rev() {
-        let mut sum = b[i];
-        for k in (i + 1)..3 {
-            sum -= a[i][k] * x[k];
-        }
-        let val = sum / a[i][i];
-        if !val.is_finite() {
-            return None;
-        }
-        x[i] = val;
-    }
-    Some(x)
-}
-
 /// Solve for the initial linear velocity `v0` of `goal.body` so that under the full XPBD world
 /// dynamics (gravity, drag, constraints, and collisions) it arrives at `goal.target_pos` at
 /// `goal.arrive_at`. Uses Levenberg-Marquardt damped shooting with exact 1-pass `Jet64<3>`
@@ -210,7 +168,7 @@ pub fn solve_launch_velocity(
             }
             neg_jtr[i] = -g;
         }
-        let Some(dv) = solve_3x3(jtj, neg_jtr) else {
+        let Some(dv) = kerf_geom::linalg::solve_gepp(jtj, neg_jtr, 1e-12) else {
             damping = (damping * 10.0).min(1e12);
             continue;
         };
