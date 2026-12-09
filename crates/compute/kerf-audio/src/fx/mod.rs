@@ -113,11 +113,12 @@ impl EffectPlan {
         Some(Self { kind, params })
     }
 
-    /// The value of each parameter at `at`.
+    /// The value of each parameter at `at`; 0 for one that is not a number (an expression that
+    /// divides by nought), which each effect then keeps inside its range.
     fn values(&self, at: Time) -> Vec<f64> {
         self.params
             .iter()
-            .map(|param| number(param, at, 0.0))
+            .map(|param| finite(number(param, at, 0.0)))
             .collect()
     }
 
@@ -254,6 +255,25 @@ impl Chain {
             effect.run(frames, at);
             at -= effect.latency() as i64;
         }
+    }
+}
+
+/// `value`, or 0 where it is not a finite number.
+pub(crate) fn finite(value: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+/// What a filter or detector holds, flushed to nought once it has decayed 600 dB below full
+/// scale, far past hearing, before it becomes subnormal and slow to compute with.
+pub(crate) fn flushed(value: f64) -> f64 {
+    if value.abs() < 1e-30 {
+        0.0
+    } else {
+        value
     }
 }
 

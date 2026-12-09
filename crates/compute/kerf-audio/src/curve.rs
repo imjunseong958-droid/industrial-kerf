@@ -18,8 +18,10 @@ pub(crate) fn amplitude(db: f64) -> f64 {
 
 /// The gains of the left and right channel at pan `p`: a cosine law normalized to unity at the
 /// centre, so a pan through the middle neither dips nor jumps,
-/// `L = min(1, √2·cos((p+1)π/4))`, `R = min(1, √2·sin((p+1)π/4))`, `p` clamped to `[-1, 1]`.
+/// `L = min(1, √2·cos((p+1)π/4))`, `R = min(1, √2·sin((p+1)π/4))`, `p` clamped to `[-1, 1]`;
+/// the centre for a `p` that is not a number.
 pub(crate) fn pan(p: f64) -> (f64, f64) {
+    let p = if p.is_nan() { 0.0 } else { p };
     let angle = (p.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::FRAC_PI_4;
     let l = (std::f64::consts::SQRT_2 * angle.cos()).min(1.0);
     let r = (std::f64::consts::SQRT_2 * angle.sin()).min(1.0);

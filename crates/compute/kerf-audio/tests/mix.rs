@@ -2,7 +2,7 @@
 //! that are made-up signals.
 
 use kerf_audio::{Decoded, Library, Mixer, Program, Reader, RATE};
-use kerf_model::{Catalog, Param, Project, Time};
+use kerf_model::{Catalog, Param, Project, Time, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -446,6 +446,41 @@ sequence s1 rate=24 size=64x36 audio=48000
     // The tone comes back where it was, and less of the noise with it.
     let off = rms(under.iter().zip(&tone).map(|(made, tone)| made - tone));
     assert!(off < noise * 0.5, "{off} off the tone, the noise {noise}");
+}
+
+/// A parameter that is not a number (which a document's expressions never give, but a model
+/// made or edited in code can hold) silences the clip whose gain it is, centres the clip whose
+/// pan it is, and leaves an effect in its range; nothing else hears it, not even the filters on
+/// the bus all of them feed.
+#[test]
+fn a_parameter_that_is_not_a_number_stays_where_it_is() {
+    const BUS: &str = "\
+sequence s1 rate=24 size=64x36 audio=48000
+  bus b
+    fx audio.eq3 low=4 high=-3
+    fx audio.compressor threshold_db=-20 ratio=4
+  track A1 audio bus=b
+    clip a1 media=a src=0s at=0s dur=3s
+";
+    let three = format!(
+        "{BUS}  track A2 audio bus=b\n    clip a2 media=b src=0s at=0s dur=3s\n  track A3 audio bus=b\n    clip a3 media=c src=0s at=0s dur=3s\n      fx audio.delay time_ms=90 feedback=0.5 mix=0.4\n"
+    );
+    let nan = || Param::Static(Value::Number(f64::NAN));
+    let mut odd = project(&three);
+    let tracks = &mut odd.sequences[0].tracks;
+    tracks[0].clips[0].props.insert("pan".into(), nan());
+    tracks[1].clips[0].props.insert("gain".into(), nan());
+    tracks[2].clips[0].effects[0]
+        .params
+        .insert("time_ms".into(), nan());
+    let mixed = program(&odd).render(sources(), 0, 3 * RATE as usize);
+    // `a1` in the centre, `a2` silent, `a3`'s delay as short as it goes.
+    let expected = program(&project(&format!(
+        "{BUS}  track A3 audio bus=b\n    clip a3 media=c src=0s at=0s dur=3s\n      fx audio.delay time_ms=1 feedback=0.5 mix=0.4\n"
+    )))
+    .render(sources(), 0, 3 * RATE as usize);
+    assert!(rms(expected.iter().copied()) > 0.05, "it sounds");
+    assert!(mixed == expected);
 }
 
 /// A library that counts the files it opens.

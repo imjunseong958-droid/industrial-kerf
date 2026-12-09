@@ -70,7 +70,7 @@ impl Processor for Compressor {
             } else {
                 self.release
             };
-            self.slope += (level - self.slope) * coefficient;
+            self.slope = super::flushed(self.slope + (level - self.slope) * coefficient);
             let mut gain = 1.0;
             if self.slope > 0.0 && self.slope > detect_at {
                 let slope = self.slope.ln() * 0.5;
@@ -131,7 +131,7 @@ impl Processor for Gate {
             } else {
                 self.release
             };
-            self.slope += (level - self.slope) * coefficient;
+            self.slope = super::flushed(self.slope + (level - self.slope) * coefficient);
             let mut gain = 1.0;
             if self.slope > 0.0 && self.slope < lin_knee_stop {
                 let slope = self.slope.ln();
@@ -379,7 +379,7 @@ impl Processor for Deesser {
                 let offset = 1.0 - sample.abs();
                 let side = usize::from(!channel.flip);
                 let low = &mut channel.low[side];
-                *low = *low * (1.0 - offset * rate) + sample * (offset * rate);
+                *low = super::flushed(*low * (1.0 - offset * rate) + sample * (offset * rate));
                 let ratio = &mut channel.ratio[side];
                 *ratio = if *ratio < sense {
                     (*ratio * attack + sense) / (attack + 1.0)

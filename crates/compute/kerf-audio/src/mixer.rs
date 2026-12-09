@@ -138,12 +138,23 @@ fn sum(inputs: &mut [Node], out: &mut [f32], scratch: &mut Vec<f32>) {
     }
 }
 
+/// The amplitude of a gain in decibels; silence for one that is not a number or is endless (an
+/// expression that divides by nought), which would otherwise stay in every filter after it.
+fn gain_of(db: f64) -> f64 {
+    let factor = amplitude(db);
+    if factor.is_finite() {
+        factor
+    } else {
+        0.0
+    }
+}
+
 /// Gain and pan, read at times counted from `origin`, on frames starting at sample `at`.
 fn level(frames: &mut [f32], at: i64, origin: Time, gain: &Param, pan_param: &Param) {
     match gain {
         Param::Static(Value::Number(db)) => {
             if *db != 0.0 {
-                let factor = amplitude(*db) as f32;
+                let factor = gain_of(*db) as f32;
                 for sample in frames.iter_mut() {
                     *sample *= factor;
                 }
@@ -153,7 +164,7 @@ fn level(frames: &mut [f32], at: i64, origin: Time, gain: &Param, pan_param: &Pa
         gain => {
             for (index, frame) in frames.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let time = time_of(at + index as i64) - origin;
-                let factor = amplitude(number(gain, time, 0.0));
+                let factor = gain_of(number(gain, time, 0.0));
                 frame[0] = (f64::from(frame[0]) * factor) as f32;
                 frame[1] = (f64::from(frame[1]) * factor) as f32;
             }

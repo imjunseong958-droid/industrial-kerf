@@ -88,12 +88,20 @@ impl Biquad {
         self.a2 = a2 / a0;
     }
 
-    /// One sample of channel `channel` through the filter.
+    /// One sample of channel `channel` through the filter. What it holds back is flushed to
+    /// nought once it decays past hearing ([`super::flushed`]), so silence stays cheap.
     pub(crate) fn tick(&mut self, channel: usize, x: f64) -> f64 {
         let [x1, x2, y1, y2] = self.state[channel];
-        let y = self.b0 * x + self.b1 * x1 + self.b2 * x2 - self.a1 * y1 - self.a2 * y2;
+        let y = super::flushed(
+            self.b0 * x + self.b1 * x1 + self.b2 * x2 - self.a1 * y1 - self.a2 * y2,
+        );
         self.state[channel] = [x, x1, y, y1];
         y
+    }
+
+    /// Forget what it has heard.
+    fn reset(&mut self) {
+        self.state = [[0.0; 4]; 2];
     }
 
     pub(crate) fn run(&mut self, frames: &mut [f32]) {
@@ -166,12 +174,18 @@ impl ChannelEq {
 impl Processor for ChannelEq {
     fn set(&mut self, values: &[f64]) {
         let (lowcut, presence) = (values[0], values[1]);
-        self.cutting = lowcut > 0.0;
-        if let Some(filter) = &mut self.lowcut
-            && self.cutting
-        {
-            filter.design(Shape::Highpass, lowcut, 0.0, Width::Q(0.707));
+        let cutting = lowcut > 0.0;
+        if let Some(filter) = &mut self.lowcut {
+            // A low cut turned back on starts afresh, as one put in the chain then would,
+            // not from what it held when it was turned off.
+            if cutting && !self.cutting {
+                filter.reset();
+            }
+            if cutting {
+                filter.design(Shape::Highpass, lowcut, 0.0, Width::Q(0.707));
+            }
         }
+        self.cutting = cutting;
         if let Some(filter) = &mut self.presence {
             filter.design(Shape::Peaking, 3000.0, presence, Width::Q(1.0));
         }
