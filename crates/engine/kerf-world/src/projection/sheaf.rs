@@ -338,20 +338,27 @@ pub(crate) fn solve_sheaf_exposure(
             resid_den += w;
         }
         // For every channel component disconnected from `anchor`, compute the permutation-invariant
-        // mean offset aligning its luminance-anchored members to `luma_fallback`.
-        let mut shift_sum = vec![0.0f64; frame_count];
-        let mut shift_cnt = vec![0usize; frame_count];
+        // mean offset aligning its luminance-anchored members to `luma_fallback`. A component
+        // with none of those is aligned to the luminance of all its members instead, so that
+        // its channels agree with each other where one of them dropped out of an overlap.
+        let mut shift_sum = vec![[0.0f64; 2]; frame_count];
+        let mut shift_cnt = vec![[0usize; 2]; frame_count];
         for f in 0..frame_count {
             let ca = solved.comp_anchor[f];
-            if ca != anchor && luma_anchored[f] {
-                shift_sum[ca] += luma_fallback[f] - solved.log_g[f];
-                shift_cnt[ca] += 1;
+            if ca != anchor {
+                let to_luma = luma_fallback[f] - solved.log_g[f];
+                for slot in [0, 1].into_iter().filter(|&s| s == 1 || luma_anchored[f]) {
+                    shift_sum[ca][slot] += to_luma;
+                    shift_cnt[ca][slot] += 1;
+                }
             }
         }
         for f in 0..frame_count {
             let ca = solved.comp_anchor[f];
-            let base_shift = if ca != anchor && shift_cnt[ca] > 0 {
-                shift_sum[ca] / shift_cnt[ca] as f64
+            let base_shift = if ca == anchor {
+                0.0
+            } else if let Some(slot) = (0..2).find(|&s| shift_cnt[ca][s] > 0) {
+                shift_sum[ca][slot] / shift_cnt[ca][slot] as f64
             } else {
                 0.0
             };

@@ -2528,6 +2528,7 @@ pub fn fit_proxy_track_masks(
     };
 
     let (mut best_loss, before) = eval_loss(&init);
+    let start_loss = best_loss;
     let mut best_p = init.clone();
     let mut best_report = before.clone();
 
@@ -2557,7 +2558,8 @@ pub fn fit_proxy_track_masks(
         }
     };
 
-    let budget = max_evals.max(40);
+    // A certified gauge keeps one drawing of the budget for the pose it holds.
+    let budget = max_evals.max(40) - usize::from(gauge.is_some());
     while evaluations.get() < budget {
         let prev = best_p.clone();
         let mut improved = false;
@@ -2614,7 +2616,7 @@ pub fn fit_proxy_track_masks(
     // The pose found, at the depths the clip was placed at: drawn once more to be sure it draws
     // the same, as it does unless a clip it passes behind sees its depth. The same is up to the
     // rounding of the raster, which moves a pixel of thousands here and there: within a
-    // hundredth of the fit's own loss.
+    // hundredth of the fit's own loss, and never worse than where the fit started.
     if let Some((_, gauge)) = &gauge
         && let Some(held) = gauge.held(&init, &best_p)
         && held != best_p
@@ -2623,7 +2625,7 @@ pub fn fit_proxy_track_masks(
         clamp_vec(&mut kept);
         if kept == held {
             let (loss, rep) = eval_loss(&held);
-            if loss <= best_loss * 1.01 + 1e-9 {
+            if loss <= (best_loss * 1.01 + 1e-9).min(start_loss) {
                 best_p = held;
                 best_report = rep;
             }
@@ -4328,6 +4330,8 @@ mod tests {
             let fit =
                 fit_proxy_track_masks(&coarse, Some("s1"), "car", &targets, knots, scale, 180)
                     .unwrap();
+            // Drawing the held pose comes out of the budget, not on top of it.
+            assert!(fit.evaluations <= 180, "{knots} knots: {fit:?}");
             // Its move from where it was placed has no part along the growing in the metric of
             // the knots' depths, up to the 4 decimals it is reported to.
             let beyond: Vec<f64> = fit.knot_poses.iter().map(|k| k.2 - eye[2]).collect();
