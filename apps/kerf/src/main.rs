@@ -15,6 +15,7 @@ mod agent;
 mod direct;
 mod editor;
 mod files;
+mod kernel_contract;
 mod llm;
 mod making;
 mod media;
@@ -390,7 +391,10 @@ enum Command {
     /// asks render models through (`posterior`), the schemas its world files name, and by
     /// name the `features` a program may look for.
     /// What a script or an SDK checks before relying on it.
-    Contract,
+    Contract {
+        #[command(subcommand)]
+        part: Option<ContractPart>,
+    },
     /// Answer commands written to the input a line at a time, each `{"args": [...], "cwd": "..."}`, with a line of JSON: what the command printed and the code it ended with, or `{"unsupported": true}` for one that has to be started by itself. Ends when its input does. What the Python SDK runs its commands through.
     #[command(hide = true)]
     Worker,
@@ -404,6 +408,20 @@ enum Command {
     Posterior {
         #[command(subcommand)]
         action: posterior::PosteriorAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ContractPart {
+    /// Print the programmable kernel surface as the engine's catalog says it: the operators
+    /// of `kernel.fx`, the parameters of `kernel.fx` and `kernel.transition`, and every
+    /// standard-library kernel with its kind, the effect and `op` that run it, and its
+    /// defaults.
+    Kernel {
+        /// Print the Python module the SDK builds `kerf.kernel` from
+        /// (`sdk/python/kerf/_kernel_catalog.py`) instead of JSON.
+        #[arg(long)]
+        python: bool,
     },
 }
 
@@ -696,8 +714,16 @@ fn run() -> Result<()> {
         Some(Command::Cache {
             action: CacheAction::Clean,
         }) => return direct::run_cache_clean(),
-        Some(Command::Contract) => {
-            crate::say!("{}", contract());
+        Some(Command::Contract { part }) => {
+            match part {
+                None => crate::say!("{}", contract()),
+                Some(ContractPart::Kernel { python: false }) => {
+                    crate::say!("{}", kernel_contract::contract())
+                }
+                Some(ContractPart::Kernel { python: true }) => {
+                    crate::say!("{}", kernel_contract::python())
+                }
+            }
             return Ok(());
         }
         Some(Command::Worker) => return worker::run(),

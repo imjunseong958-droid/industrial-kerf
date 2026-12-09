@@ -36,6 +36,11 @@ try:
 except ImportError:  # the stdlib-only interpreter
     np = None
 
+try:
+    from PIL import Image
+except ImportError:  # the stdlib-only interpreter
+    Image = None
+
 NEEDS_NUMPY = unittest.skipIf(np is None, "NumPy is not installed: label maps cannot be read")
 LEGACY_SUFFIXES = (".json", ".npz", ".png")
 
@@ -2186,6 +2191,103 @@ class KernelAuthoringTests(unittest.TestCase):
         with self.assertRaises(DocumentError) as tr_err:
             compile_check("mix(a, b, unknown_var)", kind="transition", kerf_bin=kerf_bin)
         self.assertIn("unknown_var", str(tr_err.exception))
+
+    def test_the_kernel_surface_is_the_engines_catalog(self):
+        """`kerf.kernel` names every operator and standard-library kernel the engine's catalog
+        has, and no other: `KERNEL_OPS` is its operators, and the kernels of each kind are its
+        kernels of that kind. Where a `kerf` is found, its own `kerf contract kernel` says the
+        same as the module the SDK carries."""
+        from kerf import KERNEL_OPS, STDLIB_EFFECTS, STDLIB_OPTICS, STDLIB_SURFACE, STDLIB_TRANSITIONS
+        from kerf import _kernel_catalog as catalog
+
+        self.assertEqual(KERNEL_OPS, catalog.OPS)
+        by_kind = {"optics": STDLIB_OPTICS, "effect": STDLIB_EFFECTS, "transition": STDLIB_TRANSITIONS, "surface": STDLIB_SURFACE}
+        for kind, ids in by_kind.items():
+            self.assertEqual(sorted(ids), sorted(e[0] for e in catalog.STDLIB if e[1] == kind), kind)
+        self.assertEqual(sum(len(ids) for ids in by_kind.values()), len(catalog.STDLIB))
+        self.assertIn("surface", KERNEL_OPS)
+
+        try:
+            kerf_bin = _find_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+        said = json.loads(subprocess.run([kerf_bin, "contract", "kernel"], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(tuple(said["ops"]), catalog.OPS)
+        self.assertEqual(
+            [(e["id"], e["kind"], e["fx"], e["op"]) for e in said["stdlib"]],
+            [e[:4] for e in catalog.STDLIB],
+        )
+        self.assertEqual([p["name"] for p in said["fx"]["params"]], [p[0] for p in catalog.FX_PARAMS])
+        self.assertEqual([p["name"] for p in said["transition"]["params"]], [p[0] for p in catalog.TRANSITION_PARAMS])
+
+    def test_every_operator_and_kernel_of_the_catalog_is_written_as_the_engine_takes_it(self):
+        """Each operator of the catalog, and each of its standard-library kernels, made through
+        `kerf.kernel` (`Kernel.op`, `Kernel.stdlib`, `Transition.stdlib`) is a document the
+        engine takes; a surface shader is written with `op=surface`, on a mesh."""
+        from kerf import Kernel, Transition, compile_check
+        from kerf import _kernel_catalog as catalog
+
+        made = [(f"op {op}", Kernel.op(op)) for op in catalog.OPS]
+        for kernel_id, kind, _fx, op, _summary, _defaults in catalog.STDLIB:
+            spec = Transition.stdlib(kernel_id) if kind == "transition" else Kernel.stdlib(kernel_id)
+            if op == "surface":
+                self.assertEqual(spec.params, {"op": "surface", "stdlib": kernel_id})
+            made.append((kernel_id, spec))
+        try:
+            kerf_bin = _find_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+        for name, spec in made:
+            with self.subTest(name):
+                self.assertTrue(compile_check(spec, kerf_bin=kerf_bin)["ok"])
+
+    def test_a_surface_shader_written_in_python_draws_on_a_mesh(self):
+        """A surface shader made in Python (inline DSL, or a `surface.*` kernel) is taken by
+        `kerf check` and changes what `kerf frame` draws of a mesh: the inline one paints the
+        ball red, and a red Fresnel rim reddens its edge and leaves its middle."""
+        from kerf import DocumentError, Kernel, Project, compile_check
+
+        with self.assertRaises(ValueError):
+            Kernel.surface()
+        with self.assertRaises(ValueError):
+            Kernel.surface("vec4(1.0)", stdlib="surface.rim_fresnel")
+        with self.assertRaises(ValueError):
+            Kernel.surface(stdlib="grade.filmic")
+        try:
+            kerf_bin = _find_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+        if Image is None:
+            self.skipTest("Pillow is not installed: a frame cannot be read")
+        with self.assertRaises(DocumentError) as refused:
+            compile_check("vec4(no_such_input, 1.0)", kind="surface", kerf_bin=kerf_bin)
+        self.assertIn("no_such_input", str(refused.exception))
+
+        with tempfile.TemporaryDirectory() as td:
+
+            def drawn(name: str, shader: Kernel | None):
+                proj = Project(name, dir=Path(td) / name, size=(160, 90))
+                seq = proj.sequence("main", rate=24)
+                seq.camera("cam", dur="24f")
+                seq.light("key", kind="point", x=-0.4, y=-0.5, z=-0.6, intensity=1.2, dur="24f", track="L1")
+                seq.light("amb", kind="ambient", intensity=0.4, dur="24f", track="L2")
+                ball = seq.mesh("ball", kind="ball", width=0.5, height=0.5, length=0.5, color="#808080", dur="24f")
+                if shader is not None:
+                    ball.fx(shader)
+                self.assertTrue(proj.check()["ok"])
+                return Image.open(proj.frame(Path(td) / f"{name}.png", at="6f")).convert("RGB")
+
+            plain = drawn("plain", None)
+            red = drawn("red", Kernel.surface("vec4(1.0, 0.0, 0.0, base_color.w)"))
+            rim = drawn("rim", Kernel.stdlib("surface.rim_fresnel", p0=2.0, p1=3.0, c0="#ff0000"))
+        middle, edge = (80, 45), (80, 24)
+        r, g, b = red.getpixel(middle)
+        self.assertGreater(r, 150)
+        self.assertLess(max(g, b), 20)
+        self.assertEqual(plain.getpixel(middle)[0], plain.getpixel(middle)[1])
+        self.assertLessEqual(abs(rim.getpixel(middle)[0] - plain.getpixel(middle)[0]), 3)
+        rr, rg, _ = rim.getpixel(edge)
+        self.assertGreater(rr - rg, 60)
 
     def test_look_bridge_feeds_rust_solver_results_into_python_kernel(self):
         import socket
