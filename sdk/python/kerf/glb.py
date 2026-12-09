@@ -426,6 +426,35 @@ def _vec3(v) -> list[float]:
     return [float(v[0]), float(v[1]), float(v[2])]
 
 
+def gltf_to_world(v: Sequence[float]) -> Vec3:
+    """A point or direction said with glTF's axes (`+X` right, `+Y` up, `+Z` toward the viewer)
+    said with a Kerf world's (`+X` right, `+Y` down, `+Z` away): `(x, -y, -z)`.
+
+    This is half a turn about `+X`, `C = diag(1, -1, -1)` (`kerf_geom::space::flip_yz`): a
+    rotation, so lengths, angles and handedness are kept, and its own inverse. It turns axes
+    and keeps units; where a world puts a model's points, fitted to the height it is given, is
+    `WorldObject.to_world`."""
+    return (float(v[0]), -float(v[1]), -float(v[2]))
+
+
+def world_to_gltf(v: Sequence[float]) -> Vec3:
+    """A point or direction said with a Kerf world's axes said with glTF's: the inverse of
+    [`gltf_to_world`], which is the same map."""
+    return (float(v[0]), -float(v[1]), -float(v[2]))
+
+
+def gltf_quat_to_world(q: Sequence[float]) -> tuple[float, float, float, float]:
+    """A turn said with glTF's axes, as a quaternion `(x, y, z, w)`, said with a world's:
+    `C q C⁻¹ = (x, -y, -z, w)` (`kerf_geom::space::conjugate_gltf_world_quat`)."""
+    return (float(q[0]), -float(q[1]), -float(q[2]), float(q[3]))
+
+
+def world_quat_to_gltf(q: Sequence[float]) -> tuple[float, float, float, float]:
+    """A turn said with a world's axes said with glTF's: the inverse of
+    [`gltf_quat_to_world`], which is the same map."""
+    return (float(q[0]), -float(q[1]), -float(q[2]), float(q[3]))
+
+
 class Scene3D:
     """Declarative 3D scene graph that the engine compiles to binary glTF 2.0 (`.glb`).
 
@@ -433,8 +462,15 @@ class Scene3D:
     engine makes the meshes, the normals, the buffers and the file when the scene is written
     (`to_glb_bytes`, `save`), in one run of `kerf scene`.
 
-    Coordinate system follows glTF 2.0 standard: `+X` right, `+Y` up, `+Z` toward viewer.
+    Coordinate system follows glTF 2.0 standard: `+X` right, `+Y` up, `+Z` toward viewer, in
+    the scene's own units. A Kerf world has `+Y` down and `+Z` away and counts frame heights:
+    `Scene3D.to_world` and `Scene3D.from_world` turn the axes, and a world fits the scene to
+    the height it is given (`World.add_scene3d`), whose object then places any of the scene's
+    points (`WorldObject.to_world`).
     """
+
+    to_world = staticmethod(gltf_to_world)
+    from_world = staticmethod(world_to_gltf)
 
     def __init__(self, name: str = "scene", asset_extras: dict | None = None) -> None:
         self.name = name
@@ -1346,6 +1382,78 @@ class GlbDocument:
                     }
                 )
         return found
+
+    def _node_place(self, index: int) -> list[list[float]]:
+        """A node's own transform as a 4x4 matrix (rows), from its `matrix` or its
+        translation, rotation and scale."""
+        node = self._item("nodes", index)
+        if "matrix" in node:
+            m = [float(v) for v in node["matrix"]]
+            if len(m) != 16:
+                raise ValueError(f"malformed GLB: nodes[{index}].matrix has {len(m)} numbers")
+            # glTF stores a matrix column after column.
+            return [[m[col * 4 + row] for col in range(4)] for row in range(4)]
+        tx, ty, tz = (float(v) for v in node.get("translation", (0.0, 0.0, 0.0)))
+        qx, qy, qz, qw = (float(v) for v in node.get("rotation", (0.0, 0.0, 0.0, 1.0)))
+        sx, sy, sz = (float(v) for v in node.get("scale", (1.0, 1.0, 1.0)))
+        r = [
+            [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)],
+            [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
+            [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)],
+        ]
+        return [
+            [r[0][0] * sx, r[0][1] * sy, r[0][2] * sz, tx],
+            [r[1][0] * sx, r[1][1] * sy, r[1][2] * sz, ty],
+            [r[2][0] * sx, r[2][1] * sy, r[2][2] * sz, tz],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+
+    def rest_bounds(self) -> tuple[Vec3, Vec3]:
+        """`(least, most)`: the smallest box along the file's own axes that holds every corner
+        of every triangle mesh its scene shows, each where its node and the node's parents put
+        it at rest, in the file's units and glTF's axes (`+Y` up).
+
+        It is the box the engine fits a `gen=mesh` clip's file into: the middle of it is where
+        the clip stands, and its height along `Y` is the clip's `height`
+        (`WorldObject.to_world`). A mesh bent by a skin, whose bones place its corners, is
+        refused with `ValueError`, as is a file with no triangles."""
+        nodes = self.json.get("nodes") or []
+        scenes = self.json.get("scenes")
+        if isinstance(scenes, list) and scenes:
+            roots = list(self._item("scenes", self.json.get("scene", 0)).get("nodes", []))
+        else:
+            children = {c for node in nodes for c in node.get("children", [])}
+            roots = [i for i in range(len(nodes)) if i not in children]
+        meshes_of: dict[int, list] = {}
+        for entry in self.meshes():
+            meshes_of.setdefault(entry["node"], []).append(entry["positions"])
+        least = [math.inf] * 3
+        most = [-math.inf] * 3
+        stack: list[tuple[int, list[list[float]]]] = [
+            (r, [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]) for r in roots
+        ]
+        seen = 0
+        while stack:
+            index, outer = stack.pop()
+            seen += 1
+            if seen > 1 << 20:
+                raise ValueError("malformed GLB: the node tree runs in a ring")
+            own = self._node_place(index)
+            m = [[sum(outer[i][k] * own[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
+            node = self._item("nodes", index)
+            if index in meshes_of and "skin" in node:
+                raise ValueError(f"nodes[{index}]'s mesh is bent by a skin: its bones place its corners")
+            for positions in meshes_of.get(index, ()):
+                rows = positions.tolist() if hasattr(positions, "tolist") else positions
+                for x, y, z in rows:
+                    p = [m[i][0] * x + m[i][1] * y + m[i][2] * z + m[i][3] for i in range(3)]
+                    for axis in range(3):
+                        least[axis] = min(least[axis], p[axis])
+                        most[axis] = max(most[axis], p[axis])
+            stack.extend((c, m) for c in node.get("children", []))
+        if not all(math.isfinite(v) for v in least + most):
+            raise ValueError("the file's scene shows no triangle mesh")
+        return (tuple(least), tuple(most))  # type: ignore[return-value]
 
     def image_bytes(self, index: int) -> bytes:
         """The encoded bytes (PNG, JPEG, ...) of the embedded `images[index]`."""

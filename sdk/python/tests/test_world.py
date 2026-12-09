@@ -1352,6 +1352,87 @@ class WithKerf(WorldCase):
         self.assertEqual((read["duration_s"], read["fps"], read["frames"]), (4.0, 30.0, 120))
         self.assertGreater(read["bpm"], 0.0)
 
+    def test_a_models_point_is_where_the_engine_draws_it_through_a_scene_or_through_the_world(self):
+        """A red marker in a `Scene3D`, above, right of and toward the viewer from a white box
+        (glTF's axes), placed in a world with the box: `WorldObject.to_world` says where the
+        marker is in world units. The same marker as an object of its own, put at that place
+        through `World`, is drawn by the engine where the first was, `kerf world sheet` says
+        it is there, and the camera, set by its eye in world units, sees it there. In a frame
+        wider than tall, taller than wide, and square, at two scales."""
+        self.need_kerf()
+        if Image is None:
+            self.skipTest("Pillow is not installed: a frame cannot be read")
+        from kerf import Material
+
+        g = (0.9, 0.7, 0.3)
+        red = Material(color="#ff0000", unlit=True)
+
+        def red_middle(folder: Path) -> tuple[float, float]:
+            picture = Image.open(Path(self.kerf_frame(folder))).convert("RGB")
+            pixels = picture.load()
+            xs, ys = [], []
+            for y in range(picture.height):
+                for x in range(picture.width):
+                    r, gr, b = pixels[x, y]
+                    if r > 150 and gr < 90 and b < 90:
+                        xs.append(x + 0.5)
+                        ys.append(y + 0.5)
+            self.assertGreater(len(xs), 50, f"no marker drawn in {folder}")
+            return (sum(xs) / len(xs), sum(ys) / len(ys))
+
+        for size in ((320, 180), (180, 320), (240, 240)):
+            aspect = size[0] / size[1]
+            camera = CameraKey.from_eye((0.12, -0.04, -1.2), aspect, pan=4.0, tilt=-3.0)
+            for scale in (1.0, 1.5):
+                with self.subTest(size=size, scale=scale):
+                    scene = Scene3D("marked")
+                    scene.box(size=(1.0, 1.0, 1.0), mat=Material(color="#ffffff", unlit=True))
+                    scene.box(size=(0.25, 0.25, 0.25), pos=g, mat=red)
+                    through_scene = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"scene_{size[0]}_{scale}")
+                    through_scene.camera = WorldCamera([camera], aspect=through_scene.aspect)
+                    origin = (-0.1, 0.05, 0.6)
+                    marked = through_scene.add_scene3d("marked", scene, pos=origin, rot=(10.0, 25.0, 0.0), height=0.5)
+                    marked.set_material_mode("unlit_footage").set_scale(scale)
+                    place = marked.to_world(g)
+                    self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(marked.from_world(place), g)))
+                    # Any point of the model, at any time of an edited motion, comes back.
+                    moving = dataclasses.replace(marked, delta_track=list(marked.delta_track))
+                    moving.offset_se3(0.2, -0.1, 0.3, rx=20.0, ry=-35.0, at=1.0)
+                    rng = random.Random(size[0] * 10 + int(scale * 10))
+                    for _ in range(50):
+                        p = (rng.uniform(-3, 3), rng.uniform(-3, 3), rng.uniform(-3, 3))
+                        t = rng.uniform(0.0, 1.0)
+                        back = moving.from_world(moving.to_world(p, t=t), t=t)
+                        self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(back, p)), (p, t, back))
+                    # glTF's up is the world's `-Y`: the marker is above the box's middle.
+                    self.assertLess(place[1], origin[1])
+                    through_scene.save()
+
+                    marker = Scene3D("marker")
+                    marker.box(size=(0.25, 0.25, 0.25), mat=red)
+                    middle, tall = marked._fit()
+                    through_world = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"world_{size[0]}_{scale}")
+                    through_world.camera = WorldCamera([camera], aspect=through_world.aspect)
+                    alone = through_world.add_scene3d("marker", marker, pos=place, rot=(10.0, 25.0, 0.0), height=0.25 * 0.5 * scale / tall)
+                    alone.set_material_mode("unlit_footage")
+                    through_world.save()
+
+                    sheets = [json.loads(self.kerf("world", "sheet", str(w.out_dir))) for w in (through_scene, through_world)]
+                    self.assertEqual(sheets[0]["objects"][0]["origin"], [round(v, 3) for v in origin])
+                    self.assertEqual(sheets[1]["objects"][0]["origin"], [round(v, 3) for v in place])
+                    self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(marked.to_world(middle), origin)))
+
+                    drawn_in_scene, drawn_alone = red_middle(through_scene.out_dir), red_middle(through_world.out_dir)
+                    self.assertLess(math.dist(drawn_in_scene, drawn_alone), 1.0)
+                    u, v, _ = camera.project(place, aspect)
+                    self.assertLess(math.dist((u * size[0], v * size[1]), drawn_in_scene), 0.01 * size[1] + 1.0)
+
+    def kerf_frame(self, folder: Path) -> Path:
+        """The first frame of the project in `folder`, as `kerf frame` draws it."""
+        out = folder / "frame.png"
+        self.kerf("frame", str(folder), "--at", "0f", "--out", str(out))
+        return out
+
     def test_relight_puts_each_light_where_light_rig_puts_it_whatever_the_frames_shape(self):
         """`World.relight` and `Sequence.light_rig` place one rig: in a frame of any shape the
         engine reads each light of either at the same place in the world (a light clip's `x`
@@ -2096,6 +2177,74 @@ class PoseNumbers(unittest.TestCase):
 
         self.assertEqual(_fmt_value("(color * 2.0)", key="code"), '"(color * 2.0)"')
         self.assertEqual(_fmt_value("optics.depth_fog", key="stdlib"), "optics.depth_fog")
+
+
+#: Frames of three shapes: one wider than tall, one taller than wide, and a square, which alone
+#: would hide a width taken for a height.
+SHAPES = ((1280, 720), (720, 1280), (720, 720))
+
+
+class WorldUnits(unittest.TestCase):
+    """The public API's places are in world units, and each other way of saying a place is
+    turned into them by one map whose inverse is exact: a camera clip's numbers (`x` in frame
+    widths, `z` from where the camera rests) and glTF's axes (`+Y` up, `+Z` toward the viewer)."""
+
+    def test_a_camera_keys_eye_is_in_world_units_and_round_trips_whatever_the_frames_shape(self):
+        rng = random.Random(17)
+        for size in SHAPES:
+            aspect = size[0] / size[1]
+            for case in range(200):
+                key = CameraKey(
+                    t=rng.uniform(0, 3),
+                    x=rng.uniform(-2, 2),
+                    y=rng.uniform(-2, 2),
+                    z=rng.uniform(-2, 2),
+                    pan=rng.uniform(-170, 170),
+                    tilt=rng.uniform(-80, 80),
+                    roll=rng.uniform(-170, 170),
+                    fov=rng.uniform(10, 120),
+                )
+                with self.subTest(size=size, case=case):
+                    eye = key.eye(aspect)
+                    self.assertEqual(eye, (key.x * aspect, key.y, key.z - kw.KERF_REST_DIST))
+                    self.assertEqual(key.to_se3(aspect).t, eye)
+                    self.assertEqual(key.basis(aspect)[0], eye)
+                    back = CameraKey.from_eye(eye, aspect, t=key.t, pan=key.pan, tilt=key.tilt, roll=key.roll, fov=key.fov)
+                    for name in ("x", "y", "z"):
+                        self.assertAlmostEqual(getattr(back, name), getattr(key, name), delta=1e-12)
+                    again = CameraKey.from_se3(key.to_se3(aspect), aspect, fov=key.fov, t=key.t)
+                    self.assertTrue(_pose_close(again.to_se3(aspect), key.to_se3(aspect), 1e-9))
+                    # A point the camera sees comes back from where it is seen.
+                    p = key.unproject(rng.uniform(0, 1), rng.uniform(0, 1), rng.uniform(0.2, 5), aspect)
+                    u, v, ahead = key.project(p, aspect)
+                    self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(key.unproject(u, v, ahead, aspect), p)))
+
+    def test_gltf_axes_turn_into_the_worlds_by_half_a_turn_that_is_its_own_inverse(self):
+        from kerf import gltf_to_world, world_to_gltf
+        from kerf.glb import gltf_quat_to_world, world_quat_to_gltf
+
+        x, y, z = (gltf_to_world(axis) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
+        # glTF's up is the world's up (`-Y`), its toward-the-viewer the world's toward (`-Z`), and
+        # the turn keeps handedness: x × y = z.
+        self.assertEqual((x, y, z), ((1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, -1.0)))
+        cross = (x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0])
+        self.assertEqual(cross, z)
+        self.assertIs(Scene3D.to_world, gltf_to_world)
+        self.assertIs(Scene3D.from_world, world_to_gltf)
+        rng = random.Random(19)
+        for case in range(300):
+            p = (rng.uniform(-9, 9), rng.uniform(-9, 9), rng.uniform(-9, 9))
+            pose = SE3.from_kerf_euler_deg(rng.uniform(-89, 89), rng.uniform(-180, 180), rng.uniform(-180, 180), p)
+            with self.subTest(case=case):
+                self.assertEqual(world_to_gltf(gltf_to_world(p)), p)
+                self.assertEqual(gltf_to_world(world_to_gltf(p)), p)
+                # A turn said in glTF's axes and turned into the world's is the world's turn.
+                q_gltf = pose.to_gltf_quat_xyzw()
+                q_world = pose.to_quat_xyzw()
+                sign = 1.0 if sum(a * b for a, b in zip(gltf_quat_to_world(q_gltf), q_world)) >= 0 else -1.0
+                for a, b in zip(gltf_quat_to_world(q_gltf), q_world):
+                    self.assertAlmostEqual(sign * a, b, delta=1e-12)
+                self.assertEqual(world_quat_to_gltf(gltf_quat_to_world(q_gltf)), tuple(float(v) for v in q_gltf))
 
 
 class KernelAuthoringTests(unittest.TestCase):

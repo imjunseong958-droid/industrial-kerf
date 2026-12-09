@@ -12,6 +12,7 @@ from .glb import (
     ProjectedTextures,
     Scene3D,
     VdtmRender,
+    gltf_to_world,
     project_mesh_textures,
     read_glb,
     render_vdtm_view,
@@ -22,6 +23,7 @@ from .glb import (
     tex_stripes,
     tex_water,
     tex_wood,
+    world_to_gltf,
 )
 from .contract import CLI_CONTRACT, ContractMismatch, KerfError, __version__, engine_contract
 from .kernel import (
@@ -86,6 +88,7 @@ __all__ = [
     "compile_check",
     "extract_foreground_mask",
     "extract_instance_crop",
+    "gltf_to_world",
     "look",
     "project_mesh_textures",
     "read_glb",
@@ -98,4 +101,5 @@ __all__ = [
     "tex_stripes",
     "tex_water",
     "tex_wood",
+    "world_to_gltf",
 ]

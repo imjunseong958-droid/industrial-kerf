@@ -14,6 +14,19 @@ camera's projection is Kerf's own (`kerf-geom::place::Camera::of`).
 
 A camera solved from footage comes in with `WorldCamera.from_track_camera` (`kerf world
 track`), and a video's motion layers are measured by `segment_video` (`kerf world segment`).
+
+Every place, move and length this module's public API takes or gives is in world units: frame
+heights the same each way, `+X` right, `+Y` down, `+Z` away from the viewer. Two other ways of
+saying a place meet it at its edges, each turned into world units in one place:
+
+- A document's clips write `x` in frame widths (`diag(aspect, 1, 1)` from world units, `aspect`
+  the frame's width over its height): `place_in_world` and `place_in_document`, which the SDK
+  applies where it writes or reads a clip and nowhere else. A camera's numbers are a lens's
+  own as its clip writes them (`CameraKey`: `x` in widths, `z` from where the camera rests);
+  its eye in world units is `CameraKey.eye`.
+- A `Scene3D` or `.glb` file has glTF's axes (`+Y` up, `+Z` toward the viewer) and its own
+  units: `kerf.glb.gltf_to_world` turns its axes, and `WorldObject.to_world` and
+  `WorldObject.from_world` place its points in the world as the engine fits the file.
 """
 
 from __future__ import annotations
@@ -74,7 +87,7 @@ except ImportError:  # pragma: no cover
     np = None  # type: ignore[assignment]
 
 from . import contract as _contract
-from .glb import Scene3D
+from .glb import Scene3D, gltf_to_world, read_glb, world_to_gltf
 from .project import (
     Project,
     DocumentError,
@@ -215,6 +228,8 @@ def _frame_of(t: float, fps: float) -> int:
 
 # `(path, size, modification time) -> hash12`: an asset file is read once, not on every save.
 _FILE_HASHES: dict[tuple[str, int, int], str] = {}
+# `(path, size, modification time) -> (middle, tall)` of the box the engine fits a file into.
+_FITS: dict[tuple[str, int, int], tuple[Vec3, float]] = {}
 
 
 def _file_hash12(path: Path) -> str:
@@ -690,9 +705,31 @@ def _track_from_canon(raw: Any) -> list[tuple[float, SE3]]:
 # ---------------------------------------------------------------------------
 
 
+def _lens_eye_in_world(x: float, y: float, z: float, aspect: float) -> Vec3:
+    """Where a camera clip's `x y z` put its eye in the world: `x` counts frame widths and `z`
+    how far the camera has come from where it rests, `KERF_REST_DIST` in front of the frame.
+    This and [`_world_eye_in_lens`] are the one place a camera's numbers become a place."""
+    return (_world_x(x, aspect), float(y), float(z) - KERF_REST_DIST)
+
+
+def _world_eye_in_lens(eye: Sequence[float], aspect: float) -> Vec3:
+    """A camera's eye in the world as its clip writes it: the inverse of [`_lens_eye_in_world`]."""
+    return (_document_x(eye[0], aspect), float(eye[1]), float(eye[2]) + KERF_REST_DIST)
+
+
 @dataclass
 class CameraKey:
-    """One camera keyframe matching Kerf's `gen=camera@1` (`kerf-geom::place::Lens`)."""
+    """One camera keyframe matching Kerf's `gen=camera@1` (`kerf-geom::place::Lens`).
+
+    Its numbers are a lens's own, as a camera clip writes them, and not a place in the world:
+    `x` in frame widths, `y` in frame heights, `z` in frame heights from where the camera rests
+    (`KERF_REST_DIST` in front of the frame, at world `z = -KERF_REST_DIST`), `pan`, `tilt` and
+    `roll` in degrees, and `fov` the vertical field of view in degrees. They are kept so because
+    a world writes them into its camera clip and its `world` block as they are, and a script
+    that builds a key from numbers keeps writing the same document. Where the eye is in the
+    world's own units (frame heights each way) is `eye(aspect)` and `to_se3(aspect)`, and a key
+    is made from such a place with `from_eye` and `from_se3`; `aspect` is the frame's width over
+    its height, and these are the one place it and `KERF_REST_DIST` come in."""
 
     t: float = 0.0
     x: float = 0.0
@@ -707,9 +744,33 @@ class CameraKey:
     # word for the engine, and `WorldCamera.at` does not read it.
     easing: dict[str, str] | None = field(default=None, compare=False, repr=False)
 
+    def eye(self, aspect: float) -> Vec3:
+        """Where this key puts the camera's eye in the world, in world units (frame heights
+        each way, `+X` right, `+Y` down, `+Z` away), on a frame `aspect` widths to a height."""
+        return _lens_eye_in_world(self.x, self.y, self.z, aspect)
+
+    @classmethod
+    def from_eye(
+        cls,
+        eye: Sequence[float],
+        aspect: float,
+        *,
+        t: float = 0.0,
+        pan: float = 0.0,
+        tilt: float = 0.0,
+        roll: float = 0.0,
+        fov: float = KERF_RESTING_FOV_DEG,
+    ) -> CameraKey:
+        """The key whose eye is at `eye` in the world (world units) on a frame `aspect` widths to
+        a height, turned by `pan`, `tilt` and `roll`: the inverse of [`eye`]."""
+        x, y, z = _world_eye_in_lens(eye, aspect)
+        return cls(t=float(t), x=x, y=y, z=z, pan=float(pan), tilt=float(tilt), roll=float(roll), fov=float(fov))
+
     def basis(self, aspect: float) -> tuple[Vec3, Vec3, Vec3, Vec3, float]:
-        """Exact `(eye, right, down, forward, focal)` matching `kerf_geom::place::Camera::of`."""
-        eye = (_world_x(self.x, aspect), self.y, self.z - KERF_REST_DIST)
+        """Exact `(eye, right, down, forward, focal)` matching `kerf_geom::place::Camera::of`:
+        the eye in world units, the camera's axes in the world, and the focal length in frame
+        heights."""
+        eye = self.eye(aspect)
         pose = SE3.from_kerf_euler_deg(self.tilt, self.pan, self.roll, eye)
         right = (pose.R[0][0], pose.R[1][0], pose.R[2][0])
         down = (pose.R[0][1], pose.R[1][1], pose.R[2][1])
@@ -719,17 +780,20 @@ class CameraKey:
         return (eye, right, down, forward, focal)
 
     def to_se3(self, aspect: float) -> SE3:
-        eye = (_world_x(self.x, aspect), self.y, self.z - KERF_REST_DIST)
-        return SE3.from_kerf_euler_deg(self.tilt, self.pan, self.roll, eye)
+        """The camera's pose in the world (world units): its eye, and its axes `right`, `down`
+        and `forward` as the columns of `R`."""
+        return SE3.from_kerf_euler_deg(self.tilt, self.pan, self.roll, self.eye(aspect))
 
     @classmethod
     def from_se3(cls, pose: SE3, aspect: float, *, fov: float = KERF_RESTING_FOV_DEG, t: float = 0.0) -> CameraKey:
+        """The key of a camera at `pose` in the world (world units): the inverse of [`to_se3`]."""
         tilt, pan, roll = pose.to_kerf_euler_deg()
+        x, y, z = _world_eye_in_lens(pose.t, aspect)
         return cls(
             t=float(t),
-            x=_document_x(pose.t[0], aspect),
-            y=pose.t[1],
-            z=pose.t[2] + KERF_REST_DIST,
+            x=x,
+            y=y,
+            z=z,
             pan=pan,
             tilt=tilt,
             roll=roll,
@@ -737,6 +801,9 @@ class CameraKey:
         )
 
     def project(self, p_world: Sequence[float], aspect: float) -> tuple[float, float, float] | None:
+        """Where a point of the world (world units) is in this camera's picture: `(u, v,
+        ahead)`, `u` and `v` across and down the frame from its top left corner, each from 0 to
+        1, and `ahead` how far in front of the eye it is, in world units. None behind the eye."""
         eye, right, down, forward, focal = self.basis(aspect)
         dx, dy, dz = p_world[0] - eye[0], p_world[1] - eye[1], p_world[2] - eye[2]
         ahead = dx * forward[0] + dy * forward[1] + dz * forward[2]
@@ -792,7 +859,10 @@ class CameraKey:
 
 class WorldCamera:
     """A world's camera: keys over time (authored, or from a camera track), plus composable
-    SE(3)/orbit deltas on top of them."""
+    SE(3)/orbit deltas on top of them.
+
+    Its keys are `CameraKey`s, a lens's numbers as the camera clip writes them; what moves or
+    turns the camera (`compose_delta`, `set_orbit`) takes world units."""
 
     def __init__(
         self,
@@ -915,7 +985,9 @@ class WorldCamera:
         fov_delta: float = 0.0,
         target: Vec3 = (0.0, 0.0, 0.0),
     ) -> WorldCamera:
-        """Compose a sovereign camera offset/orbit/dolly/FOV delta onto every camera keyframe."""
+        """Compose a sovereign camera offset/orbit/dolly/FOV delta onto every camera keyframe.
+
+        `dx`, `dy`, `dz`, `dolly` and `target` are in world units; the angles in degrees."""
         pivot = SE3.from_translation(target[0], target[1], target[2])
         orbit_rot = SE3.from_kerf_euler_deg(orbit_pitch, orbit_yaw, 0.0)
         world_orbit = pivot @ orbit_rot @ pivot.inverse()
@@ -949,7 +1021,8 @@ class WorldCamera:
         duration: float = 2.0,
         steps: int = 9,
     ) -> WorldCamera:
-        """Replace camera path with a smooth geodesic turntable orbit around `target`."""
+        """Replace camera path with a smooth geodesic turntable orbit around `target`, `distance`
+        away (both in world units)."""
         n = max(2, int(steps))
         out: list[CameraKey] = []
         for i in range(n):
@@ -977,7 +1050,9 @@ class WorldCamera:
 
 @dataclass
 class WorldLight:
-    """A light in the world's frame."""
+    """A light in the world's frame. `pos` is in world units: where a point light is, or a
+    directional light's direction. Its clip writes it in the document's gauge (`x` in widths)
+    when the world is saved."""
 
     id: str
     kind: str = "point"  # "point" | "directional" | "ambient" | "environment" | "sh"
@@ -1254,6 +1329,52 @@ class WorldObject:
     def has_se3_edit(self) -> bool:
         return any(not d.is_identity() for _, d in self.delta_track)
 
+    # -- the model's own points in the world -----------------------------------------------------
+
+    def _fit(self) -> tuple[Vec3, float]:
+        """`(middle, tall)` of the box the engine fits this object's file into, in the file's
+        units and glTF's axes: the middle of its rest box, and the box's height along `Y` (or,
+        for a flat file, its widest side), as `gltf::Read::fit_bounds` has them."""
+        if self.kind != "python_3d" or self.glb_path is None or not self.glb_path.is_file():
+            raise ValueError(f"object `{self.id}` has no `.glb` file whose points could be placed")
+        path = self.glb_path
+        info = path.stat()
+        key = (str(path), info.st_size, info.st_mtime_ns)
+        known = _FITS.get(key)
+        if known is None:
+            least, most = read_glb(path).rest_bounds()
+            size = [most[a] - least[a] for a in range(3)]
+            tall = size[1] if size[1] > 1e-12 else max(size[0], size[2], 1e-12)
+            middle = tuple((least[a] + most[a]) * 0.5 for a in range(3))
+            known = (middle, tall)
+            if len(_FITS) >= 4096:
+                _FITS.clear()
+            _FITS[key] = known
+        return known  # type: ignore[return-value]
+
+    def to_world(self, point: Sequence[float], *, t: float = 0.0) -> Vec3:
+        """Where a point of this object's own model is in the world at `t` seconds, in world
+        units. `point` is said as its `Scene3D` or `.glb` file says it: glTF's axes (`+Y` up,
+        `+Z` toward the viewer) in the file's units.
+
+        The engine stands the middle of the file's rest box (`GlbDocument.rest_bounds`) at the
+        object's place, scales the file so the box is `tall_world * scale` frame heights tall,
+        turns glTF's axes into the world's (`kerf.glb.gltf_to_world`) and then turns and moves
+        it by the object's pose: `pose(t) · (s · C · (point − middle))`."""
+        middle, tall = self._fit()
+        s = self.tall_world * self.scale / tall
+        local = gltf_to_world([(float(point[a]) - middle[a]) * s for a in range(3)])
+        return self.effective_pose_at(t).transform_point(local)
+
+    def from_world(self, point: Sequence[float], *, t: float = 0.0) -> Vec3:
+        """The point of this object's own model (glTF's axes, the file's units) that is at
+        `point` of the world (world units) at `t` seconds: the inverse of [`to_world`]."""
+        middle, tall = self._fit()
+        s = self.tall_world * self.scale / tall
+        local = self.effective_pose_at(t).inverse().transform_point(point)
+        model = world_to_gltf(local)
+        return (model[0] / s + middle[0], model[1] / s + middle[1], model[2] / s + middle[2])
+
     # -- the object's `.glb` ---------------------------------------------------------------------
 
     def content_hash(self) -> str:
@@ -1302,6 +1423,11 @@ class WorldObject:
 class World:
     """An authored world: `Scene3D` models, 3D titles, lights and a camera in one metric Kerf
     frame, compiled deterministically to a canonical `.kerf` (`world.to_project()`, `save()`).
+
+    Every place it takes or gives (`add_scene3d`, `add_title`, `add_light`, an object's pose and
+    edits, `matrix_sheet`'s objects and lights) is in world units, frame heights each way
+    whatever the frame's shape; `aspect` comes in only where a clip is written or read. The
+    camera's keys are the exception the module says: a lens's numbers (`CameraKey`).
     """
 
     def __init__(
@@ -1579,7 +1705,12 @@ class World:
 
     def matrix_sheet(self) -> dict[str, Any]:
         """The world's compact matrix sheet (`kerf.world.sheet.v1`): camera, lights and objects
-        in a few kilobytes of JSON, as `kerf world sheet` says them of the saved world."""
+        in a few kilobytes of JSON, as `kerf world sheet` says them of the saved world.
+
+        Objects' `origin` and `se3_delta` and lights' `pos` are in world units. The camera's
+        `t0` is its first key's numbers as its clip writes them (`CameraKey`: `x` in frame
+        widths, `z` from where the camera rests), as the engine's sheet says them; its eye in
+        world units is `world.camera.at(0.0).eye(world.aspect)`."""
         cam0 = self.camera.at(0.0)
         objs_summary: list[dict[str, Any]] = []
         for o in self.objects:
