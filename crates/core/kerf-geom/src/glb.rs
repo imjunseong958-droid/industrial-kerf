@@ -424,6 +424,31 @@ impl<'a> Elements<'a> {
         })
     }
 
+    /// The first `count` elements of `bytes`, as [`Elements::new`] has them, or as many of
+    /// them as lie whole within `bytes`: none read past them, and none set aside by `count`.
+    pub fn prefix(
+        bytes: &'a [u8],
+        count: usize,
+        stride: usize,
+        component: Component,
+        across: usize,
+        normalized: bool,
+    ) -> Self {
+        let size = component.width() * across;
+        let whole = match bytes.len().checked_sub(size) {
+            Some(past) => past / stride.max(size).max(1) + 1,
+            None => 0,
+        };
+        Self {
+            bytes,
+            count: count.min(whole),
+            stride: stride.max(size),
+            component,
+            across,
+            normalized,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.count
     }

@@ -1799,6 +1799,7 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
             ) else {
                 continue;
             };
+            not_sparse(accessor).map_err(unread)?;
             let pcount = corners.len();
             if no_cage.is_none() {
                 let bound = match (node_skin, cage_skin) {
@@ -1836,15 +1837,18 @@ fn read_glb(path: &Path, want_cage: bool) -> Result<GlbRead> {
                 // other kind, none.
                 let (accessor, idata, istride) =
                     bytes_of(&doc, &buffers, ind_idx).map_err(unread)?;
+                // As many as lie whole within their view, as they always were read.
                 let flat: Vec<u32> = match glb::Component::of(accessor.component_type) {
                     Some(
                         component
                         @ (glb::Component::U8 | glb::Component::U16 | glb::Component::U32),
-                    ) => glb::Elements::new(idata, accessor.count, istride, component, 1, false)
-                        .map_err(unread)?
-                        .iter()
-                        .filter_map(|element| component.index(element))
-                        .collect(),
+                    ) => {
+                        not_sparse(accessor).map_err(unread)?;
+                        glb::Elements::prefix(idata, accessor.count, istride, component, 1, false)
+                            .iter()
+                            .filter_map(|element| component.index(element))
+                            .collect()
+                    }
                     _ => Vec::new(),
                 };
                 if flat.iter().any(|&index| index as usize >= pcount) {
@@ -2024,18 +2028,24 @@ fn near_identity4(m: &[f64; 16]) -> bool {
 
 /// Accessor `told` of a `.glb`, and the bytes of its view from its first element with the
 /// stride its view says: its view lies within the file's buffer, and it starts within its view
-/// ([`glb::json::Bound::View`]). A sparse accessor is not read: its view's numbers are not its.
+/// ([`glb::json::Bound::View`]).
 fn bytes_of<'a, 'd>(
     doc: &'d glb::json::Document,
     buffers: &'a [&'a [u8]],
     told: Named,
 ) -> std::result::Result<(&'d glb::json::Accessor, &'a [u8], usize), glb::Error> {
     let accessor = doc.accessor(told)?;
-    if accessor.sparse.is_some() {
-        return Err(glb::Error::Sparse);
-    }
     let (bytes, stride) = doc.bytes(accessor, buffers, glb::json::Bound::View)?;
     Ok((accessor, bytes, stride))
+}
+
+/// Whether `accessor`'s numbers are its view's: a sparse one's are not, and it is not read.
+/// Asked only where its numbers would be read.
+fn not_sparse(accessor: &glb::json::Accessor) -> std::result::Result<(), glb::Error> {
+    match accessor.sparse {
+        Some(_) => Err(glb::Error::Sparse),
+        None => Ok(()),
+    }
 }
 
 /// Each corner's joints and how much of it each holds.
@@ -2061,7 +2071,9 @@ fn read_vertex_bones(
         if accessor.count != count {
             return Err(UNREAD);
         }
-        glb::Elements::new(bytes, count, stride, component, 4, false).map_err(|_| UNREAD)
+        let read = glb::Elements::new(bytes, count, stride, component, 4, false);
+        not_sparse(accessor).map_err(|_| UNREAD)?;
+        read.map_err(|_| UNREAD)
     };
     let joints = attribute(prim.attributes.joints, &[U8, U16])?;
     let weights = attribute(prim.attributes.weights, &[F32, U8, U16])?;
@@ -2093,6 +2105,7 @@ fn read_mat4s(
     if glb::Component::of(accessor.component_type) != Some(glb::Component::F32) {
         return None;
     }
+    not_sparse(accessor).ok()?;
     let elements = glb::Elements::new(
         bytes,
         accessor.count,
@@ -3805,12 +3818,13 @@ mod tests {
         );
     }
 
-    /// A `.glb` whose accessors say more than its bytes hold is refused, and nothing is set
-    /// aside or read by what they say: an index accessor of 2^40 elements (which once asked
-    /// for 4 TiB and aborted), indices past the corners they name, and a stride that
-    /// overflows (which once panicked).
+    /// A `.glb` whose accessors say more than its bytes hold has nothing set aside or read by
+    /// what they say: indices said to be more than their view holds are read as far as it
+    /// holds them, as they always were, even 2^40 of them (which once asked for 4 TiB and
+    /// aborted); and indices past the corners they name, and a stride that overflows (which
+    /// once panicked), are refused.
     #[test]
-    fn a_glb_whose_accessors_overrun_its_bytes_is_refused() {
+    fn a_glb_whose_accessors_overrun_its_bytes_reads_what_they_hold_or_is_refused() {
         let folder = tempfile::tempdir().unwrap();
         let file = |index_count: u64, stride: u64, last: u16| {
             let mut bin: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
@@ -3839,7 +3853,17 @@ mod tests {
         std::fs::write(&path, file(3, 12, 2)).unwrap();
         assert_eq!(read_glb_geometry(&path).unwrap().1, [[0, 1, 2]]);
         for (what, bytes) in [
+            (
+                "an index accessor of 4 elements in a view of 3",
+                file(4, 12, 2),
+            ),
             ("an index accessor of 2^40 elements", file(1 << 40, 12, 2)),
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(read_glb_geometry(&path).unwrap().1, [[0, 1, 2]], "{what}");
+            assert!(local_mesh_from_glb(&path).is_ok(), "{what}");
+        }
+        for (what, bytes) in [
             ("an index past its corners", file(3, 12, 0xFFFF)),
             ("a stride that overflows", file(3, u64::MAX, 2)),
         ] {
@@ -4007,6 +4031,47 @@ mod tests {
         assert!(
             read(&|gltf| gltf["bufferViews"][0]["buffer"] = 1.into()).is_err(),
             "a view of a second buffer"
+        );
+        // A sparse accessor whose numbers would not be read refuses nothing: corners of shorts
+        // pass their primitive over, and indices of floats are none, as they always were.
+        let sparse = serde_json::json!({"count": 1, "indices": {"bufferView": 1, "componentType": 5123}, "values": {"bufferView": 0}});
+        let beside = |first: Value| {
+            move |gltf: &mut Value| {
+                let mut accessor = gltf["accessors"][0].clone();
+                for (key, value) in first.as_object().unwrap() {
+                    accessor[key] = value.clone();
+                }
+                gltf["accessors"].as_array_mut().unwrap().push(accessor);
+                let primitive = gltf["meshes"][0]["primitives"][0].clone();
+                gltf["meshes"][0]["primitives"] = serde_json::json!([
+                    {"attributes": {"POSITION": 4}},
+                    primitive,
+                ]);
+            }
+        };
+        assert_eq!(
+            read(&beside(
+                serde_json::json!({"componentType": 5123, "sparse": sparse.clone()})
+            )),
+            Ok(twin.clone()),
+            "sparse corners of shorts"
+        );
+        let (positions, triangles) = read(&|gltf: &mut Value| {
+            let mut indices = gltf["accessors"][1].clone();
+            indices["componentType"] = 5126.into();
+            indices["sparse"] = sparse.clone();
+            gltf["accessors"].as_array_mut().unwrap().push(indices);
+            let primitive = gltf["meshes"][0]["primitives"][0].clone();
+            let mut floats = primitive.clone();
+            floats["indices"] = 4.into();
+            gltf["meshes"][0]["primitives"] = serde_json::json!([floats, primitive]);
+        })
+        .unwrap();
+        assert_eq!((positions.len(), triangles), (6, vec![[3, 4, 5]]));
+        // Read, a sparse accessor's numbers are not its view's: refused.
+        assert!(
+            read(&|gltf| gltf["accessors"][0]["sparse"] = sparse.clone()).is_err(),
+            "sparse corners of floats"
         );
     }
 

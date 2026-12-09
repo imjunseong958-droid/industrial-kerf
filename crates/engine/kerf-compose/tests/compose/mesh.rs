@@ -850,6 +850,108 @@ fn morph_targets_are_held_to_what_the_files_bytes_hold() {
         refused.contains("its morph targets ask for more than its bytes hold"),
         "{refused}"
     );
+    // Twenty parts of one mesh of a thousand corners, each a group of its triangles, sharing
+    // its corners, their faces and 52 targets, as three.js writes a mesh of many materials:
+    // drawn as the same parts with no targets are.
+    let parts = |file: &mut Writing, targets: usize| {
+        let (points, normals, indices) = grid(file, 32);
+        let targets: Vec<String> = (0..targets)
+            .map(|_| {
+                let target = file.floats(3, &[0.0; 3 * 32 * 32]);
+                format!("{{\"POSITION\":{target}}}")
+            })
+            .collect();
+        let part = format!(
+            "{{\"attributes\":{{\"POSITION\":{points},\"NORMAL\":{normals}}},\"indices\":{indices},\"targets\":[{}]}}",
+            targets.join(",")
+        );
+        format!(
+            "{SCENE},\"meshes\":[{{\"primitives\":[{}]}}]",
+            vec![part; 20].join(",")
+        )
+    };
+    for (name, targets) in [("parts.gltf", 52), ("parts_twin.gltf", 0)] {
+        let mut file = Writing::default();
+        let rest = parts(&mut file, targets);
+        file.gltf(folder.path(), name, &rest);
+    }
+    let drawn = |name: &str| {
+        posed(folder.path(), name, "", "", Pass::Picture)
+            .map(|drawn| drawn.frame(Rate::FPS_24.time_of(3), 1.0))
+    };
+    let parts = drawn("parts.gltf");
+    assert!(
+        parts.is_ok() && parts == drawn("parts_twin.gltf"),
+        "{:?}",
+        parts.err()
+    );
+    // A thousand corners with no way they face told, so each triangle's corners are its own,
+    // and 120 targets written as bytes, each a share of 127: drawn as the same with none, and
+    // reshaped where the first lifts the right half of its corners 127 shares.
+    for (name, targets, up) in [
+        ("bytes.gltf", 120, 0),
+        ("bytes_twin.gltf", 0, 0),
+        ("bytes_moved.gltf", 120, 127),
+    ] {
+        let mut file = Writing::default();
+        let (points, _, indices) = grid(&mut file, 32);
+        let targets: Vec<String> = (0..targets)
+            .map(|target| {
+                let up = if target == 0 { up } else { 0 };
+                let lifted: Vec<u8> = (0..32 * 32)
+                    .flat_map(|corner| [0, if corner % 32 < 16 { 0 } else { up }, 0, 0])
+                    .collect();
+                let view = file.view(&lifted);
+                file.views[view] = file.views[view].replace("}", ",\"byteStride\":4}");
+                file.accessors.push(format!(
+                    "{{\"bufferView\":{view},\"componentType\":5120,\"normalized\":true,\"count\":1024,\"type\":\"VEC3\"}}"
+                ));
+                format!("{{\"POSITION\":{}}}", file.accessors.len() - 1)
+            })
+            .collect();
+        file.gltf(
+            folder.path(),
+            name,
+            &format!(
+                "{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}},\"indices\":{indices},\"targets\":[{}]}}],\"weights\":[1]}}]",
+                targets.join(",")
+            ),
+        );
+    }
+    let bytes = drawn("bytes.gltf");
+    assert!(
+        bytes.is_ok() && bytes == drawn("bytes_twin.gltf"),
+        "{:?}",
+        bytes.err()
+    );
+    let moved = drawn("bytes_moved.gltf");
+    assert!(moved.is_ok() && moved != bytes, "{:?}", moved.err());
+}
+
+/// A sheet of `n` by `n` corners, 2 across and 1 up, facing the viewer: the accessors of its
+/// corners, the way they face, and its triangles.
+fn grid(file: &mut Writing, n: usize) -> (usize, usize, usize) {
+    let mut corners = Vec::new();
+    for row in 0..n {
+        for column in 0..n {
+            let (x, y) = (column as f32 / (n - 1) as f32, row as f32 / (n - 1) as f32);
+            corners.extend([2.0 * x - 1.0, y, 0.0]);
+        }
+    }
+    let mut triangles = Vec::new();
+    for row in 0..n - 1 {
+        for column in 0..n - 1 {
+            let at = (row * n + column) as u16;
+            let (right, up) = (at + 1, at + n as u16);
+            triangles.extend([at, right, up + 1, at, up + 1, up]);
+        }
+    }
+    let facing: Vec<f32> = (0..n * n).flat_map(|_| [0.0, 0.0, 1.0]).collect();
+    (
+        file.floats(3, &corners),
+        file.floats(3, &facing),
+        file.shorts(&triangles),
+    )
 }
 
 #[test]
