@@ -1,7 +1,7 @@
 use crate::PlaybackError;
 use kerf_compose::{ComposeOptions, Compositor};
 use kerf_core::preview::{FindingSeverity, PreviewMode, PreviewPlan, PreviewRange, PreviewReason};
-use kerf_core::program::{compile_program, program_sequence, ProgramError, ProgramOptions};
+use kerf_core::program::{program_sequence, ProgramError};
 use kerf_model::{
     Catalog, Clip, Content, Domain, Effect, Id, Mask, Param, Project, Rate, Sequence, Time,
     TimeChain, TimeMap, TrackKind, Value,
@@ -580,27 +580,24 @@ pub fn preview_plan_for_with_catalog(
     if !sequence.duration().is_positive() {
         return plan(PreviewMode::NativeExact, Vec::new());
     }
-    // A render mixes the sound with the graph and draws the picture with
-    // the compositor.
+    // Playback and a render mix the sound with kerf-audio, and draw the picture with the
+    // compositor.
     let seq_opt = Some(sequence.id.as_str().to_owned());
-    let unmixed = compile_program(
-        project,
-        catalog,
-        &ProgramOptions {
-            sequence: seq_opt.clone(),
-            ..ProgramOptions::default()
-        },
-    )
-    .err()
-    .map(|error| {
-        reason(
-            "compiler_rejected_feature",
-            error.entity(),
-            None,
-            error.to_string(),
-            FindingSeverity::Error,
-        )
-    });
+    let unmixed = kerf_audio::Program::new(project, catalog, seq_opt.as_deref())
+        .err()
+        .map(|error| {
+            let entity = match &error {
+                kerf_audio::PlanError::Unsupported { entity, .. } => Some(entity.as_str()),
+                kerf_audio::PlanError::Invalid(_) => None,
+            };
+            reason(
+                "compiler_rejected_feature",
+                entity,
+                None,
+                error.to_string(),
+                FindingSeverity::Error,
+            )
+        });
     let drawn = Compositor::new(
         project,
         catalog,
