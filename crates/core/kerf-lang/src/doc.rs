@@ -37,6 +37,7 @@ use crate::text::{
     number, parse_speed, print_fx_ref, print_param, print_speed, quote, Clock, Fields,
 };
 use kerf_model::time::parse_timecode;
+use kerf_model::world::EntityRole;
 use kerf_model::Align;
 use kerf_model::{
     validate, AudioInfo, Catalog, Clip, Content, Diagnostic, Domain, Effect, FxDef, Id, Interp,
@@ -44,7 +45,6 @@ use kerf_model::{
     ParamDef, ParamType, Params, Project, Rate, Sequence, Speed, Synced, Time, Track, TrackKind,
     Transition, Value, VideoInfo,
 };
-use kerf_model::world::EntityRole;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 

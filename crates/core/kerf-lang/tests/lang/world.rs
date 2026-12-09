@@ -3,9 +3,7 @@
 
 use kerf_lang::legacy::{lift_world_anchor, AnchorFile, Lifted};
 use kerf_lang::{apply_script, parse_document, print_document, print_ops, PrintOptions};
-use kerf_model::world::{
-    AutoLight, Entity, EntityRole, LensKey, LightSaid, PoseKey, Said, World,
-};
+use kerf_model::world::{AutoLight, Entity, EntityRole, LensKey, LightSaid, PoseKey, Said, World};
 use kerf_model::{Catalog, Id, Op, Project};
 use proptest::prelude::*;
 
@@ -59,9 +57,8 @@ fn finite() -> impl Strategy<Value = f64> {
 }
 
 fn places<const N: usize>() -> impl Strategy<Value = [f64; N]> {
-    prop::collection::vec(finite(), N).prop_map(|values| {
-        <[f64; N]>::try_from(values.as_slice()).expect("as many as asked for")
-    })
+    prop::collection::vec(finite(), N)
+        .prop_map(|values| <[f64; N]>::try_from(values.as_slice()).expect("as many as asked for"))
 }
 
 fn text() -> impl Strategy<Value = String> {
@@ -138,23 +135,21 @@ fn entity(of: &'static str) -> impl Strategy<Value = Entity> {
             prop::option::of(places::<3>()),
             prop::option::of(places::<3>()),
         ),
-        (
-            prop::collection::vec(pose_key(), 0..3),
-            saids(),
-            saids(),
-        ),
+        (prop::collection::vec(pose_key(), 0..3), saids(), saids()),
     )
-        .prop_map(move |((retime, parent, mid, min, max), (base, has, said))| Entity {
-            id: id(of),
-            retime,
-            parent: parent.map(|parent| parent.map(id)),
-            mid,
-            min,
-            max,
-            base,
-            has,
-            said,
-        })
+        .prop_map(
+            move |((retime, parent, mid, min, max), (base, has, said))| Entity {
+                id: id(of),
+                retime,
+                parent: parent.map(|parent| parent.map(id)),
+                mid,
+                min,
+                max,
+                base,
+                has,
+                said,
+            },
+        )
 }
 
 fn ids() -> impl Strategy<Value = Vec<Id>> {
@@ -182,10 +177,21 @@ fn world() -> impl Strategy<Value = World> {
         (entity("hero"), entity("prop"), entity("sky")),
     )
         .prop_map(
-            |((fps, seconds, base_camera), (key, fill, light_order, object_order), kept, (hero, prop, sky))| {
-                let mut auto_lights = vec![AutoLight { id: id("key"), said: key }];
+            |(
+                (fps, seconds, base_camera),
+                (key, fill, light_order, object_order),
+                kept,
+                (hero, prop, sky),
+            )| {
+                let mut auto_lights = vec![AutoLight {
+                    id: id("key"),
+                    said: key,
+                }];
                 if let Some(said) = fill {
-                    auto_lights.push(AutoLight { id: id("fill"), said });
+                    auto_lights.push(AutoLight {
+                        id: id("fill"),
+                        said,
+                    });
                 }
                 let mut entities: Vec<Entity> = Vec::new();
                 for of in kept {
@@ -266,7 +272,10 @@ fn a_world_is_written_under_its_sequence_before_its_tracks() {
     assert_eq!(hero.base[0].turn, Some([0.0, 90.0, 0.0]));
     assert_eq!(
         hero.has[2],
-        ("title_text".to_owned(), Said::Text("Hi \"there\"".to_owned()))
+        (
+            "title_text".to_owned(),
+            Said::Text("Hi \"there\"".to_owned())
+        )
     );
     assert_eq!(printed(&project), document);
 
@@ -274,11 +283,17 @@ fn a_world_is_written_under_its_sequence_before_its_tracks() {
         ("    camera t=0\n", "a camera key says `x=`"),
         ("    object hero\n    object hero\n", "keeps `hero` twice"),
         ("    key t=0 at=0,0,0\n", "not `key`"),
-        ("      key t=0 at=0,0,0\n", "key, has, and said lines belong under an object"),
+        (
+            "      key t=0 at=0,0,0\n",
+            "key, has, and said lines belong under an object",
+        ),
         ("    object hero mid=1,2\n", "is 3 numbers"),
         ("    object hero\n      has a=b\n", "text is quoted"),
     ] {
-        let document = WORLD.replace("  track V1 video\n", &format!("  world\n{bad}  track V1 video\n"));
+        let document = WORLD.replace(
+            "  track V1 video\n",
+            &format!("  world\n{bad}  track V1 video\n"),
+        );
         let errors = parse_document(&document, Catalog::builtin()).expect_err(bad);
         assert!(
             errors.iter().any(|error| error.message.contains(says)),
@@ -303,8 +318,14 @@ fn a_shell_named_as_before_roles_reads_as_one_and_is_written_with_its_role() {
     assert_eq!(role(&project, "bg_shell_title"), EntityRole::Foreground);
     assert_eq!(role(&project, "hero"), EntityRole::Foreground);
     let text = printed(&project);
-    assert!(text.contains("clip bg_shell_sky gen=mesh@1 at=00:00:00:00 dur=00:00:02:00 role=shell\n"), "{text}");
-    assert!(!text.contains("bg_shell_title gen=title@1 at=00:00:00:00 dur=00:00:02:00 role"), "{text}");
+    assert!(
+        text.contains("clip bg_shell_sky gen=mesh@1 at=00:00:00:00 dur=00:00:02:00 role=shell\n"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("bg_shell_title gen=title@1 at=00:00:00:00 dur=00:00:02:00 role"),
+        "{text}"
+    );
     assert_eq!(read(&text), project);
 
     // A role a document writes is the one it has, a shell's name or not.
@@ -320,7 +341,12 @@ fn a_shell_named_as_before_roles_reads_as_one_and_is_written_with_its_role() {
         "set hero role=plate\n"
     );
     let errors = apply_script(&project, Catalog::builtin(), "set hero role=sky").unwrap_err();
-    assert!(errors[0].message.contains("not foreground, shell, or plate"), "{errors:?}");
+    assert!(
+        errors[0]
+            .message
+            .contains("not foreground, shell, or plate"),
+        "{errors:?}"
+    );
 }
 
 /// The anchor of a world an author wrote with an edited camera, a retimed object, an object
@@ -394,13 +420,19 @@ fn an_anchor_is_lifted_into_the_world_it_kept_and_its_clip_is_gone() {
     let saved = printed(&project);
     let new = format!("{WORLD}  track META video\n")
         .replace("  track V1 video\n", &format!("{LIFTED}  track V1 video\n"))
-        .replace("project name=\"w\"", "project name=\"w\" retired=world_meta");
+        .replace(
+            "project name=\"w\"",
+            "project name=\"w\" retired=world_meta",
+        );
     assert_eq!(saved, new);
     let again = read(&saved);
     assert_eq!(again, project);
     assert_eq!(printed(&again), saved);
     let mut twice = again.clone();
-    assert_eq!(lift_world_anchor(&mut twice, 0, &mut |_| unreachable!()), Lifted::Nothing);
+    assert_eq!(
+        lift_world_anchor(&mut twice, 0, &mut |_| unreachable!()),
+        Lifted::Nothing
+    );
 
     // A file that is not there leaves the world the clips say; one that cannot be read, all
     // as it was.
@@ -432,7 +464,11 @@ fn a_split_object_is_the_same_thing_of_the_world_and_a_deleted_one_is_forgotten(
     let cut = run(&cut, "split key at=12f as=key2");
     let world = cut.sequences[0].world.as_ref().unwrap();
     assert_eq!(world.light_order, [id("key"), id("key2")]);
-    assert_eq!(world.auto_lights.len(), 1, "the lights it wrote are as written");
+    assert_eq!(
+        world.auto_lights.len(),
+        1,
+        "the lights it wrote are as written"
+    );
 
     let gone = run(&cut, "delete hero key");
     let world = gone.sequences[0].world.as_ref().unwrap();
@@ -445,7 +481,10 @@ fn a_split_object_is_the_same_thing_of_the_world_and_a_deleted_one_is_forgotten(
 
     let removed = run(&gone, "world remove");
     assert_eq!(removed.sequences[0].world, None);
-    let set = run(&removed, "world set seconds=3\n  object hero2 retime=1,0.5\nset hero2 role=plate");
+    let set = run(
+        &removed,
+        "world set seconds=3\n  object hero2 retime=1,0.5\nset hero2 role=plate",
+    );
     let world = set.sequences[0].world.as_ref().unwrap();
     assert_eq!(world.seconds, Some(3.0));
     assert_eq!(world.entity("hero2").unwrap().retime, Some([1.0, 0.5]));

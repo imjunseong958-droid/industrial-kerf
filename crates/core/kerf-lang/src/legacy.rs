@@ -8,7 +8,7 @@
 //! the clip away.
 
 use kerf_model::world::{
-    AutoLight, EntityRole, Entity, LensKey, LightSaid, PoseKey, Said, LEGACY_SHELL_PREFIX,
+    AutoLight, Entity, EntityRole, LensKey, LightSaid, PoseKey, Said, LEGACY_SHELL_PREFIX,
 };
 use kerf_model::{Clip, Content, Id, Param, Project, Value, World};
 use serde_json::{Map, Value as Json};
@@ -104,7 +104,13 @@ pub fn lift_world_anchor(
         }
     } else {
         match read(&file) {
-            AnchorFile::Unread(why) => return Lifted::Unread { clip: id, file, why },
+            AnchorFile::Unread(why) => {
+                return Lifted::Unread {
+                    clip: id,
+                    file,
+                    why,
+                }
+            }
             AnchorFile::Missing => Lifted::Missing {
                 clip: id.clone(),
                 file,
@@ -115,8 +121,12 @@ pub fn lift_world_anchor(
                     .and_then(|asset| asset.get("extras"))
                     .and_then(|extras| extras.get("kerf"))
                     .and_then(Json::as_object)
-                    .filter(|says| says.get("schema").and_then(Json::as_str) == Some(ANCHOR_SCHEMA));
-                sequence.world = says.map(world_of_anchor).filter(|world| *world != World::default());
+                    .filter(|says| {
+                        says.get("schema").and_then(Json::as_str) == Some(ANCHOR_SCHEMA)
+                    });
+                sequence.world = says
+                    .map(world_of_anchor)
+                    .filter(|world| *world != World::default());
                 Lifted::Lifted {
                     clip: id.clone(),
                     file,
@@ -166,13 +176,17 @@ fn world_of_anchor(says: &Map<String, Json>) -> World {
             .and_then(Json::as_object)
             .into_iter()
             .flatten()
-            .filter_map(|(id, record)| Some(entity(Id::new(id.as_str()).ok()?, record.as_object()?)))
+            .filter_map(|(id, record)| {
+                Some(entity(Id::new(id.as_str()).ok()?, record.as_object()?))
+            })
             .collect(),
     }
 }
 
 fn number(value: Option<&Json>) -> Option<f64> {
-    value.and_then(Json::as_f64).filter(|number| number.is_finite())
+    value
+        .and_then(Json::as_f64)
+        .filter(|number| number.is_finite())
 }
 
 fn places<const N: usize>(value: Option<&Json>) -> Option<[f64; N]> {
@@ -380,10 +394,16 @@ fn entity_json(entity: &Entity) -> Json {
     if let Some(parent) = &entity.parent {
         out.insert(
             "parent".into(),
-            parent.as_ref().map_or(Json::Null, |parent| parent.as_str().into()),
+            parent
+                .as_ref()
+                .map_or(Json::Null, |parent| parent.as_str().into()),
         );
     }
-    for (key, place) in [("mid", entity.mid), ("min", entity.min), ("max", entity.max)] {
+    for (key, place) in [
+        ("mid", entity.mid),
+        ("min", entity.min),
+        ("max", entity.max),
+    ] {
         if let Some(place) = place {
             out.insert(key.into(), place.to_vec().into());
         }

@@ -397,7 +397,10 @@ impl Script<'_, '_> {
                 None
             }
             other => {
-                return Err(line.error(1, format!("`world {other}`: say `world set` or `world remove`")))
+                return Err(line.error(
+                    1,
+                    format!("`world {other}`: say `world set` or `world remove`"),
+                ))
             }
         };
         let sequence = self.project().sequences[self.current(line)?].id.clone();

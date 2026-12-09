@@ -95,7 +95,11 @@ pub(crate) fn print_world(out: &mut String, world: &World, depth: usize) {
             Some(None) => out.push_str(" parent=\"\""),
             None => {}
         }
-        for (key, place) in [("mid", &entity.mid), ("min", &entity.min), ("max", &entity.max)] {
+        for (key, place) in [
+            ("mid", &entity.mid),
+            ("min", &entity.min),
+            ("max", &entity.max),
+        ] {
             if let Some(place) = place {
                 write!(out, " {key}={}", numbers(place)).expect("writing to a String cannot fail");
             }
@@ -164,7 +168,10 @@ fn header_fields(world: &World) -> String {
     if let Some(seconds) = world.seconds {
         write!(out, " seconds={}", number(seconds)).expect("writing to a String cannot fail");
     }
-    for (key, ids) in [("lights", &world.light_order), ("objects", &world.object_order)] {
+    for (key, ids) in [
+        ("lights", &world.light_order),
+        ("objects", &world.object_order),
+    ] {
         if !ids.is_empty() {
             let ids: Vec<&str> = ids.iter().map(Id::as_str).collect();
             write!(out, " {key}={}", ids.join(",")).expect("writing to a String cannot fail");
@@ -308,18 +315,22 @@ fn read_light(mut fields: Fields<'_>) -> Step<AutoLight> {
                     .take(key)
                     .ok_or_else(|| line.error(1, format!("a light written in full says `{key}=`")))
             };
-            let (at, color, intensity, shadow) =
-                (need("at")?, need("color")?, need("intensity")?, need("shadow")?);
+            let (at, color, intensity, shadow) = (
+                need("at")?,
+                need("color")?,
+                need("intensity")?,
+                need("shadow")?,
+            );
             let text = |arg: &Arg| match &arg.value {
                 Atom::Word(text) | Atom::Str(text) => Ok(text.clone()),
                 Atom::Group(_) => Err(line.error(arg.column, "expected a single value")),
             };
             let at = places::<3>(&text(at)?).map_err(|message| line.error(at.column, message))?;
             let color = text(color)?;
-            let intensity =
-                read_number(&text(intensity)?).map_err(|message| line.error(intensity.column, message))?;
-            let shadow =
-                read_number(&text(shadow)?).map_err(|message| line.error(shadow.column, message))?;
+            let intensity = read_number(&text(intensity)?)
+                .map_err(|message| line.error(intensity.column, message))?;
+            let shadow = read_number(&text(shadow)?)
+                .map_err(|message| line.error(shadow.column, message))?;
             Some(LightSaid {
                 kind: kind.to_owned(),
                 at,
@@ -423,6 +434,10 @@ fn read_numbers(text: &str) -> Result<Vec<f64>, String> {
 
 fn places<const N: usize>(text: &str) -> Result<[f64; N], String> {
     let values = read_numbers(text)?;
-    <[f64; N]>::try_from(values.as_slice())
-        .map_err(|_| format!("`{text}` is {N} numbers, written `a,b{}`", ",c".repeat(N - 2)))
+    <[f64; N]>::try_from(values.as_slice()).map_err(|_| {
+        format!(
+            "`{text}` is {N} numbers, written `a,b{}`",
+            ",c".repeat(N - 2)
+        )
+    })
 }

@@ -145,9 +145,9 @@ pub fn sheet_of_at(
         Some(id) => project.sequences.iter().position(|s| s.id.as_str() == id),
         None => (!project.sequences.is_empty()).then_some(0),
     };
-    let Some(index) = index.filter(|&index| {
-        clips_of(&project.sequences[index]).any(|(clip, _)| is_world_clip(clip))
-    }) else {
+    let Some(index) = index
+        .filter(|&index| clips_of(&project.sequences[index]).any(|(clip, _)| is_world_clip(clip)))
+    else {
         return Ok(None);
     };
     // A world of before is read as the world its anchor says, its anchor clip no object of it.
@@ -330,10 +330,7 @@ impl<'a> World<'a> {
             json!([self.sequence.width, self.sequence.height]),
         );
         sheet.insert("fps".into(), json!(rounded(self.sequence.rate.fps(), 3)));
-        sheet.insert(
-            "duration_s".into(),
-            json!(rounded(self.duration(), 3)),
-        );
+        sheet.insert("duration_s".into(), json!(rounded(self.duration(), 3)));
         if at != Time::ZERO {
             sheet.insert("at_s".into(), json!(rounded(at.seconds(), 3)));
         }
@@ -614,9 +611,17 @@ impl<'a> World<'a> {
         object.insert("physics".into(), json!(words(clip, "physics", time)));
         // The track it is held to, as the world keeps it.
         let base: Track = record
-            .map(|record| record.base.iter().map(|key| (key.t, pose_of(key))).collect())
+            .map(|record| {
+                record
+                    .base
+                    .iter()
+                    .map(|key| (key.t, pose_of(key)))
+                    .collect()
+            })
             .unwrap_or_default();
-        let retime = record.and_then(|record| record.retime).unwrap_or([1.0, 0.0]);
+        let retime = record
+            .and_then(|record| record.retime)
+            .unwrap_or([1.0, 0.0]);
         if let Some(delta) = self.edit(clip, &base, retime) {
             object.insert("se3_delta".into(), places(delta));
         }
@@ -871,7 +876,8 @@ fn read_glb_json(path: &Path) -> Result<Option<Value>> {
     let json: Value = serde_json::from_slice(&json)
         .map_err(|error| unread(format!("its JSON chunk is not glTF: {error}")))?;
     // What is JSON and no glTF is refused here as one that is not JSON is.
-    Gltf::deserialize(&json).map_err(|error| unread(format!("its JSON chunk is not glTF: {error}")))?;
+    Gltf::deserialize(&json)
+        .map_err(|error| unread(format!("its JSON chunk is not glTF: {error}")))?;
     Ok(Some(json))
 }
 
