@@ -1368,6 +1368,7 @@ impl Drawing {
                         scale,
                         scene: Some(&depth.scene),
                         clears: false,
+                        radiance: false,
                     };
                     self.crossing_run(plan, &tracks[next..], &moment)
                 }
@@ -1619,6 +1620,7 @@ impl Drawing {
                 scale,
                 scene: depth.as_deref().map(|depth| &depth.scene),
                 clears: false,
+                radiance: false,
             };
             let Some(mesh) =
                 self.mesh(sequence, shown, &moment, (size.0 as usize, size.1 as usize))
@@ -2729,6 +2731,7 @@ impl Drawing {
                     scale,
                     scene: Some(&depth.scene),
                     clears: false,
+                    radiance: false,
                 };
                 let Some(mesh) =
                     self.mesh(sequence, shown, &moment, (size.0 as usize, size.1 as usize))
