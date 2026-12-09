@@ -14,7 +14,7 @@ use serde_json::{json, Value as Json};
 
 /// The command that writes the SDK's module, as its header and a failing test say it.
 pub(crate) const PYTHON_COMMAND: &str =
-    "cargo run -p kerf-cli -- contract kernel --python > sdk/python/kerf/_kernel_catalog.py";
+    "cargo run -p kerf-cli -- contract kernel --python --out sdk/python/kerf/_kernel_catalog.py";
 
 /// The SDK's module, from the repository's root.
 #[cfg(test)]
@@ -170,7 +170,7 @@ Generated from the engine's catalog (`kerf_model::Catalog::builtin()` and
     {PYTHON_COMMAND}
 
 Do not edit it: `kerf.kernel` builds its public names from it, and a test of the `kerf` crate
-fails while it is not what that command prints.
+fails while it is not what that command writes.
 \"\"\"
 
 FX = {fx_id}

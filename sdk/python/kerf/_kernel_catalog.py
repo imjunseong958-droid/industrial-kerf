@@ -5,10 +5,10 @@ standard-library kernel.
 Generated from the engine's catalog (`kerf_model::Catalog::builtin()` and
 `kerf_model::kernel_stdlib::ALL`) by
 
-    cargo run -p kerf-cli -- contract kernel --python > sdk/python/kerf/_kernel_catalog.py
+    cargo run -p kerf-cli -- contract kernel --python --out sdk/python/kerf/_kernel_catalog.py
 
 Do not edit it: `kerf.kernel` builds its public names from it, and a test of the `kerf` crate
-fails while it is not what that command prints.
+fails while it is not what that command writes.
 """
 
 FX = "kernel.fx@1"

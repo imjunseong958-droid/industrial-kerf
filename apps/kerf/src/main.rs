@@ -422,6 +422,10 @@ enum ContractPart {
         /// (`sdk/python/kerf/_kernel_catalog.py`) instead of JSON.
         #[arg(long)]
         python: bool,
+        /// Write it to this file, as UTF-8 with one newline at the end, instead of printing
+        /// it: what a shell's redirection writes is not the same everywhere.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -717,11 +721,17 @@ fn run() -> Result<()> {
         Some(Command::Contract { part }) => {
             match part {
                 None => crate::say!("{}", contract()),
-                Some(ContractPart::Kernel { python: false }) => {
-                    crate::say!("{}", kernel_contract::contract())
-                }
-                Some(ContractPart::Kernel { python: true }) => {
-                    crate::say!("{}", kernel_contract::python())
+                Some(ContractPart::Kernel { python, out }) => {
+                    let said = if *python {
+                        kernel_contract::python()
+                    } else {
+                        kernel_contract::contract().to_string()
+                    };
+                    match out {
+                        Some(path) => std::fs::write(path, format!("{said}\n"))
+                            .with_context(|| format!("cannot write {}", path.display()))?,
+                        None => crate::say!("{said}"),
+                    }
                 }
             }
             return Ok(());
