@@ -1,6 +1,12 @@
 //! Heckbert Elliptical Weighted Average (EWA) sampling over the Riemannian pullback metric
 //! `G = J^T J` of a 2D UV pullback: the per-pixel footprint ellipse, its mip level and
 //! anisotropy ([`PullbackMetric`]), and the elliptical tap loop ([`sample_ewa_taps`]).
+//!
+//! This is the form with a Jacobian at every pixel (a projection onto a surface), whose taps a
+//! caller may reject (a depth test). A whole picture placed through one affine map is sampled
+//! by [`crate::FrameBuffer::placement_ewa`] and [`crate::Placement::sample_ewa`] instead, which
+//! take the GPU composite's taps exactly: they do not prescale `J`, take at most 2 taps along
+//! the minor axis where this takes 4, and keep the taps outside the unit ellipse this drops.
 
 /// Maximum anisotropy ratio (`rho = sqrt(lambda_max / lambda_min)`) sampled by Heckbert EWA.
 pub const EWA_MAX_ANISOTROPY: f32 = 8.0;
@@ -203,5 +209,65 @@ pub fn sample_ewa_taps<const N: usize>(
         Some(acc.map(|v| v * inv))
     } else {
         tap(uu, vv, 0.0, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_geom::dual::Dual as GenericDual;
+
+    type Dual = GenericDual<f32>;
+
+    #[test]
+    fn pullback_metric_is_the_eigensystem_of_jt_j_and_stays_finite_when_prescaled() {
+        // 1. The metric of a projective map's `Dual` forward-mode Jacobian is `G = J^T J`, and
+        //    `v_max` is its eigenvector for `lambda_max`.
+        let m = [[3.2f32, 0.7, 4.0], [-0.4, 1.4, 2.5], [0.004, -0.002, 1.0]];
+        let map = |[dx, dy]: [Dual; 2]| {
+            let c = Dual::constant;
+            let w = c(m[2][0]) * dx + c(m[2][1]) * dy + c(m[2][2]);
+            let u = (c(m[0][0]) * dx + c(m[0][1]) * dy + c(m[0][2])) / w;
+            let v = (c(m[1][0]) * dx + c(m[1][1]) * dy + c(m[1][2])) / w;
+            [u, v]
+        };
+        for (x, y) in [(5.5f32, 7.5f32), (24.5, 19.5), (41.5, 33.5)] {
+            let dx = map([Dual::variable(x), Dual::constant(y)]);
+            let dy = map([Dual::constant(x), Dual::variable(y)]);
+            let j = [[dx[0].deriv, dy[0].deriv], [dx[1].deriv, dy[1].deriv]];
+            let metric = PullbackMetric::from_jacobian(j);
+            let [[ux, uy], [vx, vy]] = j;
+            assert!((metric.a - (ux * ux + vx * vx)).abs() < 1e-4);
+            assert!((metric.b - (ux * uy + vx * vy)).abs() < 1e-4);
+            assert!((metric.c - (uy * uy + vy * vy)).abs() < 1e-4);
+            let gx = metric.a * metric.v_max[0] + metric.b * metric.v_max[1];
+            let gy = metric.b * metric.v_max[0] + metric.c * metric.v_max[1];
+            assert!((gx - metric.lambda_max * metric.v_max[0]).abs() < 1e-3);
+            assert!((gy - metric.lambda_max * metric.v_max[1]).abs() < 1e-3);
+        }
+
+        // 2. Prescaling keeps PullbackMetric finite, unit-length v_max, and scale-invariant across
+        //    extreme Jacobians (`1e-5` up to `1e20`) where naive `j^4` overflows `f32::MAX`.
+        for j in [
+            [[4e9f32, 4e9], [0.0, 0.0]],
+            [[1e10, 1e10], [0.0, 0.0]],
+            [[1e20, 0.0], [0.0, 1e20]],
+            [[1e-5, 1e-5], [0.0, 0.0]],
+        ] {
+            let m = PullbackMetric::from_jacobian(j);
+            let vn = m.v_max[0].hypot(m.v_max[1]);
+            assert!((vn - 1.0).abs() < 1e-5, "j={j:?} v_max={:?}", m.v_max);
+            assert!(m.major_uv[0].is_finite() && m.major_uv[1].is_finite());
+            assert!(m.minor_uv[0].is_finite() && m.minor_uv[1].is_finite());
+            assert!(m.anisotropy.is_finite());
+        }
+        let tiny = PullbackMetric::from_jacobian([[1e-5, 1e-5], [0.0, 0.0]]);
+        assert!(
+            (tiny.v_max[0].abs() - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4,
+            "expected diagonal eigenvector at 1e-5, got {:?}",
+            tiny.v_max
+        );
+        let huge = PullbackMetric::from_jacobian([[1e20, 0.0], [0.0, 1e20]]);
+        assert!(!huge.is_unit_or_magnifying());
     }
 }

@@ -1,5 +1,5 @@
 // GPU coarse-to-fine pyramidal Lucas-Kanade optical flow + Baker et al. deterministic forward
-// splatting + hole filling + motion-compensated warp/blend, matching `kerf_fx::transitions::flow`.
+// splatting + hole filling + motion-compensated warp/blend, matching `kerf_raster::flow::interpolate`.
 // Packs both directions into 4-channel `rgba32float` textures (`ab.rg = (luma_a, luma_b)`,
 // `flow = (f01.xy, f10.xy)`) and fuses horizontal/vertical box sums with gradient and solver steps
 // to cut dispatch count by ~2.6x and uniform allocations by >20x while keeping exact parity.

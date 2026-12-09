@@ -17,6 +17,7 @@
 use kerf_draw::Landing;
 use kerf_geom::{Affine, Rect};
 use kerf_gpu::{MaskCombine, MaskGeom, MaskSpec};
+use kerf_raster::EwaFootprint;
 
 /// Half-open axis-aligned integer pixel rectangle `[x0, x1) × [y0, y1)` in `\mathbb{Z}^2`.
 ///
@@ -475,39 +476,19 @@ fn halving_steps(mut size: (usize, usize), to_output: &Affine) -> u32 {
     steps
 }
 
-/// Compute EWA mip halving steps and source-space pullback pad radius matching
-/// `kerf_gpu::Frame::composite_ewa` / `kerf_draw::Image::placement_ewa`.
+/// EWA's mip halvings of a picture of `size` placed through `to_output` and the source-space
+/// pullback pad radius its taps reach, as `FrameBuffer::placement_ewa` and
+/// `kerf_gpu::Frame::composite_ewa` sample it ([`EwaFootprint`]).
 fn ewa_steps_and_pad(size: (usize, usize), to_output: &Affine) -> (u32, i32) {
-    let Some(inv) = to_output.inverse() else {
+    let Some(footprint) = EwaFootprint::of(to_output) else {
         return (0, 1);
     };
-    let (ux, uy, vx, vy) = (inv.a, inv.c, inv.b, inv.d);
-    let ga = ux * ux + vx * vx;
-    let gb = ux * uy + vx * vy;
-    let gc = uy * uy + vy * vy;
-    let half_tr = 0.5 * (ga + gc);
-    let diff = 0.5 * (ga - gc);
-    let disc = (diff * diff + gb * gb).sqrt();
-    let lambda_max = (half_tr + disc).max(0.0);
-    let lambda_min = (half_tr - disc).max(0.0);
-    if lambda_max <= 1.0 + 1e-4 {
+    if !footprint.minifies() {
         return (0, 1);
     }
-    let mip_target = (0.5 * lambda_min.max(1.0).log2()).floor().clamp(0.0, 6.0) as u32;
-    let mut sw = size.0;
-    let mut sh = size.1;
-    let mut steps = 0u32;
-    for _ in 0..mip_target {
-        if sw < 4 || sh < 4 {
-            break;
-        }
-        sw = (sw / 2).max(1);
-        sh = (sh / 2).max(1);
-        steps += 1;
-    }
     // Tap radius in full-res source pixels is at most `0.5 * sqrt(lambda_max)` (+1 px bilinear).
-    let pad = (0.5 * lambda_max.sqrt()).ceil().clamp(1.0, 64.0) as i32 + 1;
-    (steps, pad)
+    let pad = (0.5 * footprint.lambda_max.sqrt()).ceil().clamp(1.0, 64.0) as i32 + 1;
+    (footprint.halvings(size), pad)
 }
 
 /// Solve forward DoD and backward pull RoI propagation for a single clip chain:

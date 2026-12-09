@@ -366,7 +366,7 @@ fn plus(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst, p, textureLoad(src, p, 0) + textureLoad(aux, p, 0));
 }
 
-// `src` on the way to `aux`, p.x of the way: two frames cross-faded (`kerf_raster::flow::mix`).
+// `src` on the way to `aux`, p.x of the way: two frames cross-faded (`kerf_raster::flow::mix_rgba_slices`).
 @compute @workgroup_size(16, 16)
 fn between(@builtin(global_invocation_id) id: vec3<u32>) {
     if !inside(id) { return; }
