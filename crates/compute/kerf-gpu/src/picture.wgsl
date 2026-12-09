@@ -50,26 +50,6 @@ fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
     textureStore(dst, vec2<i32>(id.xy), u.p);
 }
 
-// Every value by a coverage (`Image::mul_coverage`).
-@compute @workgroup_size(16, 16)
-fn multiply(@builtin(global_invocation_id) id: vec3<u32>) {
-    if !inside(id) { return; }
-    let p = vec2<i32>(id.xy);
-    textureStore(dst, p, textureLoad(src, p, 0) * textureLoad(aux, p, 0).r);
-}
-
-// Analytic directional wipe (`kerf_draw::wipe::coverage_within`), zero host texture upload.
-@compute @workgroup_size(16, 16)
-fn wipe(@builtin(global_invocation_id) id: vec3<u32>) {
-    if !inside(id) { return; }
-    let p = vec2<i32>(id.xy);
-    let across = clamp((f32(id.x) - u.rect.x) * u.rect.z, 0.0, 1.0);
-    let down = clamp((f32(id.y) - u.rect.y) * u.rect.w, 0.0, 1.0);
-    let position = (across * u.range.x + down * u.range.y - u.range.z) * u.range.w;
-    let covered = clamp((u.p.x - position) * u.p.y, 0.0, 1.0);
-    textureStore(dst, p, textureLoad(src, p, 0) * covered);
-}
-
 // The picture at half its size, each pixel the mean of four (`Image::downsample2`).
 @compute @workgroup_size(16, 16)
 fn halve(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -366,110 +346,6 @@ fn composite_ewa(@builtin(global_invocation_id) id: vec3<u32>) {
         color = acc * (1.0 / max(wsum, 1e-8));
     }
     textureStore(dst, p, mix(d, color * covered * u.p.x, cid, u.a.x));
-}
-
-// `color.basic` (`kerf_draw::correct::Correction`). p: gain, contrast, brightness, saturation;
-// rect: gamma, highlights, vibrance; range: shadows; a.y: which parts run, 1 exposure, 2 eq,
-// 4 balance, 8 vibrance.
-
-fn eq_plane(code: f32, contrast: f32, brightness: f32, gamma: f32) -> f32 {
-    if contrast == 1.0 && brightness == 0.0 && gamma == 1.0 {
-        return code;
-    }
-    var out: f32;
-    if gamma == 1.0 && abs(contrast) < 7.9 {
-        let c = trunc(contrast * 4096.0);
-        let b = trunc((trunc(100.0 * brightness + 100.0) * 511.0) / 200.0) - 128.0 - trunc(c / 32.0);
-        out = code * c / 4096.0 + b;
-    } else {
-        let v = contrast * (code / 255.0 - 0.5) + 0.5 + brightness;
-        if v <= 0.0 {
-            out = 0.0;
-        } else {
-            out = min(pow(v, 1.0 / gamma) * 256.0, 255.0);
-        }
-    }
-    return clamp(out, 0.0, 255.0);
-}
-
-fn equalize(c: vec3<f32>) -> vec3<f32> {
-    let y0 = 16.0 + 219.0 * (0.299 * c.r + 0.587 * c.g + 0.114 * c.b);
-    let cb0 = 128.0 + 224.0 * (-0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b);
-    let cr0 = 128.0 + 224.0 * (0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b);
-    let y = (eq_plane(y0, u.p.y, u.p.z, u.rect.x) - 16.0) / 219.0;
-    let cb = (eq_plane(cb0, u.p.w, 0.0, 1.0) - 128.0) / 224.0;
-    let cr = (eq_plane(cr0, u.p.w, 0.0, 1.0) - 128.0) / 224.0;
-    return clamp(
-        vec3(y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb),
-        vec3(0.0),
-        vec3(1.0),
-    );
-}
-
-fn balance_component(v: f32, l: f32, shadows: f32, highlights: f32) -> f32 {
-    let s = shadows * clamp((0.333 - l) * 4.0 + 0.5, 0.0, 1.0) * 0.7;
-    let h = highlights * clamp((l + 0.333 - 1.0) * 4.0 + 0.5, 0.0, 1.0) * 0.7;
-    return clamp(v + s + h, 0.0, 1.0);
-}
-
-fn lightness_channel(n: f32, hue: f32, a: f32, l: f32) -> f32 {
-    let k = (n + hue / 30.0) % 12.0;
-    return clamp(l - a * clamp(min(k - 3.0, 9.0 - k), -1.0, 1.0), 0.0, 1.0);
-}
-
-fn color_balance(c: vec3<f32>) -> vec3<f32> {
-    let lightness = max(max(c.r, c.g), c.b) + min(min(c.r, c.g), c.b);
-    let r = balance_component(c.r, lightness, u.range.x, u.rect.y);
-    let g = balance_component(c.g, lightness, u.range.y, u.rect.y);
-    let b = balance_component(c.b, lightness, u.range.z, u.rect.y);
-    let mx = max(max(r, g), b);
-    let mn = min(min(r, g), b);
-    let l = lightness * 0.5;
-    var hue = 0.0;
-    if !(r == g && g == b) {
-        if mx == r {
-            hue = 60.0 * ((g - b) / (mx - mn));
-        } else if mx == g {
-            hue = 60.0 * (2.0 + (b - r) / (mx - mn));
-        } else {
-            hue = 60.0 * (4.0 + (r - g) / (mx - mn));
-        }
-    }
-    if hue < 0.0 { hue += 360.0; }
-    // Algebraic chroma `a = 0.5 * (mx - mn)` matches the fused E-Graph ColorBasic path and avoids
-    // 0/0 NaN when l == 0 or l == 1 on pure black/white pixels with non-zero shadows/highlights.
-    let a = select(0.5 * (mx - mn), 0.0, mx == 1.0 || mn == 0.0);
-    return vec3(
-        lightness_channel(0.0, hue, a, l),
-        lightness_channel(8.0, hue, a, l),
-        lightness_channel(4.0, hue, a, l),
-    );
-}
-
-fn vibrance(c: vec3<f32>, intensity: f32) -> vec3<f32> {
-    let saturation = max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
-    let luma = 0.212656 * c.r + 0.715158 * c.g + 0.072186 * c.b;
-    let sign = select(-1.0, 1.0, intensity > 0.0);
-    let scale = 1.0 + intensity * (1.0 + sign * saturation);
-    return clamp(vec3(luma) + (c - vec3(luma)) * scale, vec3(0.0), vec3(1.0));
-}
-
-@compute @workgroup_size(16, 16)
-fn correct(@builtin(global_invocation_id) id: vec3<u32>) {
-    if !inside(id) { return; }
-    let p = vec2<i32>(id.xy);
-    let pixel = textureLoad(src, p, 0);
-    let alpha = pixel.a;
-    if alpha <= 1e-6 {
-        textureStore(dst, p, pixel);
-        return;
-    }
-    var c = linear_to_srgb(pixel.rgb / alpha);
-    if (u.a.y & 1u) != 0u { c = clamp(c * u.p.x, vec3(0.0), vec3(1.0)); }
-    if (u.a.y & 2u) != 0u { c = equalize(c); }
-    if (u.a.y & 4u) != 0u { c = color_balance(c); }
-    if (u.a.y & 8u) != 0u { c = vibrance(c, u.rect.z); }
-    textureStore(dst, p, vec4(srgb_to_linear(c) * alpha, alpha));
 }
 
 // `src` by the alpha of `aux` and by p.x, or (when a.y) by what is left of that.
