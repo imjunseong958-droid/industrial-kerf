@@ -1562,9 +1562,11 @@ class WithKerf(WorldCase):
         """A model whose placed motion moves and turns over two seconds, with an edit keyed at
         one second, is drawn between its keys where `WorldObject.to_world` says: on the path
         the engine takes through the keys the world writes (a cubic through three), not the
-        placed motion and the edit eased each on its own. A red marker of the model is drawn
-        where the same marker, alone and turned as the model is turned there, is drawn when
-        put at that place, in a frame wider than tall and one taller than wide."""
+        placed motion and the edit eased each on its own. So is a model of its own motion on
+        a moving parent, itself on a scaled and turned parent: where the engine carries it
+        through each parent in turn. A red marker of the model is drawn where the same marker,
+        alone and turned as the model is turned there, is drawn when put at that place, in a
+        frame wider than tall and one taller than wide."""
         self.need_kerf()
         if Image is None:
             self.skipTest("Pillow is not installed: a frame cannot be read")
@@ -1577,6 +1579,8 @@ class WithKerf(WorldCase):
         scene.box(size=(0.25, 0.25, 0.25), pos=g, mat=red)
         marker = Scene3D("marker")
         marker.box(size=(0.25, 0.25, 0.25), mat=red)
+        plain = Scene3D("plain")
+        plain.box(size=(0.3, 0.3, 0.3), mat=Material(color="#ffffff", unlit=True))
         for size in ((320, 180), (180, 320)):
             aspect = size[0] / size[1]
             camera = CameraKey.from_eye((0.0, 0.0, -1.4), aspect)
@@ -1589,34 +1593,47 @@ class WithKerf(WorldCase):
                 (2.0, SE3.from_kerf_euler_deg(-20.0, -35.0, 25.0, (0.25, -0.1, 0.9))),
             ]
             marked.offset_se3(0.05, 0.15, -0.15, rx=30.0, ry=20.0, at=1.0)
-            # The engine carries a child by its parent as layers are carried, which is not
-            # worked out: a model on a parent says no place rather than a wrong one.
             rig = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"rig_{size[0]}")
-            holder = rig.add_scene3d("holder", scene, pos=(-0.2, 0.1, 0.4), height=0.35)
-            carried = rig.add_scene3d("carried", marker, pos=(0.3, 0.0, 0.5), height=0.1, parent=holder)
-            with self.assertRaises(ValueError):
-                carried.to_world(g)
+            rig.camera = WorldCamera([camera], aspect=aspect)
+            base = rig.add_scene3d("base", plain, pos=(0.1, -0.05, 0.6), rot=(15.0, -30.0, 40.0), height=0.2).set_scale(1.3)
+            holder = rig.add_scene3d("holder", plain, height=0.2, parent=base).set_scale(0.8)
+            carried = rig.add_scene3d("carried", scene, height=0.35, parent=holder)
+            for obj in (base, holder):
+                # Nothing for the marker to hide behind.
+                obj.opacity = 0.0
+            for obj in (base, holder, carried):
+                obj.set_material_mode("unlit_footage")
+            for at, (x, y, z, rx, ry, rz) in ((0.0, (-0.15, 0.1, 0.5, 0.0, 20.0, 10.0)), (2.0, (0.2, -0.05, 0.8, 35.0, -25.0, 70.0))):
+                holder.set_pose(x, y, z, rx=rx, ry=ry, rz=rz, at=at)
+                there = holder.effective_pose_at(at) @ SE3.from_kerf_euler_deg(25.0 + 30.0 * at, -10.0, 5.0 * at, (0.1, 0.05 * at, -0.05))
+                rx, ry, rz = there.to_kerf_euler_deg()
+                carried.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=at)
             moving.save()
+            rig.save()
             least, most = read_glb(marked.glb_path).rest_bounds()
-            for frame in (6, 33):
-                t = frame / 24
-                place = marked.to_world(g, t=t)
-                # Which way the model's own axes point there, said as a turn of the world's.
-                ways = []
-                for axis, sign in ((0, 1.0), (1, -1.0), (2, -1.0)):
-                    step = list(g)
-                    step[axis] += 1.0
-                    d = [b - a for a, b in zip(place, marked.to_world(step, t=t))]
-                    ways.append([sign * v / math.sqrt(sum(c * c for c in d)) for v in d])
-                turn = SE3(R=tuple(tuple(ways[c][r] for c in range(3)) for r in range(3)), t=(0.0, 0.0, 0.0))
-                alone = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"alone_{size[0]}_{frame}")
-                alone.camera = WorldCamera([camera], aspect=aspect)
-                put = alone.add_scene3d("marker", marker, pos=place, rot=turn.to_kerf_euler_deg(), height=0.25 * 0.35 / (most[1] - least[1]))
-                put.set_material_mode("unlit_footage")
-                alone.save()
-                with self.subTest(size=size, frame=frame):
-                    drawn = self.red_middle(moving.out_dir, frame)
-                    self.assertLess(math.dist(drawn, self.red_middle(alone.out_dir)), 1.0)
+            for model, world in ((marked, moving), (carried, rig)):
+                for frame in (6, 33):
+                    t = frame / 24
+                    place = model.to_world(g, t=t)
+                    # Which way the model's own axes point there, said as a turn of the world's.
+                    ways = []
+                    for axis, sign in ((0, 1.0), (1, -1.0), (2, -1.0)):
+                        step = list(g)
+                        step[axis] += 1.0
+                        d = [b - a for a, b in zip(place, model.to_world(step, t=t))]
+                        ways.append([sign * v / math.sqrt(sum(c * c for c in d)) for v in d])
+                    turn = SE3(R=tuple(tuple(ways[c][r] for c in range(3)) for r in range(3)), t=(0.0, 0.0, 0.0))
+                    for point in (g, (0.1, -0.2, 0.3)):
+                        self.assertLess(math.dist(model.from_world(model.to_world(point, t=t), t=t), point), 1e-9)
+                    alone = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"alone_{model.id}_{size[0]}_{frame}")
+                    alone.camera = WorldCamera([camera], aspect=aspect)
+                    tall = 0.25 * 0.35 * model.scale / (most[1] - least[1])
+                    put = alone.add_scene3d("marker", marker, pos=place, rot=turn.to_kerf_euler_deg(), height=tall)
+                    put.set_material_mode("unlit_footage")
+                    alone.save()
+                    with self.subTest(size=size, model=model.id, frame=frame):
+                        drawn = self.red_middle(world.out_dir, frame)
+                        self.assertLess(math.dist(drawn, self.red_middle(alone.out_dir)), 1.0)
 
     def kerf_frame(self, folder: Path, at: int = 0) -> Path:
         """Frame `at` of the project in `folder`, as `kerf frame` draws it."""

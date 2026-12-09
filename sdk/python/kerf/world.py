@@ -1412,8 +1412,8 @@ class WorldObject:
         it by the object's pose: `pose(t) · (s · C · (point − middle))`. The pose is the one the
         engine draws: the clip this object's world writes, its keys on whole frames, followed
         between them on the path the engine takes (a geodesic, or a cubic through three keys
-        or more, eased as each key says). The object must be in a world and on no parent
-        (`ValueError` otherwise)."""
+        or more, eased as each key says), and on a parent, carried through each parent in turn
+        as the engine carries it. The object must be in a world (`ValueError` otherwise)."""
         middle, tall = self._fit()
         s = self.tall_world * self.scale / tall
         local = gltf_to_world([(float(point[a]) - middle[a]) * s for a in range(3)])
@@ -1853,19 +1853,19 @@ class World:
 
     def _drawn_local(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> SE3:
         """The pose `obj`'s clip says at `frame`, in its composed parent's frame, as the engine
-        draws it and so carries its children: a mesh along the geodesic between the keys on
-        either side, a title each number on its own, straight on."""
-        rec = self._emit(obj, cache)
-        frames, nums = rec["frames"], rec["local"]
-        if len(frames) == 1 or frame <= frames[0]:
-            return self._said_pose(nums[0])
-        if frame >= frames[-1]:
-            return self._said_pose(nums[-1])
-        i = next(i for i in range(1, len(frames)) if frame <= frames[i])
-        alpha = (frame - frames[i - 1]) / (frames[i] - frames[i - 1])
-        if obj.kind == "title_3d":
-            return self._said_pose([a + (b - a) * alpha for a, b in zip(nums[i - 1], nums[i])])
-        return self._said_pose(nums[i - 1]).interpolate(self._said_pose(nums[i]), alpha)
+        draws it and so carries its children: a mesh on its one path ([`_clip_pose_at`]), a
+        title each number on its own, eased as its key says."""
+        if obj.kind != "title_3d":
+            return self._clip_pose_at(obj, frame, cache)
+        nums = self._emit(obj, cache)["local"]
+        between = self._keyed_at(obj, frame, cache)
+        if between is None:
+            frames = self._emit(obj, cache)["frames"]
+            return self._said_pose(nums[0] if len(frames) == 1 or frame <= frames[0] else nums[-1])
+        i, across, eased = between
+        return self._said_pose(
+            [a + (b - a) * _eased(eased.get(key), across) for key, a, b in zip(_POSE_KEYS, nums[i], nums[i + 1])]
+        )
 
     def _said_pose(self, nums: Sequence[float]) -> SE3:
         """The pose six numbers a clip says (`x y z rotate_x rotate_y rotation`) put it at."""
@@ -1900,7 +1900,7 @@ class World:
         is the parent's world pose; a title among them is not where its numbers say in SE(3),
         and what it carries goes by its numbers."""
         eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-        if parent is None or parent_w is None:
+        if parent is None:
             return parent_w, eye
         if obj.kind == "title_3d":
             by = self._carry_scale(parent)
@@ -2004,30 +2004,26 @@ class World:
         cache[obj.id] = rec
         return rec
 
-    def _keyed_at(self, obj: WorldObject, frame: float) -> tuple[int, float, Any] | None:
+    def _keyed_at(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> tuple[int, float, Any] | None:
         """`(key, how far on, easing)` of the stretch between two of the keys `_emit` writes for
         `obj` that `frame` falls in: the index of the key it leaves, how far across in time it
         is, and the easing that key says. None before the first key or from the last on."""
-        frames = self._emit(obj)["frames"]
+        frames = self._emit(obj, cache)["frames"]
         if len(frames) < 2 or frame <= frames[0] or frame >= frames[-1]:
             return None
         i = max(k for k, f in enumerate(frames) if f <= frame)
         across = (frame - frames[i]) / (frames[i + 1] - frames[i])
         return i, across, obj._pose_easing.get(int(frames[i]), {})
 
-    def _written_pose(self, nums: Sequence[float]) -> SE3:
-        """The pose a clip's six written numbers `x y z rotate_x rotate_y rotation` say."""
-        return SE3.from_kerf_euler_deg(nums[3], nums[4], nums[5], place_in_world(nums[:3], self.aspect))
-
-    def _clip_pose_at(self, obj: WorldObject, frame: float) -> SE3:
+    def _clip_pose_at(self, obj: WorldObject, frame: float, cache: dict[str, dict[str, Any]] | None = None) -> SE3:
         """Where `obj`'s mesh clip puts it at `frame` (fractional between frames), in its
         composed parent's frame, as the engine reads the numbers `_emit` writes: a still pose,
         or the geodesic between the keys on either side, or, with three keys or more, the
         cubic path through them all (`geodesic=true`, `cubic=true`), eased as the key it leaves
         says (`geodesic_mesh_plane`)."""
-        rec = self._emit(obj)
-        keys = [(float(f), self._written_pose(nums)) for f, nums in zip(rec["frames"], rec["local"])]
-        between = self._keyed_at(obj, frame)
+        rec = self._emit(obj, cache)
+        keys = [(float(f), self._said_pose(nums)) for f, nums in zip(rec["frames"], rec["local"])]
+        between = self._keyed_at(obj, frame, cache)
         if between is None:
             return keys[0][1] if len(keys) == 1 or frame <= keys[0][0] else keys[-1][1]
         i, across, eased = between
@@ -2039,19 +2035,19 @@ class World:
         return _geodesic(keys[i][1], keys[i + 1][1], alpha)
 
     def _pose_at(self, obj: WorldObject, t: float) -> SE3:
-        """Where the engine has `obj` in the world at `t` seconds: its clip's pose as the engine
-        reads what this world writes.
-
-        An object on a parent is refused: the engine carries a clip by its parents as layers
-        are carried (across the frame, then held in depth about each parent's middle:
-        `kerf_geom::place::Taken`), which is not the turn-and-move composition this world
-        writes a child's numbers against, so no pose here would be where it is drawn."""
-        if self._composed_parent(obj) is not None:
-            raise ValueError(
-                f"object `{obj.id}` is on a parent, which the engine carries it by as layers are carried: "
-                "where its points are drawn is not worked out here"
-            )
-        return self._clip_pose_at(obj, float(t) * self.fps)
+        """Where the engine has the mesh `obj` in the world at `t` seconds: its clip's pose as
+        the engine reads what this world writes ([`_clip_pose_at`]), and on a parent, carried
+        as the engine carries it through each parent in turn, each as it is drawn there
+        ([`_carry_frame`]). A mesh says no turn of its parents' roll of its own: it is turned
+        with them as one rigid thing."""
+        frame = float(t) * self.fps
+        said = self._clip_pose_at(obj, frame)
+        parent = self._composed_parent(obj)
+        if parent is None:
+            return said
+        took_w, across = self._carry_frame(obj, parent, None, frame)
+        assert took_w is not None
+        return took_w @ _local_of_said(said, across, 0.0)
 
     def _pose_props(self, obj: WorldObject, cache: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
         """The six pose parameters of `obj`'s clip: numbers for a still object, `{frame: number}`
