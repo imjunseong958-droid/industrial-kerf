@@ -192,8 +192,8 @@ daemon; the `KERFD_BIN` environment variable does the same.
 
 For a program rather than a person: `kerf contract` prints, as one line of
 JSON, the version of `kerf` and of what it speaks (its commands' output, kerfd's
-protocol, MCP, the generation API, the world schemas, and by name the `features` a
-program may look for);
+protocol, MCP, the generation API, Posterior v2 (`posterior`), the world schemas, and
+by name the `features` a program may look for);
 `kerf proposals`, `kerf accept` and
 `kerf reject` print JSON with `--json`; and `--errors json` on any command
 writes a failure as one last line of stderr, `{"error": {"code", "message"}}`,
@@ -470,6 +470,26 @@ it asks for speed (`steps`, `warm_start`, `decode`, `session`, …) only where
 the model's `more` names it, or a program's command has a blank for it; what a
 line or the agent sets is sent as it is said. An older Kerf's `~/.kerf/models.json` is read no more:
 its entries go under `providers`.
+
+A server whose entry says `"protocol": "posterior-v2"` is a real-time render
+model's, spoken to in Posterior v2 with the same key, and lists no models of
+the generation API:
+
+```json
+{ "providers": { "live": { "url": "http://127.0.0.1:8190", "protocol": "posterior-v2" } } }
+```
+
+```bash
+kerf posterior contract           # the protocol as this kerf speaks it, as JSON
+kerf posterior check              # what the server serves, and where it reads a tensor differently
+kerf posterior probe              # a small scene with a cut through it, every observed pixel checked
+kerf posterior inspect shot.kpb2  # a .kpb2 file's tensors, hashes and holdout checked
+```
+
+`--provider <name>` picks one where there are several. `services/kerf-gen`
+serves Posterior v2 under `/v2` beside its generation API, with a reference
+model, `kerf-reference`; `kerf_gen.kpb2.Kpb2Dataset` reads `.kpb2` training
+files through a memory map.
 
 `services/kerf-gen` is Kerf's own server: the standard library's HTTP server,
 one request at a time on one GPU, with keys kept as their SHA-256 alone. It
