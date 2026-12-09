@@ -426,6 +426,35 @@ def _vec3(v) -> list[float]:
     return [float(v[0]), float(v[1]), float(v[2])]
 
 
+def gltf_to_world(v: Sequence[float]) -> Vec3:
+    """A point or direction said with glTF's axes (`+X` right, `+Y` up, `+Z` toward the viewer)
+    said with a Kerf world's (`+X` right, `+Y` down, `+Z` away): `(x, -y, -z)`.
+
+    This is half a turn about `+X`, `C = diag(1, -1, -1)` (`kerf_geom::space::flip_yz`): a
+    rotation, so lengths, angles and handedness are kept, and its own inverse. It turns axes
+    and keeps units; where a world puts a model's points, fitted to the height it is given, is
+    `WorldObject.to_world`."""
+    return (float(v[0]), -float(v[1]), -float(v[2]))
+
+
+def world_to_gltf(v: Sequence[float]) -> Vec3:
+    """A point or direction said with a Kerf world's axes said with glTF's: the inverse of
+    [`gltf_to_world`], which is the same map."""
+    return (float(v[0]), -float(v[1]), -float(v[2]))
+
+
+def gltf_quat_to_world(q: Sequence[float]) -> tuple[float, float, float, float]:
+    """A turn said with glTF's axes, as a quaternion `(x, y, z, w)`, said with a world's:
+    `C q C⁻¹ = (x, -y, -z, w)` (`kerf_geom::space::conjugate_gltf_world_quat`)."""
+    return (float(q[0]), -float(q[1]), -float(q[2]), float(q[3]))
+
+
+def world_quat_to_gltf(q: Sequence[float]) -> tuple[float, float, float, float]:
+    """A turn said with a world's axes said with glTF's: the inverse of
+    [`gltf_quat_to_world`], which is the same map."""
+    return (float(q[0]), -float(q[1]), -float(q[2]), float(q[3]))
+
+
 class Scene3D:
     """Declarative 3D scene graph that the engine compiles to binary glTF 2.0 (`.glb`).
 
@@ -433,8 +462,15 @@ class Scene3D:
     engine makes the meshes, the normals, the buffers and the file when the scene is written
     (`to_glb_bytes`, `save`), in one run of `kerf scene`.
 
-    Coordinate system follows glTF 2.0 standard: `+X` right, `+Y` up, `+Z` toward viewer.
+    Coordinate system follows glTF 2.0 standard: `+X` right, `+Y` up, `+Z` toward viewer, in
+    the scene's own units. A Kerf world has `+Y` down and `+Z` away and counts frame heights:
+    `Scene3D.to_world` and `Scene3D.from_world` turn the axes, and a world fits the scene to
+    the height it is given (`World.add_scene3d`), whose object then places any of the scene's
+    points (`WorldObject.to_world`).
     """
+
+    to_world = staticmethod(gltf_to_world)
+    from_world = staticmethod(world_to_gltf)
 
     def __init__(self, name: str = "scene", asset_extras: dict | None = None) -> None:
         self.name = name
@@ -1141,6 +1177,144 @@ _GLB_COMPONENTS = {
     5126: ("f", "<f4", 4),
 }
 _GLB_TYPE_ARITY = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT2": 4, "MAT3": 9, "MAT4": 16}
+
+
+# The most a whole-number component holds: what a `normalized` accessor's numbers are shares of.
+_GLB_SHARE_MOST = {5120: 127.0, 5121: 255.0, 5122: 32767.0, 5123: 65535.0, 5125: 4294967295.0}
+
+# A place as three rows of four (a 3x4 affine matrix), as the rest-box reader below keeps them.
+_REST_IDENTITY = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]
+
+
+def _rest_then(outer: list[list[float]], inner: list[list[float]]) -> list[list[float]]:
+    """`inner`, and then `outer`."""
+    return [
+        [sum(outer[r][k] * inner[k][c] for k in range(3)) + (outer[r][3] if c == 3 else 0.0) for c in range(4)]
+        for r in range(3)
+    ]
+
+
+def _rest_apply(place: list[list[float]], p: Sequence[float]) -> Vec3:
+    return tuple(place[r][0] * p[0] + place[r][1] * p[1] + place[r][2] * p[2] + place[r][3] for r in range(3))  # type: ignore[return-value]
+
+
+def _rest_rigid(place: list[list[float]]) -> bool:
+    """Whether a bone's place is a turn and a move, as the engine judges it before it blends
+    bones as dual quaternions (`is_rigid_se3`)."""
+    x, y, z = ([place[r][c] for r in range(3)] for c in range(3))
+
+    def dot(a, b):
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+
+    yz = (y[1] * z[2] - y[2] * z[1], y[2] * z[0] - y[0] * z[2], y[0] * z[1] - y[1] * z[0])
+    return (
+        abs(dot(x, x) - 1.0) < 1e-3
+        and abs(dot(y, y) - 1.0) < 1e-3
+        and abs(dot(z, z) - 1.0) < 1e-3
+        and abs(dot(x, y)) < 1e-3
+        and abs(dot(y, z)) < 1e-3
+        and abs(dot(z, x)) < 1e-3
+        and dot(x, yz) > 0.99
+    )
+
+
+def _rest_quat_mul(a: Sequence[float], b: Sequence[float]) -> list[float]:
+    """The Hamilton product of two quaternions `(w, x, y, z)`."""
+    return [
+        a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+        a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+        a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+        a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+    ]
+
+
+def _rest_motor(place: list[list[float]]) -> tuple[list[float], list[float]]:
+    """A rigid bone's place as a unit dual quaternion `(r, d)`, each `(w, x, y, z)`: its turn
+    by Shepperd's method, divided by its length, and `d = t r / 2`
+    (`kerf_geom::lie::Motor::from_affine3_unchecked`)."""
+    m = place
+    trace = m[0][0] + m[1][1] + m[2][2]
+    if trace > 0.0:
+        s = math.sqrt(max(trace + 1.0, 1e-18)) * 2.0
+        q = [0.25 * s, (m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s]
+    elif m[0][0] > m[1][1] and m[0][0] > m[2][2]:
+        s = math.sqrt(max(1.0 + m[0][0] - m[1][1] - m[2][2], 1e-18)) * 2.0
+        q = [(m[2][1] - m[1][2]) / s, 0.25 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s]
+    elif m[1][1] > m[2][2]:
+        s = math.sqrt(max(1.0 + m[1][1] - m[0][0] - m[2][2], 1e-18)) * 2.0
+        q = [(m[0][2] - m[2][0]) / s, (m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s]
+    else:
+        s = math.sqrt(max(1.0 + m[2][2] - m[0][0] - m[1][1], 1e-18)) * 2.0
+        q = [(m[1][0] - m[0][1]) / s, (m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s]
+    length = max(math.sqrt(sum(v * v for v in q)), 1e-300)
+    r = [v / length for v in q]
+    d = [0.5 * v for v in _rest_quat_mul([0.0, m[0][3], m[1][3], m[2][3]], r)]
+    return r, d
+
+
+def _rest_blend(r: list[float], d: list[float], p: Sequence[float]) -> Vec3 | None:
+    """Where a weighted sum of dual quaternions takes `p`, brought back to a unit one first
+    (`kerf_geom::lie::Motor::blend_apply`); None where the sum says no turn at all."""
+    length_sq = sum(v * v for v in r)
+    if length_sq <= 1e-12:
+        return None
+    inv = 1.0 / math.sqrt(length_sq)
+    r = [v * inv for v in r]
+    d = [v * inv for v in d]
+    along = sum(a * b for a, b in zip(r, d))
+    d = [d[k] - along * r[k] for k in range(4)]
+    w, u = r[0], (r[1], r[2], r[3])
+    t = (2 * (u[1] * p[2] - u[2] * p[1]), 2 * (u[2] * p[0] - u[0] * p[2]), 2 * (u[0] * p[1] - u[1] * p[0]))
+    ut = (u[1] * t[2] - u[2] * t[1], u[2] * t[0] - u[0] * t[2], u[0] * t[1] - u[1] * t[0])
+    moved = (
+        2.0 * (r[0] * d[1] - d[0] * r[1] + r[2] * d[3] - r[3] * d[2]),
+        2.0 * (r[0] * d[2] - d[0] * r[2] + r[3] * d[1] - r[1] * d[3]),
+        2.0 * (r[0] * d[3] - d[0] * r[3] + r[1] * d[2] - r[2] * d[1]),
+    )
+    return tuple(p[a] + w * t[a] + ut[a] + moved[a] for a in range(3))  # type: ignore[return-value]
+
+
+def _rest_skinned(at: Sequence[float], whole, skin, bone) -> Vec3:
+    """Where a corner at `at` in its mesh's own space is at rest: placed by its node (`whole`),
+    or by the bones of `skin` it names (`bone`, its four joints and their shares) as the engine
+    places it, one bone's place for a corner wholly on one, else dual quaternions blended when
+    every bone of the skin is a turn and a move, else the bones' places summed by share."""
+    if skin is None or bone is None:
+        return _rest_apply(whole, at)
+    places, motors = skin
+    joints, shares = bone
+    if shares[1] == 0.0 and shares[2] == 0.0 and shares[3] == 0.0 and abs(shares[0] - 1.0) <= 1e-6 and joints[0] < len(places):
+        return _rest_apply(places[joints[0]], at)
+    total = 0.0
+    if motors is not None:
+        r, d = [0.0] * 4, [0.0] * 4
+        pivot = None
+        for joint, share in zip(joints, shares):
+            if share == 0.0 or joint >= len(motors):
+                continue
+            motor = motors[joint]
+            if pivot is None:
+                pivot, sign = motor, 1.0
+            else:
+                # One on the far side of the first is the same motion, summed as its antipode.
+                sign = -1.0 if sum(a * b for a, b in zip(pivot[0], motor[0])) < 0.0 else 1.0
+            total += share
+            for k in range(4):
+                r[k] += motor[0][k] * share * sign
+                d[k] += motor[1][k] * share * sign
+        if total > 1e-9:
+            placed = _rest_blend(r, d, at)
+            return placed if placed is not None else (float(at[0]), float(at[1]), float(at[2]))
+        return _rest_apply(whole, at)
+    summed = [[0.0] * 4 for _ in range(3)]
+    for joint, share in zip(joints, shares):
+        if share == 0.0 or joint >= len(places):
+            continue
+        total += share
+        for r in range(3):
+            for c in range(4):
+                summed[r][c] += places[joint][r][c] * share
+    return _rest_apply(summed if total > 1e-9 else whole, at)
 _GLB_OBJECT_LISTS = (
     "accessors",
     "animations",
@@ -1346,6 +1520,227 @@ class GlbDocument:
                     }
                 )
         return found
+
+    # -- where the engine has the file's corners at rest ----------------------------------------
+    #
+    # The methods below read a file as Kerf's glTF reader (`kerf-compose`,
+    # `draw/three_d/gltf.rs`) does, step for step, so that the box a world fits a model into is
+    # the engine's: the nodes the scene shows, the corners each primitive gives (triangles,
+    # strips and fans; without normals, only the corners a triangle uses), morph targets at
+    # their rest weights, whole numbers of a `normalized` accessor as shares, a node's turn
+    # divided by its length, and a skinned corner placed by its bones as the engine blends
+    # them. A file the engine refuses is refused here.
+
+    def _rest_numbers(self, index, across: int) -> list[tuple[float, ...]]:
+        """The elements of accessor `index`, `across` numbers each, as the engine reads them:
+        floats as they are, and the whole numbers of a `normalized` accessor as shares of the
+        most their type holds, no less than -1."""
+        acc = self._item("accessors", index)
+        told = _GLB_TYPE_ARITY.get(acc.get("type"))
+        if told != across:
+            raise ValueError(f"malformed GLB: accessors[{index}] has {told} numbers to an element, read as {across}")
+        data = self.accessor(index)
+        rows = data.tolist() if hasattr(data, "tolist") else data
+        if across == 1:
+            rows = [(v,) for v in rows]
+        component = acc.get("componentType")
+        if acc.get("normalized") is True and component != 5126:
+            most = _GLB_SHARE_MOST[component]
+            return [tuple(max(float(v) / most, -1.0) for v in row) for row in rows]
+        return [tuple(float(v) for v in row) for row in rows]
+
+    def _rest_indices(self, index) -> list[int]:
+        acc = self._item("accessors", index)
+        if acc.get("type") != "SCALAR" or acc.get("componentType") not in (5121, 5123, 5125):
+            raise ValueError(f"malformed GLB: accessors[{index}] holds indices that are not whole numbers")
+        data = self.accessor(index)
+        return [int(v) for v in (data.tolist() if hasattr(data, "tolist") else data)]
+
+    @staticmethod
+    def _rest_own_place(node: dict) -> list[list[float]]:
+        """A node's own place as three rows of four: its `matrix`, read a column at a time with
+        its last row left out, or else its translation, its rotation divided by its length and
+        its scale."""
+        matrix = node.get("matrix")
+        if isinstance(matrix, list) and len(matrix) == 16:
+            m = [float(v) for v in matrix]
+            return [[m[col * 4 + row] for col in range(4)] for row in range(3)]
+
+        def said(key: str, default: tuple[float, ...]) -> list[float]:
+            value = node.get(key)
+            ok = isinstance(value, list) and len(value) == len(default)
+            return [float(v) for v in value] if ok else list(default)
+
+        t = said("translation", (0.0, 0.0, 0.0))
+        q = said("rotation", (0.0, 0.0, 0.0, 1.0))
+        s = said("scale", (1.0, 1.0, 1.0))
+        length = max(math.sqrt(sum(v * v for v in q)), 1e-300)
+        x, y, z, w = (v / length for v in q)
+        turn = [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+        return [[turn[r][0] * s[0], turn[r][1] * s[1], turn[r][2] * s[2], t[r]] for r in range(3)]
+
+    def _rest_corners(self) -> list[Vec3]:
+        """Every corner the engine fits, where it is at rest: in the file's units and glTF's
+        axes, after its nodes, its morph targets at their rest weights and its bones."""
+        doc = self.json
+
+        def index_of(value, size: int) -> int | None:
+            ok = isinstance(value, int) and not isinstance(value, bool) and 0 <= value < size
+            return value if ok else None
+
+        told = doc.get("nodes") if isinstance(doc.get("nodes"), list) else []
+        count = len(told)
+
+        def under(node) -> list[int]:
+            children = node.get("children") if isinstance(node, dict) else None
+            found = (index_of(c, count) for c in (children if isinstance(children, list) else []))
+            return [c for c in found if c is not None]
+
+        parent: list[int | None] = [None] * count
+        for i, node in enumerate(told):
+            for child in under(node):
+                parent[child] = i
+        # Every node after the one it is under, from those under none.
+        order = [i for i in range(count) if parent[i] is None]
+        k = 0
+        while k < len(order) and len(order) <= count:
+            order.extend(under(told[order[k]]))
+            k += 1
+        if len(order) != count:
+            raise ValueError("malformed GLB: its nodes go round in a ring")
+        places: list[list[list[float]]] = [_REST_IDENTITY] * count
+        for i in order:
+            own = self._rest_own_place(told[i] if isinstance(told[i], dict) else {})
+            places[i] = own if parent[i] is None else _rest_then(places[parent[i]], own)
+        # The nodes of the scene it opens on, or, where that names none, those under no other.
+        scenes = doc.get("scenes") if isinstance(doc.get("scenes"), list) else []
+        scene = doc.get("scene")
+        scene = scene if isinstance(scene, int) and not isinstance(scene, bool) and scene >= 0 else 0
+        roots = scenes[scene].get("nodes") if scene < len(scenes) and isinstance(scenes[scene], dict) else None
+        if isinstance(roots, list):
+            shown = [r for r in (index_of(r, count) for r in roots) if r is not None]
+        else:
+            shown = [i for i in range(count) if parent[i] is None]
+        k = 0
+        while k < len(shown) and len(shown) <= count:
+            shown.extend(under(told[shown[k]]))
+            k += 1
+        skins = []
+        for skin in doc.get("skins") if isinstance(doc.get("skins"), list) else []:
+            joints = skin.get("joints") if isinstance(skin, dict) else None
+            joints = [j for j in (joints if isinstance(joints, list) else []) if isinstance(j, int) and not isinstance(j, bool) and j >= 0]
+            bound = skin.get("inverseBindMatrices") if isinstance(skin, dict) else None
+            if bound is None:
+                inverse = [_REST_IDENTITY] * len(joints)
+            else:
+                inverse = [[[m[col * 4 + row] for col in range(4)] for row in range(3)] for m in self._rest_numbers(bound, 16)]
+            if len(inverse) != len(joints):
+                raise ValueError("malformed GLB: a skin's bones and where they were bound do not match")
+            bones = [_rest_then(places[j], inv) if j < count else _REST_IDENTITY for j, inv in zip(joints, inverse)]
+            motors = [_rest_motor(b) for b in bones] if all(_rest_rigid(b) for b in bones) else None
+            skins.append((bones, motors))
+        meshes = doc.get("meshes") if isinstance(doc.get("meshes"), list) else []
+        corners: list[Vec3] = []
+        triangles = 0
+        for index in shown:
+            node = told[index] if isinstance(told[index], dict) else {}
+            mesh_index = index_of(node.get("mesh"), len(meshes))
+            if mesh_index is None or not isinstance(meshes[mesh_index], dict):
+                continue
+            mesh = meshes[mesh_index]
+            skin_index = index_of(node.get("skin"), len(skins))
+            # How much of each morph target it has at rest: as its node says, or else its mesh.
+            weights = node.get("weights") if isinstance(node.get("weights"), list) else mesh.get("weights")
+            weights = [float(w) for w in weights] if isinstance(weights, list) else []
+            primitives = mesh.get("primitives")
+            for primitive in primitives if isinstance(primitives, list) else []:
+                triangles += self._rest_primitive(
+                    primitive if isinstance(primitive, dict) else {},
+                    places[index],
+                    skins[skin_index] if skin_index is not None else None,
+                    weights,
+                    corners,
+                )
+        if triangles == 0:
+            raise ValueError("the file's scene shows no triangles")
+        return corners
+
+    def _rest_primitive(self, primitive: dict, whole, skin, weights: list[float], corners: list[Vec3]) -> int:
+        """Add the corners of one primitive at rest to `corners`; how many triangles it has."""
+        mode = primitive.get("mode", 4)
+        if mode not in (4, 5, 6):
+            # Points and lines have no sides.
+            return 0
+        attributes = primitive.get("attributes") if isinstance(primitive.get("attributes"), dict) else {}
+        if "POSITION" not in attributes:
+            return 0
+        points = self._rest_numbers(attributes["POSITION"], 3)
+        normals = None
+        if "NORMAL" in attributes:
+            normals = self._rest_numbers(attributes["NORMAL"], 3)
+            normals = normals if len(normals) == len(points) else None
+        if "indices" in primitive:
+            indices = self._rest_indices(primitive["indices"])
+        else:
+            indices = list(range(len(points)))
+        if any(i >= len(points) for i in indices):
+            raise ValueError("malformed GLB: an index is past its points")
+        if mode == 4:
+            threes = [indices[i : i + 3] for i in range(0, len(indices) - 2, 3)]
+        elif mode == 5:
+            threes = [indices[i : i + 3] for i in range(len(indices) - 2)]
+        else:
+            threes = [[indices[0], indices[i], indices[i + 1]] for i in range(1, len(indices) - 1)]
+        # Which bones move each corner, and how much each: the first four it names.
+        bones = None
+        if skin is not None and "JOINTS_0" in attributes and "WEIGHTS_0" in attributes:
+            joints = self._rest_numbers(attributes["JOINTS_0"], 4)
+            shares = self._rest_numbers(attributes["WEIGHTS_0"], 4)
+            bones = [
+                (tuple(int(j) for j in four), tuple(w / max(sum(ws), 1e-12) for w in ws))
+                for four, ws in zip(joints, shares)
+            ]
+            if len(bones) != len(points):
+                bones = None
+        targets = []
+        for target in primitive.get("targets") if isinstance(primitive.get("targets"), list) else []:
+            moved = None
+            if isinstance(target, dict) and "POSITION" in target:
+                moved = self._rest_numbers(target["POSITION"], 3)
+            targets.append(moved if moved is not None and len(moved) == len(points) else None)
+        active = [
+            (target, weights[i]) for i, target in enumerate(targets) if i < len(weights) and weights[i] != 0.0 and target is not None
+        ]
+        used = range(len(points)) if normals is not None else [c for three in threes for c in three]
+        for corner in used:
+            at = points[corner]
+            for target, weight in active:
+                by = target[corner]
+                at = (at[0] + by[0] * weight, at[1] + by[1] * weight, at[2] + by[2] * weight)
+            corners.append(_rest_skinned(at, whole, skin, bones[corner] if bones is not None else None))
+        return len(threes)
+    def rest_bounds(self) -> tuple[Vec3, Vec3]:
+        """`(least, most)`: the smallest box along the file's own axes that holds every corner
+        the engine fits, each where it is at rest, in the file's units and glTF's axes (`+Y` up).
+
+        It is the box the engine fits a `gen=mesh` clip's file into: the middle of it is where
+        the clip stands, and its height along `Y` is the clip's `height`
+        (`WorldObject.to_world`). The corners are read as the engine reads them: those of the
+        scene's nodes (or of every node under none, where the scene names none), of triangles,
+        strips and fans, where a primitive tells no normals only the corners its triangles use,
+        moved by their morph targets at the weights the node (or else the mesh) gives, a
+        `normalized` accessor's whole numbers as shares of the most they hold, each node's turn
+        divided by its length, and a skinned corner placed by its bones as the engine blends
+        them at rest. A file with no triangles, or one the engine cannot read, is refused with
+        `ValueError`."""
+        corners = self._rest_corners()
+        least = tuple(min(p[a] for p in corners) for a in range(3))
+        most = tuple(max(p[a] for p in corners) for a in range(3))
+        return (least, most)  # type: ignore[return-value]
 
     def image_bytes(self, index: int) -> bytes:
         """The encoded bytes (PNG, JPEG, ...) of the embedded `images[index]`."""

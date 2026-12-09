@@ -36,6 +36,10 @@ const PITCHES: (f64, f64) = (40.0, 16_000.0);
 /// How far down from full loudness a spectrum's bars reach, in decibels: quieter is no bar.
 const RANGE_DB: f64 = 60.0;
 
+/// How many samples before its window a track drawn is mixed from (half a second): enough for
+/// most of a reverb's tail and a compressor's release to be heard in it.
+const HEARD_BEFORE: i64 = kerf_audio::RATE as i64 / 2;
+
 /// The box a sound draws in, on a picture of `size` with the frame's middle at its middle.
 pub(super) fn sound_extent(show: &SoundShow, (w, h): (usize, usize)) -> Rect {
     let tall = h as f64;
@@ -49,41 +53,31 @@ pub(super) fn sound_extent(show: &SoundShow, (w, h): (usize, usize)) -> Rect {
 }
 
 impl Drawing {
-    /// `frames` stereo frames, interleaved, of sound track `track` of `sequence` from `start`
-    /// seconds of it at `rate`: its media clips mixed as they play, silence where none does.
+    /// `frames` stereo frames, interleaved, at [`kerf_audio::RATE`], of sound track `track` of
+    /// `sequence` from `start` seconds of it: the track as the mixer makes it (with all its clips
+    /// do to their sound), silence where none plays and for a track not heard.
     pub(super) fn heard(
         &self,
         sequence: &SequencePlan,
         track: &str,
         start: f64,
         frames: usize,
-        rate: u32,
     ) -> Option<Vec<f32>> {
         let track = sequence.sounds.iter().find(|t| t.id == track)?;
-        let mut mixed = vec![0.0; frames * 2];
-        let kept = f64::from(crate::sound::RATE);
-        for clip in &track.clips {
-            let Some(sound) = self.sounds.of(&clip.path) else {
-                continue;
-            };
-            let length = sound.len() / 2;
-            let (from, duration) = (clip.map.start().seconds(), clip.map.duration().seconds());
-            for (index, out) in mixed.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let offset = start + index as f64 / f64::from(rate.max(1)) - from;
-                if !(0.0..duration).contains(&offset) {
-                    continue;
-                }
-                let at = clip.map.source_seconds(offset) * kept;
-                match at as usize {
-                    _ if at < 0.0 => {}
-                    sample if sample < length => {
-                        out[0] += sound[2 * sample];
-                        out[1] += sound[2 * sample + 1];
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let mut mixed = vec![0.0; frames * kerf_audio::CHANNELS];
+        let Some(stem) = &track.stem else {
+            return Some(mixed);
+        };
+        let from = (start * f64::from(kerf_audio::RATE)).round() as i64;
+        // Mixed from a little before, so that echoes, reverb and what a compressor has heard
+        // reach into the window as they do when the track plays through it.
+        let begin = (from - HEARD_BEFORE).max(0).min(from.max(0));
+        let mut mixer = kerf_audio::Mixer::new(stem, self.sounds.clone(), begin);
+        let mut before = vec![0.0; (from.max(0) - begin) as usize * kerf_audio::CHANNELS];
+        mixer.pull(&mut before);
+        // Silence before the sequence's start.
+        let silent = ((-from).max(0) as usize).min(frames);
+        mixer.pull(&mut mixed[silent * kerf_audio::CHANNELS..]);
         Some(mixed)
     }
 
@@ -101,7 +95,7 @@ impl Drawing {
         let rate = crate::sound::RATE;
         let frames = ((show.window * f64::from(rate)) as usize).clamp(16, 1 << 16);
         let at = plan.clip.sequence_time(run.at).seconds() - show.window / 2.0;
-        let Some(stereo) = self.heard(sequence, &show.track, at, frames, rate) else {
+        let Some(stereo) = self.heard(sequence, &show.track, at, frames) else {
             return image;
         };
         let wave: Vec<f64> = stereo
@@ -171,7 +165,7 @@ impl Drawing {
         let rate = crate::sound::RATE;
         let frames = ((show.window * f64::from(rate)) as usize).clamp(16, 1 << 16);
         let at = plan.clip.sequence_time(run.at).seconds() - show.window / 2.0;
-        let stereo = self.heard(sequence, &show.track, at, frames, rate)?;
+        let stereo = self.heard(sequence, &show.track, at, frames)?;
         let wave: Vec<f64> = stereo
             .as_chunks::<2>()
             .0

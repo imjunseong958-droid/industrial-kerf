@@ -1040,3 +1040,25 @@ fn a_skim_that_never_rests_still_shows_pictures_along_the_way() {
         "a picture from where the pointer never was: {shown:?}"
     );
 }
+
+/// Playback mixes with kerf-audio, and asks it what it can mix: an EQ whose low cut moves over
+/// the clip, which FFmpeg's graph cannot render, plays on the fast path. The plan reads no media.
+#[test]
+fn a_moving_eq_on_a_sound_plays_exactly() {
+    let text = "kerf 1\nproject name=\"Moving EQ\"\n\
+         media m path=\"/nowhere/tone.wav\" rate=24 dur=1s audio=2ch@48000\n\
+         sequence s1 rate=24 size=64x36 audio=48000\n\
+         \x20 track A1 audio\n\
+         \x20   clip a1 media=m src=0f at=0f dur=24f\n\
+         \x20     fx audio.eq lowcut_hz={0f:40 24f:200}\n";
+    let project = kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project;
+    let plan = kerf_playback::preview_plan(&project);
+    assert_eq!(
+        plan.mode,
+        kerf_core::preview::PreviewMode::NativeExact,
+        "{:#?}",
+        plan.reasons
+    );
+}

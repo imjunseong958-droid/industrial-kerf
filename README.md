@@ -69,10 +69,11 @@ asks for OpenCL on any machine. All visual effects and video transitions run
 through the unified programmable kernel engine (`kernel.fx@1` and
 `kernel.transition@1`), backed by an E-Graph-optimized SSA IR (`kerf-kernel`)
 that compiles to CPU (`f32`), Forward-Mode AD (`Dual`), and OpenCL-safe WGSL
-with a 6-operator basis (`map`, `blur`, `unsharp`, `bloom`, `bokeh`,
-`sdf_outline`) and 32 standard-library kernels (`optics.*`, `grade.*`,
-`stylize.*`, `matte.*`, `transition.*`). On `gen=camera@1`, camera effects read
-3D scene `depth`, `normal`, `velocity`, and `ids` AOVs directly.
+with a 7-operator basis (`map`, `blur`, `unsharp`, `bloom`, `bokeh`,
+`sdf_outline`, `surface`) and 35 standard-library kernels (`optics.*`, `grade.*`,
+`stylize.*`, `matte.*`, `transition.*`, and `surface.*` for `gen=mesh@1`). On
+`gen=camera@1`, camera effects read 3D scene `depth`, `normal`, `velocity`, and
+`ids` AOVs directly.
 Media can carry transparency too (`alpha=true`, found from the
 pixel format on import), which compositing keeps, and depth and color (`bits=10
 color=rec2100-hlg`, found from its tags on import, or written by hand for log footage), which
@@ -193,7 +194,9 @@ daemon; the `KERFD_BIN` environment variable does the same.
 For a program rather than a person: `kerf contract` prints, as one line of
 JSON, the version of `kerf` and of what it speaks (its commands' output, kerfd's
 protocol, MCP, the generation API, Posterior v2 (`posterior`), the world schemas, and
-by name the `features` a program may look for);
+by name the `features` a program may look for), and `kerf contract kernel`
+the programmable kernel surface as the catalog says it (`--python` writes it as
+the module the Python SDK builds `kerf.kernel` from);
 `kerf proposals`, `kerf accept` and
 `kerf reject` print JSON with `--json`; and `--errors json` on any command
 writes a failure as one last line of stderr, `{"error": {"code", "message"}}`,
@@ -484,12 +487,33 @@ kerf posterior contract           # the protocol as this kerf speaks it, as JSON
 kerf posterior check              # what the server serves, and where it reads a tensor differently
 kerf posterior probe              # a small scene with a cut through it, every observed pixel checked
 kerf posterior inspect shot.kpb2  # a .kpb2 file's tensors, hashes and holdout checked
+kerf posterior inspect --verify shot.kpb2   # also: each frame keeps what it observes
+kerf posterior pack shot.kerf --frames 0..48 --scale 0.5 -o shot.kpb2   # frames as training data
+kerf posterior pack shot.kerf --holdout anchors=near2,seed=7,exposure=0.75 -o held.kpb2
 ```
 
 `--provider <name>` picks one where there are several. `services/kerf-gen`
 serves Posterior v2 under `/v2` beside its generation API, with a reference
 model, `kerf-reference`; `kerf_gen.kpb2.Kpb2Dataset` reads `.kpb2` training
-files through a memory map.
+files through a memory map, and of a held-out file only its target frames
+unless asked for every frame (`targets_only=False`).
+
+`kerf posterior pack` needs no provider, key or network. It writes the
+engine's own numbers: the scene's light, its meshes as lit in linear light
+with nothing flat, no title, grade or camera effect over them, and no gamma,
+clamp or tone map; and, per pixel, the surface the camera sees. A document's
+world is in frame heights and the catalog's lengths are metres, so lengths are
+multiplied by `--metres-per-frame-height` (1 unless said), which the file
+records. Where a pixel sees no surface, `depth` is `+inf`, `entity_id` 0, and
+the places, normals and motion NaN; a mesh's `entity_id` is a hash of its clip's
+id, the same whatever else the document holds. With `--holdout`, each target
+frame's observations (`footage_rgb`, `obs_source_frame`) are only what other
+frames saw of it, reprojected through each mesh's own motion and checked
+against their depth; `target_rgb` is the frame's own light, and pixels no other
+frame saw are left unobserved. With listed anchors (`anchors=0+8+16`) each
+target is observed from the `nearest=2` of them, and each frame's Stream C says
+whether it is a `target` or an `anchor`. The file is written beside `-o` and
+takes its name when whole, so a failed pack leaves what was there.
 
 `services/kerf-gen` is Kerf's own server: the standard library's HTTP server,
 one request at a time on one GPU, with keys kept as their SHA-256 alone. It

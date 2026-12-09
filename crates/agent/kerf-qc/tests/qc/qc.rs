@@ -345,6 +345,53 @@ fn a_sequence_with_nothing_on_it_yet_is_said_and_blocks_nothing() {
     assert_eq!(report.summary.blocking, 0);
 }
 
+/// What renders the sound is what QC asks whether it can be rendered: an EQ whose low cut moves
+/// over the clip, which the mixer mixes, is not unrenderable.
+#[test]
+fn a_moving_eq_on_a_sound_is_renderable() {
+    let directory = TempDir::new().unwrap();
+    // A second of silence: QC reads no samples.
+    let sound = directory.path().join("tone.wav");
+    let samples = 48_000u32 * 2 * 2;
+    let mut wav = Vec::new();
+    wav.extend(b"RIFF");
+    wav.extend((36 + samples).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(48_000u32.to_le_bytes());
+    wav.extend((48_000u32 * 4).to_le_bytes());
+    wav.extend(4u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(samples.to_le_bytes());
+    wav.resize(wav.len() + samples as usize, 0);
+    std::fs::write(&sound, wav).unwrap();
+    let text = format!(
+        "kerf 1\nproject name=\"QC\"\n\
+         media m path=\"{}\" rate=24 dur=1s audio=2ch@48000\n\
+         sequence s1 rate=24 size=1920x1080 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip bg gen=title@1 at=0f dur=24f\n\
+         \x20     set text=\"Atlas\" size=0.1\n\
+         \x20 track A1 audio\n\
+         \x20   clip a1 media=m src=0f at=0f dur=24f\n\
+         \x20     fx audio.eq lowcut_hz={{0f:40 24f:200}}\n",
+        sound.display()
+    );
+    let project = parse_document(&text, Catalog::builtin())
+        .unwrap_or_else(|error| panic!("{error:#?}"))
+        .project;
+    let report = check(&project, directory.path());
+    assert!(
+        with(&report, "unrenderable").is_empty(),
+        "{:#?}",
+        report.findings
+    );
+    assert!(row(&report, "render").passed);
+}
+
 #[test]
 fn missing_media_blocks_and_is_counted() {
     let script =

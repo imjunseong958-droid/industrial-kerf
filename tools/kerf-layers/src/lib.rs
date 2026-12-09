@@ -5,7 +5,8 @@
 //! - `core` (layer 0): pure 4D spacetime primitives, model, DSL, geometry, color, interchange,
 //!   collab, protocol, paths, secrets, sidecar, text, generation API, and oracle contracts.
 //! - `compute` (layer 1): low-level GPU/CPU/OpenCL kernels, rasterizer, draw, physics (`Base`),
-//!   and isolated media domains (`motion`, `vfx`, `color`) that may not depend on each other.
+//!   and isolated media domains (`motion`, `vfx`, `color`, `audio`) that may not depend on each
+//!   other.
 //! - `engine` (layer 2): leaf I/O/decode, pure 4D world, compositor, playback, render,
 //!   recipe, 4D solvers, and engine facade, ordered in rows ([`ENGINE_ROWS`]).
 //! - `agent` (layer 3): runtime, services, providers, QC, tools, MCP server library, and bridge,
@@ -86,6 +87,15 @@ pub const COMPUTE_SLOTS: &[(&str, ComputeSlot)] = &[
         "kerf-scopes",
         ComputeSlot::Domain {
             domain: "color",
+            rank: 0,
+        },
+    ),
+    // Sound: the one mixer the compositor (audio-reactive pictures), playback, and a render all
+    // hear a program through. It reads the model alone and needs nothing of pictures or GPUs.
+    (
+        "kerf-audio",
+        ComputeSlot::Domain {
+            domain: "audio",
             rank: 0,
         },
     ),

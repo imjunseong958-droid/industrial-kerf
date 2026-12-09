@@ -14,6 +14,9 @@ pub(super) struct Moment<'a> {
     /// Whether a clip a model films (`filmed=true`) leaves its place clear: the sequence is
     /// drawn as a clip of another, where the take laid under that clip is to show.
     pub(super) clears: bool,
+    /// Whether the scene's light alone is drawn ([`Drawing::scene_radiance_image`]): a mesh's effects
+    /// beyond its surface, which grade its picture, are left out.
+    pub(super) radiance: bool,
 }
 
 /// Whether a clip's picture is one the spare pictures hand out ([`spare`]), to be given back to
@@ -109,8 +112,30 @@ impl Drawing {
         drawn
     }
 
+    /// The program's meshes at `at`, at `scale` of its canvas, as lit, transparent where none
+    /// is: the meshes [`Drawing::mesh_aovs`] sees, each whole (no transition, fade, mask or ink)
+    /// and nearest first by the pixel, lit and shadowed by the whole scene, with nothing else
+    /// drawn (no flat clip, title, solid or adjustment, in depth or not), no effect beyond a
+    /// mesh's surface, no camera effect and no caption.
+    pub(super) fn scene_radiance_image(&self, at: Time, scale: f64) -> Image {
+        let _memo = CpuNestedMemoGuard::enter();
+        self.draw_kept(0, at, scale, None, true)
+    }
+
     /// [`Drawing::draw`], of the one track `angle` when it names one.
     pub(super) fn draw_of(&self, index: usize, at: Time, scale: f64, angle: Option<&Id>) -> Image {
+        self.draw_kept(index, at, scale, angle, false)
+    }
+
+    /// [`Self::draw_of`], or, where `radiance` says, [`Self::scene_radiance_image`].
+    fn draw_kept(
+        &self,
+        index: usize,
+        at: Time,
+        scale: f64,
+        angle: Option<&Id>,
+        radiance: bool,
+    ) -> Image {
         let plan = &self.sequences[index];
         let (w, h) = output_size(plan.width, plan.height, scale);
         let mut canvas = spare::clear(w, h);
@@ -121,6 +146,7 @@ impl Drawing {
                 .iter()
                 .any(|shown| shown.shows(at) && shown.plan.three_d)
         });
+        // Lit by the whole scene, whatever of it is drawn.
         let scene = in_depth.then(|| self.scene(plan, &tracks, at, scale, (w, h)));
         let moment = Moment {
             at,
@@ -128,7 +154,26 @@ impl Drawing {
             scene: scene.as_ref(),
             // The program's sequence is the first, and every other is a clip of another.
             clears: index != 0,
+            radiance,
         };
+        if radiance {
+            // The meshes `mesh_aovs` sees, each whole, by the pixel: the clips in depth that are
+            // meshes and show then, on tracks that show, transitions, fades and masks aside.
+            let meshes: Vec<three_d::Layer> = plan
+                .tracks
+                .iter()
+                .filter(|track| track.shows)
+                .flat_map(|track| &track.shown)
+                .filter(|shown| {
+                    shown.shows(at)
+                        && shown.plan.three_d
+                        && matches!(shown.plan.source, Source::Mesh)
+                })
+                .filter_map(|shown| self.mesh(plan, shown, &moment, (w, h)))
+                .collect();
+            three_d::composite_by_depth(&mut canvas, &meshes, false);
+            return canvas;
+        }
         let mut next = 0;
         while next < tracks.len() {
             let crossing = self.crossing_run(plan, &tracks[next..], &moment);
@@ -807,7 +852,9 @@ impl Drawing {
                 )
             }
         };
-        let ink_opt = (self.current_pass() == Pass::Picture)
+        // The scene's light alone is the light leaving the surface, whole: no ink drawn around
+        // it, no mask cutting it, no fade (`Self::scene_radiance_image`).
+        let ink_opt = (self.current_pass() == Pass::Picture && !moment.radiance)
             .then(|| three_d::mesh::clip_ink(plan, time, size.1 as f64))
             .flatten();
         let (mut picture, depth, mut within) = if let Some((ink_px, ink_color)) = ink_opt {
@@ -817,11 +864,16 @@ impl Drawing {
         };
         let frame = (f64::from(plan.size.0), f64::from(plan.size.1));
         let masks = mask::prepare(&clip.masks, frame, scale, time);
-        if let Some(covered) = mask::coverage(&masks, picture.w, picture.h) {
+        if let Some(covered) = mask::coverage(&masks, picture.w, picture.h)
+            && !moment.radiance
+        {
             picture.mul_coverage(&covered);
         }
         // A pass says which clip a pixel is of and how near it is, which no effect changes.
-        if self.current_pass() == Pass::Picture && kernel::has_non_surface_effects(&plan.effects) {
+        if self.current_pass() == Pass::Picture
+            && !moment.radiance
+            && kernel::has_non_surface_effects(&plan.effects)
+        {
             let placed = Placed {
                 sequence,
                 at,
@@ -831,12 +883,16 @@ impl Drawing {
             // An effect may put something anywhere in it.
             within = three_d::Within::all(size);
         }
+        let (opacity, blend) = match moment.radiance {
+            true => (1.0, self.blend(Blend::Normal)),
+            false => (opacity, self.blend(plan.blend)),
+        };
         Some(three_d::Layer {
             picture,
             within,
             depth,
             opacity,
-            blend: self.blend(plan.blend),
+            blend,
             clears: false,
         })
     }
