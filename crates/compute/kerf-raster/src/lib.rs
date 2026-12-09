@@ -24,6 +24,7 @@ pub mod buffer;
 pub mod flow;
 pub mod klt;
 pub mod plane;
+pub mod pyramid;
 pub mod transfer;
 pub mod zbuf;
 

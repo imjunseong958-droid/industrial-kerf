@@ -1834,3 +1834,240 @@ pub fn kernel_scene_warnings(project: &kerf_model::Project) -> Vec<KernelCompile
     }
     warnings
 }
+
+#[cfg(test)]
+mod old_against_shared {
+    //! The CPU pyramid passes here against their shared copies in `kerf_raster::pyramid`,
+    //! bit for bit, before these are deleted.
+    use super::*;
+    use kerf_raster::pyramid as shared;
+
+    fn picture(w: usize, h: usize, seed: u32) -> Image {
+        let mut img = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let n = |k: u32| kerf_raster::hash_noise(x as u32, y as u32, seed * 8 + k);
+                let a = 0.2 + 0.8 * n(3);
+                let i = (y * w + x) * 4;
+                img.px[i..i + 4].copy_from_slice(&[3.0 * n(0) * a, n(1) * a, 0.5 * n(2) * a, a]);
+            }
+        }
+        img
+    }
+
+    fn bits(img: &Image) -> Vec<u32> {
+        img.px.iter().map(|v| v.to_bits()).collect()
+    }
+
+    fn digest(values: impl IntoIterator<Item = u32>) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for v in values {
+            for b in v.to_le_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    const SIZES: [(usize, usize); 7] = [
+        (1, 1),
+        (3, 2),
+        (17, 9),
+        (64, 48),
+        (161, 97),
+        (320, 180),
+        (513, 257),
+    ];
+
+    #[test]
+    fn dual_kawase_blur_is_the_shared_one() {
+        for (k, &(w, h)) in SIZES.iter().enumerate() {
+            let img = picture(w, h, k as u32);
+            for sigma in [0.2f32, 0.3, 0.9, 2.0, 5.5, 12.0, 28.0, 60.0, 200.0] {
+                for repeat_edge in [true, false] {
+                    let old = dual_kawase_blur_cpu(&img, sigma, repeat_edge);
+                    let new = shared::dual_kawase_blur(&img, sigma, repeat_edge);
+                    assert_eq!((old.w, old.h), (new.w, new.h));
+                    assert!(
+                        bits(&old) == bits(&new),
+                        "{w}x{h} sigma={sigma} {repeat_edge}"
+                    );
+                    assert_eq!(
+                        kawase_schedule(sigma, w as u32, h as u32),
+                        shared::kawase_schedule(sigma, w as u32, h as u32)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bokeh_psf_and_its_convolution_are_the_shared_ones() {
+        let img = picture(161, 97, 5);
+        let same = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .map(|v| v.to_bits())
+                .eq(b.iter().map(|v| v.to_bits()))
+        };
+        for radius in [0.5f32, 1.0, 2.5, 6.0, 13.7, 31.0, 48.0] {
+            for blades in [3usize, 5, 6, 9, 16] {
+                for angle in [0.0f32, 0.26, 1.3] {
+                    let (ko, wo, ho) = polygonal_bokeh_psf(radius, blades, angle);
+                    let (kn, wn, hn) = shared::polygonal_bokeh_psf(radius, blades, angle);
+                    assert_eq!((wo, ho), (wn, hn));
+                    assert!(same(&ko, &kn));
+                    for rank in [1usize, 2, 3] {
+                        let old = decompose_low_rank_psf(&ko, wo, ho, rank);
+                        let new = shared::LowRankPsf::decompose(&kn, wn, hn, rank);
+                        let (Some(old), Some(new)) = (old, new) else {
+                            panic!("radius={radius} blades={blades} rank={rank}");
+                        };
+                        assert_eq!((old.width, old.height), (new.width, new.height));
+                        assert_eq!(old.energy_captured.to_bits(), new.energy_captured.to_bits());
+                        assert_eq!(old.components.len(), new.components.len());
+                        for (a, b) in old.components.iter().zip(&new.components) {
+                            assert_eq!(a.0.to_bits(), b.0.to_bits());
+                            assert!(same(&a.1, &b.1) && same(&a.2, &b.2));
+                        }
+                        if rank == 3 && blades == 6 {
+                            for repeat_edge in [true, false] {
+                                let o = convolve_low_rank_psf_cpu(&img, &old, repeat_edge);
+                                let n = shared::convolve_low_rank_psf(&img, &new, repeat_edge);
+                                assert!(bits(&o) == bits(&n), "radius={radius} {repeat_edge}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bloom_is_the_shared_one() {
+        for (k, &(w, h)) in SIZES.iter().enumerate() {
+            let img = picture(w, h, 40 + k as u32);
+            for (threshold, knee, intensity, radius, scatter, anamorphic) in [
+                (0.6f32, 0.3f32, 0.9f32, 20.0f32, 0.5f32, 0.0f32),
+                (0.2, 0.05, 1.5, 4.0, 0.9, 0.7),
+                (1.0, 0.5, 0.3, 64.0, 0.1, 1.0),
+                (0.0, 0.0, 0.0, 8.0, 0.5, 0.2),
+            ] {
+                let tint = [1.0, 0.9, 0.7];
+                let spec = BloomSpec {
+                    threshold,
+                    knee,
+                    intensity,
+                    radius,
+                    scatter,
+                    anamorphic,
+                    tint,
+                };
+                let shared_spec = shared::BloomSpec {
+                    threshold,
+                    knee,
+                    intensity,
+                    radius,
+                    scatter,
+                    anamorphic,
+                    tint,
+                };
+                let old = kerf_gpu::pyramid::anamorphic_bloom_cpu(&img, spec);
+                let new = shared::anamorphic_bloom(&img, shared_spec);
+                assert!(bits(&old) == bits(&new), "{w}x{h} {spec:?}");
+                assert_eq!(
+                    kerf_gpu::pyramid::bloom_schedule(radius, anamorphic, w as u32, h as u32),
+                    shared::bloom_schedule(radius, anamorphic, w as u32, h as u32)
+                );
+            }
+        }
+    }
+
+    /// The outputs the pinning tests in `kerf_raster::pyramid` are to keep, from the code here,
+    /// and the time each pass takes here and there.
+    #[test]
+    #[ignore = "prints digests and timings"]
+    fn digests_and_timings() {
+        let img = picture(160, 120, 77);
+        for (sigma, repeat_edge) in [(3.0f32, true), (12.0, false), (40.0, true)] {
+            let out = dual_kawase_blur_cpu(&img, sigma, repeat_edge);
+            println!("kawase {sigma} {repeat_edge}: {:#018x}", digest(bits(&out)));
+        }
+        let kernel: Vec<f32> = (0..9u32 * 7)
+            .map(|i| kerf_raster::hash_noise(i % 9, i / 9, 3) + 0.05)
+            .collect();
+        let psf = decompose_low_rank_psf(&kernel, 9, 7, 3).expect("a psf");
+        let psf_bits = psf
+            .components
+            .iter()
+            .flat_map(|(s, u, v)| {
+                std::iter::once(s.to_bits())
+                    .chain(u.iter().map(|x| x.to_bits()))
+                    .chain(v.iter().map(|x| x.to_bits()))
+            })
+            .collect::<Vec<_>>();
+        println!("psf: {:#018x}", digest(psf_bits));
+        for repeat_edge in [true, false] {
+            let out = convolve_low_rank_psf_cpu(&img, &psf, repeat_edge);
+            println!("psf conv {repeat_edge}: {:#018x}", digest(bits(&out)));
+        }
+        let spec = BloomSpec {
+            threshold: 0.6,
+            knee: 0.3,
+            intensity: 0.9,
+            radius: 20.0,
+            scatter: 0.5,
+            anamorphic: 0.4,
+            tint: [1.0, 0.9, 0.7],
+        };
+        let out = kerf_gpu::pyramid::anamorphic_bloom_cpu(&img, spec);
+        println!("bloom: {:#018x}", digest(bits(&out)));
+
+        let big = picture(1920, 1080, 9);
+        // Old and new alternate, and the fastest of each is kept: other work on the machine
+        // only ever slows a run down.
+        let time2 = |label: &str, old: &dyn Fn() -> Image, new: &dyn Fn() -> Image| {
+            let (mut best_old, mut best_new) = (f64::INFINITY, f64::INFINITY);
+            for _ in 0..9 {
+                let start = std::time::Instant::now();
+                std::hint::black_box(old());
+                best_old = best_old.min(start.elapsed().as_secs_f64() * 1000.0);
+                let start = std::time::Instant::now();
+                std::hint::black_box(new());
+                best_new = best_new.min(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            println!("{label}: old {best_old:.1} ms, new {best_new:.1} ms");
+        };
+        time2(
+            "kawase 1080p sigma 12",
+            &|| dual_kawase_blur_cpu(&big, 12.0, true),
+            &|| shared::dual_kawase_blur(&big, 12.0, true),
+        );
+        time2(
+            "kawase 1080p sigma 3",
+            &|| dual_kawase_blur_cpu(&big, 3.0, false),
+            &|| shared::dual_kawase_blur(&big, 3.0, false),
+        );
+        let (k, w, h) = polygonal_bokeh_psf(8.0, 6, 0.26);
+        let old_psf = decompose_low_rank_psf(&k, w, h, 3).expect("a psf");
+        let new_psf = shared::LowRankPsf::decompose(&k, w, h, 3).expect("a psf");
+        time2(
+            "bokeh 1080p r 8",
+            &|| convolve_low_rank_psf_cpu(&big, &old_psf, true),
+            &|| shared::convolve_low_rank_psf(&big, &new_psf, true),
+        );
+        let shared_spec = shared::BloomSpec {
+            threshold: 0.6,
+            knee: 0.3,
+            intensity: 0.9,
+            radius: 20.0,
+            scatter: 0.5,
+            anamorphic: 0.4,
+            tint: [1.0, 0.9, 0.7],
+        };
+        time2(
+            "bloom 1080p",
+            &|| kerf_gpu::pyramid::anamorphic_bloom_cpu(&big, spec),
+            &|| shared::anamorphic_bloom(&big, shared_spec),
+        );
+    }
+}
