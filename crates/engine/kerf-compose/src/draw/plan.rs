@@ -106,7 +106,10 @@ impl SequencePlan {
     pub(super) fn taken_by_parents(&self, clip: &Clip, at: Time) -> Taken {
         let canvas = (f64::from(self.width), f64::from(self.height));
         let parents = self.parents_of(clip);
-        Taken::by(parents.map(|rig| rig.at(rig.clip.time_at(at))), canvas)
+        Taken::by(
+            parents.map(|rig| rig.at(rig.clip.time_at(at), canvas)),
+            canvas,
+        )
     }
 
     /// How the parents of `clip` have moved it across the canvas at sequence time `at`, in
@@ -136,18 +139,30 @@ impl SequencePlan {
 }
 
 impl Rig {
-    /// Its numbers at its clip time `time`, as kerf-geom works out from them how it has moved
-    /// what moves with it.
-    pub(super) fn at(&self, time: Time) -> Parent {
-        let depth = || {
-            ["z", "rotate_x", "rotate_y"]
-                .map(|name| number(&param(&self.clip, name).value_at(time)))
-        };
+    /// Its numbers at its clip time `time`, on a `canvas`, as kerf-geom works out from them how
+    /// it has moved what moves with it.
+    ///
+    /// A mesh that holds a rigid pose of its own (`geodesic=true`) is drawn between its keys
+    /// where that pose is, not where its numbers each come to on their own
+    /// ([`three_d::mesh_pose`]). There its numbers are the pose's, so that what moves with it
+    /// moves as one thing with it as it is drawn: a pose turned by `rotate_x`, `rotate_y` and
+    /// `rotation` in that order is the turn its children are taken by, about its middle.
+    pub(super) fn at(&self, time: Time, canvas: (f64, f64)) -> Parent {
+        let mut geometry = geometry_numbers(&self.clip, self.path.as_ref(), time);
+        let mut depth = ["z", "rotate_x", "rotate_y"]
+            .map(|name| number(&param(&self.clip, name).value_at(time)));
+        if let Some((pose, true)) = three_d::mesh_pose(&self.clip, time, canvas) {
+            let (tilt, pan, roll) = pose.rot.to_euler_yxz_deg();
+            let [x, y, z] = pose.trans;
+            geometry.at = Vec2::new(x / canvas.0, y / canvas.1);
+            geometry.rotation = roll;
+            depth = [z / canvas.1, tilt, pan];
+        }
         Parent {
-            geometry: geometry_numbers(&self.clip, self.path.as_ref(), time),
+            geometry,
             size: pixels(self.size),
             fit: self.fit,
-            depth: self.in_depth.then(depth),
+            depth: self.in_depth.then_some(depth),
         }
     }
 }

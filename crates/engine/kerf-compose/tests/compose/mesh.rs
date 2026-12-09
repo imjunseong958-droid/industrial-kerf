@@ -352,6 +352,15 @@ fn a_mesh_is_keyed_and_parented_as_a_clip_is() {
         "      set kind=ball width=0.2 height=0.2 length=0.2\n",
     );
     assert!(reach(&frame(carried, Pass::Ids))[0] > 160);
+    // Holding a rigid pose of its own between its keys (`geodesic=true`), it is carried across
+    // the frame all the same, and so it is past its last key.
+    let rigid = concat!(
+        "  track V1 video\n    clip rig gen=null@1 at=0f dur=24f\n      set x=0.25\n",
+        "  track V2 video\n    clip thing gen=mesh@1 at=0f dur=24f parent=rig\n",
+        "      set kind=ball width=0.2 height=0.2 length=0.2 y={0f:0 12f:0.01} geodesic=true\n",
+    );
+    assert!(reach(&frame_at(rigid, Pass::Ids, 6))[0] > 160);
+    assert!(reach(&frame_at(rigid, Pass::Ids, 18))[0] > 160);
     // Its opacity is its own, and at none it is not there.
     let clear = mesh("thing", 1, "kind=box opacity=0");
     assert_eq!(reach(&frame(&clear, Pass::Picture))[2], 0);

@@ -1987,10 +1987,14 @@ class World:
                 "three_d": True,
                 "unlit": "true" if obj.material_mode == "unlit_footage" else "false",
             }
-            if moving:
+            # A mesh with a parent holds its pose as one rigid thing (`geodesic`), still or not:
+            # the engine then takes it with its parents as the world composes it,
+            # `parent_world * child_local`, where a clip that holds none is turned in depth
+            # before its parent's `rotation` turns it on the frame.
+            if moving or parent_obj is not None:
                 props["geodesic"] = True
-                if len(pose["x"]) >= 3:
-                    props["cubic"] = True
+            if moving and len(pose["x"]) >= 3:
+                props["cubic"] = True
             if obj.material_mode == "relightable_pbr":
                 if obj.roughness is not None:
                     props["roughness"] = obj.roughness

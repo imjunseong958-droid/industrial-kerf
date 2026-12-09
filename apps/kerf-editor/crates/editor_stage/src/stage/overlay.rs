@@ -10,7 +10,7 @@ use editor_state::model::{
     Clip, EditKey, EditParam, Interp, Timeline, TimelineShow, TrackKind, ViewParam,
 };
 use kerf_bridge::event::{Finding, ViewMask};
-use kerf_geom::place::{lifted, Camera, Geometry, Lens, Parent, Taken};
+use kerf_geom::place::{lifted, Camera, Geometry, Lens, Parent, Rigged, Taken};
 use kerf_geom::{Affine3, Mat3, Vec2};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -314,11 +314,22 @@ fn taken_by_parents(timeline: &Timeline, clip: &Clip, canvas: Pt, position: f64)
         met.push(id);
         parent = rig.parent.as_deref();
         let clip_time = position - rig.timeline_start;
+        let mut geometry = moved_geometry_at(&rig.props, canvas, clip_time);
+        let mut depth = depth_at(&rig.props, clip_time);
+        // Between its keys a mesh that holds a rigid pose is where that pose is, and it takes
+        // what moves with it there (kerf-compose's `Rig::at`).
+        if let Some((pose, true)) = mesh_pose(rig, canvas, clip_time) {
+            let (tilt, pan, roll) = pose.rot.to_euler_yxz_deg();
+            let [x, y, z] = pose.trans;
+            geometry.at = Vec2::new(x / canvas.0, y / canvas.1);
+            geometry.rotation = roll;
+            depth = [z / canvas.1, tilt, pan];
+        }
         Some(Parent {
-            geometry: moved_geometry_at(&rig.props, canvas, clip_time),
+            geometry,
             size,
             fit,
-            depth: leads_in_depth(rig).then(|| depth_at(&rig.props, clip_time)),
+            depth: leads_in_depth(rig).then_some(depth),
         })
     });
     Taken::by(parents, canvas)
@@ -372,6 +383,9 @@ struct Scene {
     clip_time: f64,
     parents: Affine,
     carried: Option<Affine3>,
+    /// How its parents move it as one rigid thing, as they move a camera or a light: what a
+    /// mesh that holds a rigid pose of its own takes of them. None for a clip with no parent.
+    rigged: Option<Rigged>,
     start: f64,
 }
 
@@ -400,9 +414,19 @@ fn scene_of<'a>(timeline: &'a Timeline, id: &str, position: f64) -> Option<(&'a 
             clip_time,
             parents: taken.moved,
             carried: taken.carried(canvas, PER_PIXEL, canvas.1),
+            rigged: rigged_of(clip, &taken, canvas),
             start,
         },
     ))
+}
+
+/// How the parents of `clip` move it as one rigid thing ([`Taken::rigged`]); none for a clip with
+/// no parent.
+fn rigged_of(clip: &Clip, taken: &Taken, canvas: Pt) -> Option<Rigged> {
+    clip.parent
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|_| taken.rigged(canvas, PER_PIXEL, canvas.1))
 }
 
 /// Active 3D world-space transform, world center (`[0.5, 0.5, 0.0]` on the lifted plane, matching
@@ -433,10 +457,17 @@ pub(super) fn world_frame_of(
         clip_time,
         parents: taken.moved,
         carried: taken.carried(canvas, PER_PIXEL, canvas.1),
+        rigged: rigged_of(clip, &taken, canvas),
         start,
     };
     let flat = flat_placement(clip, &scene);
-    let world = in_the_world(clip, &scene, &flat, scene.carried.as_ref());
+    let world = in_the_world(
+        clip,
+        &scene,
+        &flat,
+        scene.carried.as_ref(),
+        scene.rigged.as_ref(),
+    );
     let center = world.apply([0.5, 0.5, 0.0]);
     let camera = camera_at(timeline, canvas, scene.at());
     Some((center, world, camera, canvas))
@@ -475,8 +506,8 @@ fn flat_placement(clip: &Clip, scene: &Scene) -> Affine {
         .then_apply(&Affine::scale(scene.picture.0, scene.picture.1))
 }
 
-/// Transform a clip-local world-space displacement vector `delta` by `clip`'s depth parent rig
-/// (`Taken::carried`), matching `kerf-compose`'s `geodesic_mesh_plane` parent carrying.
+/// Transform a clip-local world-space displacement vector `delta` by how `clip`'s parents carry
+/// it as one rigid thing (`Taken::rigged`), matching `kerf-compose`'s `geodesic_mesh_plane`.
 pub(super) fn carried_vec_of(
     timeline: &Timeline,
     clip: &Clip,
@@ -487,8 +518,8 @@ pub(super) fn carried_vec_of(
     let start = clip.timeline_start;
     let clip_time = (position - start).clamp(0.0, clip.duration.max(0.0));
     let taken = taken_by_parents(timeline, clip, canvas, start + clip_time);
-    match taken.carried(canvas, PER_PIXEL, canvas.1) {
-        Some(carried) => carried.apply_vec(delta),
+    match rigged_of(clip, &taken, canvas) {
+        Some(rig) => vec_minus(rig.point(delta), rig.point([0.0; 3])),
         None => delta,
     }
 }
@@ -501,7 +532,7 @@ fn eval_geodesic_pose(
     names: &[&str],
     clip_time: f64,
     pose_at: impl Fn(f64) -> kerf_geom::lie::Se3,
-) -> Option<kerf_geom::lie::Se3> {
+) -> Option<(kerf_geom::lie::Se3, bool)> {
     if !bool_at(props, "geodesic", clip_time) {
         return None;
     }
@@ -552,36 +583,45 @@ fn eval_geodesic_pose(
     } else {
         pose_at(t0).interpolate(&pose_at(t1), alpha)
     };
-    Some(pose)
+    Some((pose, clip_time > t0))
 }
 
-/// Evaluate a `gen=mesh@1` clip's rigid 6-DOF pose along shortest $SE(3)$ geodesics (or cumulative
-/// cubic Hermite spline when `cubic=true` and `>= 3` keyframes), matching `kerf-compose`'s
+/// The rigid 6-DOF pose a `gen=mesh@1` clip holds of its own (`geodesic=true`): along shortest
+/// $SE(3)$ geodesics between its keys (or a cumulative cubic Hermite spline when `cubic=true` and
+/// `>= 3` keyframes), and as its numbers say anywhere else, matching `kerf-compose`'s
 /// `geodesic_mesh_plane`.
 pub(super) fn geodesic_mesh_pose(
     clip: &Clip,
     canvas: Pt,
     clip_time: f64,
 ) -> Option<kerf_geom::lie::Se3> {
-    if clip.fx.as_deref() != Some("mesh") {
+    mesh_pose(clip, canvas, clip_time).map(|(pose, _)| pose)
+}
+
+/// [`geodesic_mesh_pose`], and whether `clip_time` is strictly between two of its keys: only there
+/// is it other than what its numbers say (kerf-compose's `mesh_pose`).
+fn mesh_pose(clip: &Clip, canvas: Pt, clip_time: f64) -> Option<(kerf_geom::lie::Se3, bool)> {
+    if clip.fx.as_deref() != Some("mesh") || !bool_at(&clip.props, "geodesic", clip_time) {
         return None;
     }
     let (cw, ch) = canvas;
+    let pose_at = |t_clip: f64| {
+        let own = |name: &str| property_at(&clip.props, name, t_clip, 0.0);
+        let rot = kerf_geom::lie::Quat::from_euler_yxz_deg(
+            own("rotate_x"),
+            own("rotate_y"),
+            own("rotation"),
+        );
+        let trans = [own("x") * cw, own("y") * ch, own("z") * ch];
+        kerf_geom::lie::Se3::new(rot, trans)
+    };
     eval_geodesic_pose(
         &clip.props,
         &["rotate_x", "rotate_y", "rotation", "x", "y", "z"],
         clip_time,
-        |t_clip| {
-            let own = |name: &str| property_at(&clip.props, name, t_clip, 0.0);
-            let rot = kerf_geom::lie::Quat::from_euler_yxz_deg(
-                own("rotate_x"),
-                own("rotate_y"),
-                own("rotation"),
-            );
-            let trans = [own("x") * cw, own("y") * ch, own("z") * ch];
-            kerf_geom::lie::Se3::new(rot, trans)
-        },
+        pose_at,
     )
+    .or_else(|| Some((pose_at(clip_time), false)))
 }
 
 /// Where a clip in depth is in the world, by fractions of its picture,
@@ -590,7 +630,13 @@ pub(super) fn geodesic_mesh_pose(
 /// its middle, and then as `carried` has its parents in depth take it.
 /// For `gen=mesh@1` clips with `geodesic=true` (and optional `cubic=true`),
 /// mirrors `kerf-compose`'s `geodesic_mesh_plane`.
-fn in_the_world(clip: &Clip, scene: &Scene, flat: &Affine, carried: Option<&Affine3>) -> Affine3 {
+fn in_the_world(
+    clip: &Clip,
+    scene: &Scene,
+    flat: &Affine,
+    carried: Option<&Affine3>,
+    rigged: Option<&Rigged>,
+) -> Affine3 {
     let canvas = scene.canvas;
     let center = (canvas.0 / 2.0, canvas.1 / 2.0);
     if let Some(pose) = geodesic_mesh_pose(clip, canvas, scene.clip_time) {
@@ -610,16 +656,16 @@ fn in_the_world(clip: &Clip, scene: &Scene, flat: &Affine, carried: Option<&Affi
         let [rx, ry, _] = pose.rot.to_basis();
         let mut across = vec_times(rx, len_x * sx_sign);
         let mut down = vec_times(ry, len_y * sy_sign);
-        let middle = pose.trans;
-        let mut origin = vec_minus(
+        let mut middle = pose.trans;
+        if let Some(rig) = rigged {
+            across = rig.way(across);
+            down = rig.way(down);
+            middle = rig.point(middle);
+        }
+        let origin = vec_minus(
             vec_minus(middle, vec_times(across, 0.5)),
             vec_times(down, 0.5),
         );
-        if let Some(carried) = carried {
-            across = carried.apply_vec(across);
-            down = carried.apply_vec(down);
-            origin = carried.apply(origin);
-        }
         let normal = vec_unit(vec_cross(across, down));
         return Affine3 {
             x: across,
@@ -691,7 +737,8 @@ fn geodesic_camera(
         &["pan", "tilt", "roll", "x", "y", "z"],
         clip_time,
         |kt| kerf_geom::lie::Se3::from_lens(&lens_at(kt), canvas),
-    )?;
+    )
+    .map(|(pose, _)| pose)?;
     let (width, height) = canvas;
     let focal = height / 2.0 / (fov.clamp(1.0, 170.0).to_radians() / 2.0).tan();
     let mut cam = pose.to_camera(focal, (width / 2.0, height / 2.0), height);
@@ -904,7 +951,13 @@ fn picture_placement(timeline: &Timeline, clip: &Clip, scene: &Scene) -> Project
     if !in_depth(clip) {
         return flat.into();
     }
-    let place = in_the_world(clip, scene, &flat, scene.carried.as_ref());
+    let place = in_the_world(
+        clip,
+        scene,
+        &flat,
+        scene.carried.as_ref(),
+        scene.rigged.as_ref(),
+    );
     let seen = seen(timeline, scene, &place);
     let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
     if corners.iter().any(|corner| seen.in_sight(*corner)) {
@@ -939,7 +992,7 @@ fn path_placement(timeline: &Timeline, clip: &Clip, scene: &Scene) -> Projective
     // depth takes it.
     let flat = flat_placement(clip, scene);
     let anchor = geometry.anchor_in((1.0, 1.0));
-    let held = in_the_world(clip, scene, &flat, None).apply([anchor.x, anchor.y, 0.0]);
+    let held = in_the_world(clip, scene, &flat, None, None).apply([anchor.x, anchor.y, 0.0]);
     let on = flat.apply(anchor);
     let center = (canvas.0 / 2.0, canvas.1 / 2.0);
     let moved = [
