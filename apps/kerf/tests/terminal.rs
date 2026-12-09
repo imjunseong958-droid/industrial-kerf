@@ -896,6 +896,13 @@ fn a_document_is_packed_as_posterior_v2_from_a_terminal() {
     let (_, said, ok) = pack(&["--policy", r#"{"mode": "dream"}"#, "-o", out]);
     assert!(!ok);
     assert!(said.contains("no mode this Kerf knows"), "{said}");
+    // `nearest=` is of anchors listed as frames, and 1 or more.
+    let (_, said, ok) = pack(&["--holdout", "anchors=near2,nearest=1", "-o", out]);
+    assert!(!ok);
+    assert!(said.contains("for anchors listed as frames"), "{said}");
+    let (_, said, ok) = pack(&["--holdout", "anchors=0+3,nearest=0", "-o", out]);
+    assert!(!ok);
+    assert!(said.contains("is 1 or more"), "{said}");
     let (_, said, ok) = pack(&["-o", document.to_str().unwrap()]);
     assert!(!ok);
     assert!(said.contains("which the document is or names"), "{said}");
