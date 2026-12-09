@@ -9,10 +9,9 @@
 //!   **forward–backward** consistency check (Kalal et al., "Forward-Backward Error", ICPR 2010) to
 //!   drop features that were lost or occluded.
 //!
-//! Frames are analysed in luma at a reduced resolution ([`GrayPyramid::from_image`] takes an
-//! integer box-downsampling factor). Coordinates follow [`Plane`]: pixel `i` covers `[i, i + 1)`.
+//! Frames are analysed as luma planes, usually at a reduced resolution ([`GrayPyramid::from_plane`]).
+//! Coordinates follow [`Plane`]: pixel `i` covers `[i, i + 1)`.
 
-use crate::Image;
 use rayon::prelude::*;
 
 use crate::plane::Plane;
@@ -24,40 +23,7 @@ pub struct GrayPyramid {
     pub grads: Vec<(Plane, Plane)>,
 }
 
-/// Luma of `img` averaged over `factor × factor` blocks (straight colour over premultiplied
-/// alpha is ignored: tracking looks at the visible pixels).
-pub fn luma_plane(img: &Image, factor: usize) -> Plane {
-    let f = factor.max(1);
-    let w = img.w.div_ceil(f).max(1);
-    let h = img.h.div_ceil(f).max(1);
-    let mut p = Plane::new(w, h, 1);
-    if img.is_empty() {
-        return p;
-    }
-    let src_px = img.pixels();
-    p.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, o) in row.iter_mut().enumerate() {
-            let mut s = 0.0f32;
-            let mut n = 0.0f32;
-            for yy in y * f..((y + 1) * f).min(img.h) {
-                for xx in x * f..((x + 1) * f).min(img.w) {
-                    let px = src_px[yy * img.w + xx];
-                    s += 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
-                    n += 1.0;
-                }
-            }
-            *o = if n > 0.0 { s / n } else { 0.0 };
-        }
-    });
-    p
-}
-
 impl GrayPyramid {
-    /// A pyramid of `img` downsampled by `factor`, with `levels` extra half-resolution levels.
-    pub fn from_image(img: &Image, factor: usize, levels: usize) -> GrayPyramid {
-        Self::from_plane(luma_plane(img, factor), levels)
-    }
-
     pub fn from_plane(base: Plane, levels: usize) -> GrayPyramid {
         let mut lv = vec![base];
         for _ in 0..levels {
@@ -220,10 +186,4 @@ pub fn track(
             Some(q)
         })
         .collect()
-}
-
-/// Integer downsampling factor so the longer side is at most `max_side` pixels.
-pub fn analysis_factor(w: u32, h: u32, max_side: u32) -> usize {
-    let long = w.max(h).max(1);
-    long.div_ceil(max_side.max(16)).max(1) as usize
 }

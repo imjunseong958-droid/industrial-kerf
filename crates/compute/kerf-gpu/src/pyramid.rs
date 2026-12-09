@@ -616,50 +616,6 @@ impl Frame<'_> {
         Some(cur)
     }
 
-    /// Multi-resolution Dual Kawase glow/bloom: soft-knee linear luminance extract ->
-    /// `dual_kawase_blur(sigma)` -> linear additive combine (`src + glow * intensity`).
-    pub fn dual_kawase_glow(
-        &mut self,
-        picture: Picture,
-        sigma: f32,
-        threshold: f32,
-        knee: f32,
-        intensity: f32,
-    ) -> Option<Picture> {
-        if intensity <= 0.0 || sigma <= 0.25 {
-            return Some(picture);
-        }
-        let kernels = self.gpu.pyramid_kernels()?;
-        let extract_pipe = kernels.glow_extract.clone();
-        let combine_pipe = kernels.glow_combine.clone();
-        let size = (picture.w, picture.h);
-        let extracted = self.take(size.0, size.1);
-        let u_ext = PyramidUniforms {
-            a: [0; 4],
-            p: [threshold, knee.max(1e-4), 0.0, 0.0],
-            q: [0.0; 4],
-        };
-        self.dispatch_pyramid(&extract_pipe, &u_ext, &picture.view, &extracted, None, None)?;
-        let blurred = self.dual_kawase_blur(extracted, sigma, false)?;
-        let out = self.take(size.0, size.1);
-        let u_comb = PyramidUniforms {
-            a: [0; 4],
-            p: [intensity, 0.0, 0.0, 0.0],
-            q: [0.0; 4],
-        };
-        self.dispatch_pyramid(
-            &combine_pipe,
-            &u_comb,
-            &picture.view,
-            &out,
-            Some(&blurred.view),
-            None,
-        )?;
-        self.release(blurred);
-        self.release(picture);
-        Some(out)
-    }
-
     /// Physically-based multiscale anamorphic HDR optical bloom (`stylize.bloom@1`):
     /// soft-knee linear HDR extraction -> Karis (2014) firefly-suppressed mip-0 downsample ->
     /// anisotropic 5-tap Dual-Kawase mip pyramid -> progressive `scatter`-weighted veiling-glare
