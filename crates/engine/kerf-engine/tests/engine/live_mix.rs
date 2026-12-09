@@ -36,13 +36,15 @@ fn run(ffmpeg: &Path, args: &[&str]) {
     );
 }
 
-/// The sound a render of `range` mixes, before it is encoded.
-fn rendered(project: &Project, range: Option<(Time, Time)>) -> Vec<f32> {
+/// The sound a render of `range` mixes, before it is encoded, with its scratch files in
+/// `directory`.
+fn rendered(project: &Project, range: Option<(Time, Time)>, directory: &Path) -> Vec<f32> {
     let (mixed, _) = kerf_engine::render::mix_sound(
         project,
         Catalog::builtin(),
         None,
         range,
+        &kerf_engine::render::CacheFolder::At(directory.join("sections")),
         &CancellationToken::new(),
     )
     .expect("the render mixes its sound");
@@ -141,12 +143,16 @@ fn the_live_mix_sounds_like_a_render() {
          \x20 track A2 audio\n\
          \x20   clip i2 media=d src=0s at=0.5s dur=1s\n"
     ));
-    let whole = rendered(&project, None);
+    let whole = rendered(&project, None, directory.path());
     assert_eq!(whole.len(), 168_000 * CHANNELS);
     let from_start = difference(&whole, &live(&project, 0.0, whole.len()));
     // From inside the crossfade, against a render of the rest.
     let at = Time::from_seconds(1.1).unwrap();
-    let rest = rendered(&project, Some((at, Time::from_seconds(3.5).unwrap())));
+    let rest = rendered(
+        &project,
+        Some((at, Time::from_seconds(3.5).unwrap())),
+        directory.path(),
+    );
     let from_seek = difference(&rest, &live(&project, 1.1, rest.len()));
     eprintln!(
         "live mix against a render: {from_start:e} from the start, {from_seek:e} from a seek"
@@ -174,7 +180,7 @@ fn the_live_mix_sounds_like_a_render() {
          \x20   clip l1 media=l src=0s at=0s dur=2s\n\
          \x20   clip l2 media=l src=11s at=2s dur=2s\n"
     ));
-    let whole = rendered(&project, None);
+    let whole = rendered(&project, None, directory.path());
     let late = difference(&whole, &live(&project, 0.0, whole.len()));
     eprintln!("a late sound, live against a render: {late:e}");
     assert!(late < 1e-6, "{late}");
