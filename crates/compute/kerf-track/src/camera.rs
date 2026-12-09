@@ -193,7 +193,6 @@ fn angles_of(turn: &Matrix) -> [f64; 3] {
     [pan, tilt, roll]
 }
 
-/// Convert a [`SolvedCamera`] into a [`Lens`] in Kerf's document coordinates.
 impl SolvedCamera {
     /// Where it stands, from its own coordinates into the world, in frame heights on a frame
     /// `aspect` frame heights wide.
@@ -202,6 +201,7 @@ impl SolvedCamera {
     }
 }
 
+/// Convert a [`SolvedCamera`] into a [`Lens`] in Kerf's document coordinates.
 pub(super) fn camera_to_lens(camera: &SolvedCamera) -> Lens {
     Lens {
         at: [camera.x, camera.y, camera.z],
