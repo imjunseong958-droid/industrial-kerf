@@ -1095,6 +1095,38 @@ class WorldJsonOfBefore(WorldCase):
 
 
 class RoundTrips(WorldCase):
+    def test_a_carried_object_keyed_between_its_keys_comes_back_as_it_was(self):
+        """A mesh on a moving parent, keyed off its parent's keys and eased, is written keyed on
+        every frame where the engine would otherwise carry it elsewhere than the world has it:
+        loading that and saving it, or reading it into the world that wrote it and saving that,
+        writes the same document, and the world keeps its own keys and easing."""
+        world = World(size=(320, 180), fps=10, duration_s=2.0, out_dir=self.tmp / "w")
+        box = Scene3D("box")
+        box.box((0.3, 0.3, 0.3))
+        parent = world.add_scene3d("p", box, height=0.2).set_scale(1.3)
+        child = world.add_scene3d("c", box, height=0.1, parent=parent)
+        for t, x, turn in ((0.0, -0.2, 0.0), (1.0, 0.1, 40.0), (2.0, 0.3, 90.0)):
+            parent.set_pose(x, 0.0, 0.2, rx=turn / 2, ry=turn, rz=turn, at=t)
+        for t in (0.0, 0.5, 2.0):
+            there = parent.effective_pose_at(t) @ SE3.from_kerf_euler_deg(10.0 + 20.0 * t, 20.0, 30.0, (0.1, 0.0, 0.0))
+            rx, ry, rz = there.to_kerf_euler_deg()
+            child.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+        child._pose_easing = {0: {"x": "ease-in"}, 5: {"x": "ease-out"}}
+        world.save()
+        doc = world.out_dir / "project.kerf"
+        first = doc.read_text(encoding="utf-8")
+        self.assertGreater(first.count("f:"), 3 * 21, "the carried mesh is keyed between its keys")
+        loaded = World.load(world.out_dir)
+        assert_worlds_equal(world, loaded)
+        got = loaded._objects["c"]
+        self.assertEqual(got._pose_easing, child._pose_easing)
+        self.assertEqual([t for t, _ in got.delta_track], [t for t, _ in child.delta_track])
+        loaded.save()
+        self.assertEqual(doc.read_text(encoding="utf-8"), first)
+        world.sync_from_project(doc)
+        self.assertEqual(child._pose_easing, {0: {"x": "ease-in"}, 5: {"x": "ease-out"}})
+        self.assertEqual(len(child.delta_track), 3)
+
     def test_random_worlds_come_back_equal_and_saving_them_again_changes_nothing(self):
         """For any world, `load(save(w))` equals `w`, and saving the loaded world changes no file."""
         for seed in range(150):
@@ -1564,9 +1596,10 @@ class WithKerf(WorldCase):
         the engine takes through the keys the world writes (a cubic through three), not the
         placed motion and the edit eased each on its own. So is a model of its own motion on
         a moving parent, itself on a scaled and turned parent: where the engine carries it
-        through each parent in turn. A red marker of the model is drawn where the same marker,
-        alone and turned as the model is turned there, is drawn when put at that place, in a
-        frame wider than tall and one taller than wide."""
+        through each parent in turn; a model its physics moves has no such place. A red marker
+        of the model is drawn where the same marker, alone and turned as the model is turned
+        there, is drawn when put at that place, in a frame wider than tall and one taller than
+        wide."""
         self.need_kerf()
         if Image is None:
             self.skipTest("Pillow is not installed: a frame cannot be read")
@@ -1612,6 +1645,11 @@ class WithKerf(WorldCase):
                 there = holder.effective_pose_at(at) @ SE3.from_kerf_euler_deg(25.0 + 30.0 * at, -10.0, 5.0 * at, (0.1, 0.05 * at, -0.05))
                 rx, ry, rz = there.to_kerf_euler_deg()
                 carried.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=at)
+            # A model its physics moves is where the engine works out as it draws: no place.
+            fall = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"fall_{size[0]}")
+            falling = fall.add_scene3d("falling", scene, height=0.35).set_collider("dynamic")
+            with self.assertRaises(ValueError):
+                falling.to_world(g)
             moving.save()
             rig.save()
             least, most = read_glb(marked.glb_path).rest_bounds()
@@ -1853,10 +1891,9 @@ class WithKerf(WorldCase):
         their world poses in a world of their own, as large as their own `scale` and `size`
         say; and a title is turned as the world turns it, under a parent turned every way. So is
         a mesh two parents down, under a scaled mesh, whether the parent between is a mesh of a
-        scale of its own or a title. The mesh on its keys and between them where what it says
-        holds still in what carries it, a title and what one carries on their keys (a title
-        eases each of its numbers on its own), on wide, tall and square frames, whether the
-        parent moves or holds still."""
+        scale of its own or a title. Each moves in what carries it as well, and is drawn where
+        its copy is on its keys and between them, a title keyed between its parent's keys too,
+        on wide, tall and square frames, whether the parent moves or holds still."""
         self.need_kerf()
 
         def model(kind: str) -> Scene3D:
@@ -1906,7 +1943,9 @@ class WithKerf(WorldCase):
                                 there = there @ between
                                 rx, ry, rz = there.to_kerf_euler_deg()
                                 middle.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
-                            there = there @ places["sign" if target == "sign" else "thing"]
+                            # Moving in what carries it, too.
+                            own = SE3.from_kerf_euler_deg(15.0 * t, -10.0 * t, 20.0 * t, (0.01 * t, -0.01 * t, 0.0))
+                            there = there @ places["sign" if target == "sign" else "thing"] @ own
                             rx, ry, rz = there.to_kerf_euler_deg()
                             for obj in (child, alone):
                                 obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
@@ -1919,8 +1958,7 @@ class WithKerf(WorldCase):
                                 obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=0.5)
                         held.save()
                         free.save()
-                        # A title on its keys only: it eases each of its numbers on its own.
-                        frames = {"thing": (0, 5, 10, 15, 20), "deep": (0, 5, 10, 15, 20), "sign": (0, 5, 10, 20)}.get(target, (0, 10, 20))
+                        frames = (0, 3, 5, 8, 10, 13, 15, 18, 20)
                         for frame in frames if name == "moving" else (0,):
                             mattes = []
                             for world in ("held", "free"):
