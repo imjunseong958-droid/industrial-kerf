@@ -259,8 +259,8 @@ pub struct MeshAovs {
 
 pub use kerf_raster::zbuf::{SurfaceAovs, SurfacePixel};
 
-/// The picture of a moment as light, before any display is fitted to it
-/// ([`Compositor::linear_frame`]).
+/// A picture of a moment as light, before any display is fitted to it
+/// ([`Compositor::scene_radiance`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinearFrame {
     pub width: u32,
@@ -268,12 +268,17 @@ pub struct LinearFrame {
     /// Linear Rec.709 light over black, three floats a pixel, row by row from the top: the
     /// numbers the picture is drawn in, with nothing clamped or rounded.
     pub rgb: Vec<f32>,
+    /// How much of each pixel is covered, from 0 to 1, one float a pixel.
+    pub alpha: Vec<f32>,
 }
 
 /// How the program's scene is seen and lit at a moment ([`Compositor::scene_at`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneAt {
     pub camera: SceneCamera,
+    /// The camera clip the scene is seen through, by its id; none where no camera clip shows
+    /// and the sequence's own camera does.
+    pub camera_clip: Option<String>,
     pub lights: Vec<SceneLight>,
 }
 
@@ -419,12 +424,13 @@ impl Compositor {
         self.drawing.scene_at(at, scale)
     }
 
-    /// The picture at sequence time `at`, at `scale` of the canvas, as the light it is drawn in:
-    /// over black, before a display or an HDR signal is fitted to it, drawn by the CPU's path,
-    /// the reference, as [`Self::frame`] draws a frame it does not send to the GPU. Captions
-    /// are in it where the options burn them in.
-    pub fn linear_frame(&self, at: Time, scale: f64) -> LinearFrame {
-        self.drawing.linear_frame(at, scale)
+    /// The scene's light at sequence time `at`, at `scale` of the canvas: the program's meshes as
+    /// lit, over black, as [`Self::mesh_aovs`] sees them. They are lit and shadowed by the whole
+    /// scene, and nothing else is drawn: no flat clip, in depth or not, no title, solid or
+    /// adjustment, no effect beyond a mesh's surface, no camera effect, no caption, no display
+    /// or HDR signal fitted. Drawn by the CPU's path, the reference.
+    pub fn scene_radiance(&self, at: Time, scale: f64) -> LinearFrame {
+        self.drawing.scene_radiance(at, scale)
     }
 
     /// What the program has in depth at sequence time `at`, in the world its frame is drawn

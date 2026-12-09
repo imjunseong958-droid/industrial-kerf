@@ -478,6 +478,7 @@ impl Drawing {
                     forward: [0.0, 0.0, 1.0],
                     focal_norm: Camera::focal_norm_for_fov(Camera::RESTING_FOV),
                 },
+                camera_clip: None,
                 lights: Vec::new(),
             };
         };
@@ -485,6 +486,9 @@ impl Drawing {
         let scene = three_d::Scene::at(sequence, at, size);
         crate::SceneAt {
             camera: scene.camera_in_frame_heights(),
+            camera_clip: sequence
+                .active_camera(at)
+                .map(|camera| camera.clip.id.to_string()),
             lights: scene.lights_in_frame_heights(),
         }
     }
