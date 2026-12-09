@@ -289,6 +289,15 @@ fn a_world_is_written_under_its_sequence_before_its_tracks() {
         ),
         ("    object hero mid=1,2\n", "is 3 numbers"),
         ("    object hero\n      has a=b\n", "text is quoted"),
+        // One `has` and one `said` line an object: a second would put the first out of mind.
+        (
+            "    object hero\n      has a=1\n      has b=2\n",
+            "`hero` has one `has` line",
+        ),
+        (
+            "    object hero\n      said a=1\n      key t=0 at=0,0,0\n      said b=2\n",
+            "`hero` has one `said` line",
+        ),
     ] {
         let document = WORLD.replace(
             "  track V1 video\n",
@@ -340,6 +349,32 @@ fn a_shell_named_as_before_roles_reads_as_one_and_is_written_with_its_role() {
         print_ops(&project, Catalog::builtin(), &applied.ops),
         "set hero role=plate\n"
     );
+    // A mesh an edit makes under a shell's name of before is one too, as it was for a script
+    // of before, unless the script says otherwise; and the document then says so itself.
+    let made = run(
+        &project,
+        "overwrite gen=mesh@1 at=0f dur=24f on=V1 as=bg_shell_room\n\
+         overwrite gen=mesh@1 at=0f dur=24f on=V2 as=bg_shell_actor\n\
+         set bg_shell_actor role=foreground\n\
+         overwrite gen=title@1 at=0f dur=24f on=V3 as=bg_shell_card",
+    );
+    assert_eq!(role(&made, "bg_shell_room"), EntityRole::EnvironmentShell);
+    assert_eq!(role(&made, "bg_shell_actor"), EntityRole::Foreground);
+    assert_eq!(role(&made, "bg_shell_card"), EntityRole::Foreground);
+    let text = printed(&made);
+    let line = |clip: &str| {
+        text.lines()
+            .find(|line| line.trim_start().starts_with(&format!("clip {clip} ")))
+            .unwrap_or_else(|| panic!("no {clip} in {text}"))
+            .to_owned()
+    };
+    assert!(line("bg_shell_room").ends_with(" role=shell"), "{text}");
+    assert!(
+        line("bg_shell_actor").ends_with(" role=foreground"),
+        "{text}"
+    );
+    assert!(!line("bg_shell_card").contains("role="), "{text}");
+    assert_eq!(read(&text), made);
     let errors = apply_script(&project, Catalog::builtin(), "set hero role=sky").unwrap_err();
     assert!(
         errors[0]

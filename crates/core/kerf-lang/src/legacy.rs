@@ -7,21 +7,15 @@
 //! `world_meta`, named: [`lift_world_anchor`] reads it into the sequence's world and takes
 //! the clip away.
 
-use kerf_model::world::{
-    AutoLight, Entity, EntityRole, LensKey, LightSaid, PoseKey, Said, LEGACY_SHELL_PREFIX,
-};
+use kerf_model::world::{AutoLight, Entity, EntityRole, LensKey, LightSaid, PoseKey, Said};
 use kerf_model::{Clip, Content, Id, Param, Project, Value, World};
 use serde_json::{Map, Value as Json};
 
 /// The role a clip whose document writes none has: a mesh named as an environment shell was
-/// before roles ([`LEGACY_SHELL_PREFIX`]) is one, and any other clip is a thing in front.
+/// before roles (`bg_shell…`) is one, and any other clip is a thing in front. A
+/// clip an edit makes takes the same ([`EntityRole::unsaid`]).
 pub fn role_unsaid(clip: &Clip) -> EntityRole {
-    let mesh = matches!(&clip.content, Content::Generator { fx, .. } if fx.as_str() == "mesh");
-    if mesh && clip.id.as_str().starts_with(LEGACY_SHELL_PREFIX) {
-        EntityRole::EnvironmentShell
-    } else {
-        EntityRole::Foreground
-    }
+    EntityRole::unsaid(clip.id.as_str(), &clip.content)
 }
 
 /// The id of the clip that named a world's anchor file: `world_meta`, or `world_meta_<n>`,
@@ -310,6 +304,8 @@ fn pose_key(key: &Json) -> Option<PoseKey> {
     let [t, pose] = key.as_array()?.as_slice() else {
         return None;
     };
+    // A key whose pose is not an object is no key, as the sheet of before read it.
+    let pose = pose.as_object()?;
     Some(PoseKey {
         t: number(Some(t))?,
         at: places::<3>(pose.get("t")).unwrap_or_default(),
