@@ -6,9 +6,10 @@
 //! file is, tensor for tensor and byte for byte, what a session is sent for frame `k`.
 //!
 //! Every tensor is one of the catalog's ([`CATALOG`]) and holds the numbers the engine computed:
-//! the picture as the light it is drawn in ([`Compositor::linear_frame`]), and the surface seen
-//! at each pixel as one visibility buffer of the program's meshes has it
-//! ([`Compositor::mesh_aovs`]). An `f32` tensor is the engine's `f32` bit for bit and an `f16`
+//! the scene's light, its meshes as lit before anything flat, a title, a grade or a camera
+//! effect is laid over them ([`Compositor::scene_radiance`]), and the surface seen at each pixel
+//! as one visibility buffer of the program's meshes has it ([`Compositor::mesh_aovs`]). An `f32`
+//! tensor is the engine's `f32` bit for bit and an `f16`
 //! one its nearest half, as the catalog's dtype has it; nothing is clamped, encoded for a
 //! display or rescaled. The engine's world is in frame heights (`x` right, `y` down, `z` away);
 //! the catalog's is in metres, so each length is multiplied by
@@ -24,8 +25,8 @@
 //! as its depth, and the same place at rest), with `s`'s colour. What `t` itself looks like is
 //! read for `target_rgb` alone, never for an observation.
 
-use std::collections::HashMap;
-use std::fs::File;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::Instant;
@@ -42,7 +43,7 @@ use kerf_generate_api::posterior::{
     PosteriorPolicy, StreamC, VisibleEntity, CATALOG,
 };
 use kerf_geom::lie::{Quat, Sim3};
-use kerf_model::{Catalog, Clip, Content, Project, Sequence, Time, TrackKind};
+use kerf_model::{Catalog, Clip, Content, Project, Sequence, Time};
 use serde_json::{json, Map, Value};
 use sha2::Digest;
 
@@ -79,18 +80,21 @@ impl Default for PacketOptions {
 pub struct Packets {
     compositor: Compositor,
     sequence: Sequence,
-    /// Every clip of the sequence, by its id, as an `inst_id`: its place in the document, from 1.
-    inst: HashMap<String, u32>,
+    /// Every mesh of the sequence, by its clip's id, as an `inst_id` ([`inst_ids`]).
+    inst: HashMap<String, InstId>,
     options: PacketOptions,
     /// The frame sent last, and its shot.
     last: Option<(i64, String)>,
 }
 
-/// A frame as the engine drew it: the picture's light, and what is seen at each pixel.
+/// A frame as the engine drew it: the scene's light ([`Compositor::scene_radiance`]), and what
+/// is seen at each pixel.
 struct Drawn {
     seen: Seen,
     /// Linear Rec.709, three floats a pixel.
     rgb: Vec<f32>,
+    /// How much of each pixel the meshes cover, one float a pixel.
+    alpha: Vec<f32>,
 }
 
 /// What a frame sees, without its colours: all the cross-time holdout reads of a target frame.
@@ -155,13 +159,14 @@ impl Packets {
             },
         )
         .map_err(|error| error.to_string())?;
-        let inst = sequence
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .enumerate()
-            .map(|(at, clip)| (clip.id.to_string(), at as u32 + 1))
-            .collect();
+        let inst = inst_ids(
+            sequence
+                .tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .filter(|clip| generator(clip) == Some("mesh"))
+                .map(|clip| clip.id.as_str()),
+        );
         Ok(Self {
             compositor,
             sequence,
@@ -187,10 +192,11 @@ impl Packets {
             .max(1)
     }
 
-    /// The meshes of the sequence a frame may show, each with its `inst_id`, its clip and what
-    /// it is to the world (`foreground`, `shell` or `plate`).
+    /// The meshes of the sequence a frame may show, each with its `inst_id`, its clip, what it
+    /// is to the world (`foreground`, `shell` or `plate`), and, where its id's hash was taken,
+    /// how many times it was hashed again ([`inst_ids`]): the table of `entity_id`.
     pub fn entities(&self) -> Vec<Value> {
-        let mut said: Vec<(u32, &Clip)> = self
+        let mut said: Vec<(InstId, &Clip)> = self
             .sequence
             .tracks
             .iter()
@@ -198,10 +204,15 @@ impl Packets {
             .filter(|clip| generator(clip) == Some("mesh"))
             .map(|clip| (self.inst[clip.id.as_str()], clip))
             .collect();
-        said.sort_by_key(|(inst, _)| *inst);
+        said.sort_by_key(|(inst, _)| inst.id);
         said.into_iter()
             .map(|(inst, clip)| {
-                json!({"inst_id": inst, "clip": clip.id.as_str(), "role": clip.role.id()})
+                let mut entity =
+                    json!({"inst_id": inst.id, "clip": clip.id.as_str(), "role": clip.role.id()});
+                if inst.probes > 0 {
+                    entity["probes"] = json!(inst.probes);
+                }
+                entity
             })
             .collect()
     }
@@ -223,7 +234,7 @@ impl Packets {
     fn draw(&self, frame: i64) -> Drawn {
         let at = self.sequence.rate.time_of(frame);
         let scale = self.options.scale;
-        let picture = self.compositor.linear_frame(at, scale);
+        let picture = self.compositor.scene_radiance(at, scale);
         let aovs = self.compositor.mesh_aovs(at, scale);
         Drawn {
             seen: Seen {
@@ -234,6 +245,7 @@ impl Packets {
                 clips: aovs.clips,
             },
             rgb: picture.rgb,
+            alpha: picture.alpha,
         }
     }
 
@@ -270,7 +282,7 @@ impl Packets {
             );
             normals.extend(pixel.normal);
             motion.extend(pixel.motion.unwrap_or([f32::NAN; 2]));
-            ids.push(i64::from(self.inst.get(clip).copied().unwrap_or(0)));
+            ids.push(i64::from(self.inst.get(clip).map_or(0, |inst| inst.id)));
         }
         vec![
             floats("depth", &depth, size),
@@ -289,7 +301,7 @@ impl Packets {
         let camera = &seen.scene.camera;
         let focal = camera.focal_norm * f64::from(height);
         let rotation = Quat::from_basis(camera.right, camera.down, camera.forward);
-        let shot = shot_at(&self.sequence, seen.at);
+        let shot = shot_of(&self.sequence, &seen.scene);
         let continuity = continuity_after(self.last.as_ref(), seen.frame, &shot);
         self.last = Some((seen.frame, shot.clone()));
         let rate = self.sequence.rate;
@@ -350,7 +362,7 @@ impl Packets {
             .filter_map(|at| {
                 let pixel = seen.pixel(at);
                 seen.clip_of(&pixel)
-                    .and_then(|clip| self.inst.get(clip).copied())
+                    .and_then(|clip| self.inst.get(clip).map(|inst| inst.id))
             })
             .collect();
         entities.sort_unstable();
@@ -412,27 +424,56 @@ fn generator(clip: &Clip) -> Option<&str> {
     }
 }
 
-/// The shot of `sequence` at `at`: the camera clip that shows then, as the compositor picks it
-/// (the last of those on its video tracks that are on), or, where none does, the sequence's own
-/// camera, named by the sequence's id.
-pub fn shot_at(sequence: &Sequence, at: Time) -> String {
-    sequence
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Video && track.enabled)
-        .flat_map(|track| &track.clips)
-        .rfind(|clip| {
-            clip.enabled
-                && clip.start <= at
-                && at < clip.start + clip.duration
-                && generator(clip) == Some("camera")
-        })
-        .map_or_else(|| sequence.id.to_string(), |clip| clip.id.to_string())
+/// A mesh's `inst_id`, and how many times its clip's id was hashed again to find it one no
+/// other mesh has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstId {
+    pub id: u32,
+    pub probes: u32,
+}
+
+/// The `inst_id` of each clip of `clips`, by its id: the first four bytes of the SHA-256 of
+/// the id, little-endian, so that a clip keeps its number whatever is added to the document,
+/// removed from it or moved in it. One that is 0, which `entity_id` keeps for no surface, or
+/// that a clip met before has (the clips taken in the order of their ids), is hashed again with
+/// `#1`, `#2`, … after the id, and the probes are said with it.
+pub fn inst_ids<'a>(clips: impl IntoIterator<Item = &'a str>) -> HashMap<String, InstId> {
+    let mut ids: Vec<&str> = clips.into_iter().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut taken = std::collections::HashSet::new();
+    let mut said = HashMap::new();
+    for id in ids {
+        let mut probes = 0u32;
+        let number = loop {
+            let hashed = match probes {
+                0 => sha2::Sha256::digest(id.as_bytes()),
+                n => sha2::Sha256::digest(format!("{id}#{n}").as_bytes()),
+            };
+            let number = u32::from_le_bytes([hashed[0], hashed[1], hashed[2], hashed[3]]);
+            if number != 0 && taken.insert(number) {
+                break number;
+            }
+            probes += 1;
+        };
+        said.insert(id.to_owned(), InstId { id: number, probes });
+    }
+    said
+}
+
+/// The shot a frame is of: the camera clip the compositor sees it through, or, where none
+/// shows, the sequence's own camera, named by the sequence's id.
+fn shot_of(sequence: &Sequence, scene: &SceneAt) -> String {
+    scene
+        .camera_clip
+        .clone()
+        .unwrap_or_else(|| sequence.id.to_string())
 }
 
 /// The continuity of `frame` of shot `shot` after `last`, the frame sent before it and its
 /// shot: the first frame, and one that is not the next after the last, is a seek; the next
-/// frame of another shot is a cut; the next of the same shot follows on.
+/// frame of another shot is a cut; the next of the same shot follows on. Every frame's
+/// continuity is this function's, the one place a rule of the document's own may take over.
 pub fn continuity_after(last: Option<&(i64, String)>, frame: i64, shot: &str) -> Continuity {
     match last {
         None => Continuity::Seek,
@@ -462,7 +503,7 @@ pub enum Anchors {
     /// Every frame is a target, observed from up to this many frames on each side of it.
     Near(u32),
     /// These frames of the file, counted from 0, are observed as themselves; every other is a
-    /// target observed from them.
+    /// target observed from the [`HoldoutOptions::nearest`] of them nearest it.
     Frames(Vec<u32>),
 }
 
@@ -470,6 +511,9 @@ pub enum Anchors {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoldoutOptions {
     pub anchors: Anchors,
+    /// With [`Anchors::Frames`], how many of the frames given, the nearest, observe each target:
+    /// only those are kept drawn meanwhile.
+    pub nearest: u32,
     /// What picks the hidden patches.
     pub seed: u64,
     /// The share of patches of a target frame left exposed, from 0 to 1.
@@ -482,6 +526,7 @@ impl Default for HoldoutOptions {
     fn default() -> Self {
         Self {
             anchors: Anchors::Near(2),
+            nearest: 2,
             seed: 0,
             keep_ratio: 1.0,
             patch: 16,
@@ -516,6 +561,9 @@ pub struct PackReport {
     pub observed: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unobserved: Option<u64>,
+    /// Of each `f16` tensor with any, how many of its numbers are infinite: a number above
+    /// 65504, which a half cannot hold, written as infinity.
+    pub f16_infinite: BTreeMap<String, u64>,
 }
 
 /// The tensors of a frame of a file, in the file's order: those of [`Packets::request`], then
@@ -540,24 +588,99 @@ const HELD_OUT: [&str; 8] = [
     "exposure_mask",
 ];
 
+/// How much room a file leaves for its manifest before its data, and how long a manifest may be.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    reserve: u64,
+    reserve_per_frame: u64,
+    max_manifest: u64,
+}
+
+const LIMITS: Limits = Limits {
+    reserve: 64 * 1024,
+    reserve_per_frame: 4096,
+    max_manifest: kerf_generate_api::kpb2::MAX_MANIFEST_LEN,
+};
+
 /// Write the frames of `options` of `project` to the `.kpb2` file `out`, each as it is drawn:
 /// only the frames a held-out target is observed from are kept meanwhile, and nothing else.
-/// Needs no key and no network.
+/// The file is written beside `out` under another name and takes its name when whole: a pack
+/// that fails leaves what was at `out` as it was. Needs no key and no network.
 pub fn pack(
     project: &Project,
     catalog: &Catalog,
     options: &PackOptions,
     out: &Path,
 ) -> Result<PackReport, String> {
-    let started = Instant::now();
+    pack_with(project, catalog, options, out, LIMITS)
+}
+
+fn pack_with(
+    project: &Project,
+    catalog: &Catalog,
+    options: &PackOptions,
+    out: &Path,
+    limits: Limits,
+) -> Result<PackReport, String> {
     let mut packets = Packets::new(project, catalog, &options.packets)?;
-    let range = options.frames.clone().unwrap_or_else(|| packets.frames());
-    if range.start < 0 || range.end <= range.start {
+    let whole = packets.frames();
+    let range = options.frames.clone().unwrap_or_else(|| whole.clone());
+    if range.start < whole.start || range.end > whole.end || range.end <= range.start {
         return Err(format!(
-            "frames {}..{} are none of the sequence's: the first is 0 or after, and before the end",
-            range.start, range.end
+            "frames {}..{} are not of sequence `{}`: its frames are {}..{}, from the first up to, not with, the last",
+            range.start, range.end, packets.sequence.id, whole.start, whole.end
         ));
     }
+    let name = out
+        .file_name()
+        .ok_or_else(|| format!("{} names no file", out.display()))?;
+    refuse_to_replace(out)?;
+    let partial = out.with_file_name(format!(
+        ".{}.{}.partial",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let written = write_pack(&mut packets, options, range, &partial, limits).and_then(|report| {
+        std::fs::rename(&partial, out)
+            .map(|_| report)
+            .map_err(|error| format!("cannot write {}: {error}", out.display()))
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
+}
+
+/// Refused where `out` is something other than an empty file or a `.kpb2` file: a document, a
+/// picture or anything else a pack must not write over.
+fn refuse_to_replace(out: &Path) -> Result<(), String> {
+    let Ok(there) = std::fs::metadata(out) else {
+        return Ok(());
+    };
+    let mut magic = [0u8; 4];
+    let is_kpb2 = there.is_file()
+        && File::open(out)
+            .and_then(|mut file| file.read_exact(&mut magic))
+            .is_ok()
+        && magic == Kind::File.magic();
+    match is_kpb2 || (there.is_file() && there.len() == 0) {
+        true => Ok(()),
+        false => Err(format!(
+            "{} is there and is not a .kpb2 file: a pack writes over a .kpb2 file alone",
+            out.display()
+        )),
+    }
+}
+
+/// [`pack`]'s frames of `range` to the file `path`.
+fn write_pack(
+    packets: &mut Packets,
+    options: &PackOptions,
+    range: std::ops::Range<i64>,
+    path: &Path,
+    limits: Limits,
+) -> Result<PackReport, String> {
+    let started = Instant::now();
     let count = u32::try_from(range.end - range.start)
         .map_err(|_| "too many frames for one file".to_owned())?;
     let size = packets.size();
@@ -570,8 +693,20 @@ pub fn pack(
         .as_ref()
         .map(|holdout| Holdout::new(holdout, count))
         .transpose()?;
-    let mut file = Writing::create(out, &names, count, size)?;
-    let mut stream_c = Vec::with_capacity(count as usize);
+    let mut file = Writing::create(path, &names, count, size, limits)?;
+    let mut stream_c: Vec<StreamC> = Vec::with_capacity(count as usize);
+    // Refused once the first frame says the manifest will not fit, before the rest are drawn.
+    let fits_in = |stream_c: &[StreamC]| -> Result<(), String> {
+        if stream_c.len() != 1 {
+            return Ok(());
+        }
+        let first = serde_json::to_vec(&stream_c[0]).map_or(0, |text| text.len() as u64);
+        let likely = first * u64::from(count);
+        match likely > limits.max_manifest {
+            true => Err(too_long(likely, limits)),
+            false => Ok(()),
+        }
+    };
     let (mut observed, mut unobserved) = (0u64, 0u64);
     match &held {
         None => {
@@ -579,6 +714,7 @@ pub fn pack(
                 let request = packets.request(frame);
                 file.frame(&request.tensors)?;
                 stream_c.push(request.stream_c);
+                fits_in(&stream_c)?;
             }
         }
         Some(held) => {
@@ -622,8 +758,17 @@ pub fn pack(
                 tensors.push(radiance("direct_radiance", &observation.rgb, size));
                 tensors.extend(packets.geometry(&target.seen));
                 tensors.extend(observation.tensors(&target.rgb, size));
-                stream_c.push(packets.stream_c(&target.seen));
+                let mut said = packets.stream_c(&target.seen);
+                // Which frames a model is to make, and which it is shown as they are.
+                let role = if held.is_target(index) {
+                    "target"
+                } else {
+                    "anchor"
+                };
+                said.extra.insert("role".to_owned(), json!(role));
+                stream_c.push(said);
                 file.frame(&tensors)?;
+                fits_in(&stream_c)?;
                 kept.retain(|frame, _| held.needed_after(*frame, index));
                 fits.retain(|frame, _| kept.contains_key(frame));
             }
@@ -649,10 +794,11 @@ pub fn pack(
             "rate": [packets.sequence.rate.num(), packets.sequence.rate.den()],
             "scale": options.packets.scale,
             "metres_per_frame_height": options.packets.metres_per_frame_height,
-            "pixel_centres": "a pixel (x, y) is the square from x to x + 1 and y to y + 1: its centre is at x + 0.5, y + 0.5",
+            "pixels": "a pixel (x, y) is the square from x to x + 1 and y to y + 1. Stream A is the pixel's light. Stream B is of one point: of the pixel's four subsamples (at x + 0.25 or x + 0.75, y + 0.25 or y + 0.75) the one the visibility buffer chose, which a mesh covers; world_xyz is that point, depth its distance along the camera's forward axis. Unprojecting depth through the pixel's centre (x + 0.5, y + 0.5) misses the point by up to about 0.35 of a pixel; which subsample it is, the catalog has no tensor for",
             "sh_basis": "[1, y, z, x, xy, yz, 3z^2 - 1, xz, x^2 - y^2] of the world way the light comes from",
             "entities": packets.entities(),
             "absent": absent,
+            "f16_infinite": file.f16_infinite(),
             "measured_on": match options.packets.accel {
                 Accel::Never => "cpu",
                 _ => "gpu where there is one",
@@ -664,6 +810,7 @@ pub fn pack(
             "holdout".to_owned(),
             json!({
                 "exposure_patch_px": held.options.patch,
+                "roles": "each frame's stream_c.extra.role: target, made by the model, or anchor, shown it as it is",
                 "direct_radiance": "of a target frame, its observation from other frames, as footage_rgb",
                 "precision": "+inf where a frame drawn by the engine is observed, its own colour being exact; residual says how far its anchors disagree",
             }),
@@ -677,6 +824,7 @@ pub fn pack(
         cross_time_holdout: held.as_ref().map(Holdout::manifest),
         extra,
     };
+    let f16_infinite = file.f16_infinite();
     let bytes = file.finish(&manifest)?;
     Ok(PackReport {
         frames: count,
@@ -688,7 +836,15 @@ pub fn pack(
         seconds: started.elapsed().as_secs_f64(),
         observed: held.as_ref().map(|_| observed),
         unobserved: held.as_ref().map(|_| unobserved),
+        f16_infinite,
     })
+}
+
+fn too_long(manifest: u64, limits: Limits) -> String {
+    format!(
+        "the file's manifest would be about {manifest} bytes, more than the {} a reader takes: pack fewer frames at a time, splitting the range",
+        limits.max_manifest
+    )
 }
 
 /// A `.kpb2` file written as its frames come: each tensor's place is known from the shapes, so
@@ -702,6 +858,9 @@ struct Writing {
     data_len: u64,
     frames: u32,
     written: u32,
+    limits: Limits,
+    /// Of each `f16` tensor, by its place in the file, how many of its numbers are infinite.
+    infinite: Vec<u64>,
 }
 
 fn round_up(value: u64) -> u64 {
@@ -714,8 +873,15 @@ impl Writing {
         names: &[&str],
         frames: u32,
         [width, height]: [u32; 2],
+        limits: Limits,
     ) -> Result<Self, String> {
-        let file = File::create(out)
+        // Read too: a manifest longer than the room left moves the data, reading it back.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(out)
             .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
         let mut tensors = Vec::with_capacity(names.len());
         let mut data_len = 0;
@@ -734,17 +900,30 @@ impl Writing {
             data_len = round_up(data_len + length);
         }
         // Room for the manifest: its tensors, and a few kilobytes a frame of Stream C and holdout.
-        let data_at = round_up(HEADER_LEN + 64 * 1024 + u64::from(frames) * 4096);
+        let data_at =
+            round_up(HEADER_LEN + limits.reserve + u64::from(frames) * limits.reserve_per_frame);
         file.set_len(data_at + data_len)
             .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
         Ok(Self {
             file,
+            infinite: vec![0; tensors.len()],
             tensors,
             data_at,
             data_len,
             frames,
             written: 0,
+            limits,
         })
+    }
+
+    /// Of each `f16` tensor with any, how many of its numbers written are infinite.
+    fn f16_infinite(&self) -> BTreeMap<String, u64> {
+        self.tensors
+            .iter()
+            .zip(&self.infinite)
+            .filter(|(_, count)| **count > 0)
+            .map(|((name, ..), count)| (name.clone(), *count))
+            .collect()
     }
 
     /// The next frame's tensors, `[1, H, W, C]` each, in the file's order.
@@ -753,7 +932,11 @@ impl Writing {
         if tensors.len() != self.tensors.len() || self.written >= self.frames {
             return Err(wrong("not the tensors of the file".to_owned()));
         }
-        for (tensor, (name, dtype, shape, offset, hash)) in tensors.iter().zip(&mut self.tensors) {
+        for ((tensor, (name, dtype, shape, offset, hash)), infinite) in tensors
+            .iter()
+            .zip(&mut self.tensors)
+            .zip(&mut self.infinite)
+        {
             let bytes = tensor
                 .bytes()
                 .ok_or_else(|| wrong(format!("`{name}` is a slab")))?;
@@ -773,6 +956,14 @@ impl Writing {
                 .and_then(|_| self.file.write_all(bytes))
                 .map_err(|error| wrong(error.to_string()))?;
             hash.update(bytes);
+            if *dtype == Dtype::F16 {
+                *infinite += bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .filter(|half| u16::from_le_bytes(**half) & 0x7fff == 0x7c00)
+                    .count() as u64;
+            }
         }
         self.written += 1;
         Ok(())
@@ -808,6 +999,9 @@ impl Writing {
         let text = serde_json::to_vec(&kerf_protocol::canonical_json(&value))
             .map_err(|error| error.to_string())?;
         let manifest_len = text.len() as u64;
+        if manifest_len > self.limits.max_manifest {
+            return Err(too_long(manifest_len, self.limits));
+        }
         let needed = round_up(HEADER_LEN + manifest_len);
         let data_at = if needed > self.data_at {
             shift(&mut self.file, self.data_at, needed, self.data_len)?;
@@ -909,15 +1103,22 @@ impl Holdout {
                         "the anchors leave no frame to hold out, or there are none".to_owned()
                     );
                 }
+                if options.nearest == 0 {
+                    return Err(
+                        "a target is observed from 1 or more of the frames given".to_owned()
+                    );
+                }
+                let mut given = given.clone();
+                given.sort_unstable();
+                given.dedup();
                 (0..frames)
                     .map(|frame| {
-                        if given.contains(&frame) {
+                        if given.binary_search(&frame).is_ok() {
                             return Vec::new();
                         }
                         let mut of = given.clone();
-                        of.sort_unstable();
-                        of.dedup();
                         nearest(frame, &mut of);
+                        of.truncate(options.nearest as usize);
                         of
                     })
                     .collect()
@@ -1256,9 +1457,13 @@ impl<'a> View<'a> {
         if !same {
             return None;
         }
+        // Its light is the mesh's own, whole: nothing behind it shows through it.
+        let drawn = &self.anchor.drawn;
+        if drawn.alpha[row * w + column] != 1.0 {
+            return None;
+        }
         let at = (row * w + column) * 3;
-        let rgb = &self.anchor.drawn.rgb;
-        Some([rgb[at], rgb[at + 1], rgb[at + 2]])
+        Some([drawn.rgb[at], drawn.rgb[at + 1], drawn.rgb[at + 2]])
     }
 }
 

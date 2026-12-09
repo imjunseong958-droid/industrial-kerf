@@ -6,9 +6,15 @@ use kerf_model::Rate;
 /// A room around a box and a ball that moves, lit, seen by a camera that moves and then by
 /// another: a cut at frame 3. `more` adds tracks.
 fn scene(more: &str) -> Project {
+    scene_after("", more)
+}
+
+/// [`scene`], with the tracks of `first` before all of its own.
+fn scene_after(first: &str, more: &str) -> Project {
     let text = format!(
         concat!(
             "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
+            "{}",
             "  track V1 video\n    clip room gen=mesh@1 at=0f dur=6f role=shell\n",
             "      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
             "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=6f\n",
@@ -23,7 +29,7 @@ fn scene(more: &str) -> Project {
             "      set x={{3f:0.02 5f:0.06}} pan={{3f:2 5f:6}} tilt=-4 fov=50\n",
             "{}"
         ),
-        more
+        first, more
     );
     kerf_lang::parse_document(&text, Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
@@ -135,7 +141,7 @@ fn a_packed_frame_holds_the_numbers_the_engine_computed() {
     for k in 0..6 {
         let at = Rate::FPS_24.time_of(k as i64);
         let aovs = compositor.mesh_aovs(at, 1.0);
-        let light = compositor.linear_frame(at, 1.0);
+        let light = compositor.scene_radiance(at, 1.0);
         let radiance: Vec<u16> = light.rgb.iter().map(|v| half(*v)).collect();
         assert_eq!(halves(slice(&file, "direct_radiance", k)), radiance);
         let depth = words(slice(&file, "depth", k));
@@ -170,6 +176,186 @@ fn a_packed_frame_holds_the_numbers_the_engine_computed() {
         }
     }
     assert!(covered > 6 * 1000, "{covered}");
+    assert!(report.f16_infinite.is_empty(), "{:?}", report.f16_infinite);
+}
+
+/// The entities of a packed file: each clip's `inst_id`.
+fn inst_ids_of(file: &[u8]) -> Vec<(String, u64)> {
+    let file = Container::parse(file, Kind::File).expect("a .kpb2 file");
+    let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
+    let mut said: Vec<(String, u64)> = manifest.extra["kerf"]["entities"]
+        .as_array()
+        .expect("entities")
+        .iter()
+        .map(|entity| {
+            (
+                entity["clip"].as_str().expect("a clip").to_owned(),
+                entity["inst_id"].as_u64().expect("an inst_id"),
+            )
+        })
+        .collect();
+    said.sort();
+    said
+}
+
+#[test]
+fn a_mesh_keeps_its_inst_id_whatever_else_the_document_holds() {
+    let (before, _) = packed(&scene(""), &options(None));
+    let earlier = concat!(
+        "  track V0 video\n    clip early gen=solid@1 at=0f dur=6f\n      set color=#000000 opacity=0\n",
+        "  track V00 video\n    clip lamp gen=light@1 at=0f dur=6f\n      set intensity=0\n",
+    );
+    let (after, _) = packed(&scene_after(earlier, ""), &options(None));
+    let ids = inst_ids_of(&before);
+    assert_eq!(ids.len(), 3);
+    assert_eq!(inst_ids_of(&after), ids);
+    assert!(ids.iter().all(|(_, id)| *id != 0));
+    // As `entity_id` has them.
+    let file = Container::parse(&after, Kind::File).expect("a .kpb2 file");
+    let mut found: Vec<u64> = words(slice(&file, "entity_id", 0))
+        .into_iter()
+        .filter(|id| *id != 0)
+        .map(u64::from)
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    assert!(found
+        .iter()
+        .all(|id| ids.iter().any(|(_, known)| known == id)));
+    // One that hashes to what another has is hashed again, and says so.
+    let probed = inst_ids(["a", "b", "c"]);
+    assert_eq!(probed.len(), 3);
+    assert!(probed.values().all(|inst| inst.id != 0 && inst.probes == 0));
+}
+
+#[test]
+fn frames_past_the_sequence_are_refused() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let out = folder.path().join("shot.kpb2");
+    let past = PackOptions {
+        frames: Some(0..7),
+        ..options(None)
+    };
+    let refused = pack(&scene(""), Catalog::builtin(), &past, &out).expect_err("refused");
+    assert!(refused.contains("0..6"), "{refused}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_manifest_longer_than_its_room_moves_the_data_after_it() {
+    let project = scene("");
+    let (whole, _) = packed(&project, &options(None));
+    let folder = tempfile::tempdir().expect("a folder");
+    let out = folder.path().join("shot.kpb2");
+    let no_room = Limits {
+        reserve: 0,
+        reserve_per_frame: 0,
+        ..LIMITS
+    };
+    pack_with(&project, Catalog::builtin(), &options(None), &out, no_room).expect("packs");
+    let moved = std::fs::read(&out).expect("the file");
+    let moved = Container::parse(&moved, Kind::File).expect("a .kpb2 file");
+    moved.verify_hashes().expect("hashes");
+    let whole = Container::parse(&whole, Kind::File).expect("a .kpb2 file");
+    assert!(moved.header.data_offset < whole.header.data_offset);
+    assert_eq!(moved.manifest, whole.manifest);
+    for entry in &whole.entries {
+        assert_eq!(
+            moved.tensor(&entry.name).expect("it").data,
+            whole.tensor(&entry.name).expect("it").data,
+            "`{}`",
+            entry.name
+        );
+    }
+}
+
+#[test]
+fn a_pack_that_fails_leaves_what_was_there() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let out = folder.path().join("shot.kpb2");
+    let project = scene("");
+    let (before, _) = packed(&project, &options(None));
+    std::fs::write(&out, &before).expect("written");
+    let tiny = Limits {
+        max_manifest: 1024,
+        ..LIMITS
+    };
+    let refused = pack_with(&project, Catalog::builtin(), &options(None), &out, tiny)
+        .expect_err("too long a manifest");
+    assert!(refused.contains("splitting the range"), "{refused}");
+    assert_eq!(std::fs::read(&out).expect("it"), before);
+    let left: Vec<_> = std::fs::read_dir(folder.path())
+        .expect("the folder")
+        .map(|entry| entry.expect("an entry").file_name())
+        .collect();
+    assert_eq!(left, ["shot.kpb2"]);
+    // Nor does it write over what is not a .kpb2 file, as a document.
+    let document = folder.path().join("project.kerf");
+    std::fs::write(&document, b"kerf 1\n").expect("written");
+    let refused =
+        pack(&project, Catalog::builtin(), &options(None), &document).expect_err("refused");
+    assert!(refused.contains("not a .kpb2 file"), "{refused}");
+    assert_eq!(std::fs::read(&document).expect("it"), b"kerf 1\n");
+}
+
+/// No light a document can say is brighter than a half holds, so the count is of light written
+/// as it comes.
+#[test]
+fn light_a_half_cannot_hold_is_counted() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().join("shot.kpb2");
+    let mut file = Writing::create(&path, &["direct_radiance"], 1, [2, 1], LIMITS).expect("it");
+    let light = [70000.0, 1.0, 2.0, 3.0, 65504.0, -1e6];
+    file.frame(&[floats("direct_radiance", &light, [2, 1])])
+        .expect("a frame");
+    assert_eq!(
+        file.f16_infinite(),
+        BTreeMap::from([("direct_radiance".to_owned(), 2)])
+    );
+}
+
+#[test]
+fn the_shot_is_the_camera_the_compositor_sees_through() {
+    let mixed = scene_after(
+        "",
+        // On the cameras' own track, the last of the scene's.
+        "    transition x1 from=cam1 to=cam2 fx=kernel.transition@1 dur=2f\n",
+    );
+    let (bytes, _) = packed(&mixed, &options(None));
+    let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+    let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
+    let compositor = Compositor::new(
+        &mixed,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel: Accel::Never,
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("composes");
+    let shots: Vec<&str> = manifest
+        .stream_c
+        .iter()
+        .map(|c| c.clock.shot_id.as_str())
+        .collect();
+    let seen: Vec<String> = (0..6)
+        .map(|k| {
+            compositor
+                .scene_at(Rate::FPS_24.time_of(k), 1.0)
+                .camera_clip
+                .expect("a camera clip")
+        })
+        .collect();
+    assert_eq!(shots, seen);
+    let cut = shots
+        .iter()
+        .position(|shot| *shot == "cam2")
+        .expect("a cut");
+    assert!(
+        cut < 3,
+        "the compositor sees through cam2 from {cut}: {shots:?}"
+    );
+    assert_eq!(manifest.stream_c[cut].clock.continuity, Continuity::Cut);
 }
 
 #[test]
@@ -215,6 +401,7 @@ fn a_held_out_frame_observes_nothing_of_itself() {
         seed: 7,
         keep_ratio: 0.75,
         patch: 8,
+        ..HoldoutOptions::default()
     };
     let options = options(Some(holdout));
     let (bytes, report) = packed(&scene(""), &options);
@@ -253,13 +440,67 @@ fn a_held_out_frame_observes_nothing_of_itself() {
         slice(&changed, "target_rgb", 2),
         slice(&file, "target_rgb", 2)
     );
-    // An anchor of frame 2 drawn otherwise does reach it.
-    let one =
-        "  track V8 video\n    clip over gen=solid@1 at=1f dur=1f\n      set color=#ff00ff opacity=0.5\n";
-    let (anchor, _) = packed(&scene(one), &options);
+    // A surface of an anchor of frame 2 lit otherwise, by a light on frame 1 alone: what frame 2
+    // observes of it changes.
+    let lit = "  track V8 video\n    clip flash gen=light@1 at=1f dur=1f\n      set intensity=4 x=0.1 y=-0.2 z=0.1\n";
+    let (anchor, _) = packed(&scene(lit), &options);
     let anchor = Container::parse(&anchor, Kind::File).expect("a .kpb2 file");
     assert_ne!(
         slice(&anchor, "footage_rgb", 2),
         slice(&file, "footage_rgb", 2)
+    );
+    // Something flat over an anchor frame, a solid and a title, is no surface's light: no frame
+    // observes it, and no frame's light has it.
+    let flat = concat!(
+        "  track V8 video\n    clip over gen=solid@1 at=1f dur=1f\n      set color=#ff00ff opacity=0.5\n",
+        "  track V9 video\n    clip words gen=title@1 at=1f dur=1f\n      set text=\"OVER\" size=0.4\n",
+    );
+    let (covered, _) = packed(&scene(flat), &options);
+    let covered = Container::parse(&covered, Kind::File).expect("a .kpb2 file");
+    for k in 0..6 {
+        for name in [
+            "footage_rgb",
+            "direct_radiance",
+            "target_rgb",
+            "obs_source_frame",
+        ] {
+            assert_eq!(
+                slice(&covered, name, k),
+                slice(&file, name, k),
+                "`{name}` of {k}"
+            );
+        }
+    }
+}
+
+#[test]
+fn listed_anchors_observe_the_targets_nearest_them() {
+    let holdout = HoldoutOptions {
+        anchors: Anchors::Frames(vec![0, 3, 5]),
+        nearest: 1,
+        seed: 3,
+        ..HoldoutOptions::default()
+    };
+    let (bytes, _) = packed(&scene(""), &options(Some(holdout)));
+    let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+    let held = verify_cross_time_holdout(&file).expect("it holds to its holdout");
+    assert_eq!(held.targets, 3);
+    let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
+    let targets: Vec<(u32, Vec<u32>)> = manifest
+        .cross_time_holdout
+        .expect("a holdout")
+        .targets
+        .into_iter()
+        .map(|target| (target.frame, target.anchors))
+        .collect();
+    assert_eq!(targets, [(1, vec![0]), (2, vec![3]), (4, vec![3])]);
+    let roles: Vec<&str> = manifest
+        .stream_c
+        .iter()
+        .map(|c| c.extra["role"].as_str().expect("a role"))
+        .collect();
+    assert_eq!(
+        roles,
+        ["anchor", "target", "target", "anchor", "target", "anchor"]
     );
 }
