@@ -336,9 +336,10 @@ impl SolvedShot {
     /// The indexes of the cameras that keep the way within `tolerance` pixels of the whole, first and
     /// last among them, as far as what the solve found shows, when the rest are written between them
     /// as a camera with `geodesic=true` is drawn: on the shortest way in $SE(3)$ from one kept camera
-    /// to the next ([`kerf_geom::lie::Se3::interpolate`], in frame heights, `aspect` of them wide), with its lens
-    /// mixed between theirs. That is not the way each of its numbers takes by itself: cameras chosen
-    /// by mixing the numbers stray from it once drawn, by pixels where a camera turns as it travels.
+    /// to the next ([`CameraPose::interpolate`], in frame heights, `aspect` of them wide), with its
+    /// lens mixed between theirs. That is not the way each of its numbers takes by itself: cameras
+    /// chosen by mixing the numbers stray from it once drawn, by pixels where a camera turns as it
+    /// travels.
     pub fn simplified_geodesic_within(&self, tolerance: f64, aspect: f64) -> Vec<usize> {
         let count = self.cameras.len();
         if count <= 2 {
@@ -366,7 +367,9 @@ impl SolvedShot {
         // Where a point shows through a camera, in pixels of the frames read from the middle of
         // the frame: none behind it, as in `shows_at`.
         let shows = |pose: &CameraPose, fov: f64, point: math::Vector| {
-            let seen = pose.untransform_point(WorldPt::from_array(point)).to_array();
+            let seen = pose
+                .untransform_point(WorldPt::from_array(point))
+                .to_array();
             let focal = focal_of_fov(self.height, fov);
             (seen[2] * self.height > 1e-6)
                 .then(|| [focal * seen[0] / seen[2], focal * seen[1] / seen[2]])
