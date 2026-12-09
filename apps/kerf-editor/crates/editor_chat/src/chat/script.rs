@@ -460,7 +460,9 @@ pub fn describe_script_line(
 
 /// The files a proposal writes, as rows of its card: each `+file` and `-file` line of its
 /// document diff, which say where, what it holds, and what a file it writes over or deletes
-/// held. A row says what it does, then the rest of its line.
+/// held. A row says what it does, then the rest of its line. A path with a space or a quote in
+/// it is written quoted (`"assets/a b.png"`, with `\"` and `\\` inside), so where it ends is
+/// never a guess.
 pub fn file_rows(document_diff: &str) -> Vec<(String, String, String)> {
     document_diff
         .lines()
@@ -470,9 +472,104 @@ pub fn file_rows(document_diff: &str) -> Vec<(String, String, String)> {
             } else {
                 ("Deletes", line.strip_prefix("-file ")?)
             };
-            let (path, said) = rest.split_once(' ').unwrap_or((rest, ""));
+            let (path, said) = file_path(rest)?;
+            let said = said.trim_start();
             let said = said.strip_prefix("delete").unwrap_or(said).trim();
             Some((format!("{doing} {path}"), said.to_owned(), String::new()))
+        })
+        .collect()
+}
+
+/// The path at the start of a file line's `rest`, and what follows it: quoted where it has a
+/// space or a quote, else up to the first space.
+fn file_path(rest: &str) -> Option<(String, &str)> {
+    let Some(quoted) = rest.strip_prefix('"') else {
+        let (path, said) = rest.split_once(' ').unwrap_or((rest, ""));
+        return Some((path.to_owned(), said));
+    };
+    let mut path = String::new();
+    let mut characters = quoted.char_indices();
+    while let Some((at, character)) = characters.next() {
+        match character {
+            '"' => return Some((path, &quoted[at + 1..])),
+            '\\' => path.push(characters.next()?.1),
+            other => path.push(other),
+        }
+    }
+    None
+}
+
+/// The rows of a card whose clips' changes are `clip_rows`: those, then a row for each other
+/// effect its document diff has. A world or a clip's part in it is said as such
+/// ([`world_rows`]); any other line outside a clip that it adds, changes or removes (a media,
+/// a marker, a track, a sequence's settings) has a row of its own, by what it is; and each
+/// file it writes or deletes ([`file_rows`]). So the card counts every effect, not only the
+/// clips'.
+pub fn change_rows(
+    clip_rows: Vec<(String, String, String)>,
+    document_diff: &str,
+) -> Vec<(String, String, String)> {
+    let mut rows = clip_rows;
+    rows.extend(world_rows(document_diff));
+    rows.extend(other_rows(document_diff));
+    rows.extend(file_rows(document_diff));
+    rows
+}
+
+/// The lines of a document diff outside a clip, and not the world's, as rows: each thing such
+/// a line is (its first word and id, as `media m2`), added, changed or removed. A clip's own
+/// lines, and those below them, are four spaces in or more; the files section that ends a
+/// proposal's diff is said by [`file_rows`].
+fn other_rows(document_diff: &str) -> Vec<(String, String, String)> {
+    let mut seen: Vec<(String, bool, bool)> = Vec::new();
+    for line in document_diff.lines() {
+        if line == "--- files" {
+            break;
+        }
+        if line.starts_with("+++") || line.starts_with("---") {
+            continue;
+        }
+        let Some(sign) = line
+            .chars()
+            .next()
+            .filter(|sign| *sign == '+' || *sign == '-')
+        else {
+            continue;
+        };
+        let text = &line[1..];
+        let indent = text.len() - text.trim_start().len();
+        let mut words = text.split_whitespace();
+        let Some(kind) = words.next() else {
+            continue;
+        };
+        if indent >= 4 || kind == "world" || kind == "kerf" {
+            continue;
+        }
+        let thing = match words.next().filter(|id| !id.contains('=')) {
+            Some(id) => format!("{kind} {id}"),
+            None => kind.to_owned(),
+        };
+        let at = match seen.iter().position(|(had, ..)| *had == thing) {
+            Some(at) => at,
+            None => {
+                seen.push((thing, false, false));
+                seen.len() - 1
+            }
+        };
+        if sign == '+' {
+            seen[at].1 = true;
+        } else {
+            seen[at].2 = true;
+        }
+    }
+    seen.into_iter()
+        .map(|(thing, added, removed)| {
+            let doing = match (added, removed) {
+                (true, true) => "Changes",
+                (true, false) => "Adds",
+                _ => "Removes",
+            };
+            (format!("{doing} {thing}"), String::new(), String::new())
         })
         .collect()
 }

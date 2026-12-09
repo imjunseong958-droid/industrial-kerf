@@ -248,12 +248,12 @@ impl Runtime {
         }
     }
 
-    /// The project, past, and future after one undo or redo, and how to journal it. Now, the
-    /// step is refused where a file it puts back holds other than the step left there, and
-    /// the files are read as they are, to be put back in turn; the cast file has the lines
-    /// the step added taken out of it as it is, or added to it again. Replayed, the journal's
-    /// change says what each was and is. The caller has checked that the stack to take from is
-    /// not empty.
+    /// The project, past, and future after one undo or redo, and how to journal it. Now, an
+    /// agent's step is refused where a file it puts back holds other than the step left there
+    /// (the person's goes through), and the files are read as they are, to be put back in
+    /// turn; the cast file has the lines the step added taken out of it as it is, or added to
+    /// it again. Replayed, the journal's change says what each was and is. The caller has
+    /// checked that the stack to take from is not empty.
     pub(super) fn stepped(
         &self,
         direction: Direction,
@@ -274,7 +274,12 @@ impl Runtime {
                 change.by.clone(),
             ),
             Stepped::Now(by) => {
-                self.check_not_stale(&entry, direction)?;
+                // An agent never writes over what someone did since. The person's own step
+                // goes through, as it did before steps kept what they left: what a file holds
+                // now is read below and kept, so their redo puts it back.
+                if by.is_some() {
+                    self.check_not_stale(&entry, direction)?;
+                }
                 let written = self.step_files(&entry.files, direction)?;
                 let left = cas::snapshot(
                     self.directory(),
@@ -306,8 +311,8 @@ impl Runtime {
         })
     }
 
-    /// Refuse to step `entry` where a file it puts back holds other than the step left there:
-    /// someone changed it since, and stepping would write over that.
+    /// Refuse an agent's step of `entry` where a file it puts back holds other than the step
+    /// left there: someone changed it since, and stepping would write over that.
     fn check_not_stale(
         &self,
         entry: &HistoryEntry,

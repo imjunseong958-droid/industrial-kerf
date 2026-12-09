@@ -545,20 +545,47 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+#[cfg(test)]
 pub(crate) fn append_journal_record(
     path: &Path,
     record: &JournalRecord,
 ) -> Result<(), RuntimeError> {
-    let bytes = serde_json::to_vec(record)
-        .map_err(|error| RuntimeError::new(ErrorCode::SerializeError, error.to_string()))?;
+    append_journal_record_or_cut(path, record).map_err(|(error, _)| error)
+}
+
+/// Append `record` to the journal at `path`, synced. Where that fails, the journal is cut
+/// back to what it held before, so that the record is surely not in it; the error says too
+/// whether it is surely not (`true`), or may be, where cutting it back failed as well: a write
+/// can land and the sync after it fail, which leaves the record in the file.
+pub(crate) fn append_journal_record_or_cut(
+    path: &Path,
+    record: &JournalRecord,
+) -> Result<(), (RuntimeError, bool)> {
+    let bytes = serde_json::to_vec(record).map_err(|error| {
+        (
+            RuntimeError::new(ErrorCode::SerializeError, error.to_string()),
+            true,
+        )
+    })?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .map_err(io_error)?;
-    file.write_all(&bytes).map_err(io_error)?;
-    file.write_all(b"\n").map_err(io_error)?;
-    file.sync_all().map_err(io_error)
+        .map_err(|error| (io_error(error), true))?;
+    let held = file
+        .metadata()
+        .map_err(|error| (io_error(error), true))?
+        .len();
+    let appended = (|| {
+        file.write_all(&bytes)?;
+        file.write_all(b"\n")?;
+        file.sync_all()
+    })();
+    let Err(error) = appended else {
+        return Ok(());
+    };
+    let cut = file.set_len(held).and_then(|()| file.sync_all());
+    Err((io_error(error), cut.is_ok()))
 }
 
 pub(crate) fn load_journal(
@@ -772,13 +799,14 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     write_bytes_atomic(path, &bytes)
 }
 
-/// Write through a synced temporary file and an atomic rename.
+/// Write through a synced temporary file and an atomic rename. The temporary file is new,
+/// under a name no one could have put there before: never a file or a link a project brought
+/// with it, which would have the bytes written wherever it points.
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), RuntimeError> {
     let temporary_path = atomic_temp_path(path);
     let result = (|| {
         let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .open(&temporary_path)
             .map_err(io_error)?;
@@ -791,7 +819,6 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), Runtim
         Ok(())
     })();
     if result.is_err() {
-        // The next write truncates one that stays.
         let _ = fs::remove_file(&temporary_path);
     }
     result
@@ -802,7 +829,7 @@ fn atomic_temp_path(path: &Path) -> PathBuf {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("state");
-    path.with_file_name(format!("{file_name}.tmp"))
+    path.with_file_name(format!("{file_name}.tmp-{}", crate::author::random_id()))
 }
 
 #[cfg(not(windows))]

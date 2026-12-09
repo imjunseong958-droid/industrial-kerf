@@ -4355,3 +4355,220 @@ fn direct_scene_project_writes_atlas_and_rejects_bad_indices() {
         "expected out of bounds error, got: {bad_err}"
     );
 }
+
+/// A model server for a test, speaking OpenAI's chat completions: each request is answered
+/// with the next of the replies it was given, whole (not streamed), and every request it was
+/// sent is kept.
+struct ScriptedModel {
+    url: String,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+}
+
+impl ScriptedModel {
+    fn start(replies: Vec<serde_json::Value>) -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            let mut replies = replies.into_iter();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                kept.lock()
+                    .unwrap()
+                    .push(serde_json::from_slice(&body).unwrap_or_default());
+                let reply = replies
+                    .next()
+                    .unwrap_or_else(|| {
+                        serde_json::json!({"choices": [{"index": 0, "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "done"}}]})
+                    })
+                    .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        Self { url, seen }
+    }
+}
+
+/// A reply of the model that calls `tool` with `arguments`, as the call `id`.
+fn tool_call(id: &str, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"choices": [{"index": 0, "finish_reason": "tool_calls",
+        "message": {"role": "assistant", "content": null, "tool_calls": [{"id": id,
+            "type": "function", "function": {"name": tool, "arguments": arguments.to_string()}}]}}]})
+}
+
+/// The agent a terminal session runs (`kerf --prompt`) is an agent, never the person: let
+/// accept edits on its own, it still decides only its own proposals, not the person's nor
+/// another agent's, and what it stages is an agent's, in a session of its own.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the program it checks and waits on it"
+)]
+fn the_terminal_agent_decides_only_its_own_proposals_and_stages_as_an_agent() {
+    let Some(kerfd) = kerfd() else {
+        return;
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let directory = folder.path();
+    std::fs::write(directory.join("project.kerf"), DOCUMENT).unwrap();
+    let runtime = RuntimeClient::connect_or_spawn(directory, Some(&kerfd)).unwrap();
+    let _held = runtime.hold();
+    let persons = runtime
+        .stage_script_proposal("person", 0, "set c1 opacity=0.5", None)
+        .unwrap()
+        .proposals[0]
+        .proposal_id
+        .clone();
+    let cursor = kerf_runtime::Author {
+        session: Some("another-agents-session".into()),
+        ..kerf_runtime::Author::new(kerf_runtime::AuthorKind::Mcp, "Cursor")
+    };
+    let others = runtime
+        .stage_proposal_writing_by(
+            "other",
+            0,
+            "set c1 scale=0.5",
+            None,
+            &cursor,
+            None,
+            &[],
+            cursor.session.as_deref(),
+        )
+        .unwrap()
+        .proposals[0]
+        .proposal_id
+        .clone();
+    let model = ScriptedModel::start(vec![
+        tool_call(
+            "call_0",
+            "tx",
+            serde_json::json!({"baseRevision": 0, "mode": "accept", "proposal": persons}),
+        ),
+        tool_call(
+            "call_1",
+            "tx",
+            serde_json::json!({"baseRevision": 0, "mode": "reject", "proposal": others}),
+        ),
+        tool_call(
+            "call_2",
+            "tx",
+            serde_json::json!({"baseRevision": 0, "ops": [{"op": "delete", "clips": ["c1"]}]}),
+        ),
+    ]);
+    std::fs::write(directory.join("agent.json"), r#"{"permissions": "auto"}"#).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .env("KERF_AGENT", directory.join("agent.json"))
+        .env("KERF_GENERATION", directory.join("generation.json"))
+        .env("NO_PROXY", "127.0.0.1")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("HTTP_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("http_proxy")
+        .env_remove("all_proxy")
+        .env_remove("KERF_ACTING_AS")
+        .arg("--dir")
+        .arg(directory)
+        .arg("--kerfd")
+        .arg(&kerfd)
+        .args([
+            "--provider",
+            "openai",
+            "--api-mode",
+            "chat",
+            "--model",
+            "scripted",
+        ])
+        .args([
+            "--key",
+            "test-key",
+            "--base-url",
+            &model.url,
+            "--prompt",
+            "go",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("kerf runs");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let seen = model.seen.lock().unwrap();
+    let answered = |id: &str| -> String {
+        seen.last()
+            .and_then(|request| request["messages"].as_array())
+            .and_then(|messages| {
+                messages
+                    .iter()
+                    .find(|message| message["tool_call_id"] == id)
+                    .map(|message| message["content"].to_string())
+            })
+            .unwrap_or_else(|| panic!("no answer to {id}: {seen:?}"))
+    };
+    assert!(
+        answered("call_0").contains("PERMISSIONS"),
+        "{}",
+        answered("call_0")
+    );
+    assert!(
+        answered("call_1").contains("PERMISSIONS"),
+        "{}",
+        answered("call_1")
+    );
+
+    let state = runtime.get_state().unwrap();
+    assert_eq!(state.revision, 0, "nothing was accepted");
+    let entry = |id: &str| {
+        state
+            .proposals
+            .iter()
+            .find(|entry| entry.proposal_id == id)
+            .unwrap()
+            .clone()
+    };
+    assert!(entry(&persons).is_pending());
+    assert!(entry(&others).is_pending());
+    let staged = state
+        .proposals
+        .iter()
+        .find(|entry| entry.proposal_id != persons && entry.proposal_id != others)
+        .unwrap_or_else(|| panic!("the agent staged nothing: {}", answered("call_2")));
+    assert_eq!(
+        staged.author.kind,
+        kerf_runtime::AuthorKind::Kerf,
+        "{staged:?}"
+    );
+    assert!(staged.author.session.is_some(), "{staged:?}");
+    assert_ne!(staged.author.session, cursor.session);
+}

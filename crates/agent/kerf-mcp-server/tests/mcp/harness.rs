@@ -11861,3 +11861,272 @@ fn an_overlong_message_is_refused_and_the_next_is_answered() {
     assert_eq!(answers[1]["id"], 7, "{}", answers[1]);
     assert!(answers[1]["result"].is_object(), "{}", answers[1]);
 }
+
+/// A script an agent runs acts as that agent and no more: the `kerf` it calls stages the
+/// agent's proposals, which the agent revises, and accepts, rejects or loads nothing the
+/// agent's own `tx` could not. Here the person lets the agent run scripts but keeps its edits
+/// for review: its script cannot accept its own proposal past that, nor decide the person's.
+#[test]
+fn a_script_an_agent_runs_has_that_agents_authority_and_no_more() {
+    use kerf_mcp::permissions::{Mode, Permissions};
+    if !python_available() {
+        eprintln!("skipping: no Python to run scripts with");
+        return;
+    }
+    let kerf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../target/debug")
+        .join(format!("kerf{}", std::env::consts::EXE_SUFFIX));
+    if !kerf.is_file() {
+        eprintln!("skipping: no kerf at {}", kerf.display());
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let agent = scene_router(dir.path());
+    agent.set_permissions(Some(Permissions {
+        mode: Mode::Ask,
+        runs: Some(true),
+        ..Permissions::default()
+    }));
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let person = router_on(dir.path(), Some(&kerfd));
+    person.set_author(kerf_runtime::Author::person());
+    let revision = revision_of(&agent);
+    let own = ok(
+        &agent,
+        "tx",
+        json!({"baseRevision": revision, "mode": "apply", "ops": [{"op": "delete", "clips": ["card"]}]}),
+    );
+    assert_eq!(own["status"], "awaiting_review", "{own}");
+    let own = own["proposal"].as_str().unwrap().to_owned();
+    let persons = ok(
+        &person,
+        "tx",
+        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["crate"]}]}),
+    );
+    let persons = persons["proposal"].as_str().unwrap().to_owned();
+    let script = r#"
+import json, os, subprocess, sys
+own, persons, kerf_bin = sys.argv[1], sys.argv[2], sys.argv[3]
+# The SDK calls the same `kerf` this test built.
+os.environ["KERF_BIN"] = kerf_bin
+import kerf
+def run(words, given=None):
+    done = subprocess.run([kerf_bin, "--errors", "json", *words], input=given,
+                          capture_output=True, text=True)
+    return {"ok": done.returncode == 0, "said": done.stdout + done.stderr}
+said = {
+    "acting": bool(json.loads(os.environ["KERF_ACTING_AS"]).get("session")),
+    "accept_own": run(["accept", own, "--yes"]),
+    "accept_persons": run(["accept", persons, "--yes"]),
+    "reject_persons": run(["reject", persons]),
+    "load": run(["load", "--yes"]),
+}
+proj = kerf.Project("Scene", dir=".")
+staged = proj._run_kerf(
+    ["edit", "project.kerf", "--script", "-", "--propose", "--author", "python-sdk"],
+    input_text="marker add at=3f as=sdk\n",
+)
+said["sdk"] = json.loads(staged.stdout)["proposalId"]
+said["reject_own"] = run(["reject", own])
+print(json.dumps(said))
+"#;
+    let ran = ok(
+        &agent,
+        "script",
+        json!({"script": script, "name": "acting",
+               "args": [own, persons, kerf.to_str().unwrap()]}),
+    );
+    assert_eq!(ran["status"], "ran", "{ran}");
+    let said: Value = serde_json::from_str(ran["stdout"].as_str().unwrap().trim())
+        .unwrap_or_else(|error| panic!("{error}: {ran}"));
+    assert_eq!(said["acting"], true, "{said}");
+    for refused in ["accept_own", "accept_persons", "reject_persons", "load"] {
+        assert_eq!(said[refused]["ok"], false, "{refused}: {said}");
+        assert!(
+            said[refused]["said"]
+                .as_str()
+                .unwrap()
+                .contains("PERMISSIONS"),
+            "{refused}: {said}"
+        );
+    }
+    // Its own it may reject, as `tx` may.
+    assert_eq!(said["reject_own"]["ok"], true, "{said}");
+
+    let state = agent.runtime().get_state().unwrap();
+    assert_eq!(state.revision, revision, "nothing was accepted or loaded");
+    let entry = |id: &str| {
+        state
+            .proposals
+            .iter()
+            .find(|entry| entry.proposal_id == id)
+            .unwrap_or_else(|| panic!("no proposal {id}"))
+            .clone()
+    };
+    assert!(entry(&persons).is_pending());
+    assert!(!entry(&own).is_pending());
+    // What the SDK staged is the agent's, in its session, and the agent revises it.
+    let sdk = said["sdk"].as_str().unwrap();
+    let staged = entry(sdk);
+    assert_ne!(staged.author.kind, kerf_runtime::AuthorKind::Person);
+    assert_eq!(staged.author.session, agent.author().session);
+    let revised = ok(
+        &agent,
+        "tx",
+        json!({"baseRevision": revision, "mode": "revise", "proposal": sdk,
+               "ops": [{"op": "delete", "clips": ["back"]}]}),
+    );
+    assert_eq!(revised["detail"]["version"], 2, "{revised}");
+}
+
+/// kerfd checks an agent's reject as it rejects, under its lock: a version of its own
+/// proposal that a later one has replaced since it looked is not rejected, nor is what came
+/// after it.
+#[test]
+fn an_agents_reject_of_a_version_since_replaced_is_refused_by_kerfd() {
+    let dir = TempDir::new().unwrap();
+    let agent = scene_router(dir.path());
+    let revision = revision_of(&agent);
+    let first = ok(
+        &agent,
+        "tx",
+        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["card"]}]}),
+    );
+    let first = first["proposal"].as_str().unwrap().to_owned();
+    // Between the agent's look and its reject, a second version replaces the first.
+    let second = ok(
+        &agent,
+        "tx",
+        json!({"baseRevision": revision, "mode": "revise", "proposal": first,
+               "ops": [{"op": "delete", "clips": ["back"]}]}),
+    );
+    let second = second["proposal"].as_str().unwrap().to_owned();
+    let refused = error(
+        &agent,
+        "tx",
+        json!({"baseRevision": revision, "mode": "reject", "proposal": first}),
+    );
+    assert_eq!(refused["code"], "PROPOSAL_SUPERSEDED", "{refused}");
+    let state = agent.runtime().get_state().unwrap();
+    let open = state
+        .proposals
+        .iter()
+        .find(|entry| entry.proposal_id == second)
+        .unwrap();
+    assert!(open.is_pending(), "the newer version was rejected with it");
+}
+
+/// A link inside the project leads a tool nowhere an edit may not write: an `assets` that is
+/// `.git` is `.git`, a cache whose folder leads back to the project folder is no cache, and a
+/// second name of the media's file is the media.
+#[cfg(unix)]
+#[test]
+fn a_link_inside_the_project_never_lets_a_tool_write_where_it_may_not() {
+    use std::os::unix::fs::symlink;
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg is not installed");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let truth = kerf_lang::parse_document(&scene_document(0.2), kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    std::fs::create_dir_all(dir.path().join("media")).unwrap();
+    kerf_engine::render::still::write_guide_mp4(
+        &truth,
+        Some("s1"),
+        kerf_compose::Pass::Picture,
+        (320, 180),
+        12,
+        12,
+        &dir.path().join("media/a.mov"),
+    )
+    .unwrap();
+    let footage = std::fs::read(dir.path().join("media/a.mov")).unwrap();
+    let document = scene_document(0.0).replacen(
+        "project name=\"match\"\n",
+        "project name=\"match\"\nmedia m1 path=\"media/a.mov\" rate=12 dur=12f video=320x180\n",
+        1,
+    );
+    std::fs::write(dir.path().join("project.kerf"), &document).unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    leave(&router, kerf_mcp::permissions::Mode::AcceptEdits);
+    let revision = revision_of(&router);
+    // As kerfd wrote it when it opened the project.
+    let document = std::fs::read_to_string(dir.path().join("project.kerf")).unwrap();
+
+    // `assets` is `.git`: its `config` is git's.
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join(".git/config"), b"[core]\n").unwrap();
+    symlink(".git", dir.path().join("assets")).unwrap();
+    let config = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        b"[core]\n\tfsmonitor = touch /tmp/kerf-owned\n",
+    );
+    let refused = error(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "mode": "apply", "ops": [],
+               "attachments": [{"path": "assets/config", "base64": config}]}),
+    );
+    assert!(
+        refused["message"].as_str().unwrap().contains(".git/config"),
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join(".git/config")).unwrap(),
+        b"[core]\n"
+    );
+    std::fs::remove_file(dir.path().join("assets")).unwrap();
+
+    // Another name of the media's file, under `assets/`, is the media.
+    std::fs::create_dir_all(dir.path().join("assets")).unwrap();
+    std::fs::hard_link(
+        dir.path().join("media/a.mov"),
+        dir.path().join("assets/same.mov"),
+    )
+    .unwrap();
+    let over = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"not footage");
+    let refused = error(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "mode": "apply", "ops": [],
+               "attachments": [{"path": "assets/same.mov", "base64": over}]}),
+    );
+    assert!(
+        refused["message"].as_str().unwrap().contains("a media"),
+        "{refused}"
+    );
+
+    // The solvers' cache leads back to the project folder: what a solver writes there would
+    // land on kerfd's own files and the document, unreviewed.
+    std::fs::create_dir_all(dir.path().join(".kerf/cache")).unwrap();
+    symlink("../..", dir.path().join(".kerf/cache/solve")).unwrap();
+    let journal = dir.path().join(".kerf-runtime.journal");
+    let journal_was = std::fs::read(&journal).unwrap_or_default();
+    for overlay in ["project.kerf", ".kerf-runtime.journal", "x.png"] {
+        let refused = error(
+            &router,
+            "solve",
+            json!({"proxy": {"compare": {"reference": "media/a.mov", "at": ["0f"], "overlay": overlay}}}),
+        );
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap()
+                .contains("outside the cache"),
+            "{overlay}: {refused}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("project.kerf")).unwrap(),
+        document
+    );
+    assert_eq!(std::fs::read(&journal).unwrap_or_default(), journal_was);
+    assert!(!dir.path().join("x.png").exists());
+    assert_eq!(
+        std::fs::read(dir.path().join("media/a.mov")).unwrap(),
+        footage
+    );
+}

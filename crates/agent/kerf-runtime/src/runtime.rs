@@ -5,8 +5,8 @@
 use crate::author::timestamp;
 use crate::kernel::{self, CachedFacts, Edited};
 use crate::store::{
-    append_journal_record, inspect_projection, projection_digest, seal_journal_record, sha256_hex,
-    truncate_journal, Change, HistoryEntry, ImportRecord, JournalAction, JournalImport,
+    append_journal_record_or_cut, inspect_projection, projection_digest, seal_journal_record,
+    sha256_hex, truncate_journal, Change, HistoryEntry, ImportRecord, JournalAction, JournalImport,
     JournalOperation, JournalRecord, OperationRecord, ProposalRecord, RuntimeLock, JOURNAL_VERSION,
 };
 use crate::timeline;
@@ -375,13 +375,33 @@ impl Runtime {
         // the journal keeps the edit: one that cannot be refuses the edit, with every file as
         // it was and nothing journaled. What they held is noted first, for a start to put back
         // what a stop on the way left (`cas::recover`).
-        let mut staged = cas::stage(self.directory(), &written, &written_before, sequence)?;
+        let mut staged = cas::stage(
+            self.directory(),
+            &self.state.project,
+            &written,
+            &written_before,
+            sequence,
+        )?;
         staged.publish()?;
         // The journal is the authoritative durable commit. Publish the
         // document only after the record is safely appended; startup can then
         // replay a committed record and repair a stale document without
         // mistaking it for an external edit.
-        if let Err(error) = append_journal_record(&self.journal_path, &record) {
+        if let Err((error, surely_absent)) =
+            append_journal_record_or_cut(&self.journal_path, &record)
+        {
+            if !surely_absent {
+                // The record may be in the journal after all: the files are left as written,
+                // with what they held noted, for the next start to keep or put back by what
+                // the journal holds. Nothing more is written until then (`cas::stage`).
+                staged.leave_for_next_start();
+                log::warn!(
+                    "the journal may or may not keep an edit whose append failed ({}); its \
+                     files are left for the next start to keep or put back",
+                    error.message
+                );
+                return Err(error);
+            }
             if let Err(back) = staged.take_back() {
                 log::warn!(
                     "the files of an edit the journal did not keep were not all put back; the \

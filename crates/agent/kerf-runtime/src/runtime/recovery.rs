@@ -154,7 +154,11 @@ impl Runtime {
         }
 
         // A change whose files a stop left written but not journaled has them put back.
-        crate::cas::recover(runtime.directory(), runtime.journal_sequence);
+        crate::cas::recover(
+            runtime.directory(),
+            runtime.journal_sequence,
+            Some(&runtime.state.project),
+        );
 
         if recognized_projection {
             // The projection was known to equal an authoritative state before

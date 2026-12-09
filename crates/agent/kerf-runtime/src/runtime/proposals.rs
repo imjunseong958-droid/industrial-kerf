@@ -1012,7 +1012,8 @@ fn proposal_not_found(proposal_id: &str) -> RuntimeError {
 
 /// The files `files` writes, as the rows a person reviews under a proposal's diff: each its
 /// path, whether it is new, written over, or removed, its size, and the start of its SHA-256.
-/// Each row starts with `+` or `-`, as a diff's changed lines do.
+/// Each row starts with `+` or `-`, as a diff's changed lines do. A path with a space or a
+/// quote in it is quoted ([`path_said`]), so a reader never guesses where it ends.
 fn files_said(directory: &std::path::Path, files: &[FileChange]) -> String {
     if files.is_empty() {
         return String::new();
@@ -1026,13 +1027,13 @@ fn files_said(directory: &std::path::Path, files: &[FileChange]) -> String {
         match &change.sha256 {
             Some(_) if !change.lines.is_empty() => out.push_str(&format!(
                 "+file {} {} (adds: {})\n",
-                change.path,
+                path_said(&change.path),
                 if there { "overwrite" } else { "new" },
                 change.lines.join("; ")
             )),
             Some(name) => out.push_str(&format!(
                 "+file {} {} {} bytes sha256 {}{}\n",
-                change.path,
+                path_said(&change.path),
                 if there { "overwrite" } else { "new" },
                 cas::blob_len(directory, name).unwrap_or_default(),
                 &name[..name.len().min(12)],
@@ -1044,12 +1045,22 @@ fn files_said(directory: &std::path::Path, files: &[FileChange]) -> String {
             )),
             None => out.push_str(&format!(
                 "-file {} delete{}\n",
-                change.path,
+                path_said(&change.path),
                 was(directory, change)
             )),
         }
     }
     out
+}
+
+/// `path` as a row of [`files_said`] names it: as it is, or, where it has a space or a quote,
+/// between quotes, with `\"` and `\\` inside.
+fn path_said(path: &str) -> String {
+    if path.contains([' ', '"']) {
+        format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        path.to_owned()
+    }
 }
 
 /// What a file a change overwrites or deletes holds, by its size and the start of its hash,

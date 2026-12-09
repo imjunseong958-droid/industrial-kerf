@@ -376,7 +376,7 @@ impl ChatView {
         // A colour change on one clip is said in a line of its own.
         let colour =
             timeline.and_then(|proposed| colour_change(session.timeline(), proposed, &changes));
-        let mut rows: Vec<(String, String, String)> = if changes.is_empty() {
+        let rows: Vec<(String, String, String)> = if changes.is_empty() {
             // Without its timeline, the script's lines say what it does, in words.
             version
                 .script
@@ -389,17 +389,17 @@ impl ChatView {
                     let (said, detail) = describe_script_line(line, session.timeline(), timeline);
                     (said, detail, String::new())
                 })
+                // Every file it writes or deletes is a row of its own, and counted.
+                .chain(script::file_rows(&version.document_diff))
                 .collect()
         } else {
-            let mut rows: Vec<(String, String, String)> =
-                changes.iter().map(|change| change.row(fps)).collect();
-            // What no clip shows, from the diff: the script's own lines say it otherwise.
-            rows.extend(script::world_rows(&version.document_diff));
-            rows
+            // What no clip shows, from the diff, each a row of its own and counted: the review
+            // shows each effect it has. The script's own lines say it otherwise.
+            script::change_rows(
+                changes.iter().map(|change| change.row(fps)).collect(),
+                &version.document_diff,
+            )
         };
-        // Every file it writes or deletes is a row of its own, and counted: the review shows
-        // each effect it has.
-        rows.extend(script::file_rows(&version.document_diff));
         // The changed lines of the document, else the script.
         let mut script: Vec<String> = version
             .document_diff

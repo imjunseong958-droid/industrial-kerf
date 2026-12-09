@@ -693,11 +693,12 @@ impl KerfMcpRouter {
             TxMode::Reject => {
                 alone("reject")?;
                 let id = self.own_proposal(&proposal()?, "rejecting")?;
-                let state = self.runtime.reject_proposal_request(
+                let state = self.runtime.reject_proposal_request_by(
                     &id,
                     self.actor(),
                     &super::operation_key("agent-reject"),
                     revision,
+                    self.decider().as_deref(),
                 )?;
                 json!({"proposal": id, "status": "rejected", "revision": state.revision})
             }

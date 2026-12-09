@@ -2,6 +2,7 @@
 //! older kerfds left on disk.
 
 use super::*;
+use crate::store::append_journal_record;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -724,6 +725,7 @@ fn an_undo_never_takes_away_what_someone_did_since_to_the_files_of_its_step() {
     let project = Project::new("files-carol");
     let mut runtime = project.open();
     let dir = project.0.clone();
+    let agent = Some("session-agent");
     let staged = runtime
         .stage_script_proposal_by(
             "carol-1",
@@ -736,25 +738,29 @@ fn an_undo_never_takes_away_what_someone_did_since_to_the_files_of_its_step() {
                 cast_adding(&dir, &["cast Ada \"a keeper\""]),
                 written(&dir, "assets/prop.glb", b"glTF"),
             ],
-            None,
+            agent,
         )
         .unwrap();
     runtime
-        .accept_proposal(&staged_id(&staged), "agent", "accept-1", 0)
+        .accept_proposal_by(&staged_id(&staged), "agent", "accept-1", 0, agent)
         .unwrap();
     // Carol adds herself to the cast: an undo takes out only what the step added.
     let cast_path = dir.join(crate::cas::CAST_FILE);
     let mut cast = fs::read_to_string(&cast_path).unwrap();
     cast.push_str("cast Carol \"a cook\"\n");
     fs::write(&cast_path, &cast).unwrap();
-    runtime.undo_request("agent", "undo-1", 1).unwrap();
+    runtime
+        .undo_request_by("agent", "undo-1", 1, agent)
+        .unwrap();
     let cast = fs::read_to_string(&cast_path).unwrap();
     assert!(
         cast.contains("cast Carol") && !cast.contains("cast Ada"),
         "{cast}"
     );
     assert!(!dir.join("assets/prop.glb").exists());
-    runtime.redo_request("agent", "redo-1", 2).unwrap();
+    runtime
+        .redo_request_by("agent", "redo-1", 2, agent)
+        .unwrap();
     let cast = fs::read_to_string(&cast_path).unwrap();
     assert!(
         cast.contains("cast Carol") && cast.contains("cast Ada"),
@@ -762,9 +768,12 @@ fn an_undo_never_takes_away_what_someone_did_since_to_the_files_of_its_step() {
     );
     assert_eq!(fs::read(dir.join("assets/prop.glb")).unwrap(), b"glTF");
 
-    // Carol changes the prop: an undo would take her change away, and is refused as stale.
+    // Carol changes the prop: the agent's undo would take her change away, and is refused as
+    // stale.
     fs::write(dir.join("assets/prop.glb"), b"Carol's").unwrap();
-    let refused = runtime.undo_request("agent", "undo-2", 3).unwrap_err();
+    let refused = runtime
+        .undo_request_by("agent", "undo-2", 3, agent)
+        .unwrap_err();
     assert_eq!(refused.code, ErrorCode::HistoryStale, "{}", refused.message);
     assert_eq!(runtime.snapshot().revision, 3);
     assert_eq!(fs::read(dir.join("assets/prop.glb")).unwrap(), b"Carol's");
@@ -773,10 +782,102 @@ fn an_undo_never_takes_away_what_someone_did_since_to_the_files_of_its_step() {
         cast.contains("cast Carol") && cast.contains("cast Ada"),
         "{cast}"
     );
-    // Put back as the step left it, the undo goes through.
+    // Put back as the step left it, the agent's undo goes through.
     fs::write(dir.join("assets/prop.glb"), b"glTF").unwrap();
-    runtime.undo_request("agent", "undo-3", 3).unwrap();
+    runtime
+        .undo_request_by("agent", "undo-3", 3, agent)
+        .unwrap();
     assert!(!dir.join("assets/prop.glb").exists());
+}
+
+/// The person's own undo is never left stuck behind a file someone changed since the step:
+/// it goes through, as it did before steps kept what they left, and what the file held is
+/// kept, so their redo puts it back.
+#[test]
+fn the_persons_undo_goes_through_a_file_changed_since_and_their_redo_puts_it_back() {
+    let project = Project::new("files-person-undo");
+    let mut runtime = project.open();
+    let dir = project.0.clone();
+    let staged = runtime
+        .stage_script_proposal_by(
+            "prop-1",
+            0,
+            "marker add at=0f as=m1",
+            None,
+            &cursor(),
+            None,
+            &[written(&dir, "assets/prop.glb", b"glTF")],
+            None,
+        )
+        .unwrap();
+    runtime
+        .accept_proposal(&staged_id(&staged), "ui", "accept-1", 0)
+        .unwrap();
+    // The person edits the prop in another app, then undoes the step that wrote it.
+    fs::write(dir.join("assets/prop.glb"), b"edited elsewhere").unwrap();
+    runtime.undo_request("ui", "undo-1", 1).unwrap();
+    assert_eq!(runtime.snapshot().revision, 2);
+    assert!(!dir.join("assets/prop.glb").exists());
+    assert!(!runtime.snapshot().document.contains("marker m1"));
+    runtime.redo_request("ui", "redo-1", 2).unwrap();
+    assert_eq!(
+        fs::read(dir.join("assets/prop.glb")).unwrap(),
+        b"edited elsewhere"
+    );
+    assert!(runtime.snapshot().document.contains("marker m1"));
+}
+
+/// What a change could not put back is put back before the next change is written, never
+/// written over: the note of it is the only record of what its files held. One the journal may
+/// keep after all waits for a start, which reads the journal; nothing is written till then.
+#[test]
+fn a_change_whose_files_were_not_put_back_is_settled_before_the_next_is_written() {
+    let project = Project::new("files-waiting");
+    let mut runtime = project.open();
+    let dir = project.0.clone();
+    let note = |unsure: bool, sequence: u64| {
+        json!({
+            "sequence": sequence,
+            "temporaries": [],
+            "before": [{"path": "assets/left.glb"}],
+            "unsure": unsure,
+        })
+        .to_string()
+    };
+    // A change wrote `assets/left.glb`, then was neither journaled nor put back.
+    fs::create_dir_all(dir.join("assets")).unwrap();
+    fs::write(dir.join("assets/left.glb"), b"unjournaled").unwrap();
+    fs::write(
+        dir.join(crate::cas::INTENT_FILE),
+        note(false, runtime.journal_sequence + 1),
+    )
+    .unwrap();
+    runtime
+        .apply_script_request("ui", "next", "marker add at=0f as=next", 0)
+        .unwrap();
+    assert!(!dir.join("assets/left.glb").exists());
+    assert!(!dir.join(crate::cas::INTENT_FILE).exists());
+
+    // One whose append failed and may be in the journal after all.
+    fs::write(dir.join("assets/left.glb"), b"maybe journaled").unwrap();
+    fs::write(
+        dir.join(crate::cas::INTENT_FILE),
+        note(true, runtime.journal_sequence + 1),
+    )
+    .unwrap();
+    let refused = runtime
+        .apply_script_request("ui", "after", "marker add at=1f as=after", 1)
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::IoError, "{}", refused.message);
+    assert_eq!(runtime.snapshot().revision, 1);
+    assert!(dir.join("assets/left.glb").exists());
+    drop(runtime);
+    // The journal does not keep it: the start puts its files back, and edits go on.
+    let mut reopened = project.open();
+    assert!(!dir.join("assets/left.glb").exists());
+    reopened
+        .apply_script_request("ui", "after", "marker add at=1f as=after", 1)
+        .unwrap();
 }
 
 /// An agent's author, as its session asks.

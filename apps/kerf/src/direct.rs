@@ -1139,23 +1139,31 @@ pub(crate) fn run_edit(
                 "diff": diff,
             })
         } else {
-            // What the person stages at their own command line is theirs, under the name
-            // they give it: no agent decides it.
-            let author = kerf_runtime::Author {
-                role: Some("CLI".to_owned()),
-                ..kerf_runtime::Author::new(
-                    kerf_runtime::AuthorKind::Person,
-                    args.author.as_deref().unwrap_or("kerf-cli"),
-                )
+            // Where an agent's script runs this, what it stages is that agent's, in its
+            // session: the agent revises and decides it with `tx`, and it revises only the
+            // agent's own. One named by an author of its own (the Python SDK's) is an agent's
+            // of that name, which the person decides. What the person stages at their own
+            // command line, naming none, is theirs.
+            let agent = crate::acting()?;
+            let by = agent.as_ref().and_then(|agent| agent.session.clone());
+            let author = match (agent, args.author.as_deref()) {
+                (Some(agent), _) => agent,
+                (None, Some(name)) => kerf_tools::client_author(Some(name)),
+                (None, None) => kerf_runtime::Author {
+                    role: Some("CLI".to_owned()),
+                    ..kerf_runtime::Author::new(kerf_runtime::AuthorKind::Person, "kerf-cli")
+                },
             };
             let staged = runtime
-                .stage_script_proposal_by(
+                .stage_proposal_writing_by(
                     &crate::operation_key("cli-edit"),
                     base_revision,
                     &expanded,
                     Some(&script_raw),
                     &author,
                     args.revise.as_deref(),
+                    &[],
+                    by.as_deref(),
                 )
                 .map_err(crate::runtime_error)?;
             let entry = staged

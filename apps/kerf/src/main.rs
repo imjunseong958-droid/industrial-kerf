@@ -815,7 +815,7 @@ fn run() -> Result<()> {
         println!("imported {}", path.display());
     }
 
-    let router = open_router(&directory, args.kerfd.as_deref())?;
+    let router = agent_router(&directory, args.kerfd.as_deref())?;
     let llm = resolve_llm(&args)?;
     if llm.api_key.is_none() {
         // The media is in the project: with no instruction to carry out, that is done.
@@ -944,16 +944,34 @@ pub(crate) fn in_step(state: &kerf_runtime::StateSnapshot) -> Result<()> {
     Ok(())
 }
 
+/// The agent this run of `kerf` acts as, where an agent's script started it
+/// ([`kerf_tools::ACTING_AS`]); none where the person did.
+pub(crate) fn acting() -> Result<Option<kerf_runtime::Author>> {
+    kerf_tools::acting_as().map_err(|error| coded(USAGE, error))
+}
+
 /// The router of the person's own commands: what it stages is theirs, and it decides any
-/// proposal, as they do in the editor.
+/// proposal, as they do in the editor. Where an agent's script runs `kerf`, it is that
+/// agent's ([`acting`]), and decides only what the agent's own tools would.
 fn open_router(directory: &Path, kerfd: Option<&Path>) -> Result<KerfMcpRouter> {
     let kerfd = kerf_paths::find_kerfd(kerfd);
     let router = KerfMcpRouter::new(directory, kerfd.as_deref()).map_err(|error| anyhow!(error))?;
-    router.set_author(kerf_runtime::Author {
-        role: Some("CLI".to_owned()),
-        ..kerf_runtime::Author::new(kerf_runtime::AuthorKind::Person, "kerf-cli")
-    });
+    match acting()? {
+        Some(agent) => router.act_as(agent),
+        None => router.set_author(kerf_runtime::Author {
+            role: Some("CLI".to_owned()),
+            ..kerf_runtime::Author::new(kerf_runtime::AuthorKind::Person, "kerf-cli")
+        }),
+    }
     Ok(router)
+}
+
+/// The router of the agent a terminal session runs (`kerf --prompt`, the REPL): Kerf's own
+/// agent in a session of its own, never the person, so it decides only its own proposals and
+/// steps, as the editor's built-in agent does.
+fn agent_router(directory: &Path, kerfd: Option<&Path>) -> Result<KerfMcpRouter> {
+    let kerfd = kerf_paths::find_kerfd(kerfd);
+    KerfMcpRouter::new(directory, kerfd.as_deref()).map_err(|error| anyhow!(error))
 }
 
 fn run_look(

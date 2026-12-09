@@ -65,8 +65,11 @@ pub use kerf_protocol::{FORMER_TOOL_NAMES, TOOL_NAMES};
 /// cache (`.kerf/cache/`), or where an edit may write a file ([`kerf_runtime::cas::check_path`]:
 /// not the document, kerfd's own files, a hidden file or another place of the project);
 /// never through a link out of the project folder, and never over a file of the project's
-/// media, however its name is spelled.
+/// media, however its name is spelled. What is checked is the file the name really leads to,
+/// through every link inside the project too: a cache whose folder is a link to the project
+/// folder is no cache, and an `assets` that is a link to `.git` no place for assets.
 pub(super) fn safe_project_output(dir: &Path, field: &str, rel: &str) -> Result<PathBuf, McpError> {
+    const CACHE: &str = ".kerf/cache/";
     let refused = |why: String| {
         McpError::new(
             McpCode::InvalidArguments,
@@ -77,15 +80,27 @@ pub(super) fn safe_project_output(dir: &Path, field: &str, rel: &str) -> Result<
         )
     };
     let normal = rel.trim_start_matches("./");
-    let in_cache = normal.starts_with(".kerf/cache/")
-        && !normal.contains('\\')
-        && Path::new(normal)
-            .components()
-            .all(|part| matches!(part, std::path::Component::Normal(_)));
+    let plain = |path: &str| {
+        !path.contains('\\')
+            && Path::new(path)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+    };
+    let in_cache = normal.starts_with(CACHE) && plain(normal);
     if !in_cache {
         kerf_runtime::cas::check_path(normal).map_err(|error| refused(error.message))?;
     }
-    kerf_runtime::cas::check_on_disk(dir, normal).map_err(|error| refused(error.message))?;
+    let real = kerf_runtime::cas::real_path(dir, normal).map_err(|error| refused(error.message))?;
+    if in_cache {
+        if !(real.starts_with(CACHE) && real.len() > CACHE.len() && plain(&real)) {
+            return Err(refused(format!(
+                "a link on its way makes it `{}`, outside the cache",
+                real.escape_debug()
+            )));
+        }
+    } else {
+        kerf_runtime::cas::check_on_disk(dir, normal).map_err(|error| refused(error.message))?;
+    }
     not_over_media(dir, normal).map_err(refused)?;
     Ok(dir.join(normal))
 }

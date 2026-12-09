@@ -8,6 +8,12 @@
 //! A script is a program run as the person: it runs only where they let an agent act on its
 //! own (`auto`). Anywhere else it is saved and the person is asked, as a making is.
 //!
+//! The `kerf` a script calls acts as the agent that ran it ([`super::ACTING_AS`]): it stages
+//! that agent's proposals and decides only what the agent's own tools would. That binds Kerf's
+//! programs, not the script: code running as the user can drop the variable, or write the
+//! project's files itself, and nothing in Kerf can stop it. That is why `runs` is the person's
+//! explicit grant.
+//!
 //! How Python and the SDK are found is here too, and `kerf run` uses the same.
 
 use super::harness::{input, input_schema};
@@ -133,6 +139,7 @@ impl KerfMcpRouter {
             &input.args,
             input.timeout_seconds,
             Some(&self.cancel),
+            &self.acting_env(),
         )
     }
 
@@ -314,17 +321,28 @@ pub fn run_for_person(
              `{PERSON_RUNS} {file}` to run it as it is now."
         ));
     }
-    execute(directory, &shown(directory, &path), &[], None, Some(stop))
-        .map_err(|error| error.message)
+    // The person's own: the `kerf` it calls acts as them.
+    execute(
+        directory,
+        &shown(directory, &path),
+        &[],
+        None,
+        Some(stop),
+        &[(super::ACTING_AS, None)],
+    )
+    .map_err(|error| error.message)
 }
 
-/// Run the script `shown` names from `directory`, in it, and say what it did.
+/// Run the script `shown` names from `directory`, in it, and say what it did. It is started
+/// with the variables `told` names set, or removed where they have no value: who it acts as
+/// ([`super::ACTING_AS`]).
 fn execute(
     directory: &Path,
     shown: &str,
     args: &[String],
     timeout_seconds: Option<u64>,
     stop: Option<&CancellationToken>,
+    told: &[(&str, Option<String>)],
 ) -> Result<Value, McpError> {
     let timeout = Duration::from_secs(
         timeout_seconds
@@ -338,6 +356,12 @@ fn execute(
     let project = std::path::absolute(directory).unwrap_or_else(|_| directory.to_path_buf());
     let mut command = python_command(Path::new(shown), args, None, Some(&project), None);
     command.current_dir(directory);
+    for (name, value) in told {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
     // It ends when it is done, when its time is up, or when it is stopped: whichever is first.
     let ending = CancellationToken::new();
     let done = Arc::new(AtomicBool::new(false));

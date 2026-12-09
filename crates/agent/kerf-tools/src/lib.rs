@@ -416,6 +416,37 @@ impl KerfMcpRouter {
         *held = Author { session, ..author };
     }
 
+    /// Act from now on, through this router and every copy of it, as the agent a program
+    /// was started by ([`acting_as`]): under its author and in its session, so that what this
+    /// router stages is that agent's, and it decides only what that agent may.
+    pub fn act_as(&self, agent: Author) {
+        *self.author.lock().unwrap_or_else(PoisonError::into_inner) = agent;
+    }
+
+    /// What a program this router starts for its agent (a `script`) is told, so that the
+    /// `kerf` it calls acts as that agent and no more ([`ACTING_AS`]): the agent's author and
+    /// session, and the mode it is in. A program the person's own router starts is told
+    /// nothing, and acts as the person. Each pair is a variable and its value; no value
+    /// removes the variable.
+    pub(crate) fn acting_env(&self) -> Vec<(&'static str, Option<String>)> {
+        let author = self.author();
+        if author.kind == AuthorKind::Person || author.session.is_none() {
+            return vec![(ACTING_AS, None)];
+        }
+        let mut told = vec![(ACTING_AS, serde_json::to_string(&author).ok())];
+        if let Ok(permissions) = self.permissions() {
+            told.push((
+                permissions::MODE_VARIABLE,
+                Some(permissions.mode.name().to_owned()),
+            ));
+            told.push((
+                permissions::RUN_SCRIPTS_VARIABLE,
+                Some(permissions.runs_scripts().to_string()),
+            ));
+        }
+        told
+    }
+
     /// The session kerfd holds this router's agent to, or none where the router is the
     /// person's own.
     pub(crate) fn decider(&self) -> Option<String> {
@@ -741,6 +772,36 @@ pub fn load_project_skills(dir: &Path) -> io::Result<Vec<Skill>> {
     }
     directories.push(dir.join(".kerf").join("skills"));
     load_skills_with_bundled(&directories)
+}
+
+/// The variable a program an agent's `script` runs is started with: that agent's author and
+/// session, as JSON. The `kerf` such a program calls acts as that agent ([`acting_as`]): what
+/// it stages is the agent's, and it decides, accepts and undoes only what the agent's own
+/// tools would let it, in the mode the agent is in (`KERF_AGENT_PERMISSIONS`, which is set
+/// beside it).
+///
+/// This binds Kerf's own tools and the programs they start. It cannot bind code running as
+/// the same user that removes the variable, or that writes the project's files itself: that
+/// is why a script runs only where the person lets it (`runs`, or `auto`).
+pub const ACTING_AS: &str = "KERF_ACTING_AS";
+
+/// The agent this program acts as, where an agent's `script` started it ([`ACTING_AS`]);
+/// none where the variable is not set, or names the person. A value that does not read as an
+/// agent with a session is refused, never taken as the person.
+pub fn acting_as() -> Result<Option<Author>, String> {
+    let Some(raw) = std::env::var_os(ACTING_AS).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let author: Author = serde_json::from_str(&raw.to_string_lossy())
+        .map_err(|error| format!("{ACTING_AS} does not read as an agent: {error}"))?;
+    if author.kind == AuthorKind::Person {
+        return Ok(None);
+    }
+    if author.session.as_deref().is_none_or(str::is_empty) {
+        return Err(format!("{ACTING_AS} names an agent with no session"));
+    }
+    author.validate().map_err(|error| error.message)?;
+    Ok(Some(author))
 }
 
 /// What an MCP client's proposals and notes are by: `{kind: mcp, name,
