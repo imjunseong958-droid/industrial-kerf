@@ -15,7 +15,7 @@ struct U {
     to_u: vec4<f32>,
     to_v: vec4<f32>,
     bevel: vec4<f32>,  // how wide its bevel is and how deep the solid, in the pixels the picture is read at; 1 if round; `Plane::stretch`
-    depth_at: vec4<u32>, // depth tile x origin (`first_col`), `part_mat_off`, `part_mat_count`, unused
+    depth_at: vec4<u32>, // depth tile x origin (`first_col`), `part_mat_off`, `part_mat_count`, the first row `raster_vis` holds
 };
 
 struct Light {
@@ -1353,12 +1353,13 @@ fn apply_normal_map(
 // Pass 2a of the 3D mesh rasterizer: shades what `vis_raster.wgsl` found each of a pixel's 2x2
 // subsamples to see, with direct lighting, hard/soft BVH shadows, environment IBL, and unlit glTF
 // vertex-color / mipmapped albedo textures. No tile list is walked here: the visibility buffer
-// says which triangle a subsample sees, and `covers` makes again where on it. A pixel whose
+// says which triangle a subsample sees, and `locate` makes again where on it. A pixel whose
 // subsamples all see one flat-albedo triangle is shaded once, multi-mesh silhouettes and textured
 // pixels per subsample. Built three ways (`shade_pbr_{basic,baked,ext}` in depth.rs), so that what
 // only some materials read costs only the frames that have them.
 @compute @workgroup_size(16, 16)
-fn shade_pbr(@builtin(global_invocation_id) id: vec3<u32>) {
+fn shade_pbr(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let id = vec3<u32>(gid.x, gid.y + u.depth_at.w, gid.z);
     if id.x >= u.size.x || id.y >= u.size.y {
         return;
     }
@@ -1374,11 +1375,11 @@ fn shade_pbr(@builtin(global_invocation_id) id: vec3<u32>) {
     var best_z = array<f32, 4>(NO_DEPTH, NO_DEPTH, NO_DEPTH, NO_DEPTH);
     var best_b0 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
     var best_b1 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-    let seen_at = (id.y * u.size.x + id.x) * 4u;
+    let seen_at = (gid.y * u.size.x + id.x) * 4u;
     for (var s = 0u; s < 4u; s++) {
         let ti = raster_vis[seen_at + s];
         if ti != VIS_EMPTY {
-            let hit = covers(raster_tri(ti * stride), sub_x[s], sub_y[s]);
+            let hit = locate(raster_tri(ti * stride), sub_x[s], sub_y[s]);
             best_tri[s] = ti;
             best_z[s] = hit.ahead;
             best_b0[s] = hit.b0;

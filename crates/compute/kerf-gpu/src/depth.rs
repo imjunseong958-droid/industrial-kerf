@@ -692,24 +692,78 @@ pub struct BinnedMeshes {
     /// Whether a material among them has `alphaMode=MASK`.
     masked: bool,
     /// The visibility buffer, once made: per pixel, row by row, the triangle each of its four
-    /// subsamples sees, or `u32::MAX`.
-    vis: Arc<OnceLock<wgpu::Buffer>>,
+    /// subsamples sees, or `u32::MAX`, in as many bands of rows as bindings must hold it.
+    vis: Arc<OnceLock<Vec<Band>>>,
     /// How many times the tile lists were walked.
     walks: Arc<AtomicU32>,
 }
 
+/// Rows `y0..y0 + rows` of a per-pixel buffer of the mesh passes.
+///
+/// A frame whose buffer one storage binding cannot hold (16 bytes a pixel for the visibility
+/// buffer, 64 for the AOVs: a DCI 4K frame's visibility buffer alone is 141.6 MB, over the
+/// 128 MiB some devices bind) is made in bands of rows that each fit, rather than not on the
+/// GPU. A band is a whole number of 16-row workgroups but the frame's last, so no workgroup of
+/// one runs into the next.
+#[derive(Clone)]
+struct Band {
+    y0: u32,
+    rows: u32,
+    buffer: wgpu::Buffer,
+}
+
 /// What [`Frame::vis_emit_aovs`] made, on the GPU until [`Frame::read_surface_aovs`].
 pub struct SurfaceAovsOnGpu {
-    buffer: wgpu::Buffer,
+    bands: Vec<Band>,
     pub size: (u32, u32),
 }
 
 impl BinnedMeshes {
     /// How many times the tile lists of these triangles have been walked: one once any pass has
     /// been drawn of them, however many there are, and none before.
-    pub fn tile_walks(&self) -> u32 {
+    #[cfg(test)]
+    pub(crate) fn tile_walks(&self) -> u32 {
         self.walks.load(Ordering::Relaxed)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller binding than the device's, for the mesh passes' per-pixel buffers on this
+    /// thread: lets a test band a small frame.
+    pub(crate) static BAND_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The most bytes a per-pixel buffer of the mesh passes may take in one band: what a storage
+/// binding holds and a buffer may be.
+fn band_bytes(gpu: &Gpu) -> u64 {
+    let limits = gpu.device.limits();
+    let most = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    #[cfg(test)]
+    let most = BAND_BYTES
+        .with(|cell| cell.get())
+        .map_or(most, |b| b.min(most));
+    most
+}
+
+/// How many rows of `w` pixels of `per_pixel` bytes a band of at most `most` bytes holds: all
+/// `h`, or else a whole number of 16-row workgroups, or `None` where not even 16 rows fit.
+fn band_rows((w, h): (u32, u32), per_pixel: u64, most: u64) -> Option<u32> {
+    let fit = most / (u64::from(w) * per_pixel);
+    if fit >= u64::from(h) {
+        return Some(h);
+    }
+    let rows = (fit / 16 * 16) as u32;
+    (rows > 0).then_some(rows)
+}
+
+/// The bands of `rows` rows (the last maybe fewer) of rows `y0..y1`.
+fn bands_of(y0: u32, y1: u32, rows: u32) -> impl Iterator<Item = (u32, u32)> {
+    (y0..y1)
+        .step_by(rows as usize)
+        .map(move |at| (at, rows.min(y1 - at)))
 }
 
 /// Which AI-render guide pass [`Frame::raster_guide`] emits from a [`BinnedMeshes`] tile grid.
@@ -1796,70 +1850,15 @@ impl Frame<'_> {
     }
 
     /// The visibility buffer of `binned`, made the first time a pass of them asks for it.
-    fn visibility(&mut self, binned: &BinnedMeshes) -> Option<wgpu::Buffer> {
+    fn visibility(&mut self, binned: &BinnedMeshes) -> Option<Vec<Band>> {
         if let Some(vis) = binned.vis.get() {
             return Some(vis.clone());
         }
         let gpu = self.gpu;
         let kernels = gpu.depth_kernels()?;
         let (w, h) = binned.size;
-        let bytes = u64::from(w) * u64::from(h) * 16;
-        if bytes > gpu.device.limits().max_storage_buffer_binding_size {
-            return None;
-        }
-        let vis = self.working_buffer(bytes);
-        let mut uniforms = Vec::with_capacity(32);
-        push_whole(
-            &mut uniforms,
-            &[
-                w,
-                h,
-                binned.tiles_x,
-                binned.stride,
-                binned.max_nodes,
-                binned.tile_shift,
-                binned.part_mat_off,
-                binned.part_mat_count,
-            ],
-        );
-        let u_buf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kerf-vis-raster-u"),
-                contents: &uniforms,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+        let rows = band_rows((w, h), 16, band_bytes(gpu))?;
         let tex = binned.textures.as_ref().unwrap_or(&kernels.no_tex);
-        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kerf-vis-raster"),
-            layout: &kernels.vis_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: u_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: binned.tris.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: binned.heads.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: binned.nodes.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: tex.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: vis.as_entire_binding(),
-                },
-            ],
-        });
         let pipeline = if binned.masked {
             kernels.vis_raster_masked.get_or_init(|| {
                 lazy_pipeline(
@@ -1873,18 +1872,78 @@ impl Frame<'_> {
         } else {
             &kernels.vis_raster
         };
-        let mut pass = self
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+        let mut bands = Vec::new();
+        for (y0, rows) in bands_of(0, h, rows) {
+            let buffer = self.working_buffer(u64::from(w) * u64::from(rows) * 16);
+            let mut uniforms = Vec::with_capacity(48);
+            push_whole(
+                &mut uniforms,
+                &[
+                    w,
+                    h,
+                    binned.tiles_x,
+                    binned.stride,
+                    binned.max_nodes,
+                    binned.tile_shift,
+                    binned.part_mat_off,
+                    binned.part_mat_count,
+                    y0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            let u_buf = gpu
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kerf-vis-raster-u"),
+                    contents: &uniforms,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("kerf-vis-raster"),
-                timestamp_writes: None,
+                layout: &kernels.vis_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: binned.tris.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: binned.heads.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: binned.nodes.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: tex.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: buffer.as_entire_binding(),
+                    },
+                ],
             });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        drop(pass);
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("kerf-vis-raster"),
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(16), rows.div_ceil(16), 1);
+            drop(pass);
+            bands.push(Band { y0, rows, buffer });
+        }
         binned.walks.fetch_add(1, Ordering::Relaxed);
-        Some(binned.vis.get_or_init(|| vis).clone())
+        Some(binned.vis.get_or_init(|| bands).clone())
     }
 
     /// Shade all GPU-binned 3D meshes at 2×2 MSAA (with direct lighting, hard/soft BVH shadows,
@@ -1925,75 +1984,10 @@ impl Frame<'_> {
                 0,
             ],
         );
-        let u_buf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kerf-raster-lit-u"),
-                contents: &uniforms,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
         let out = self.take(w, h);
         let depth_view = depths.map_or(&kernels.no_depth, |d| &d.view);
-        let group0 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kerf-raster-lit-0"),
-            layout: &kernels.raster_project_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: u_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&out.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: scene.seen.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: scene.casters.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: scene.floats.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: scene.tables.as_entire_binding(),
-                },
-            ],
-        });
         let tex_binding = binned.textures.as_ref().unwrap_or(&kernels.no_tex);
-        let group1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kerf-raster-lit-1"),
-            layout: &kernels.raster_read_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: binned.tris.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: vis.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: tex_binding.as_entire_binding(),
-                },
-            ],
-        });
-        let mut pass = self
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("kerf-shade-pbr"),
-                timestamp_writes: None,
-            });
-        pass.set_pipeline(if binned.extended_mat {
+        let pipeline = if binned.extended_mat {
             kernels.shade_pbr_ext.get_or_init(|| {
                 lazy_pipeline(
                     gpu,
@@ -2015,11 +2009,79 @@ impl Frame<'_> {
             })
         } else {
             &kernels.shade_pbr_basic
-        });
-        pass.set_bind_group(0, &group0, &[]);
-        pass.set_bind_group(1, &group1, &[]);
-        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        drop(pass);
+        };
+        for band in &vis {
+            uniforms[188..192].copy_from_slice(&band.y0.to_le_bytes());
+            let u_buf = gpu
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kerf-raster-lit-u"),
+                    contents: &uniforms,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let group0 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("kerf-raster-lit-0"),
+                layout: &kernels.raster_project_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&out.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: scene.seen.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: scene.casters.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: scene.floats.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: scene.tables.as_entire_binding(),
+                    },
+                ],
+            });
+            let group1 = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("kerf-raster-lit-1"),
+                layout: &kernels.raster_read_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: binned.tris.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: band.buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: tex_binding.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("kerf-shade-pbr"),
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &group0, &[]);
+            pass.set_bind_group(1, &group1, &[]);
+            pass.dispatch_workgroups(w.div_ceil(16), band.rows.div_ceil(16), 1);
+        }
         Some(out)
     }
 
@@ -2081,13 +2143,6 @@ impl Frame<'_> {
             &mut uniforms,
             &[next_near, most_motion, if hard { 1.0 } else { 0.0 }, 0.0],
         );
-        let u_buf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kerf-raster-guide-u"),
-                contents: &uniforms,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
         let color_slice: &[[f32; 4]] = if id_colors.is_empty() {
             &[[0.0; 4]]
         } else {
@@ -2099,46 +2154,55 @@ impl Frame<'_> {
 
         let out = self.take(w, h);
         let depth_view = depths.map_or(&kernels.no_depth, |d| &d.view);
-        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kerf-raster-guide"),
-            layout: &kernels.raster_guide_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: u_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: binned.tris.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: vis.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: color_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: wgpu::BindingResource::TextureView(&out.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: wgpu::BindingResource::TextureView(depth_view),
-                },
-            ],
-        });
-        let mut pass = self
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+        for band in &vis {
+            uniforms[8..12].copy_from_slice(&band.y0.to_le_bytes());
+            let u_buf = gpu
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kerf-raster-guide-u"),
+                    contents: &uniforms,
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("kerf-raster-guide"),
-                timestamp_writes: None,
+                layout: &kernels.raster_guide_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: u_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: binned.tris.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: band.buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: color_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&out.view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(depth_view),
+                    },
+                ],
             });
-        pass.set_pipeline(&kernels.raster_guide);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        drop(pass);
+            let mut pass = self
+                .encoder
+                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("kerf-raster-guide"),
+                    timestamp_writes: None,
+                });
+            pass.set_pipeline(&kernels.raster_guide);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(16), band.rows.div_ceil(16), 1);
+        }
         Some(out)
     }
 
@@ -2161,10 +2225,10 @@ impl Frame<'_> {
         let gpu = self.gpu;
         let kernels = gpu.depth_kernels()?;
         let (w, h) = binned.size;
-        let bytes = u64::from(w) * u64::from(h) * SURFACE_AOV_WORDS as u64 * 4;
-        let most = gpu.device.limits().max_storage_buffer_binding_size;
+        let most = band_bytes(gpu);
+        let rows = band_rows((w, h), SURFACE_AOV_WORDS as u64 * 4, most)?;
         let canonical = canonical.filter(|c| !c.is_empty());
-        if bytes > most || canonical.is_some_and(|c| (c.len() * 4) as u64 > most) {
+        if canonical.is_some_and(|c| (c.len() * 4) as u64 > most) {
             return None;
         }
         if let Some(c) = canonical {
@@ -2174,7 +2238,6 @@ impl Frame<'_> {
             }
         }
         let vis = self.visibility(binned)?;
-        let out = self.working_buffer(bytes);
         let canon = match canonical {
             Some(c) => {
                 let buffer = self.working_buffer((c.len() * 4) as u64);
@@ -2191,7 +2254,7 @@ impl Frame<'_> {
             center: [0.0; 2],
             near: 0.0,
         });
-        let mut uniforms = Vec::with_capacity(96);
+        let mut uniforms = Vec::with_capacity(112);
         push_whole(
             &mut uniforms,
             &[
@@ -2209,39 +2272,6 @@ impl Frame<'_> {
             &mut uniforms,
             &[next.focal, next.center[0], next.center[1], next.near],
         );
-        let u_buf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kerf-vis-emit-u"),
-                contents: &uniforms,
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("kerf-vis-emit"),
-            layout: &kernels.vis_emit_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: u_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: binned.tris.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: vis.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: canon.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: out.as_entire_binding(),
-                },
-            ],
-        });
         let pipeline = kernels.vis_emit.get_or_init(|| {
             lazy_pipeline(
                 gpu,
@@ -2251,18 +2281,63 @@ impl Frame<'_> {
                 "vis_emit_aovs",
             )
         });
-        let mut pass = self
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("kerf-vis-emit"),
-                timestamp_writes: None,
-            });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
-        drop(pass);
+        let words = SURFACE_AOV_WORDS as u64;
+        let mut bands = Vec::new();
+        // The visibility buffer's bands are whole 16-row workgroups but the last, and so are these,
+        // so each lies within one of them.
+        for seen in &vis {
+            for (y0, rows) in bands_of(seen.y0, seen.y0 + seen.rows, rows) {
+                let buffer = self.working_buffer(u64::from(w) * u64::from(rows) * words * 4);
+                uniforms.truncate(96);
+                push_whole(&mut uniforms, &[seen.y0, y0, 0, 0]);
+                let u_buf = gpu
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("kerf-vis-emit-u"),
+                        contents: &uniforms,
+                        usage: wgpu::BufferUsages::UNIFORM,
+                    });
+                let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("kerf-vis-emit"),
+                    layout: &kernels.vis_emit_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: u_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: binned.tris.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: seen.buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: canon.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: buffer.as_entire_binding(),
+                        },
+                    ],
+                });
+                let mut pass = self
+                    .encoder
+                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("kerf-vis-emit"),
+                        timestamp_writes: None,
+                    });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(w.div_ceil(16), rows.div_ceil(16), 1);
+                drop(pass);
+                bands.push(Band { y0, rows, buffer });
+            }
+        }
         Some(SurfaceAovsOnGpu {
-            buffer: out,
+            bands,
             size: (w, h),
         })
     }
@@ -2271,20 +2346,8 @@ impl Frame<'_> {
     /// made it yet, as [`kerf_raster::zbuf::visibility`] makes it on the CPU: per pixel, row by
     /// row, the triangle each of its four subsamples sees, in reading order, or `u32::MAX`.
     pub fn read_visibility(mut self, binned: &BinnedMeshes) -> Option<Vec<u32>> {
-        let vis = self.visibility(binned)?;
-        let (w, h) = binned.size;
-        let bytes = u64::from(w) * u64::from(h) * 16;
-        let staging = self.staging(bytes);
-        self.encoder
-            .copy_buffer_to_buffer(&vis, 0, &staging, 0, bytes);
-        self.submit_and_map(staging, |data| {
-            data[..bytes as usize]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| u32::from_le_bytes(*b))
-                .collect()
-        })
+        let bands = self.visibility(binned)?;
+        self.read_bands(binned.size.0, &bands, 16)
     }
 
     /// Submit the frame and read back what [`Frame::vis_emit_aovs`] made.
@@ -2293,23 +2356,50 @@ impl Frame<'_> {
         aovs: &SurfaceAovsOnGpu,
     ) -> Option<kerf_raster::zbuf::SurfaceAovs> {
         let (w, h) = aovs.size;
-        let bytes = u64::from(w) * u64::from(h) * kerf_raster::zbuf::SURFACE_AOV_WORDS as u64 * 4;
-        let staging = self.staging(bytes);
-        self.encoder
-            .copy_buffer_to_buffer(&aovs.buffer, 0, &staging, 0, bytes);
-        let words = self.submit_and_map(staging, |data| {
-            data[..bytes as usize]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| u32::from_le_bytes(*b))
-                .collect::<Vec<u32>>()
-        })?;
+        let words = self.read_bands(
+            w,
+            &aovs.bands,
+            kerf_raster::zbuf::SURFACE_AOV_WORDS as u64 * 4,
+        )?;
         Some(kerf_raster::zbuf::SurfaceAovs {
             w: w as usize,
             h: h as usize,
             words,
         })
+    }
+
+    /// Submit the frame and read back `bands` of `w` pixels of `per_pixel` bytes, one after the
+    /// other, as 32-bit words: each through a buffer of its own, which a device must be able to
+    /// make as a band is no bigger than [`band_bytes`].
+    fn read_bands(&mut self, w: u32, bands: &[Band], per_pixel: u64) -> Option<Vec<u32>> {
+        let stagings: Vec<_> = bands
+            .iter()
+            .map(|band| {
+                let bytes = u64::from(w) * u64::from(band.rows) * per_pixel;
+                let staging = self.staging(bytes);
+                self.encoder
+                    .copy_buffer_to_buffer(&band.buffer, 0, &staging, 0, bytes);
+                (staging, bytes as usize)
+            })
+            .collect();
+        let count = stagings.len();
+        let mut words = Vec::new();
+        for (at, (staging, bytes)) in stagings.into_iter().enumerate() {
+            let read = |data: &[u8]| {
+                data[..bytes]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| u32::from_le_bytes(*b))
+                    .collect::<Vec<u32>>()
+            };
+            words.extend(if at + 1 == count {
+                self.submit_and_map(staging, read)?
+            } else {
+                self.read_midway(staging, read)?
+            });
+        }
+        Some(words)
     }
 
     /// Run a kernel of `distance.wgsl`.

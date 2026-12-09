@@ -4306,7 +4306,8 @@ pub(in crate::draw) struct PackedMeshTris {
     /// its corners' places on its mesh at rest ([`Mesh::at_rest`]) in the mesh's own space (x
     /// right, y down, z away, in frame heights, about the middle of its box), then the number of
     /// the mesh's own triangle it is of, as the bits of a float. A mesh whose rest has other
-    /// corners than it has then has `NaN` places. Empty where not asked for.
+    /// corners than it has then has zero places and
+    /// [`kerf_raster::zbuf::CANON_REST_UNKNOWN`] set in that number. Empty where not asked for.
     pub canonical: Vec<f32>,
 }
 
@@ -4930,12 +4931,17 @@ pub(in crate::draw) fn pack_gpu_tris(
                             ]);
                             if canonical {
                                 for v in [&v0, &v1, &v2] {
-                                    let at = spec_rest.map_or([f64::NAN; 3], |rest| {
+                                    let at = spec_rest.map_or([0.0; 3], |rest| {
                                         mix3(&tri.map(|corner| rest[corner as usize]), v.2.of)
                                     });
                                     canon.extend(at.map(|value| value as f32));
                                 }
-                                canon.push(f32::from_bits(tri_i as u32));
+                                let unknown = if spec_rest.is_some() {
+                                    0
+                                } else {
+                                    kerf_raster::zbuf::CANON_REST_UNKNOWN
+                                };
+                                canon.push(f32::from_bits(tri_i as u32 | unknown));
                             }
                             if has_motion {
                                 if let Some(ref tl) = tri_later {

@@ -14,6 +14,7 @@ struct EmitU {
     cam_f: vec4<f32>, // camera forward.xyz, center y in pixels
     eye: vec4<f32>,   // the eye in the world, in frame heights; one over a frame height in pixels
     next: vec4<f32>,  // next frame's focal, center x, center y, and how near it sees, in pixels
+    band: vec4<u32>,  // the first row `raster_vis` holds, the first row `aovs` holds, unused x2
 };
 
 @group(0) @binding(0) var<uniform> u: EmitU;
@@ -25,6 +26,9 @@ struct EmitU {
 const WORDS: u32 = 16u;
 // Floats per triangle of `canonical`: each corner's rest-pose place, then its source triangle.
 const CANON_FLOATS: u32 = 10u;
+// Set in a triangle's source number where its mesh has no rest pose to place it in
+// (`CANON_REST_UNKNOWN` in zbuf.rs).
+const REST_UNKNOWN: u32 = 0x80000000u;
 
 fn unit3(v: vec3<f32>) -> vec3<f32> {
     let l = sqrt(dot(v, v));
@@ -32,12 +36,14 @@ fn unit3(v: vec3<f32>) -> vec3<f32> {
 }
 
 @compute @workgroup_size(16, 16)
-fn vis_emit_aovs(@builtin(global_invocation_id) id: vec3<u32>) {
+fn vis_emit_aovs(@builtin(global_invocation_id) gid: vec3<u32>) {
+    // depth.rs bands a frame one binding cannot hold: these rows of it start at `u.band.y`.
+    let id = vec3<u32>(gid.x, gid.y + u.band.y, gid.z);
     if id.x >= u.size.x || id.y >= u.size.y {
         return;
     }
-    let out = (id.y * u.size.x + id.x) * WORDS;
-    let seen_at = (id.y * u.size.x + id.x) * 4u;
+    let out = (gid.y * u.size.x + id.x) * WORDS;
+    let seen_at = ((id.y - u.band.x) * u.size.x + id.x) * 4u;
     let stride = u.size.z;
 
     var covered = 0u;
@@ -50,7 +56,7 @@ fn vis_emit_aovs(@builtin(global_invocation_id) id: vec3<u32>) {
             continue;
         }
         covered |= 1u << s;
-        let hit = covers(raster_tri(ti * stride), subsample_x(id.xy, s), subsample_y(id.xy, s));
+        let hit = locate(raster_tri(ti * stride), subsample_x(id.xy, s), subsample_y(id.xy, s));
         if pick_tri == VIS_EMPTY || hit.ahead < pick_hit.ahead {
             pick = s;
             pick_tri = ti;
@@ -105,12 +111,15 @@ fn vis_emit_aovs(@builtin(global_invocation_id) id: vec3<u32>) {
     var primitive = VIS_EMPTY;
     if (u.size.w & 2u) != 0u {
         let cb = pick_tri * CANON_FLOATS;
-        let c0 = vec3(canonical[cb], canonical[cb + 1u], canonical[cb + 2u]);
-        let c1 = vec3(canonical[cb + 3u], canonical[cb + 4u], canonical[cb + 5u]);
-        let c2 = vec3(canonical[cb + 6u], canonical[cb + 7u], canonical[cb + 8u]);
-        rest = c0 * b0 + c1 * b1 + c2 * b2;
-        primitive = bitcast<u32>(canonical[cb + 9u]);
-        flags |= 1u << 9u;
+        let source = bitcast<u32>(canonical[cb + 9u]);
+        primitive = source & (REST_UNKNOWN - 1u);
+        if (source & REST_UNKNOWN) == 0u {
+            let c0 = vec3(canonical[cb], canonical[cb + 1u], canonical[cb + 2u]);
+            let c1 = vec3(canonical[cb + 3u], canonical[cb + 4u], canonical[cb + 5u]);
+            let c2 = vec3(canonical[cb + 6u], canonical[cb + 7u], canonical[cb + 8u]);
+            rest = c0 * b0 + c1 * b1 + c2 * b2;
+            flags |= 1u << 9u;
+        }
     }
     let world = u.eye.xyz + hit * inv_height;
     let entity = u32(raster_tris[base + 21u] + 0.5) >> 1u;

@@ -278,8 +278,12 @@ pub const MATERIAL_FLOATS: usize = 28;
 pub const VIS_EMPTY: u32 = u32::MAX;
 /// Floats a triangle takes in the canonical stream [`surface_aovs`] reads: its corners'
 /// canonical places (see [`SurfacePixel::canonical`]), then its triangle's number in its own
-/// mesh as the bits of a float.
+/// mesh as the bits of a float, with [`CANON_REST_UNKNOWN`] set where its mesh has no rest pose to
+/// place it in (and its places then unread).
 pub const CANON_FLOATS: usize = 10;
+/// Set in a triangle's number in the canonical stream where its mesh has no rest pose to place
+/// it in: its pixels' [`SurfacePixel::canonical`] are `None`, their primitives still known.
+pub const CANON_REST_UNKNOWN: u32 = 1 << 31;
 /// Words a pixel takes in [`SurfaceAovs::words`].
 ///
 /// | words | what |
@@ -359,7 +363,7 @@ pub struct SurfacePixel {
     /// heights, before the mesh is placed, moved, turned, parented, skinned, morphed or simulated,
     /// and so the same at every frame for as long as the point is on the surface (the VFX "Pref").
     /// What rest is for each kind of mesh is the caller's ([`CANON_FLOATS`]); `None` where no
-    /// canonical stream was given.
+    /// canonical stream was given, or the mesh has no rest pose ([`CANON_REST_UNKNOWN`]).
     pub canonical: Option<[f32; 3]>,
     /// The number of the clip whose mesh it is, as the caller numbered them.
     pub entity: Option<u32>,
@@ -430,6 +434,16 @@ fn covers(t: &[f32], px: f32, py: f32) -> Option<(f32, f32, f32)> {
         return None;
     }
     Some((t[22] / s_sum, s0 / s_sum, s1 / s_sum))
+}
+
+/// `locate` of `raster_common.wgsl`: what [`covers`] says of a subsample the visibility buffer
+/// already gave to `t`, without judging its edges again.
+fn locate(t: &[f32], px: f32, py: f32) -> (f32, f32, f32) {
+    let s0 = canon_edge(t[3], t[4], t[6], t[7], px, py) * t[2];
+    let s1 = canon_edge(t[6], t[7], t[0], t[1], px, py) * t[5];
+    let s2 = canon_edge(t[0], t[1], t[3], t[4], px, py) * t[8];
+    let s_sum = s0 + s1 + s2;
+    (t[22] / s_sum, s0 / s_sum, s1 / s_sum)
 }
 
 /// `raster_wrap` of `raster_tex.wgsl`.
@@ -597,18 +611,23 @@ pub fn visibility(tris: &RasterTris<'_>, (w, h): (usize, usize)) -> Vec<u32> {
             (x0 <= x1 && y0 <= y1).then_some([x0, x1, y0, y1])
         })
         .collect();
+    // The triangles that reach each pixel row.
+    let mut by_row = vec![Vec::new(); h];
+    for (ti, reach) in reach.iter().enumerate() {
+        if let Some([_, _, y0, y1]) = *reach {
+            for row in &mut by_row[y0 / 2..=y1 / 2] {
+                row.push(ti as u32);
+            }
+        }
+    }
     seen.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         // As far as a subsample starts, as `vis_raster` has it: nothing as far or farther is seen.
         let mut best = vec![(1e30f32, VIS_EMPTY); w * 4];
-        for (ti, reach) in reach.iter().enumerate() {
-            let Some([x0, x1, y0, y1]) = *reach else {
+        for &ti in &by_row[y] {
+            let Some([x0, x1, y0, y1]) = reach[ti as usize] else {
                 continue;
             };
-            if y1 < y * 2 || y0 > y * 2 + 1 {
-                continue;
-            }
-            let t = tris.triangle(ti as u32);
-            let ti = ti as u32;
+            let t = tris.triangle(ti);
             for sy in (y * 2).max(y0)..=(y * 2 + 1).min(y1) {
                 for sx in x0..=x1 {
                     let Some(hit) = covers(t, sx as f32 + 0.5, sy as f32 + 0.5) else {
@@ -631,8 +650,8 @@ pub fn visibility(tris: &RasterTris<'_>, (w, h): (usize, usize)) -> Vec<u32> {
 
 /// The lossless AOVs of `tris` from their visibility buffer `vis` (as [`visibility`] makes it),
 /// measured by `camera`, as `kerf-gpu`'s `vis_emit_aovs` makes them. `canonical` holds
-/// [`CANON_FLOATS`] floats a triangle, or nothing to leave canonical places and primitives
-/// unknown.
+/// [`CANON_FLOATS`] floats a triangle, or nothing (`None` or empty) to leave canonical places and
+/// primitives unknown.
 pub fn surface_aovs(
     tris: &RasterTris<'_>,
     canonical: Option<&[f32]>,
@@ -648,6 +667,7 @@ pub fn surface_aovs(
     };
     let inv_height = 1.0 / camera.height;
     let motion = tris.stride == 36 || tris.stride == 52;
+    let canonical = canonical.filter(|c| !c.is_empty());
     words
         .par_chunks_mut(SURFACE_AOV_WORDS)
         .enumerate()
@@ -669,7 +689,7 @@ pub fn surface_aovs(
                 covered |= 1 << s;
                 let (px, py) = sub(s);
                 // A subsample the buffer has a triangle at is covered by it, by `visibility`.
-                let hit = covers(tris.triangle(ti), px, py).unwrap_or((f32::INFINITY, 0.0, 0.0));
+                let hit = locate(tris.triangle(ti), px, py);
                 if pick.is_none_or(|(_, _, best)| hit.0 < best.0) {
                     pick = Some((s, ti, hit));
                 }
@@ -717,9 +737,12 @@ pub fn surface_aovs(
             let mut rest = [0.0f32; 3];
             let mut primitive = VIS_EMPTY;
             if let Some(c) = canonical.and_then(|c| c.get(ti as usize * CANON_FLOATS..)) {
-                rest = mix(c, 0, b);
-                primitive = c[9].to_bits();
-                flags |= 1 << 9;
+                let source = c[9].to_bits();
+                primitive = source & !CANON_REST_UNKNOWN;
+                if source & CANON_REST_UNKNOWN == 0 {
+                    rest = mix(c, 0, b);
+                    flags |= 1 << 9;
+                }
             }
             let world = [0, 1, 2].map(|k| camera.eye[k] + hit[k] * inv_height);
             let floats = [
@@ -796,5 +819,61 @@ mod tests {
         let expected_iz = (4.0 / 9.0) * 1.0 + (2.5 / 9.0) * (1.0 / 3.0) + (2.5 / 9.0) * 1.0;
         let expected_z = 1.0 / expected_iz;
         assert!((zbuf[2 * 10 + 2] - expected_z).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_mesh_with_no_rest_has_no_places_at_rest_and_an_empty_stream_is_none() {
+        // A 4 by 4 canvas, 8 by 8 subsamples, halved along a diagonal by two triangles a frame
+        // height ahead: the first of a mesh with a rest pose, the second of one without.
+        let mut tris = Vec::new();
+        for corners in [
+            [(0.0, 0.0), (8.0, 0.0), (0.0, 8.0)],
+            [(8.0, 0.0), (8.0, 8.0), (0.0, 8.0)],
+        ] {
+            for (x, y) in corners {
+                tris.extend([x, y, 1.0]);
+            }
+            tris.extend([0.0, 0.0, -1.0].repeat(3));
+            tris.extend([1.0, 1.0, 1.0, 0.0, 64.0, 7.0]);
+        }
+        let raster = RasterTris {
+            tris: &tris,
+            stride: 24,
+            materials: &[],
+            textures: &[],
+        };
+        let size = (4, 4);
+        let vis = visibility(&raster, size);
+        let camera = SurfaceCamera {
+            right: [1.0, 0.0, 0.0],
+            down: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+            focal: 4.0,
+            center: [2.0, 2.0],
+            eye: [0.0; 3],
+            height: 4.0,
+            next: None,
+        };
+        let mut canonical = vec![0.5; 9];
+        canonical.push(f32::from_bits(0));
+        canonical.extend([0.0; 9]);
+        canonical.push(f32::from_bits(1 | CANON_REST_UNKNOWN));
+        let aovs = surface_aovs(&raster, Some(&canonical), &vis, size, &camera);
+        let mut seen = [false; 2];
+        for (x, y) in (0..4).flat_map(|y| (0..4).map(move |x| (x, y))) {
+            let pixel = aovs.at(x, y);
+            let triangle = pixel.triangle.expect("every pixel is covered");
+            seen[triangle as usize] = true;
+            assert_eq!(pixel.primitive, Some(triangle));
+            match pixel.canonical {
+                Some(at) => assert!(triangle == 0 && at.iter().all(|v| (v - 0.5).abs() < 1e-6)),
+                None => assert_eq!(triangle, 1, "at {x} {y}"),
+            }
+        }
+        assert_eq!(seen, [true; 2]);
+        assert_eq!(
+            surface_aovs(&raster, Some(&[]), &vis, size, &camera),
+            surface_aovs(&raster, None, &vis, size, &camera)
+        );
     }
 }

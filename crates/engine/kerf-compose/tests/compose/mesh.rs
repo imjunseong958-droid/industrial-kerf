@@ -1304,19 +1304,61 @@ fn a_place_on_a_mesh_at_rest_stays_with_its_surface_where_a_skin_moves_it() {
         assert!(at[0] >= reach[0] - 0.01 && at[0] <= reach[1] + 0.01);
         assert!(at[1] >= reach[2] - 0.01 && at[1] <= reach[3] + 0.01);
     }
-    // The GPU, where there is one, reads its own visibility buffer to the same numbers.
+    // The GPU, where there is one, reads its own visibility buffer to the same surfaces, as near
+    // as its arithmetic lets it: it may fuse multiplies and adds and divide to 2.5 ULP, so a
+    // pixel right on an edge may see the other side of it. Every other pixel stands for the
+    // same surface, and its numbers are the CPU's to within a hundred-thousandth of their size.
     if kerf_gpu::shared().is_some() {
         for (frame, cpu) in [(0, &rest), (24, &bent)] {
             let gpu = aovs(Accel::Always, frame);
             assert_eq!(gpu.clips, cpu.clips);
-            let worst = gpu
-                .pixels
-                .words
-                .iter()
-                .zip(&cpu.pixels.words)
-                .filter(|(g, c)| g != c)
-                .count();
-            assert_eq!(worst, 0, "{worst} words differ at frame {frame}");
+            let (g, c) = (&gpu.pixels, &cpu.pixels);
+            assert_eq!((g.w, g.h), (c.w, c.h));
+            // Motion is in pixels: as near as the frame is wide.
+            let width = c.w as f32;
+            let near = |g: f32, c: f32, size: f32| (g - c).abs() <= 1e-5 * size.max(c.abs());
+            let mut on_edges = 0;
+            for (x, y) in (0..c.h).flat_map(|y| (0..c.w).map(move |x| (x, y))) {
+                let (g, c) = (g.at(x, y), c.at(x, y));
+                let which = |p: &SurfacePixel| {
+                    let known = (p.motion.is_some(), p.canonical.is_some());
+                    (
+                        p.covered,
+                        p.sample,
+                        p.triangle,
+                        p.entity,
+                        p.primitive,
+                        known,
+                    )
+                };
+                if which(&g) != which(&c) {
+                    on_edges += 1;
+                    continue;
+                }
+                let numbers = |p: &SurfacePixel| {
+                    let (moved, rest) = (
+                        p.motion.unwrap_or_default(),
+                        p.canonical.unwrap_or_default(),
+                    );
+                    [p.depth, p.normal[0], p.normal[1], p.normal[2]]
+                        .into_iter()
+                        .chain(p.world)
+                        .chain(rest)
+                        .map(|v| (v, 1.0))
+                        .chain(moved.map(|v| (v, width)))
+                        .collect::<Vec<_>>()
+                };
+                for ((gv, _), (cv, size)) in numbers(&g).into_iter().zip(numbers(&c)) {
+                    assert!(
+                        near(gv, cv, size),
+                        "frame {frame} at {x} {y}: {gv} on the GPU, {cv} on the CPU"
+                    );
+                }
+            }
+            assert!(
+                on_edges <= c.w * c.h / 1000,
+                "frame {frame}: {on_edges} pixels stand for other surfaces than the CPU's"
+            );
         }
     }
 }

@@ -4,8 +4,9 @@
 //
 // `vis_raster.wgsl` walks each screen tile's list of triangles once and keeps, for each of a
 // pixel's four subsamples, the number of the triangle it sees (the visibility buffer). Every pass
-// that reads that buffer works out where the subsample is on its triangle with `covers`, the same
-// function `vis_raster` decided with, so what it reads back is what was decided, to the bit.
+// that reads that buffer works out where the subsample is on its triangle with `locate`, the same
+// sums `covers` decided with in `vis_raster`, so what it reads back is what was decided, to the
+// bit, and never a rejection: a reader does not judge the edges again.
 
 // A subsample no triangle covers.
 const VIS_EMPTY: u32 = 0xffffffffu;
@@ -69,6 +70,16 @@ fn covers(t: RasterTri, px: f32, py: f32) -> Covers {
     if s_sum <= 0.0 {
         return Covers(false, 0.0, 0.0, 0.0);
     }
+    return Covers(true, t.area / s_sum, s0 / s_sum, s1 / s_sum);
+}
+
+// What `covers` says of a subsample the visibility buffer already gave to `t`, without asking
+// again whether `t` covers it: the same sums, so the same numbers wherever `covers` took it.
+fn locate(t: RasterTri, px: f32, py: f32) -> Covers {
+    let s0 = canon_edge(t.b.x, t.b.y, t.c.x, t.c.y, px, py) * t.a.z;
+    let s1 = canon_edge(t.c.x, t.c.y, t.a.x, t.a.y, px, py) * t.b.z;
+    let s2 = canon_edge(t.a.x, t.a.y, t.b.x, t.b.y, px, py) * t.c.z;
+    let s_sum = s0 + s1 + s2;
     return Covers(true, t.area / s_sum, s0 / s_sum, s1 / s_sum);
 }
 

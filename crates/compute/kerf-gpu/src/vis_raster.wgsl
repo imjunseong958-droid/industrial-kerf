@@ -12,6 +12,7 @@
 struct VisU {
     size: vec4<u32>, // canvas w, h, tiles across, floats per triangle
     walk: vec4<u32>, // most steps along a list, a tile's width in pixels as a shift, part materials' offset, their count
+    band: vec4<u32>, // the first row `raster_vis` holds (depth.rs bands a frame one binding cannot hold), unused x3
 };
 
 @group(0) @binding(0) var<uniform> u: VisU;
@@ -93,11 +94,12 @@ fn mask_keeps(t: RasterTri, base: u32, hit: Covers) -> bool {
 }
 
 @compute @workgroup_size(16, 16)
-fn vis_raster(@builtin(global_invocation_id) id: vec3<u32>) {
+fn vis_raster(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let id = vec3<u32>(gid.x, gid.y + u.band.x, gid.z);
     if id.x >= u.size.x || id.y >= u.size.y {
         return;
     }
-    let seen_at = (id.y * u.size.x + id.x) * 4u;
+    let seen_at = (gid.y * u.size.x + id.x) * 4u;
     let tx = id.x >> u.walk.y;
     let ty = id.y >> u.walk.y;
     var node = raster_heads[ty * u.size.z + tx];

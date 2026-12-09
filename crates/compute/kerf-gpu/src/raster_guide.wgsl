@@ -1,9 +1,9 @@
 // AI-render guide passes of 3D meshes (Ids, Depth/Relative, Normals, Clay, Motion), made of the
 // 2x2 MSAA visibility buffer `vis_raster.wgsl` made: which triangle each subsample sees, and
-// where on it (`covers`), as the beauty pass shades it. No tile list is walked here.
+// where on it (`locate`), as the beauty pass shades it. No tile list is walked here.
 
 struct GuideU {
-    size: vec4<u32>,     // canvas w, h, unused, tri_stride
+    size: vec4<u32>,     // canvas w, h, the first row `raster_vis` holds, tri_stride
     mode: vec4<u32>,     // pass_mode (0=Ids, 1=Depth, 2=Normals, 3=Motion), write_depth, first_row, first_col
     cam_r: vec4<f32>,    // camera right.xyz, focal
     cam_d: vec4<f32>,    // camera down.xyz, center_x
@@ -50,7 +50,8 @@ fn write_out(p: vec2<u32>, color: vec4<f32>, depth: f32) {
 }
 
 @compute @workgroup_size(16, 16)
-fn raster_guide(@builtin(global_invocation_id) id: vec3<u32>) {
+fn raster_guide(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let id = vec3<u32>(gid.x, gid.y + u.size.z, gid.z);
     if id.x >= u.size.x || id.y >= u.size.y {
         return;
     }
@@ -64,11 +65,11 @@ fn raster_guide(@builtin(global_invocation_id) id: vec3<u32>) {
     var best_z = array<f32, 4>(NO_DEPTH, NO_DEPTH, NO_DEPTH, NO_DEPTH);
     var best_b0 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
     var best_b1 = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-    let seen_at = (id.y * u.size.x + id.x) * 4u;
+    let seen_at = (gid.y * u.size.x + id.x) * 4u;
     for (var s = 0u; s < 4u; s++) {
         let ti = raster_vis[seen_at + s];
         if ti != EMPTY {
-            let hit = covers(raster_tri(ti * stride), sub_x[s], sub_y[s]);
+            let hit = locate(raster_tri(ti * stride), sub_x[s], sub_y[s]);
             best_tri[s] = ti;
             best_z[s] = hit.ahead;
             best_b0[s] = hit.b0;

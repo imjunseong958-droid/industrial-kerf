@@ -384,7 +384,8 @@ impl Compositor {
     /// opaque but where `alphaMode=MASK` cuts it. Nothing else is in it: a clip in depth that
     /// is a flat picture, and anything not in depth, are not. A place on a mesh at rest is
     /// where it is on the mesh as [`World`]'s own space has it, at the size the clip has at
-    /// its first frame, before any animation, skin, morph, or simulation moves it.
+    /// its first frame, before any animation, skin, morph, or simulation moves it; a mesh whose
+    /// corners then are not the ones it has has none.
     pub fn mesh_aovs(&self, at: Time, scale: f64) -> MeshAovs {
         self.drawing.mesh_aovs(at, scale)
     }
