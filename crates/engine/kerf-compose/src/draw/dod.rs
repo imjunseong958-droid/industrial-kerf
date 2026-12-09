@@ -491,42 +491,6 @@ fn ewa_steps_and_pad(size: (usize, usize), to_output: &Affine) -> (u32, i32) {
     (footprint.halvings(size), pad)
 }
 
-#[cfg(test)]
-/// Compute EWA mip halving steps and source-space pullback pad radius matching
-/// `kerf_gpu::Frame::composite_ewa` / `kerf_draw::Image::placement_ewa`.
-fn ewa_steps_and_pad_before(size: (usize, usize), to_output: &Affine) -> (u32, i32) {
-    let Some(inv) = to_output.inverse() else {
-        return (0, 1);
-    };
-    let (ux, uy, vx, vy) = (inv.a, inv.c, inv.b, inv.d);
-    let ga = ux * ux + vx * vx;
-    let gb = ux * uy + vx * vy;
-    let gc = uy * uy + vy * vy;
-    let half_tr = 0.5 * (ga + gc);
-    let diff = 0.5 * (ga - gc);
-    let disc = (diff * diff + gb * gb).sqrt();
-    let lambda_max = (half_tr + disc).max(0.0);
-    let lambda_min = (half_tr - disc).max(0.0);
-    if lambda_max <= 1.0 + 1e-4 {
-        return (0, 1);
-    }
-    let mip_target = (0.5 * lambda_min.max(1.0).log2()).floor().clamp(0.0, 6.0) as u32;
-    let mut sw = size.0;
-    let mut sh = size.1;
-    let mut steps = 0u32;
-    for _ in 0..mip_target {
-        if sw < 4 || sh < 4 {
-            break;
-        }
-        sw = (sw / 2).max(1);
-        sh = (sh / 2).max(1);
-        steps += 1;
-    }
-    // Tap radius in full-res source pixels is at most `0.5 * sqrt(lambda_max)` (+1 px bilinear).
-    let pad = (0.5 * lambda_max.sqrt()).ceil().clamp(1.0, 64.0) as i32 + 1;
-    (steps, pad)
-}
-
 /// Solve forward DoD and backward pull RoI propagation for a single clip chain:
 /// `source_dod -> ops[0] -> ... -> ops[k-1] -> crop -> to_output -> canvas`.
 #[cfg(test)]
@@ -774,27 +738,5 @@ mod tests {
         // Horizon-crossing homography must conservatively return `frame`.
         let horizon = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.01, 0.0, 1.0]];
         assert_eq!(homography_forward_box(&horizon, b, frame), frame);
-    }
-
-    #[test]
-    fn ewa_steps_and_pad_are_as_before() {
-        for k in 0..4000u32 {
-            let n = |i: u32| f64::from(kerf_raster::hash_noise(k, i, 17));
-            let s = |i: u32| (n(i) * 9.0 - 7.0).exp2();
-            let m = Affine {
-                a: s(0) * if n(1) < 0.1 { -1.0 } else { 1.0 },
-                b: (n(2) - 0.5) * s(3),
-                c: (n(4) - 0.5) * s(5),
-                d: if n(6) < 0.03 { 0.0 } else { s(7) },
-                e: n(8) * 100.0,
-                f: n(9) * 100.0,
-            };
-            let size = (1 + (n(10) * 4000.0) as usize, 1 + (n(11) * 2500.0) as usize);
-            assert_eq!(
-                ewa_steps_and_pad(size, &m),
-                ewa_steps_and_pad_before(size, &m),
-                "{m:?} {size:?}"
-            );
-        }
     }
 }

@@ -899,63 +899,6 @@ impl FrameBuffer {
     /// matching `kerf_gpu::Frame::composite_ewa`: halves `floor(0.5 * log2(max(lambda_min, 1)))`
     /// times (clamped to `0..=6`, stopping at `< 4` px), falling back identically to
     /// [`Self::placement`] when `lambda_max <= 1.0001`.
-    #[cfg(test)]
-    pub(crate) fn placement_ewa_before(
-        &self,
-        w: usize,
-        h: usize,
-        m: &Affine,
-        rect: Rect,
-    ) -> Option<Placement<'_>> {
-        let inv = m.inverse()?;
-        if rect.w <= 0.0 || rect.h <= 0.0 || self.w == 0 || self.h == 0 {
-            return None;
-        }
-        let (ux, uy, vx, vy) = (inv.a, inv.c, inv.b, inv.d);
-        let ga = ux * ux + vx * vx;
-        let gb = ux * uy + vx * vy;
-        let gc = uy * uy + vy * vy;
-        let half_tr = 0.5 * (ga + gc);
-        let diff = 0.5 * (ga - gc);
-        let disc = (diff * diff + gb * gb).sqrt();
-        let lambda_max = (half_tr + disc).max(0.0);
-        let lambda_min = (half_tr - disc).max(0.0);
-        if lambda_max <= 1.0 + 1e-4 {
-            return Some(Placement {
-                image: std::borrow::Cow::Borrowed(self),
-                at: Landing::new((self.w, self.h), (w, h), m, rect)?,
-            });
-        }
-        let mip_target = (0.5 * lambda_min.max(1.0).log2()).floor().clamp(0.0, 6.0) as u32;
-        let mut cur_m = *m;
-        let mut cur_rect = rect;
-        let mut mip_img: Option<Self> = None;
-        for _ in 0..mip_target {
-            let (sw, sh) = mip_img.as_ref().map_or((self.w, self.h), |p| (p.w, p.h));
-            if sw < 4 || sh < 4 {
-                break;
-            }
-            let next = mip_img.as_ref().unwrap_or(self).downsample2();
-            mip_img = Some(next);
-            cur_m = cur_m.then_apply(&Affine::scale(2.0, 2.0));
-            cur_rect = Rect::new(
-                cur_rect.x / 2.0,
-                cur_rect.y / 2.0,
-                cur_rect.w / 2.0,
-                cur_rect.h / 2.0,
-            );
-        }
-        let (sw, sh) = mip_img.as_ref().map_or((self.w, self.h), |p| (p.w, p.h));
-        let at = Landing::new((sw, sh), (w, h), &cur_m, cur_rect)?;
-        Some(Placement {
-            image: match mip_img {
-                Some(img) => std::borrow::Cow::Owned(img),
-                None => std::borrow::Cow::Borrowed(self),
-            },
-            at,
-        })
-    }
-
     /// The picture at half its size, each pixel the mean of four, preserving [`Self::encoding`].
     pub fn downsample2(&self) -> Self {
         let (w, h) = ((self.w / 2).max(1), (self.h / 2).max(1));
@@ -1472,55 +1415,32 @@ mod tests {
     }
 
     #[test]
-    fn placement_ewa_lands_and_samples_as_before() {
-        let (mut checked, mut halved) = (0, 0);
-        for k in 0..600u32 {
-            let n = |i: u32| f64::from(crate::hash_noise(k, i, 91));
-            let (w, h) = (1 + (n(0) * 90.0) as usize, 1 + (n(1) * 70.0) as usize);
-            let mut img = FrameBuffer::new(w, h);
-            for (i, v) in img.px.iter_mut().enumerate() {
-                *v = crate::hash_noise(i as u32, k, 5);
-            }
-            // Scales from a 40th to 3 times, any rotation and shear, the odd mirror and
-            // degenerate map.
-            let s = |i: u32| (n(i) * 7.0 - 5.3).exp2();
-            let m = Affine {
-                a: s(2) * if n(3) < 0.1 { -1.0 } else { 1.0 },
-                b: (n(4) - 0.5) * s(5),
-                c: (n(6) - 0.5) * s(7),
-                d: if n(8) < 0.03 { 0.0 } else { s(9) },
-                e: n(10) * 40.0 - 10.0,
-                f: n(11) * 30.0 - 8.0,
-            };
-            let rect = Rect::new(n(12) * 5.0, n(13) * 5.0, w as f64 * n(14), h as f64);
-            let (cw, ch) = (64, 48);
-            let new = img.placement_ewa(cw, ch, &m, rect);
-            let old = img.placement_ewa_before(cw, ch, &m, rect);
-            let (Some(new), Some(old)) = (new, old) else {
-                assert!(
-                    img.placement_ewa(cw, ch, &m, rect).is_none()
-                        && img.placement_ewa_before(cw, ch, &m, rect).is_none()
-                );
-                continue;
-            };
-            assert_eq!(new.at, old.at, "{m:?}");
-            halved += usize::from(matches!(new.image, std::borrow::Cow::Owned(_)));
-            assert_eq!(new.image.as_ref(), old.image.as_ref(), "{m:?}");
-            let (ewa_new, ewa_old) = (new.ewa_params(), old.ewa_params());
-            for y in 0..ch {
-                for x in 0..cw {
-                    let (a, b) = (
-                        new.sample_ewa(x, y, &ewa_new),
-                        old.sample_ewa(x, y, &ewa_old),
-                    );
-                    assert_eq!(
-                        a.map(|p| p.map(f32::to_bits)),
-                        b.map(|p| p.map(f32::to_bits))
-                    );
-                }
-            }
-            checked += 1;
-        }
-        assert!(checked > 400 && halved > 100, "{checked} {halved}");
+    fn an_ewa_footprint_halves_until_its_minor_axis_is_about_a_pixel() {
+        let halvings =
+            |m: Affine, size| EwaFootprint::of(&m).map(|f| (f.minifies(), f.halvings(size)));
+        // An eighth the size: lambda_min = 64, three halvings, as long as a side stays 4 or more.
+        let eighth = Affine::scale(0.125, 0.125);
+        assert_eq!(halvings(eighth, (256, 256)), Some((true, 3)));
+        assert_eq!(halvings(eighth, (16, 300)), Some((true, 3)));
+        assert_eq!(halvings(eighth, (8, 300)), Some((true, 2)));
+        assert_eq!(halvings(eighth, (3, 300)), Some((true, 0)));
+        // At most six, however small.
+        assert_eq!(
+            halvings(Affine::scale(1e-4, 1e-4), (1 << 12, 1 << 12)),
+            Some((true, 6))
+        );
+        // Shrunk one way only: filtered along that axis, never halved.
+        assert_eq!(
+            halvings(Affine::scale(1.0 / 16.0, 1.0), (256, 256)),
+            Some((true, 0))
+        );
+        // Turned, moved or enlarged: plain bilinear.
+        let turned = Affine::rotate_deg(33.0).then_apply(&Affine::translate(5.0, -2.0));
+        assert_eq!(halvings(turned, (256, 256)), Some((false, 0)));
+        assert_eq!(
+            halvings(Affine::scale(3.0, 1.5), (256, 256)),
+            Some((false, 0))
+        );
+        assert_eq!(halvings(Affine::scale(0.0, 1.0), (256, 256)), None);
     }
 }
