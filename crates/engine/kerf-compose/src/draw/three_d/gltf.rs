@@ -13,9 +13,12 @@
 //! glTF's x runs right, its y up, and its z toward the viewer. Kerf's y runs down and its z away,
 //! so a model is turned half round about x, which keeps it the way round it was.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use kerf_draw::Affine3;
+use kerf_geom::glb::{self, Component};
 use kerf_geom::lie::Motor;
 use kerf_model::{ClockMorphism, PastEnd};
 use rayon::prelude::*;
@@ -473,16 +476,36 @@ impl Read {
                     }
                 }
             }
-            let active_morphs: Vec<(&[Vector], f64)> = run
-                .morphs
-                .iter()
-                .zip(&weights)
-                .filter_map(|(m, &w)| (w != 0.0).then_some((m.as_slice(), w)))
-                .collect();
+            let mut active_morphs: Vec<(Option<&[Vector]>, f64)> = Vec::new();
+            for (morph, &weight) in run.morphs.iter().zip(&weights) {
+                if weight == 0.0 {
+                    continue;
+                }
+                match (morph, active_morphs.last_mut()) {
+                    // Targets that move nothing add only zeros (`0 * weight`: +0, -0, or NaN
+                    // where the weight is not finite), and zeros in a row add as their sum
+                    // does: one stands for them all, so that many cost no more than one.
+                    (None, Some((None, last))) => {
+                        let zero = 0.0 * *last + 0.0 * weight;
+                        *last = if zero.is_nan() {
+                            f64::NAN
+                        } else {
+                            zero.signum()
+                        };
+                    }
+                    _ => active_morphs.push((morph.as_deref(), weight)),
+                }
+            }
             let eval_corner = |corner: usize| -> (Vector, Vector) {
                 let mut at = rig.points[corner];
+                let point = corner - run.corners.0;
+                let point = run
+                    .points_of
+                    .as_ref()
+                    .map_or(point, |points| points[point] as usize);
                 for &(morph, weight) in &active_morphs {
-                    let by = morph[corner - run.corners.0];
+                    // A target that moves nothing adds its zeros all the same, as one read.
+                    let by = morph.map_or([0.0; 3], |morph| morph[point]);
                     at = [0, 1, 2].map(|axis| at[axis] + by[axis] * weight);
                 }
                 let nrm = rig.normals[corner];
@@ -1007,9 +1030,13 @@ struct Run {
     skin: Option<usize>,
     /// Whether the file told no way its corners face, so that each triangle is flat.
     flat: bool,
-    /// Its morph targets: for each, how far it takes each of the run's corners from where
-    /// it is, at a weight of 1.
-    morphs: Vec<Vec<Vector>>,
+    /// Its morph targets: for each, how far it takes each of its primitive's points from
+    /// where it is, at a weight of 1, or none where it takes them nowhere: shared by every
+    /// run of one primitive, and by every primitive whose targets read the same numbers.
+    morphs: Arc<Targets>,
+    /// For a flat run, the point of its primitive at each of its corners, where its targets
+    /// say how far they take it; a run that is not flat has its points as its corners.
+    points_of: Option<Arc<[u32]>>,
     /// How much of each target it has at rest.
     weights: Vec<f64>,
     /// Optional names for each morph target (from glTF `mesh.extras.targetNames`).
@@ -1590,12 +1617,6 @@ fn decoded(base64: &str) -> Option<Vec<u8>> {
 
 /// The file's JSON, as much of it as is read, and, in a `.glb`, the bytes that come with it.
 fn parts_of(bytes: &[u8]) -> Result<(json::Gltf, Option<&[u8]>), String> {
-    let word = |at: usize| {
-        bytes
-            .get(at..at + 4)
-            .map(|four| u32::from_le_bytes([four[0], four[1], four[2], four[3]]) as usize)
-            .ok_or("it ends early")
-    };
     // Read as JSON first, and only then as the types: JSON says what is there, and a type
     // reads it a field at a time, as the loader did by key ([`json`]).
     let typed = |json: &[u8]| {
@@ -1603,23 +1624,16 @@ fn parts_of(bytes: &[u8]) -> Result<(json::Gltf, Option<&[u8]>), String> {
             .map(json::Gltf::of)
             .map_err(|error| format!("its JSON: {error}"))
     };
-    if !bytes.starts_with(b"glTF") {
+    if !bytes.starts_with(&glb::MAGIC) {
         return Ok((typed(bytes)?, None));
     }
-    let (mut at, mut json, mut binary) = (12, None, None);
-    while at + 8 <= bytes.len() {
-        let (length, kind) = (word(at)?, word(at + 4)?);
-        let chunk = bytes.get(at + 8..at + 8 + length).ok_or("it ends early")?;
-        match kind {
-            0x4E4F_534A => json = Some(chunk),
-            0x004E_4942 => binary = Some(chunk),
-            _ => {}
-        }
-        at += 8 + length;
-    }
-    let json = json.ok_or("it has no JSON")?;
-    Ok((typed(json)?, binary))
+    // By the bytes it has: a header that says the wrong length or version has always read.
+    let file = glb::Glb::by_file(bytes).map_err(|error| error.to_string())?;
+    Ok((typed(file.json)?, file.bin))
 }
+
+/// A primitive's morph targets: for each, how far it takes each of its points.
+type Targets = Vec<Option<Arc<[Vector]>>>;
 
 struct File<'a> {
     json: &'a json::Gltf,
@@ -1628,7 +1642,41 @@ struct File<'a> {
     folder: &'a Path,
     /// The pictures read so far: `(image_index, is_srgb)` → index in `Read::textures`.
     pictures: std::cell::RefCell<Vec<((usize, bool), usize)>>,
+    /// How many more morph deltas the file's bytes justify ([`MORPHS_PER_BYTE`]).
+    morphs_left: std::cell::Cell<usize>,
+    /// How many more morph deltas posing may add up, each frame ([`MORPHS_POSED`]).
+    morphs_posed: std::cell::Cell<usize>,
+    /// Each morph target's points, by what its accessor reads, read once.
+    morph_reads: std::cell::RefCell<HashMap<Read3, Arc<[Vector]>>>,
+    /// Each primitive's morph targets, and for one with no normals the point at each of its
+    /// corners, made once and shared by every node that shows it.
+    morphs_made: std::cell::RefCell<HashMap<*const json::Primitive, Made>>,
 }
+
+/// What an accessor reads: where its first element starts in the file's buffers, how far
+/// apart they are, their kind (component, whether shares, how many numbers), and how many.
+/// Accessors that agree read the same numbers.
+type Read3 = (usize, usize, u64, bool, usize, usize);
+
+/// A primitive's morph targets, and the point at each of its corners where it has no normals.
+type Made = (Arc<Targets>, Option<Arc<[u32]>>);
+
+/// How many morph deltas (24 bytes each) a byte the reader holds (the file and the buffers
+/// beside it, each byte once) justifies, past [`MORPHS_FREE`]. A target's deltas are read
+/// once for all the accessors that read the same numbers, charged before they are, and kept
+/// as read: every primitive and node whose targets name them shares them, and a primitive
+/// with no normals finds the point at each corner of its own. Accessors are a few bytes of
+/// JSON and can each read the same bytes from another start, so what they ask for is held to
+/// the bytes: a file whose targets each have their own bytes asks a twelfth of a delta a byte
+/// for float targets, or a quarter for quantized ones.
+const MORPHS_PER_BYTE: usize = 4;
+/// How many morph deltas posing a file may add up each frame: for each node that shows a
+/// primitive, each of its targets that says how far it takes its points, at each corner.
+/// Kept to what the reader before could hold (6 GB of deltas, as each node kept them),
+/// so that a file of many targets of one accessor, kept once, is not posed for minutes.
+const MORPHS_POSED: usize = 1 << 28;
+/// The morph deltas any file may ask for: no small file is refused by [`MORPHS_PER_BYTE`].
+const MORPHS_FREE: usize = 1 << 16;
 
 /// A material's picture on its part.
 struct Laid {
@@ -1678,52 +1726,100 @@ fn unescaped(uri: &str) -> String {
 }
 
 impl File<'_> {
-    /// The bytes of each element of accessor `index`, its component type, and how many
-    /// components an element has.
-    fn accessor(&self, index: json::Named) -> Result<(Vec<&[u8]>, u64, usize), String> {
-        let accessor = index
-            .0
-            .and_then(|index| self.json.accessors.get(index))
-            .ok_or("an accessor is missing")?;
-        if accessor.sparse.is_some() {
-            return Err("a sparse accessor is not read".into());
+    /// The elements of accessor `index`, each within its buffer: what its view says of its
+    /// length is not held to ([`glb::json::Bound::Buffer`]).
+    fn accessor(&self, index: json::Named) -> Result<glb::Elements<'_>, String> {
+        self.json
+            .doc
+            .elements(index, &self.buffers, glb::json::Bound::Buffer)
+            .map_err(|error| error.to_string())
+    }
+
+    /// `count` more morph deltas of [`MORPHS_PER_BYTE`], or the file is refused.
+    fn charge_morphs(&self, count: usize) -> Result<(), String> {
+        let left = self
+            .morphs_left
+            .get()
+            .checked_sub(count)
+            .ok_or("its morph targets ask for more than its bytes hold")?;
+        self.morphs_left.set(left);
+        Ok(())
+    }
+
+    /// The points of morph target accessor `told`, read and charged once for every accessor
+    /// that reads the same numbers.
+    fn morph_points(&self, told: json::Named) -> Result<Arc<[Vector]>, String> {
+        // What it reads, where it reads within its buffer.
+        let read = self.accessor(told).ok().and_then(|_| {
+            let doc = &self.json.doc;
+            let accessor = doc.accessor(told).ok()?;
+            let component = glb::Component::of(accessor.component_type)?;
+            let across = accessor.shape?.across();
+            let (bytes, stride) = doc
+                .bytes(accessor, &self.buffers, glb::json::Bound::Buffer)
+                .ok()?;
+            Some((
+                bytes.as_ptr() as usize,
+                stride.max(component.width() * across),
+                accessor.component_type,
+                accessor.normalized,
+                across,
+                accessor.count,
+            ))
+        });
+        if let Some(kept) = read.and_then(|read| self.morph_reads.borrow().get(&read).cloned()) {
+            return Ok(kept);
         }
-        let component = accessor.component_type;
-        let width = match component {
-            5120 | 5121 => 1,
-            5122 | 5123 => 2,
-            5125 | 5126 => 4,
-            _ => return Err("an accessor has no component type".into()),
-        };
-        let across = match accessor.shape {
-            Some(json::Shape::Scalar) => 1,
-            Some(json::Shape::Vec2) => 2,
-            Some(json::Shape::Vec3) => 3,
-            Some(json::Shape::Vec4) => 4,
-            Some(json::Shape::Mat4) => 16,
-            None => return Err("an accessor is of a type that is not read".into()),
-        };
-        let count = accessor.count;
-        let view = accessor
-            .buffer_view
-            .and_then(|view| self.json.buffer_views.get(view))
-            .ok_or("an accessor has no buffer view")?;
-        let buffer = view
-            .buffer
-            .and_then(|buffer| self.buffers.get(buffer))
-            .ok_or("a buffer is missing")?;
-        let start = view.byte_offset + accessor.byte_offset;
-        let size = width * across;
-        let stride = view.byte_stride.max(size);
-        (0..count)
-            .map(|element| {
-                let at = start + element * stride;
-                buffer
-                    .get(at..at + size)
-                    .ok_or("a buffer ends early".to_owned())
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(|elements| (elements, component, across))
+        self.charge_morphs(self.json.doc.accessor(told).map_or(0, |told| told.count))?;
+        let points: Arc<[Vector]> = self.threes(told)?.into();
+        if let Some(read) = read {
+            self.morph_reads.borrow_mut().insert(read, points.clone());
+        }
+        Ok(points)
+    }
+
+    /// The morph targets of `primitive`, of `points` points: how far each takes each point,
+    /// at a weight of 1. One that does not say, or says it of another number of points, takes
+    /// none anywhere: it is none. With no `normals`, each triangle of `corners` has corners of
+    /// its own, and with them the point at each, where its targets are read. Made once,
+    /// however many nodes show it ([`MORPHS_PER_BYTE`]).
+    fn morphs_of(
+        &self,
+        primitive: &json::Primitive,
+        points: usize,
+        normals: bool,
+        corners: &[[u32; 3]],
+    ) -> Result<Made, String> {
+        let key = std::ptr::from_ref(primitive);
+        if let Some(made) = self.morphs_made.borrow().get(&key) {
+            return Ok(made.clone());
+        }
+        let mut targets = Vec::with_capacity(primitive.targets.len());
+        for target in &primitive.targets {
+            let Some(told) = target.position else {
+                targets.push(None);
+                continue;
+            };
+            let moved = self.morph_points(told)?;
+            targets.push((moved.len() == points).then_some(moved));
+        }
+        let points_of = (!normals && targets.iter().any(Option::is_some))
+            .then(|| corners.iter().flatten().copied().collect());
+        let made = (Arc::new(targets), points_of);
+        self.morphs_made.borrow_mut().insert(key, made.clone());
+        Ok(made)
+    }
+
+    /// `count` more morph deltas to add up in posing ([`MORPHS_POSED`]), or the file is
+    /// refused.
+    fn charge_posing(&self, count: usize) -> Result<(), String> {
+        let left = self
+            .morphs_posed
+            .get()
+            .checked_sub(count)
+            .ok_or("its morph targets ask for more than can be posed")?;
+        self.morphs_posed.set(left);
+        Ok(())
     }
 
     fn threes(&self, index: json::Named) -> Result<Vec<Vector>, String> {
@@ -1733,42 +1829,14 @@ impl File<'_> {
     /// The numbers of accessor `index`, `across` to an element: floats as they are, and whole
     /// numbers as shares of the most they can hold where the accessor says they are.
     fn numbers(&self, index: json::Named, across: usize) -> Result<Vec<f64>, String> {
-        let (elements, component, told) = self.accessor(index)?;
+        let elements = self.accessor(index)?;
+        let told = elements.across();
         if told != across {
             return Err(format!(
                 "an accessor read {across} to an element has {told}"
             ));
         }
-        let shares = index
-            .0
-            .and_then(|index| self.json.accessors.get(index))
-            .is_some_and(|accessor| accessor.normalized);
-        let width = elements.first().map_or(1, |element| element.len() / across);
-        let mut out = Vec::with_capacity(elements.len() * across);
-        for element in elements {
-            for bytes in element.chunks(width) {
-                let (value, most) = match component {
-                    5120 => (f64::from(bytes[0] as i8), 127.0),
-                    5121 => (f64::from(bytes[0]), 255.0),
-                    5122 => (f64::from(i16::from_le_bytes([bytes[0], bytes[1]])), 32767.0),
-                    5123 => (f64::from(u16::from_le_bytes([bytes[0], bytes[1]])), 65535.0),
-                    5125 => {
-                        let four = [bytes[0], bytes[1], bytes[2], bytes[3]];
-                        (f64::from(u32::from_le_bytes(four)), 4294967295.0)
-                    }
-                    _ => {
-                        let four = [bytes[0], bytes[1], bytes[2], bytes[3]];
-                        (f64::from(f32::from_le_bytes(four)), 1.0)
-                    }
-                };
-                out.push(if shares && component != 5126 {
-                    (value / most).max(-1.0)
-                } else {
-                    value
-                });
-            }
-        }
-        Ok(out)
+        Ok(elements.numbers(elements.normalized()))
     }
 
     /// The bytes of picture `index`: inside the file, or beside it.
@@ -1786,16 +1854,14 @@ impl File<'_> {
             let bytes = self.beside(uri).map_err(named)?;
             return decode(&bytes);
         }
-        let view = image
-            .buffer_view
-            .and_then(|view| self.json.buffer_views.get(view))
-            .ok_or("a picture is nowhere")?;
-        let (start, length) = (view.byte_offset, view.byte_length);
-        let bytes = view
-            .buffer
-            .and_then(|buffer| self.buffers.get(buffer))
-            .and_then(|buffer| buffer.get(start..start + length))
-            .ok_or("a picture's bytes are missing")?;
+        let bytes = self
+            .json
+            .doc
+            .view(image.buffer_view, &self.buffers)
+            .map_err(|error| match error {
+                glb::Error::NoView => "a picture is nowhere",
+                _ => "a picture's bytes are missing",
+            })?;
         decode(bytes)
     }
 
@@ -1897,17 +1963,16 @@ impl File<'_> {
     }
 
     fn indices(&self, index: json::Named) -> Result<Vec<u32>, String> {
-        let (elements, component, across) = self.accessor(index)?;
-        if across != 1 || !matches!(component, 5121 | 5123 | 5125) {
+        let elements = self.accessor(index)?;
+        let component = elements.component();
+        if elements.across() != 1
+            || !matches!(component, Component::U8 | Component::U16 | Component::U32)
+        {
             return Err("indices are read as whole numbers".into());
         }
         Ok(elements
             .iter()
-            .map(|element| match element.len() {
-                1 => u32::from(element[0]),
-                2 => u32::from(u16::from_le_bytes([element[0], element[1]])),
-                _ => u32::from_le_bytes([element[0], element[1], element[2], element[3]]),
-            })
+            .map(|element| component.index(element).unwrap_or_default())
             .collect())
     }
 
@@ -2114,7 +2179,7 @@ impl File<'_> {
         let colors: Option<Vec<[f32; 3]>> = match attributes.color {
             None => None,
             Some(told) => {
-                let across = match self.accessor(told)?.2 {
+                let across = match self.accessor(told)?.across() {
                     4 => 4,
                     _ => 3,
                 };
@@ -2162,32 +2227,23 @@ impl File<'_> {
                 .as_ref()
                 .map_or(1.0, |alphas| alphas[corner as usize])
         };
-        // Its morph targets: how far each takes each point. One that does not say, or says
-        // it of another number of points, takes none anywhere.
-        let targets: Vec<Vec<Vector>> = primitive
-            .targets
-            .iter()
-            .map(|target| match target.position {
-                None => Ok(vec![[0.0; 3]; points.len()]),
-                Some(told) => self.threes(told).map(|moved| {
-                    if moved.len() == points.len() {
-                        moved
-                    } else {
-                        vec![[0.0; 3]; points.len()]
-                    }
-                }),
-            })
-            .collect::<Result<_, String>>()?;
+        // Its morph targets, made once however many nodes show it ([`File::morphs_of`]), and
+        // what posing them asks: each that says, at each corner.
+        let (morphs, points_of) =
+            self.morphs_of(primitive, points.len(), normals.is_some(), &corners)?;
+        let kept = match normals {
+            Some(_) => points.len(),
+            None => corners.len().saturating_mul(3),
+        };
+        self.charge_posing(morphs.iter().flatten().count().saturating_mul(kept))?;
         let rig = &mut out.rig;
         let first = rig.points.len();
         let first_triangle = out.triangles.len();
-        let mut morphs: Vec<Vec<Vector>> = vec![Vec::new(); targets.len()];
         let track_alphas = has_vertex_alpha || !out.alphas.is_empty();
         match &normals {
             Some(normals) => {
                 rig.points.extend(&points);
                 rig.normals.extend(normals);
-                morphs.clone_from(&targets);
                 rig.bones.extend((0..points.len() as u32).map(bone));
                 out.uvs.extend((0..points.len() as u32).map(uv));
                 out.colors.extend((0..points.len() as u32).map(colored));
@@ -2207,9 +2263,6 @@ impl File<'_> {
                     let at = rig.points.len() as u32;
                     rig.points
                         .extend(three.map(|corner| points[corner as usize]));
-                    for (morph, target) in morphs.iter_mut().zip(&targets) {
-                        morph.extend(three.map(|corner| target[corner as usize]));
-                    }
                     rig.normals.extend([[0.0; 3]; 3]);
                     rig.bones.extend(three.map(bone));
                     out.uvs.extend(three.map(uv));
@@ -2232,6 +2285,7 @@ impl File<'_> {
                 .collect(),
             target_names: target_names.to_vec(),
             morphs,
+            points_of,
         });
         let color = material.map(|material| {
             match material.pbr_metallic_roughness.base_color_factor.as_deref() {
@@ -2301,7 +2355,7 @@ impl File<'_> {
     /// mesh was bound to it, undone.
     fn skins(&self) -> Result<Vec<Skin>, String> {
         let mut skins = Vec::new();
-        for skin in &self.json.skins {
+        for skin in &self.json.doc.skins {
             let joints: Vec<usize> = skin.joints.iter().flatten().copied().collect();
             let inverse = match skin.inverse_bind_matrices {
                 None => vec![Affine3::IDENTITY; joints.len()],
@@ -2408,16 +2462,33 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
         buffers: Vec::new(),
         folder,
         pictures: std::cell::RefCell::new(Vec::new()),
+        morphs_left: std::cell::Cell::new(0),
+        morphs_posed: std::cell::Cell::new(MORPHS_POSED),
+        morph_reads: std::cell::RefCell::new(HashMap::new()),
+        morphs_made: std::cell::RefCell::new(HashMap::new()),
     };
-    for (index, buffer) in json.buffers.iter().enumerate() {
+    // The bytes it holds, each once: the file's, and those of the files beside it that it
+    // names (a `.glb`'s buffer and one written in a URI are among the file's already).
+    let mut held = bytes.len();
+    for (index, buffer) in json.doc.buffers.iter().enumerate() {
         let bytes = match &buffer.uri {
-            Some(uri) => file.beside(uri).map_err(|why| format!("a buffer: {why}"))?,
+            Some(uri) => {
+                let bytes = file.beside(uri).map_err(|why| format!("a buffer: {why}"))?;
+                if !uri.starts_with("data:") {
+                    held = held.saturating_add(bytes.len());
+                }
+                bytes
+            }
             None if index == 0 => binary.ok_or("its first buffer is nowhere")?.to_vec(),
             None => return Err("a buffer is nowhere".into()),
         };
         file.buffers.push(bytes);
     }
-    let told = &json.nodes;
+    file.morphs_left.set(
+        held.saturating_mul(MORPHS_PER_BYTE)
+            .saturating_add(MORPHS_FREE),
+    );
+    let told = &json.doc.nodes;
     let mut nodes: Vec<Node> = told
         .iter()
         .map(|node| Node {
@@ -2453,8 +2524,9 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
         return Err("its nodes go round in a ring".into());
     }
     // The nodes of the scene it opens on, or, where it names no scene, those under no other.
-    let scene = json.scene.unwrap_or(0);
+    let scene = json.doc.scene.unwrap_or(0);
     let mut shown: Vec<usize> = match json
+        .doc
         .scenes
         .get(scene)
         .and_then(|scene| scene.nodes.as_ref())
@@ -2512,7 +2584,7 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
     };
     for index in shown {
         let node = &told[index];
-        let Some(mesh) = node.mesh.and_then(|mesh| json.meshes.get(mesh)) else {
+        let Some(mesh) = node.mesh.and_then(|mesh| json.doc.meshes.get(mesh)) else {
             continue;
         };
         let skin = node.skin.filter(|skin| *skin < out.rig.skins.len());
@@ -2548,38 +2620,22 @@ pub(super) fn read(path: &Path) -> Result<Read, String> {
     Ok(out)
 }
 
-/// What of a glTF file's JSON is read, as glTF names it: nothing else of it is.
-///
-/// Each field reads on its own, as when the JSON was read by key. A field the file leaves out,
-/// says as `null`, or says as a value of another kind (`"mesh": "0"`) reads as one left out; an
-/// object said as anything but an object says nothing of what it would hold; and in a list,
-/// each item reads on its own. So what a file says wrong fails it where it is used, as it
-/// always has, and not where it is read: a part no node shows fails nothing.
+/// What of a glTF file's JSON is read, as glTF names it: nothing else of it is. What other
+/// readers read too is [`glb::json`]'s; what only this one reads is here, read by the same
+/// rules: a field read on its own, and one said wrong as one left out.
 mod json {
-    use std::collections::BTreeMap;
-
-    use serde::de::{DeserializeOwned, Deserializer, IgnoredAny};
+    use kerf_geom::glb::json::{as_said, each_said, object_of, object_said, text_said};
+    pub(super) use kerf_geom::glb::json::{Document, Named, Node, Primitive};
+    use serde::de::IgnoredAny;
     use serde::Deserialize;
     use serde_json::Value as Json;
 
     #[derive(Default, Deserialize)]
-    #[serde(default, rename_all = "camelCase")]
+    #[serde(default)]
     pub(super) struct Gltf {
-        /// The scene it opens on.
-        #[serde(deserialize_with = "as_said")]
-        pub scene: Option<usize>,
-        #[serde(deserialize_with = "each_said")]
-        pub scenes: Vec<Scene>,
-        #[serde(deserialize_with = "each_said")]
-        pub nodes: Vec<Node>,
-        #[serde(deserialize_with = "each_said")]
-        pub meshes: Vec<Mesh>,
-        #[serde(deserialize_with = "each_said")]
-        pub accessors: Vec<Accessor>,
-        #[serde(deserialize_with = "each_said")]
-        pub buffer_views: Vec<BufferView>,
-        #[serde(deserialize_with = "each_said")]
-        pub buffers: Vec<Buffer>,
+        /// What other readers read of it too.
+        #[serde(skip)]
+        pub doc: Document,
         #[serde(deserialize_with = "each_said")]
         pub materials: Vec<Material>,
         #[serde(deserialize_with = "each_said")]
@@ -2591,190 +2647,17 @@ mod json {
         #[serde(deserialize_with = "each_said")]
         pub cameras: Vec<Camera>,
         #[serde(deserialize_with = "each_said")]
-        pub skins: Vec<Skin>,
-        #[serde(deserialize_with = "each_said")]
         pub animations: Vec<Animation>,
     }
 
     impl Gltf {
         /// A file's JSON as these types: JSON that is no object holds none of them.
         pub(super) fn of(json: Json) -> Self {
-            object(json)
+            Self {
+                doc: Document::of(&json),
+                ..object_of(&json)
+            }
         }
-    }
-
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    pub(super) struct Scene {
-        /// The nodes it shows with all they hold, where it says.
-        #[serde(deserialize_with = "indices_said")]
-        pub nodes: Option<Vec<usize>>,
-    }
-
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    pub(super) struct Node {
-        /// Its place, a column at a time, where it gives it whole.
-        #[serde(deserialize_with = "as_said")]
-        pub matrix: Option<[f64; 16]>,
-        #[serde(deserialize_with = "as_said")]
-        pub translation: Option<[f64; 3]>,
-        /// A turn as a quaternion: x, y, z, w.
-        #[serde(deserialize_with = "as_said")]
-        pub rotation: Option<[f64; 4]>,
-        #[serde(deserialize_with = "as_said")]
-        pub scale: Option<[f64; 3]>,
-        #[serde(deserialize_with = "indices_said")]
-        pub children: Option<Vec<usize>>,
-        #[serde(deserialize_with = "as_said")]
-        pub mesh: Option<usize>,
-        #[serde(deserialize_with = "as_said")]
-        pub skin: Option<usize>,
-        /// How much of each morph target its mesh has at rest.
-        #[serde(deserialize_with = "as_said")]
-        pub weights: Option<Vec<f64>>,
-        #[serde(deserialize_with = "as_said")]
-        pub camera: Option<usize>,
-        #[serde(deserialize_with = "as_said")]
-        pub name: Option<String>,
-    }
-
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    pub(super) struct Mesh {
-        #[serde(deserialize_with = "each_said")]
-        pub primitives: Vec<Primitive>,
-        /// How much of each morph target it has at rest, where its node does not say.
-        #[serde(deserialize_with = "as_said")]
-        pub weights: Option<Vec<f64>>,
-        /// Optional mesh extras holding `targetNames` for named morph targets.
-        #[serde(deserialize_with = "object_said")]
-        pub extras: MeshExtras,
-    }
-
-    #[derive(Default, Deserialize)]
-    #[serde(default, rename_all = "camelCase")]
-    pub(super) struct MeshExtras {
-        #[serde(deserialize_with = "as_said")]
-        pub target_names: Option<Vec<String>>,
-    }
-
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    pub(super) struct Primitive {
-        /// What its corners make: 4 triangles, 5 a strip of them, 6 a fan, and less, points
-        /// and lines.
-        #[serde(deserialize_with = "as_said")]
-        pub mode: Option<u64>,
-        #[serde(deserialize_with = "object_said")]
-        pub attributes: Attributes,
-        pub indices: Option<Named>,
-        #[serde(deserialize_with = "as_said")]
-        pub material: Option<usize>,
-        #[serde(deserialize_with = "each_said")]
-        pub targets: Vec<Morph>,
-    }
-
-    /// What a primitive's corners have, each in the accessor named.
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    pub(super) struct Attributes {
-        #[serde(rename = "POSITION")]
-        pub position: Option<Named>,
-        #[serde(rename = "NORMAL")]
-        pub normal: Option<Named>,
-        /// The first four bones that move each corner.
-        #[serde(rename = "JOINTS_0")]
-        pub joints: Option<Named>,
-        /// How much each of those bones moves it.
-        #[serde(rename = "WEIGHTS_0")]
-        pub weights: Option<Named>,
-        #[serde(rename = "COLOR_0")]
-        pub color: Option<Named>,
-        /// The rest, by name: among them each corner's places on a picture, `TEXCOORD_0` and on.
-        #[serde(flatten)]
-        rest: BTreeMap<String, Option<Named>>,
-    }
-
-    impl Attributes {
-        /// Where each corner is on a picture, by which of its places that is.
-        pub(super) fn texcoord(&self, set: u64) -> Option<Named> {
-            self.rest.get(&format!("TEXCOORD_{set}")).copied().flatten()
-        }
-    }
-
-    /// A morph target: how far it takes each corner of its primitive.
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    pub(super) struct Morph {
-        #[serde(rename = "POSITION")]
-        pub position: Option<Named>,
-    }
-
-    /// An accessor as something names it: by its number, where it names it by one. Named by
-    /// anything else, it is one that is missing, which is not the same as one not named.
-    #[derive(Clone, Copy, Default)]
-    pub(super) struct Named(pub Option<usize>);
-
-    impl<'de> Deserialize<'de> for Named {
-        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            let told = Json::deserialize(deserializer)?;
-            Ok(Self(told.as_u64().map(|index| index as usize)))
-        }
-    }
-
-    #[derive(Default, Deserialize)]
-    #[serde(default, rename_all = "camelCase")]
-    pub(super) struct Accessor {
-        #[serde(deserialize_with = "as_said")]
-        pub buffer_view: Option<usize>,
-        #[serde(deserialize_with = "as_said")]
-        pub byte_offset: usize,
-        /// What each number is, as OpenGL numbers its kinds: 5126 a float.
-        #[serde(deserialize_with = "as_said")]
-        pub component_type: u64,
-        /// How many numbers an element is: none for a type that is not read.
-        #[serde(rename = "type", deserialize_with = "text_said")]
-        pub shape: Option<Shape>,
-        #[serde(deserialize_with = "as_said")]
-        pub count: usize,
-        /// Whether its whole numbers are shares of the most they can hold.
-        #[serde(deserialize_with = "as_said")]
-        pub normalized: bool,
-        /// What it changes of its view's numbers, which is not read: anything but `null`.
-        pub sparse: Option<IgnoredAny>,
-    }
-
-    #[derive(Clone, Copy, Deserialize)]
-    #[serde(rename_all = "UPPERCASE")]
-    pub(super) enum Shape {
-        Scalar,
-        Vec2,
-        Vec3,
-        Vec4,
-        Mat4,
-    }
-
-    #[derive(Default, Deserialize)]
-    #[serde(default, rename_all = "camelCase")]
-    pub(super) struct BufferView {
-        #[serde(deserialize_with = "as_said")]
-        pub buffer: Option<usize>,
-        #[serde(deserialize_with = "as_said")]
-        pub byte_offset: usize,
-        #[serde(deserialize_with = "as_said")]
-        pub byte_length: usize,
-        /// How far apart its elements are, where that is more than an element's size.
-        #[serde(deserialize_with = "as_said")]
-        pub byte_stride: usize,
-    }
-
-    #[derive(Default, Deserialize)]
-    #[serde(default)]
-    pub(super) struct Buffer {
-        /// Where its bytes are, or the bytes themselves: in a `.glb`, the first has none.
-        #[serde(deserialize_with = "as_said")]
-        pub uri: Option<String>,
     }
 
     #[derive(Default, Deserialize)]
@@ -2988,16 +2871,6 @@ mod json {
     }
 
     #[derive(Default, Deserialize)]
-    #[serde(default, rename_all = "camelCase")]
-    pub(super) struct Skin {
-        /// The nodes that are its bones.
-        #[serde(deserialize_with = "indices_said")]
-        pub joints: Option<Vec<usize>>,
-        /// Where each bone was when the mesh was bound to it, undone.
-        pub inverse_bind_matrices: Option<Named>,
-    }
-
-    #[derive(Default, Deserialize)]
     #[serde(default)]
     pub(super) struct Animation {
         #[serde(deserialize_with = "as_said")]
@@ -3046,68 +2919,6 @@ mod json {
         pub output: Named,
         #[serde(deserialize_with = "text_said")]
         pub interpolation: super::How,
-    }
-
-    /// A field as said, or its default where what is said is not of its type.
-    fn as_said<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
-        deserializer: D,
-    ) -> Result<T, D::Error> {
-        Ok(serde_json::from_value(Json::deserialize(deserializer)?).unwrap_or_default())
-    }
-
-    /// A field said by name, as [`as_said`] reads one, but only from a text: a name read from
-    /// anything else, as from an object of one key (`{"STEP": null}`), is no name.
-    fn text_said<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
-        deserializer: D,
-    ) -> Result<T, D::Error> {
-        Ok(match Json::deserialize(deserializer)? {
-            text @ Json::String(_) => serde_json::from_value(text).unwrap_or_default(),
-            _ => T::default(),
-        })
-    }
-
-    /// An object, each of its fields read on its own ([`object`]).
-    fn object_said<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
-        deserializer: D,
-    ) -> Result<T, D::Error> {
-        Ok(object(Json::deserialize(deserializer)?))
-    }
-
-    /// A list of objects, each read on its own ([`object`]): an item said otherwise is still
-    /// one, of its default. What is not a list is empty.
-    fn each_said<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
-        deserializer: D,
-    ) -> Result<Vec<T>, D::Error> {
-        Ok(match Json::deserialize(deserializer)? {
-            Json::Array(items) => items.into_iter().map(object).collect(),
-            _ => Vec::new(),
-        })
-    }
-
-    /// What a list names by number, leaving out what it names otherwise: none where it is no
-    /// list.
-    fn indices_said<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<Vec<usize>>, D::Error> {
-        Ok(match Json::deserialize(deserializer)? {
-            Json::Array(items) => Some(
-                items
-                    .iter()
-                    .filter_map(Json::as_u64)
-                    .map(|index| index as usize)
-                    .collect(),
-            ),
-            _ => None,
-        })
-    }
-
-    /// An object's fields, each read on its own. What is no object says none of them: a type
-    /// would otherwise read a list as its fields in order.
-    fn object<T: DeserializeOwned + Default>(value: Json) -> T {
-        match value {
-            Json::Object(_) => serde_json::from_value(value).unwrap_or_default(),
-            _ => T::default(),
-        }
     }
 }
 

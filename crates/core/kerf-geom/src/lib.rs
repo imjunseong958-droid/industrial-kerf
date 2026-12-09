@@ -25,6 +25,7 @@ pub mod bvh;
 pub mod dec;
 pub mod dual;
 pub mod gauge;
+pub mod glb;
 pub mod lie;
 pub mod linalg;
 pub mod mat4;

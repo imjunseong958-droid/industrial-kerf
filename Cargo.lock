@@ -3703,6 +3703,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kerf-audio"
+version = "0.1.8"
+dependencies = [
+ "kerf-lang",
+ "kerf-model",
+]
+
+[[package]]
 name = "kerf-bridge"
 version = "0.1.8"
 dependencies = [
@@ -3802,6 +3810,7 @@ name = "kerf-compose"
 version = "0.1.8"
 dependencies = [
  "ffmpeg-next",
+ "kerf-audio",
  "kerf-color",
  "kerf-core",
  "kerf-decode",
@@ -3906,6 +3915,7 @@ dependencies = [
  "kerf-media",
  "kerf-model",
  "kerf-oracle",
+ "kerf-playback",
  "kerf-recipe",
  "kerf-render",
  "kerf-sidecar",
@@ -3959,6 +3969,7 @@ version = "0.1.8"
 dependencies = [
  "proptest",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4138,6 +4149,7 @@ version = "0.1.8"
 dependencies = [
  "cpal",
  "ffmpeg-next",
+ "kerf-audio",
  "kerf-compose",
  "kerf-core",
  "kerf-draw",
@@ -4226,6 +4238,7 @@ name = "kerf-render"
 version = "0.1.8"
 dependencies = [
  "hex",
+ "kerf-audio",
  "kerf-color",
  "kerf-compose",
  "kerf-core",
@@ -4410,7 +4423,6 @@ name = "kerf-world"
 version = "0.1.8"
 dependencies = [
  "kerf-geom",
- "kerf-kernel",
  "kerf-media",
  "kerf-raster",
  "png 0.18.1",

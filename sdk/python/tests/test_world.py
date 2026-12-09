@@ -18,6 +18,7 @@ import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,6 +37,11 @@ try:
 except ImportError:  # the stdlib-only interpreter
     np = None
 
+try:
+    from PIL import Image
+except ImportError:  # the stdlib-only interpreter
+    Image = None
+
 NEEDS_NUMPY = unittest.skipIf(np is None, "NumPy is not installed: label maps cannot be read")
 LEGACY_SUFFIXES = (".json", ".npz", ".png")
 
@@ -48,6 +54,92 @@ def triangle(seed: int = 0) -> Scene3D:
     scene = Scene3D("tri")
     scene.mesh([(0, 0, 0), (1, 0, 0), (0, 1 + seed / 8, 0)], [0, 1, 2])
     return scene
+
+
+class RawGltf:
+    """A `.glb` written by hand, number for number, for the parts of glTF a `Scene3D` never
+    writes: strips and fans, morph weights, whole numbers read as shares, a turn that is not of
+    length one, a scene that names no nodes. Every material is white, two-sided and unlit."""
+
+    _CODES = {5120: "b", 5121: "B", 5122: "h", 5123: "H", 5125: "I", 5126: "f"}
+
+    def __init__(self) -> None:
+        self.bin = bytearray()
+        self.json: dict = {
+            "asset": {"version": "2.0"},
+            "extensionsUsed": ["KHR_materials_unlit"],
+            "materials": [
+                {
+                    "pbrMetallicRoughness": {"baseColorFactor": [1, 1, 1, 1]},
+                    "doubleSided": True,
+                    "extensions": {"KHR_materials_unlit": {}},
+                }
+            ],
+            "accessors": [],
+            "bufferViews": [],
+            "meshes": [],
+            "nodes": [],
+        }
+
+    def data(self, rows, *, component: int = 5126, normalized: bool = False, indices: bool = False) -> int:
+        """An accessor of `rows` (tuples, or numbers for indices), each element padded to four
+        bytes as glTF asks of a vertex attribute."""
+        rows = [r if isinstance(r, (tuple, list)) else (r,) for r in rows]
+        across = len(rows[0])
+        size = struct.calcsize("<" + self._CODES[component] * across)
+        stride = size if indices else (size + 3) // 4 * 4
+        while len(self.bin) % 4:
+            self.bin.append(0)
+        start = len(self.bin)
+        for row in rows:
+            self.bin += struct.pack("<" + self._CODES[component] * across, *row)
+            self.bin += bytes(stride - size)
+        view = {"buffer": 0, "byteOffset": start, "byteLength": len(self.bin) - start}
+        if not indices and stride != size:
+            view["byteStride"] = stride
+        self.json["bufferViews"].append(view)
+        accessor = {
+            "bufferView": len(self.json["bufferViews"]) - 1,
+            "componentType": component,
+            "count": len(rows),
+            "type": {1: "SCALAR", 3: "VEC3", 4: "VEC4"}[across],
+        }
+        if normalized:
+            accessor["normalized"] = True
+        if across == 3 and not indices:
+            accessor["min"] = [min(r[a] for r in rows) for a in range(3)]
+            accessor["max"] = [max(r[a] for r in rows) for a in range(3)]
+        self.json["accessors"].append(accessor)
+        return len(self.json["accessors"]) - 1
+
+    def mesh(self, primitives: list[dict], **more) -> int:
+        for primitive in primitives:
+            primitive.setdefault("material", 0)
+        self.json["meshes"].append({"primitives": primitives, **more})
+        return len(self.json["meshes"]) - 1
+
+    def node(self, **said) -> int:
+        self.json["nodes"].append(said)
+        return len(self.json["nodes"]) - 1
+
+    def save(self, path: Path) -> Path:
+        self.json["buffers"] = [{"byteLength": len(self.bin)}]
+        text = json.dumps(self.json).encode()
+        text += b" " * (-len(text) % 4)
+        binary = bytes(self.bin) + bytes(-len(self.bin) % 4)
+        body = struct.pack("<II", len(text), 0x4E4F534A) + text + struct.pack("<II", len(binary), 0x004E4942) + binary
+        path.write_bytes(struct.pack("<III", 0x46546C67, 2, 12 + len(body)) + body)
+        return path
+
+
+def flat_model(corners, triangles) -> RawGltf:
+    """A model of plain triangles: `corners` as floats, one node, nothing to move them."""
+    model = RawGltf()
+    position = model.data([tuple(float(v) for v in c) for c in corners])
+    index = model.data([i for three in triangles for i in three], component=5125, indices=True)
+    model.node(mesh=model.mesh([{"attributes": {"POSITION": position}, "indices": index}]))
+    model.json["scenes"] = [{"nodes": [0]}]
+    return model
 
 
 # Models made by another program than the world's, in a folder of their own outside every world's.
@@ -1002,7 +1094,146 @@ class WorldJsonOfBefore(WorldCase):
 # -- round trips -----------------------------------------------------------------------------------
 
 
+def keyed_numbers(doc: str, clip_id: str, name: str) -> list[tuple[str, str]]:
+    """`(frame, number)` of each key of a keyed parameter of a clip, its easing left out."""
+    return re.findall(r"(\d+)f:([-0-9.]+)", re.search(rf" {name}=(\{{[^}}]*\}})", set_line(doc, clip_id)).group(1))
+
+
+def carried_world(out_dir: Path) -> tuple[World, WorldObject]:
+    """A world at 10 fps with a mesh `c` on a scaled, moving parent `p`, keyed off its parent's
+    keys and eased, which the SDK writes keyed on every frame of a stretch; and `c`."""
+    world = World(size=(320, 180), fps=10, duration_s=2.0, out_dir=out_dir)
+    box = Scene3D("box")
+    box.box((0.3, 0.3, 0.3))
+    parent = world.add_scene3d("p", box, height=0.2).set_scale(1.3)
+    child = world.add_scene3d("c", box, height=0.1, parent=parent)
+    for t, x, turn in ((0.0, -0.2, 0.0), (1.0, 0.1, 40.0), (2.0, 0.3, 90.0)):
+        parent.set_pose(x, 0.0, 0.2, rx=turn / 2, ry=turn, rz=turn, at=t)
+    for t in (0.0, 0.5, 2.0):
+        there = parent.effective_pose_at(t) @ SE3.from_kerf_euler_deg(10.0 + 20.0 * t, 20.0, 30.0, (0.1, 0.0, 0.0))
+        rx, ry, rz = there.to_kerf_euler_deg()
+        child.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+    child._pose_easing = {0: {"x": "ease-in"}, 5: {"x": "ease-out"}}
+    return world, child
+
+
 class RoundTrips(WorldCase):
+    def test_a_carried_object_keyed_between_its_keys_comes_back_as_it_was(self):
+        """A mesh on a moving parent, keyed off its parent's keys and eased, is written keyed on
+        every frame where the engine would otherwise carry it elsewhere than the world has it:
+        loading that and saving it, or reading it into the world that wrote it and saving that,
+        writes the same document, and the world keeps its own keys and easing."""
+        world, child = carried_world(self.tmp / "w")
+        world.save()
+        doc = world.out_dir / "project.kerf"
+        first = doc.read_text(encoding="utf-8")
+        self.assertGreater(first.count("f:"), 3 * 21, "the carried mesh is keyed between its keys")
+        loaded = World.load(world.out_dir)
+        assert_worlds_equal(world, loaded)
+        got = loaded._objects["c"]
+        self.assertEqual(got._pose_easing, child._pose_easing)
+        self.assertEqual([t for t, _ in got.delta_track], [t for t, _ in child.delta_track])
+        loaded.save()
+        self.assertEqual(doc.read_text(encoding="utf-8"), first)
+        world.sync_from_project(doc)
+        self.assertEqual(child._pose_easing, {0: {"x": "ease-in"}, 5: {"x": "ease-out"}})
+        self.assertEqual(len(child.delta_track), 3)
+
+    def test_an_edit_script_that_moves_a_carried_object_on_a_frame_keyed_for_its_parent_is_saved(self):
+        """An edit script that sets only `x` of a carried mesh, on a frame the SDK keyed only
+        because its parent carries it, is an edit: the next save writes the script's `x` there
+        and every other key as it was. A script that sets `x` as it was changes nothing."""
+        self.need_kerf()
+        world, _ = carried_world(self.tmp / "w")
+        doc = world.save()
+        first = doc.read_text(encoding="utf-8")
+        said_x = re.search(r" x=(\{[^}]*\})", set_line(first, "c")).group(1)
+        keys = re.findall(r"(\d+)f:([-0-9.]+)", said_x)
+        self.assertGreater(len(keys), 3)
+        script = self.tmp / "edit.kerf"
+        script.write_text(f"use main\nset c x={said_x}\n", encoding="utf-8")
+        world.sync_from_project(script)
+        world.save()
+        self.assertEqual(doc.read_text(encoding="utf-8"), first)
+
+        frame, was = keys[len(keys) // 2]
+        moved = str(round(float(was) + 0.05, 5))
+        script.write_text(f"use main\nset c x={said_x.replace(f' {frame}f:{was} ', f' {frame}f:{moved} ')}\n", encoding="utf-8")
+        world.sync_from_project(script)
+        world.save()
+        written = doc.read_text(encoding="utf-8")
+        self.assertEqual(keyed_numbers(written, "c", "x"), [(f, moved if f == frame else x) for f, x in keys])
+        for name in ("y", "z", "rotate_x", "rotate_y", "rotation"):
+            self.assertEqual(keyed_numbers(written, "c", name), keyed_numbers(first, "c", name), name)
+
+    def test_a_world_block_value_written_by_hand_that_cannot_be_read_loses_no_key(self):
+        """Where a carried object's line in the world block says its frames or easing in words
+        the SDK cannot read, it loads all the same, as if the line did not say them, and the
+        next save writes each of its keys where its document had it."""
+        self.need_kerf()
+        world, _ = carried_world(self.tmp / "w")
+        doc = world.save()
+        first = doc.read_text(encoding="utf-8")
+        has = re.search(r"^\s*has between=.*$", first, re.MULTILINE).group(0)
+        for said, hostile in (
+            ('between="', 'between="1.5,'),
+            ('between="', 'between="a,'),
+            ("easing=\"0:", "easing=\"x:"),
+            ("easing=\"0:x=ease-in", "easing=\"0:x=1e999,0,0,1"),
+            ("easing=\"0:x=ease-in", "easing=\"0:x=2,0,3,1"),
+            ("easing=\"0:x=ease-in", "easing=\"0:x=0.3,0,0.7,0_1"),
+            ('straight="', 'straight="0.5,'),
+        ):
+            with self.subTest(hostile=hostile):
+                self.assertIn(said, has)
+                doc.write_text(first.replace(has, has.replace(said, hostile, 1)), encoding="utf-8")
+                with self.assertWarnsRegex(RuntimeWarning, "object `c`.*cannot be read"):
+                    loaded = World.load(doc.parent)
+                loaded.save()
+                written = doc.read_text(encoding="utf-8")
+                for name in ("x", "y", "z", "rotate_x", "rotate_y", "rotation"):
+                    self.assertEqual(keyed_numbers(written, "c", name), keyed_numbers(first, "c", name), name)
+        # A frame said as a number, not as text, is read as that frame.
+        doc.write_text(first.replace(has, re.sub(r'between="[^"]*"', "between=12", has)), encoding="utf-8")
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = World.load(doc.parent)
+        self.assertEqual([str(w.message) for w in caught if "cannot be read" in str(w.message)], [])
+        self.assertEqual(set(loaded.obj("c")._said_between), {12})
+        loaded.save()
+        for name in ("x", "y", "z", "rotate_x", "rotate_y", "rotation"):
+            self.assertEqual(keyed_numbers(doc.read_text(encoding="utf-8"), "c", name), keyed_numbers(first, "c", name), name)
+
+    def test_a_chain_of_scaled_parents_keyed_together_saves_as_it_loads(self):
+        """A mesh carried two parents down, under parents that are scaled, every one of them
+        keyed at the same times: loading what was saved and saving it writes the same text,
+        and so does doing that again. So does a document whose world block has no line for the
+        mesh at the end of the chain (one added in an editor): its clip is written back as the
+        document has it."""
+        self.need_kerf()
+        root = self.tmp / "w"
+        w = World(size=(384, 216), fps=10, duration_s=2.0, out_dir=root)
+        box = Scene3D("box")
+        box.box((0.9, 0.25, 0.4))
+        a = w.add_scene3d("a", box, height=0.2).set_scale(1.4)
+        b = w.add_scene3d("b", box, height=0.1, parent=a).set_scale(0.6)
+        c = w.add_scene3d("c", box, height=0.16, parent=b)
+        for i in range(3):
+            t = float(i)
+            a.set_pose(-0.3 + 0.2 * i, 0.1 - 0.05 * i, 0.1 * i, rx=10 * i, ry=-20 * i, rz=50 * i, at=t)
+            there = a.effective_pose_at(t) @ SE3.from_kerf_euler_deg(30 * i, 15, -20 * i, (0.05, 0.1, 0.06))
+            b.set_pose(*there.t, rx=there.to_kerf_euler_deg()[0], ry=there.to_kerf_euler_deg()[1], rz=there.to_kerf_euler_deg()[2], at=t)
+            there = there @ SE3.from_kerf_euler_deg(-20 * i, 25 * i, 10, (0.12, -0.04, 0.03))
+            c.set_pose(*there.t, rx=there.to_kerf_euler_deg()[0], ry=there.to_kerf_euler_deg()[1], rz=there.to_kerf_euler_deg()[2], at=t)
+        doc = w.save()
+        first = doc.read_text(encoding="utf-8")
+        for cycle in (1, 2):
+            World.load(root).save()
+            self.assertEqual(doc.read_text(encoding="utf-8"), first, f"load -> save #{cycle}")
+        doc.write_text(re.sub(r"    object c [^\n]*\n(      [^\n]*\n)*", "", first), encoding="utf-8")
+        World.load(root).save()
+        self.assertEqual(set_line(doc.read_text(encoding="utf-8"), "c"), set_line(first, "c"))
+
     def test_random_worlds_come_back_equal_and_saving_them_again_changes_nothing(self):
         """For any world, `load(save(w))` equals `w`, and saving the loaded world changes no file."""
         for seed in range(150):
@@ -1313,6 +1544,46 @@ def _normal_zeros(value):
     return value
 
 
+def _lit(png: Path) -> set[tuple[int, int]]:
+    """The pixels of a matte `kerf frame --matte` wrote that are more than half on, as
+    `(x, y)`: an 8-bit grey, grey-and-alpha, RGB or RGBA PNG, read with the standard library."""
+    import struct
+    import zlib
+
+    data = png.read_bytes()
+    pos, chunks = 8, []
+    while pos < len(data):
+        (length,) = struct.unpack(">I", data[pos : pos + 4])
+        chunks.append((data[pos + 4 : pos + 8], data[pos + 8 : pos + 8 + length]))
+        pos += 12 + length
+    width, height, depth, color = struct.unpack(">IIBB", chunks[0][1][:10])
+    assert depth == 8 and color in (0, 2, 4, 6), (depth, color)
+    channels = {0: 1, 2: 3, 4: 2, 6: 4}[color]
+    raw = zlib.decompress(b"".join(body for kind, body in chunks if kind == b"IDAT"))
+    stride = width * channels
+    rows: list[bytearray] = []
+    prev = bytearray(stride)
+    for y in range(height):
+        kind, row = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1 : (y + 1) * (stride + 1)])
+        for i in range(stride):
+            left = row[i - channels] if i >= channels else 0
+            up = prev[i]
+            corner = prev[i - channels] if i >= channels else 0
+            if kind == 1:
+                row[i] = (row[i] + left) & 0xFF
+            elif kind == 2:
+                row[i] = (row[i] + up) & 0xFF
+            elif kind == 3:
+                row[i] = (row[i] + (left + up) // 2) & 0xFF
+            elif kind == 4:
+                p = left + up - corner
+                pa, pb, pc = abs(p - left), abs(p - up), abs(p - corner)
+                row[i] = (row[i] + (left if pa <= pb and pa <= pc else up if pb <= pc else corner)) & 0xFF
+        rows.append(row)
+        prev = row
+    return {(x, y) for y, row in enumerate(rows) for x in range(width) if row[x * channels] > 127}
+
+
 class WithKerf(WorldCase):
     def test_a_videos_cuts_flashes_and_beats_are_the_engines_reading(self):
         """`analyze_video_beats_and_cuts` computes nothing itself: it gives what `kerf index`
@@ -1346,6 +1617,468 @@ class WithKerf(WorldCase):
             self.assertAlmostEqual(onset, click, delta=0.03)
         self.assertEqual((read["duration_s"], read["fps"], read["frames"]), (4.0, 30.0, 120))
         self.assertGreater(read["bpm"], 0.0)
+
+    def test_a_models_point_is_where_the_engine_draws_it_through_a_scene_or_through_the_world(self):
+        """A red marker in a `Scene3D`, above, right of and toward the viewer from a white box
+        (glTF's axes), placed in a world with the box: `WorldObject.to_world` says where the
+        marker is in world units. The same marker as an object of its own, put at that place
+        through `World`, is drawn by the engine where the first was, `kerf world sheet` says
+        it is there, and the camera, set by its eye in world units, sees it there. In a frame
+        wider than tall, taller than wide, and square, at two scales."""
+        self.need_kerf()
+        if Image is None:
+            self.skipTest("Pillow is not installed: a frame cannot be read")
+        from kerf import Material
+
+        g = (0.9, 0.7, 0.3)
+        red = Material(color="#ff0000", unlit=True)
+
+        for size in ((320, 180), (180, 320), (240, 240)):
+            aspect = size[0] / size[1]
+            camera = CameraKey.from_eye((0.12, -0.04, -1.2), aspect, pan=4.0, tilt=-3.0)
+            for scale in (1.0, 1.5):
+                with self.subTest(size=size, scale=scale):
+                    scene = Scene3D("marked")
+                    scene.box(size=(1.0, 1.0, 1.0), mat=Material(color="#ffffff", unlit=True))
+                    scene.box(size=(0.25, 0.25, 0.25), pos=g, mat=red)
+                    through_scene = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"scene_{size[0]}_{scale}")
+                    through_scene.camera = WorldCamera([camera], aspect=through_scene.aspect)
+                    origin = (-0.1, 0.05, 0.6)
+                    marked = through_scene.add_scene3d("marked", scene, pos=origin, rot=(10.0, 25.0, 0.0), height=0.5)
+                    marked.set_material_mode("unlit_footage").set_scale(scale)
+                    place = marked.to_world(g)
+                    self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(marked.from_world(place), g)))
+                    # Any point of the model, at any time of an edited motion, comes back.
+                    roaming = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"roam_{size[0]}_{scale}")
+                    moving = roaming.add_scene3d("moving", marked.glb_path, pos=origin, rot=(10.0, 25.0, 0.0), height=0.5)
+                    moving.set_scale(scale)
+                    moving.offset_se3(0.2, -0.1, 0.3, rx=20.0, ry=-35.0, at=1.0)
+                    rng = random.Random(size[0] * 10 + int(scale * 10))
+                    for _ in range(50):
+                        p = (rng.uniform(-3, 3), rng.uniform(-3, 3), rng.uniform(-3, 3))
+                        t = rng.uniform(0.0, 1.0)
+                        back = moving.from_world(moving.to_world(p, t=t), t=t)
+                        self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(back, p)), (p, t, back))
+                    # glTF's up is the world's `-Y`: the marker is above the box's middle.
+                    self.assertLess(place[1], origin[1])
+                    through_scene.save()
+
+                    marker = Scene3D("marker")
+                    marker.box(size=(0.25, 0.25, 0.25), mat=red)
+                    middle, tall = marked._fit()
+                    through_world = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"world_{size[0]}_{scale}")
+                    through_world.camera = WorldCamera([camera], aspect=through_world.aspect)
+                    alone = through_world.add_scene3d("marker", marker, pos=place, rot=(10.0, 25.0, 0.0), height=0.25 * 0.5 * scale / tall)
+                    alone.set_material_mode("unlit_footage")
+                    through_world.save()
+
+                    sheets = [json.loads(self.kerf("world", "sheet", str(w.out_dir))) for w in (through_scene, through_world)]
+                    self.assertEqual(sheets[0]["objects"][0]["origin"], [round(v, 3) for v in origin])
+                    self.assertEqual(sheets[1]["objects"][0]["origin"], [round(v, 3) for v in place])
+                    # The box's middle stands where the clip's numbers, written to five decimals, put it.
+                    self.assertTrue(all(abs(a - b) < 1e-5 for a, b in zip(marked.to_world(middle), origin)))
+
+                    drawn_in_scene, drawn_alone = self.red_middle(through_scene.out_dir), self.red_middle(through_world.out_dir)
+                    self.assertLess(math.dist(drawn_in_scene, drawn_alone), 1.0)
+                    u, v, _ = camera.project(place, aspect)
+                    self.assertLess(math.dist((u * size[0], v * size[1]), drawn_in_scene), 0.01 * size[1] + 1.0)
+
+    def red_middle(self, folder: Path, at: int = 0) -> tuple[float, float]:
+        """The middle, in pixels, of what is drawn red in frame `at` of the project in `folder`."""
+        picture = Image.open(self.kerf_frame(folder, at)).convert("RGB")
+        pixels = picture.load()
+        xs, ys = [], []
+        for y in range(picture.height):
+            for x in range(picture.width):
+                r, gr, b = pixels[x, y]
+                if r > 150 and gr < 90 and b < 90:
+                    xs.append(x + 0.5)
+                    ys.append(y + 0.5)
+        self.assertGreater(len(xs), 50, f"no marker drawn in {folder}")
+        return (sum(xs) / len(xs), sum(ys) / len(ys))
+
+    def test_a_moving_models_point_between_keys_is_where_the_engine_draws_it(self):
+        """A model whose placed motion moves and turns over two seconds, with an edit keyed at
+        one second, is drawn between its keys where `WorldObject.to_world` says: on the path
+        the engine takes through the keys the world writes (a cubic through three), not the
+        placed motion and the edit eased each on its own. So is a model of its own motion on
+        a moving parent, itself on a scaled and turned parent: where the engine carries it
+        through each parent in turn; a model its physics moves has no such place. A red marker
+        of the model is drawn where the same marker, alone and turned as the model is turned
+        there, is drawn when put at that place, in a frame wider than tall and one taller than
+        wide."""
+        self.need_kerf()
+        if Image is None:
+            self.skipTest("Pillow is not installed: a frame cannot be read")
+        from kerf import Material, read_glb
+
+        g = (0.9, 0.7, 0.3)
+        red = Material(color="#ff0000", unlit=True)
+        scene = Scene3D("marked")
+        scene.box(size=(0.3, 0.3, 0.3), mat=Material(color="#ffffff", unlit=True))
+        scene.box(size=(0.25, 0.25, 0.25), pos=g, mat=red)
+        marker = Scene3D("marker")
+        marker.box(size=(0.25, 0.25, 0.25), mat=red)
+        plain = Scene3D("plain")
+        plain.box(size=(0.3, 0.3, 0.3), mat=Material(color="#ffffff", unlit=True))
+        for size in ((320, 180), (180, 320)):
+            aspect = size[0] / size[1]
+            camera = CameraKey.from_eye((0.0, 0.0, -1.4), aspect)
+            moving = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"moving_{size[0]}")
+            moving.camera = WorldCamera([camera], aspect=aspect)
+            marked = moving.add_scene3d("marked", scene, pos=(-0.2, 0.1, 0.4), rot=(10.0, 25.0, 0.0), height=0.35)
+            marked.set_material_mode("unlit_footage")
+            marked.base_track = [
+                (0.0, SE3.from_kerf_euler_deg(10.0, 25.0, 0.0, (-0.2, 0.1, 0.4))),
+                (2.0, SE3.from_kerf_euler_deg(-20.0, -35.0, 25.0, (0.25, -0.1, 0.9))),
+            ]
+            marked.offset_se3(0.05, 0.15, -0.15, rx=30.0, ry=20.0, at=1.0)
+            rig = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"rig_{size[0]}")
+            rig.camera = WorldCamera([camera], aspect=aspect)
+            base = rig.add_scene3d("base", plain, pos=(0.1, -0.05, 0.6), rot=(15.0, -30.0, 40.0), height=0.2).set_scale(1.3)
+            holder = rig.add_scene3d("holder", plain, height=0.2, parent=base).set_scale(0.8)
+            carried = rig.add_scene3d("carried", scene, height=0.35, parent=holder)
+            for obj in (base, holder):
+                # Nothing for the marker to hide behind.
+                obj.opacity = 0.0
+            for obj in (base, holder, carried):
+                obj.set_material_mode("unlit_footage")
+            for at, (x, y, z, rx, ry, rz) in (
+                (0.0, (-0.15, 0.1, 0.5, 0.0, 20.0, 10.0)),
+                (1.0, (0.05, 0.15, 0.6, -20.0, 10.0, 40.0)),
+                (2.0, (0.2, -0.05, 0.8, 35.0, -25.0, 70.0)),
+            ):
+                holder.set_pose(x, y, z, rx=rx, ry=ry, rz=rz, at=at)
+                there = holder.effective_pose_at(at) @ SE3.from_kerf_euler_deg(25.0 + 30.0 * at, -10.0, 5.0 * at, (0.1, 0.05 * at, -0.05))
+                rx, ry, rz = there.to_kerf_euler_deg()
+                carried.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=at)
+            # A model its physics moves is where the engine works out as it draws: no place.
+            fall = World(size=size, fps=24, duration_s=2.0, out_dir=self.tmp / f"fall_{size[0]}")
+            falling = fall.add_scene3d("falling", scene, height=0.35).set_collider("dynamic")
+            with self.assertRaises(ValueError):
+                falling.to_world(g)
+            moving.save()
+            rig.save()
+            least, most = read_glb(marked.glb_path).rest_bounds()
+            for model, world in ((marked, moving), (carried, rig)):
+                for frame in (6, 33):
+                    t = frame / 24
+                    place = model.to_world(g, t=t)
+                    # Which way the model's own axes point there, said as a turn of the world's.
+                    ways = []
+                    for axis, sign in ((0, 1.0), (1, -1.0), (2, -1.0)):
+                        step = list(g)
+                        step[axis] += 1.0
+                        d = [b - a for a, b in zip(place, model.to_world(step, t=t))]
+                        ways.append([sign * v / math.sqrt(sum(c * c for c in d)) for v in d])
+                    turn = SE3(R=tuple(tuple(ways[c][r] for c in range(3)) for r in range(3)), t=(0.0, 0.0, 0.0))
+                    for point in (g, (0.1, -0.2, 0.3)):
+                        self.assertLess(math.dist(model.from_world(model.to_world(point, t=t), t=t), point), 1e-9)
+                    alone = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"alone_{model.id}_{size[0]}_{frame}")
+                    alone.camera = WorldCamera([camera], aspect=aspect)
+                    tall = 0.25 * 0.35 * model.scale / (most[1] - least[1])
+                    put = alone.add_scene3d("marker", marker, pos=place, rot=turn.to_kerf_euler_deg(), height=tall)
+                    put.set_material_mode("unlit_footage")
+                    alone.save()
+                    with self.subTest(size=size, model=model.id, frame=frame):
+                        drawn = self.red_middle(world.out_dir, frame)
+                        self.assertLess(math.dist(drawn, self.red_middle(alone.out_dir)), 1.0)
+
+    def kerf_frame(self, folder: Path, at: int = 0) -> Path:
+        """Frame `at` of the project in `folder`, as `kerf frame` draws it."""
+        out = folder / f"frame_{at}.png"
+        self.kerf("frame", str(folder), "--at", f"{at}f", "--out", str(out))
+        return out
+
+    def drawn_box(self, folder: Path) -> tuple[tuple[int, int, int, int], int]:
+        """`((left, top, right, bottom), pixels)` of what is drawn on the black of the first
+        frame of the project in `folder`."""
+        picture = Image.open(self.kerf_frame(folder)).convert("L")
+        pixels = picture.load()
+        lit = [(x, y) for y in range(picture.height) for x in range(picture.width) if pixels[x, y] > 60]
+        self.assertGreater(len(lit), 100, f"nothing drawn in {folder}")
+        xs, ys = [x for x, _ in lit], [y for _, y in lit]
+        return (min(xs), min(ys), max(xs) + 1, max(ys) + 1), len(lit)
+
+    def test_the_box_a_model_is_fitted_into_is_the_engines(self):
+        """`GlbDocument.rest_bounds`, which `WorldObject.to_world` fits a model by, is the box of
+        the corners the engine reads at rest, wherever it reads them otherwise than a plain
+        triangle list does: strips and fans; morph targets at the node's weights, or else the
+        mesh's; whole numbers read as shares of the most they hold; a turn of length two, under
+        a parent placed by a matrix, in a scene that names no nodes, with a corner no triangle
+        uses; and a skin whose bones were bound elsewhere than they are, one corner on two
+        bones that turn differently. Each case's corners are worked out by hand, and the engine
+        draws the file just as it draws those corners written as plain triangles, in a frame
+        wider than tall and one taller than wide."""
+        self.need_kerf()
+        if Image is None:
+            self.skipTest("Pillow is not installed: a frame cannot be read")
+        from kerf import Material, read_glb
+
+        def strips_and_fans(path: Path) -> Path:
+            m = RawGltf()
+            triangle = m.data([(0, 0, 0), (0.2, 0, 0), (0, 0.2, 0)])
+            strip = m.data([(1, 0, 0), (1.4, 0, 0), (1, 0.5, 0), (1.4, 0.5, 0)])
+            fan = m.data([(-1, 1, 0), (-0.6, 1, 0), (-0.7, 1.4, 0), (-1, 1.6, 0)])
+            order = m.data([0, 1, 2, 3], component=5123, indices=True)
+            primitives = [
+                {"attributes": {"POSITION": triangle}},
+                {"attributes": {"POSITION": strip}, "indices": order, "mode": 5},
+                {"attributes": {"POSITION": fan}, "mode": 6},
+            ]
+            m.node(mesh=m.mesh(primitives))
+            m.json["scenes"] = [{"nodes": [0]}]
+            return m.save(path)
+
+        def morph_weights(path: Path) -> Path:
+            m = RawGltf()
+            square = m.data([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)])
+            moved = m.data([(0, 0, 0), (0, 0, 0), (0, 0, 0), (1, 1, 0)])
+            order = m.data([0, 1, 2, 1, 3, 2], component=5125, indices=True)
+            mesh = m.mesh([{"attributes": {"POSITION": square}, "indices": order, "targets": [{"POSITION": moved}]}], weights=[0.25])
+            m.node(mesh=mesh, weights=[1.0])
+            m.node(mesh=mesh, translation=[3, 0, 0])
+            m.json["scenes"] = [{"nodes": [0, 1]}]
+            return m.save(path)
+
+        def shares(path: Path) -> Path:
+            m = RawGltf()
+            floats = m.data([(0, 0, 0), (1, 0, 0), (0, 1, 0)])
+            bytes_ = m.data([(255, 255, 0), (255, 51, 0), (51, 255, 0)], component=5121, normalized=True)
+            shorts = m.data([(-32767, 0, 0), (0, -32767, 0), (-32768, -32767, 0)], component=5122, normalized=True)
+            m.node(mesh=m.mesh([{"attributes": {"POSITION": a}} for a in (floats, bytes_, shorts)]))
+            m.json["scenes"] = [{"nodes": [0]}]
+            return m.save(path)
+
+        def nodes(path: Path) -> Path:
+            m = RawGltf()
+            square = m.data([(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (5, 5, 0)])
+            order = m.data([0, 1, 2, 1, 3, 2], component=5125, indices=True)
+            mesh = m.mesh([{"attributes": {"POSITION": square}, "indices": order}])
+            m.node(children=[1], matrix=[2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 1, 0, 1])
+            m.node(mesh=mesh, rotation=[0, 0, 2, 2], translation=[0.5, 0, 0])
+            m.json["scene"] = 0
+            m.json["scenes"] = [{}]
+            return m.save(path)
+
+        def skin(path: Path) -> Path:
+            scene = Scene3D("bound")
+            moved_by = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.5, 0, 0, 1]
+            quarter_turn = [0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+            still = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+            scene.skinned_mesh(
+                [(1, 0, 0), (0, 1, 0), (2, 0, 0), (0, -1, 0)],
+                [1, 3, 0, 1, 0, 2],
+                joints=[(0, 0, 0, 0), (1, 0, 0, 0), (1, 2, 0, 0), (2, 0, 0, 0)],
+                weights=[(1, 0, 0, 0), (1, 0, 0, 0), (0.5, 0.5, 0, 0), (1, 0, 0, 0)],
+                joint_anchors=[(0, 0, 0)] * 3,
+                inverse_bind_matrices=[moved_by, quarter_turn, still],
+                mat=Material(color="#ffffff", unlit=True, double_sided=True),
+            )
+            return scene.save(path)
+
+        half = math.sqrt(0.5)
+        cases = {
+            # Every corner of the three, in the order the plain model lists them.
+            strips_and_fans: (
+                [(0, 0, 0), (0.2, 0, 0), (0, 0.2, 0), (1, 0, 0), (1.4, 0, 0), (1, 0.5, 0), (1.4, 0.5, 0)]
+                + [(-1, 1, 0), (-0.6, 1, 0), (-0.7, 1.4, 0), (-1, 1.6, 0)],
+                [(0, 1, 2), (3, 4, 5), (4, 6, 5), (7, 8, 9), (7, 9, 10)],
+            ),
+            # The first square's corner moved all the way, the second's a quarter, 3 across.
+            morph_weights: (
+                [(0, 0, 0), (1, 0, 0), (0, 1, 0), (2, 2, 0), (3, 0, 0), (4, 0, 0), (3, 1, 0), (4.25, 1.25, 0)],
+                [(0, 1, 2), (1, 3, 2), (4, 5, 6), (5, 7, 6)],
+            ),
+            shares: (
+                [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (1, 51 / 255, 0), (51 / 255, 1, 0), (-1, 0, 0), (0, -1, 0), (-1, -1, 0)],
+                [(0, 1, 2), (3, 4, 5), (6, 7, 8)],
+            ),
+            # A quarter turn about z and half across, then twice as large and one up; the corner
+            # at (5, 5) is in no triangle and the primitive tells no normals.
+            nodes: ([(1, 1, 0), (1, 3, 0), (-1, 1, 0), (-1, 3, 0)], [(0, 1, 2), (1, 3, 2)]),
+            # One bone moved half across, one turned a quarter, one still: the corner on the last
+            # two halfway is turned an eighth (the bones blend as dual quaternions).
+            skin: ([(1.5, 0, 0), (-1, 0, 0), (2 * half, 2 * half, 0), (0, -1, 0)], [(1, 3, 0), (1, 0, 2)]),
+        }
+        for make, (corners, triangles) in cases.items():
+            model = make(self.tmp / f"{make.__name__}.glb")
+            least = tuple(min(c[a] for c in corners) for a in range(3))
+            most = tuple(max(c[a] for c in corners) for a in range(3))
+            with self.subTest(case=make.__name__):
+                got = read_glb(model).rest_bounds()
+                # The file holds its numbers as 32-bit floats.
+                for ours, theirs in zip(got[0] + got[1], least + most):
+                    self.assertAlmostEqual(ours, theirs, delta=1e-6)
+            plain = flat_model(corners, triangles).save(self.tmp / f"{make.__name__}_plain.glb")
+            for size in ((320, 180), (180, 320)):
+                aspect = size[0] / size[1]
+                drawn = {}
+                for name, path in (("file", model), ("plain", plain)):
+                    world = World(size=size, fps=24, duration_s=1.0, out_dir=self.tmp / f"{make.__name__}_{name}_{size[0]}")
+                    world.camera = WorldCamera([CameraKey.from_eye((0.0, 0.0, -2.5), aspect)], aspect=aspect)
+                    obj = world.add_scene3d("model", path, pos=(0.05, -0.02, 0.0), rot=(0.0, 0.0, 0.0), height=0.3)
+                    obj.set_material_mode("unlit_footage")
+                    middle = tuple((a + b) / 2 for a, b in zip(least, most))
+                    with self.subTest(case=make.__name__, size=size, model=name):
+                        # The box's middle stands where the clip's numbers, written to five
+                        # decimals, put it.
+                        self.assertTrue(all(abs(a - b) < 1e-5 for a, b in zip(obj.to_world(middle), (0.05, -0.02, 0.0))))
+                    world.save()
+                    drawn[name] = self.drawn_box(world.out_dir)
+                with self.subTest(case=make.__name__, size=size):
+                    (box, count), (plain_box, plain_count) = drawn["file"], drawn["plain"]
+                    self.assertTrue(all(abs(a - b) <= 1 for a, b in zip(box, plain_box)), (box, plain_box))
+                    self.assertLess(abs(count - plain_count), 0.03 * plain_count, (count, plain_count))
+
+    def test_a_parented_mesh_is_drawn_where_the_world_composes_it_on_and_between_keys(self):
+        """A mesh with a parent is where the world puts it, `parent_world * child_local`: the
+        engine draws it on the very pixels it draws an object with no parent on, set at those
+        world poses in a world of its own, on its keys and between them, on wide, tall and
+        square frames, whether its parent moves, turning every way, or holds still, and when
+        that parent, tilted and panned, has a parent of its own that rolls."""
+        self.need_kerf()
+
+        def model(kind: str) -> Scene3D:
+            # Lopsided, so that a turn the world and the engine disagree on shows in its matte.
+            scene = Scene3D(kind)
+            scene.box((1.0, 0.3, 0.3), pos=(0.2, 0.0, 0.0))
+            scene.sphere(0.3, pos=(-0.4, 0.3, 0.2))
+            return scene
+
+        moving = [
+            (0.0, (-0.25, 0.05, 0.0), (0.0, 0.0, 0.0)),
+            (1.0, (0.15, -0.1, 0.3), (20.0, 35.0, 40.0)),
+            (2.0, (0.3, 0.1, -0.1), (-15.0, 60.0, 90.0)),
+        ]
+        still = [(0.0, (0.1, -0.05, 0.1), (25.0, 30.0, 50.0))]
+        local = SE3.from_kerf_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05))
+        between = SE3.from_kerf_euler_deg(60.0, 25.0, -10.0, (-0.1, 0.12, 0.08))
+        for size in ((320, 180), (180, 320), (240, 240)):
+            for name, parent_keys in (("moving", moving), ("still", still), ("nested", moving)):
+                with self.subTest(size=size, parent=name):
+                    folder = self.tmp / f"{name}_{size[0]}x{size[1]}"
+                    held = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
+                    free = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "free")
+                    outer = held.add_scene3d("rig", model("rig"), height=0.2)
+                    inner = held.add_scene3d("arm", model("arm"), height=0.1, parent=outer)
+                    parent = inner if name == "nested" else outer
+                    child = held.add_scene3d("thing", model("thing"), height=0.15, parent=parent)
+                    alone = free.add_scene3d("thing", model("thing"), height=0.15)
+                    # Its parents carry it but draw nothing, so that they hide none of it.
+                    outer.opacity = inner.opacity = 0.0
+                    for t, pos, rot in parent_keys:
+                        outer.set_pose(*pos, rx=rot[0], ry=rot[1], rz=rot[2], at=t)
+                        arm = outer.effective_pose_at(t) @ between
+                        arm_turn = arm.to_kerf_euler_deg()
+                        inner.set_pose(*arm.t, rx=arm_turn[0], ry=arm_turn[1], rz=arm_turn[2], at=t)
+                        there = parent.effective_pose_at(t) @ local
+                        rx, ry, rz = there.to_kerf_euler_deg()
+                        for obj in (child, alone):
+                            obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+                    held.save()
+                    free.save()
+                    for frame in (0, 5, 10, 15, 20):
+                        mattes = []
+                        for world in ("held", "free"):
+                            doc, out = folder / world / "project.kerf", folder / f"{world}_{frame}.png"
+                            self.kerf("frame", str(doc), "--at", f"{frame}f", "--matte", "thing", "--out", str(out))
+                            mattes.append(_lit(out))
+                        drawn, put = mattes
+                        self.assertGreater(len(put), 30, f"frame {frame}")
+                        self.assertGreater(
+                            len(drawn & put) / len(drawn | put),
+                            0.97,
+                            f"frame {frame}: {len(drawn)} px drawn against {len(put)} where the world puts it",
+                        )
+
+    def test_what_a_scaled_parent_carries_is_as_large_and_where_the_world_puts_it_and_a_title_turned_so(self):
+        """A parent's `scale` is its own size, as an object's is: a mesh and a 3D title it
+        carries are drawn on the very pixels a copy of them with no parent is drawn on, set at
+        their world poses in a world of their own, as large as their own `scale` and `size`
+        say; and a title is turned as the world turns it, under a parent turned every way. So is
+        a mesh two parents down, under a scaled mesh, whether the parent between is a mesh of a
+        scale of its own or a title. Each moves in what carries it as well, and is drawn where
+        its copy is on its keys and between them, a title keyed between its parent's keys too,
+        on wide, tall and square frames, whether the parent moves or holds still."""
+        self.need_kerf()
+
+        def model(kind: str) -> Scene3D:
+            scene = Scene3D(kind)
+            scene.box((1.0, 0.3, 0.3), pos=(0.2, 0.0, 0.0))
+            scene.sphere(0.3, pos=(-0.4, 0.3, 0.2))
+            return scene
+
+        moving = [
+            (0.0, (-0.25, 0.05, 0.0), (0.0, 0.0, 0.0)),
+            (1.0, (0.15, -0.1, 0.3), (20.0, 35.0, 40.0)),
+            (2.0, (0.3, 0.1, -0.1), (-15.0, 60.0, 90.0)),
+        ]
+        still = [(0.0, (0.1, -0.05, 0.1), (25.0, 30.0, 50.0))]
+        places = {
+            "thing": SE3.from_kerf_euler_deg(20.0, -35.0, 15.0, (0.22, 0.08, 0.05)),
+            "sign": SE3.from_kerf_euler_deg(-25.0, 40.0, 10.0, (-0.1, -0.15, 0.08)),
+        }
+        between = SE3.from_kerf_euler_deg(60.0, 25.0, -10.0, (-0.1, 0.12, 0.08))
+        for size in ((320, 180), (180, 320), (240, 240)):
+            for name, parent_keys in (("moving", moving), ("still", still)):
+                for target in ("thing", "sign", "deep", "under_sign"):
+                    with self.subTest(size=size, parent=name, carried=target):
+                        folder = self.tmp / f"{target}_{name}_{size[0]}x{size[1]}"
+                        held = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "held")
+                        free = World(size=size, fps=10.0, duration_s=2.0, out_dir=folder / "free")
+                        parent = held.add_scene3d("rig", model("rig"), height=0.2).set_scale(1.6)
+                        # Nothing to hide behind, which its copy with no parent does not have.
+                        parent.opacity = 0.0
+                        middle = None
+                        if target == "deep":
+                            middle = held.add_scene3d("arm", model("arm"), height=0.1, parent=parent).set_scale(0.7)
+                        elif target == "under_sign":
+                            middle = held.add_title("arm", "HELLO", size=0.3, parent=parent)
+                        if middle is not None:
+                            middle.opacity = 0.0
+                        if target == "sign":
+                            child = held.add_title("sign", "HELLO", size=0.3, parent=parent)
+                            alone = free.add_title("sign", "HELLO", size=0.3)
+                        else:
+                            child = held.add_scene3d(target, model("thing"), height=0.15, parent=middle or parent).set_scale(0.8)
+                            alone = free.add_scene3d(target, model("thing"), height=0.15).set_scale(0.8)
+                        for t, pos, rot in parent_keys:
+                            parent.set_pose(*pos, rx=rot[0], ry=rot[1], rz=rot[2], at=t)
+                            there = parent.effective_pose_at(t)
+                            if middle is not None:
+                                there = there @ between
+                                rx, ry, rz = there.to_kerf_euler_deg()
+                                middle.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+                            # Moving in what carries it, too.
+                            own = SE3.from_kerf_euler_deg(15.0 * t, -10.0 * t, 20.0 * t, (0.01 * t, -0.01 * t, 0.0))
+                            there = there @ places["sign" if target == "sign" else "thing"] @ own
+                            rx, ry, rz = there.to_kerf_euler_deg()
+                            for obj in (child, alone):
+                                obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=t)
+                        if target == "sign" and name == "moving":
+                            # A title keyed between its parent's keys, where the parent is on its
+                            # cubic path through all three.
+                            there = parent.effective_pose_at(0.5) @ places["sign"]
+                            rx, ry, rz = there.to_kerf_euler_deg()
+                            for obj in (child, alone):
+                                obj.set_pose(*there.t, rx=rx, ry=ry, rz=rz, at=0.5)
+                        held.save()
+                        free.save()
+                        frames = (0, 3, 5, 8, 10, 13, 15, 18, 20)
+                        for frame in frames if name == "moving" else (0,):
+                            mattes = []
+                            for world in ("held", "free"):
+                                doc, out = folder / world / "project.kerf", folder / f"{world}_{frame}.png"
+                                self.kerf("frame", str(doc), "--at", f"{frame}f", "--matte", target, "--out", str(out))
+                                mattes.append(_lit(out))
+                            drawn, put = mattes
+                            self.assertGreater(len(put), 30, f"frame {frame}")
+                            self.assertGreater(
+                                len(drawn & put) / len(drawn | put),
+                                0.97,
+                                f"frame {frame}: {len(drawn)} px drawn against {len(put)} where the world puts it",
+                            )
 
     def test_relight_puts_each_light_where_light_rig_puts_it_whatever_the_frames_shape(self):
         """`World.relight` and `Sequence.light_rig` place one rig: in a frame of any shape the
@@ -2093,6 +2826,85 @@ class PoseNumbers(unittest.TestCase):
         self.assertEqual(_fmt_value("optics.depth_fog", key="stdlib"), "optics.depth_fog")
 
 
+#: Frames of three shapes: one wider than tall, one taller than wide, and a square, which alone
+#: would hide a width taken for a height.
+SHAPES = ((1280, 720), (720, 1280), (720, 720))
+
+
+class WorldUnits(unittest.TestCase):
+    """The public API's places are in world units, and each other way of saying a place is
+    turned into them by one map whose inverse is exact: a camera clip's numbers (`x` in frame
+    widths, `z` from where the camera rests) and glTF's axes (`+Y` up, `+Z` toward the viewer)."""
+
+    def test_a_camera_keys_eye_is_in_world_units_and_round_trips_whatever_the_frames_shape(self):
+        rng = random.Random(17)
+        for size in SHAPES:
+            aspect = size[0] / size[1]
+            for case in range(200):
+                key = CameraKey(
+                    t=rng.uniform(0, 3),
+                    x=rng.uniform(-2, 2),
+                    y=rng.uniform(-2, 2),
+                    z=rng.uniform(-2, 2),
+                    pan=rng.uniform(-170, 170),
+                    tilt=rng.uniform(-80, 80),
+                    roll=rng.uniform(-170, 170),
+                    fov=rng.uniform(10, 120),
+                )
+                with self.subTest(size=size, case=case):
+                    eye = key.eye(aspect)
+                    self.assertEqual(eye, (key.x * aspect, key.y, key.z - kw.KERF_REST_DIST))
+                    self.assertEqual(key.to_se3(aspect).t, eye)
+                    self.assertEqual(key.basis(aspect)[0], eye)
+                    back = CameraKey.from_eye(eye, aspect, t=key.t, pan=key.pan, tilt=key.tilt, roll=key.roll, fov=key.fov)
+                    for name in ("x", "y", "z"):
+                        self.assertAlmostEqual(getattr(back, name), getattr(key, name), delta=1e-12)
+                    again = CameraKey.from_se3(key.to_se3(aspect), aspect, fov=key.fov, t=key.t)
+                    self.assertTrue(_pose_close(again.to_se3(aspect), key.to_se3(aspect), 1e-9))
+                    # A point the camera sees comes back from where it is seen.
+                    p = key.unproject(rng.uniform(0, 1), rng.uniform(0, 1), rng.uniform(0.2, 5), aspect)
+                    u, v, ahead = key.project(p, aspect)
+                    self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(key.unproject(u, v, ahead, aspect), p)))
+
+    def test_gltf_axes_turn_into_the_worlds_by_half_a_turn_that_is_its_own_inverse(self):
+        from kerf import gltf_to_world, world_to_gltf
+        from kerf.glb import gltf_quat_to_world, world_quat_to_gltf
+
+        x, y, z = (gltf_to_world(axis) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
+        # glTF's up is the world's up (`-Y`), its toward-the-viewer the world's toward (`-Z`), and
+        # the turn keeps handedness: x × y = z.
+        self.assertEqual((x, y, z), ((1.0, 0.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, -1.0)))
+        cross = (x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0])
+        self.assertEqual(cross, z)
+        self.assertIs(Scene3D.to_world, gltf_to_world)
+        self.assertIs(Scene3D.from_world, world_to_gltf)
+        def turned(q, v):
+            """`v` turned by the unit quaternion `q = (x, y, z, w)`."""
+            u, w = q[:3], q[3]
+            t = [2 * (u[1] * v[2] - u[2] * v[1]), 2 * (u[2] * v[0] - u[0] * v[2]), 2 * (u[0] * v[1] - u[1] * v[0])]
+            ut = [u[1] * t[2] - u[2] * t[1], u[2] * t[0] - u[0] * t[2], u[0] * t[1] - u[1] * t[0]]
+            return [v[a] + w * t[a] + ut[a] for a in range(3)]
+
+        rng = random.Random(19)
+        for case in range(300):
+            p = (rng.uniform(-9, 9), rng.uniform(-9, 9), rng.uniform(-9, 9))
+            q = [rng.gauss(0, 1) for _ in range(4)]
+            q = [v / math.sqrt(sum(c * c for c in q)) for v in q]
+            with self.subTest(case=case):
+                self.assertEqual(world_to_gltf(gltf_to_world(p)), p)
+                self.assertEqual(gltf_to_world(world_to_gltf(p)), p)
+                # A turn said in glTF's axes, said in the world's, turns the world's point where
+                # the glTF turn takes the glTF point: turning and then changing axes is changing
+                # axes and then turning.
+                there = gltf_to_world(turned(q, p))
+                here = turned(gltf_quat_to_world(q), gltf_to_world(p))
+                for a, b in zip(there, here):
+                    self.assertAlmostEqual(a, b, delta=1e-12)
+                back = turned(world_quat_to_gltf(q), world_to_gltf(p))
+                for a, b in zip(world_to_gltf(turned(q, p)), back):
+                    self.assertAlmostEqual(a, b, delta=1e-12)
+
+
 class KernelAuthoringTests(unittest.TestCase):
     def test_stdlib_catalog_constants_cover_all_32_unique_ids(self):
         from kerf import STDLIB_ALL, STDLIB_EFFECTS, STDLIB_FX, STDLIB_OPTICS, STDLIB_TRANSITIONS
@@ -2186,6 +2998,103 @@ class KernelAuthoringTests(unittest.TestCase):
         with self.assertRaises(DocumentError) as tr_err:
             compile_check("mix(a, b, unknown_var)", kind="transition", kerf_bin=kerf_bin)
         self.assertIn("unknown_var", str(tr_err.exception))
+
+    def test_the_kernel_surface_is_the_engines_catalog(self):
+        """`kerf.kernel` names every operator and standard-library kernel the engine's catalog
+        has, and no other: `KERNEL_OPS` is its operators, and the kernels of each kind are its
+        kernels of that kind. Where a `kerf` is found, its own `kerf contract kernel` says the
+        same as the module the SDK carries."""
+        from kerf import KERNEL_OPS, STDLIB_EFFECTS, STDLIB_OPTICS, STDLIB_SURFACE, STDLIB_TRANSITIONS
+        from kerf import _kernel_catalog as catalog
+
+        self.assertEqual(KERNEL_OPS, catalog.OPS)
+        by_kind = {"optics": STDLIB_OPTICS, "effect": STDLIB_EFFECTS, "transition": STDLIB_TRANSITIONS, "surface": STDLIB_SURFACE}
+        for kind, ids in by_kind.items():
+            self.assertEqual(sorted(ids), sorted(e[0] for e in catalog.STDLIB if e[1] == kind), kind)
+        self.assertEqual(sum(len(ids) for ids in by_kind.values()), len(catalog.STDLIB))
+        self.assertIn("surface", KERNEL_OPS)
+
+        try:
+            kerf_bin = _find_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+        said = json.loads(subprocess.run([kerf_bin, "contract", "kernel"], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(tuple(said["ops"]), catalog.OPS)
+        self.assertEqual(
+            [(e["id"], e["kind"], e["fx"], e["op"]) for e in said["stdlib"]],
+            [e[:4] for e in catalog.STDLIB],
+        )
+        self.assertEqual([p["name"] for p in said["fx"]["params"]], [p[0] for p in catalog.FX_PARAMS])
+        self.assertEqual([p["name"] for p in said["transition"]["params"]], [p[0] for p in catalog.TRANSITION_PARAMS])
+
+    def test_every_operator_and_kernel_of_the_catalog_is_written_as_the_engine_takes_it(self):
+        """Each operator of the catalog, and each of its standard-library kernels, made through
+        `kerf.kernel` (`Kernel.op`, `Kernel.stdlib`, `Transition.stdlib`) is a document the
+        engine takes; a surface shader is written with `op=surface`, on a mesh."""
+        from kerf import Kernel, Transition, compile_check
+        from kerf import _kernel_catalog as catalog
+
+        made = [(f"op {op}", Kernel.op(op)) for op in catalog.OPS]
+        for kernel_id, kind, _fx, op, _summary, _defaults in catalog.STDLIB:
+            spec = Transition.stdlib(kernel_id) if kind == "transition" else Kernel.stdlib(kernel_id)
+            if op == "surface":
+                self.assertEqual(spec.params, {"op": "surface", "stdlib": kernel_id})
+            made.append((kernel_id, spec))
+        try:
+            kerf_bin = _find_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+        for name, spec in made:
+            with self.subTest(name):
+                self.assertTrue(compile_check(spec, kerf_bin=kerf_bin)["ok"])
+
+    def test_a_surface_shader_written_in_python_draws_on_a_mesh(self):
+        """A surface shader made in Python (inline DSL, or a `surface.*` kernel) is taken by
+        `kerf check` and changes what `kerf frame` draws of a mesh: the inline one paints the
+        ball red, and a red Fresnel rim reddens its edge and leaves its middle."""
+        from kerf import DocumentError, Kernel, Project, compile_check
+
+        with self.assertRaises(ValueError):
+            Kernel.surface()
+        with self.assertRaises(ValueError):
+            Kernel.surface("vec4(1.0)", stdlib="surface.rim_fresnel")
+        with self.assertRaises(ValueError):
+            Kernel.surface(stdlib="grade.filmic")
+        try:
+            kerf_bin = _find_kerf_bin()
+        except FileNotFoundError:
+            self.skipTest("no `kerf` binary found: set KERF_BIN or build one with `cargo build -p kerf-cli`")
+        if Image is None:
+            self.skipTest("Pillow is not installed: a frame cannot be read")
+        with self.assertRaises(DocumentError) as refused:
+            compile_check("vec4(no_such_input, 1.0)", kind="surface", kerf_bin=kerf_bin)
+        self.assertIn("no_such_input", str(refused.exception))
+
+        with tempfile.TemporaryDirectory() as td:
+
+            def drawn(name: str, shader: Kernel | None):
+                proj = Project(name, dir=Path(td) / name, size=(160, 90))
+                seq = proj.sequence("main", rate=24)
+                seq.camera("cam", dur="24f")
+                seq.light("key", kind="point", x=-0.4, y=-0.5, z=-0.6, intensity=1.2, dur="24f", track="L1")
+                seq.light("amb", kind="ambient", intensity=0.4, dur="24f", track="L2")
+                ball = seq.mesh("ball", kind="ball", width=0.5, height=0.5, length=0.5, color="#808080", dur="24f")
+                if shader is not None:
+                    ball.fx(shader)
+                self.assertTrue(proj.check()["ok"])
+                return Image.open(proj.frame(Path(td) / f"{name}.png", at="6f")).convert("RGB")
+
+            plain = drawn("plain", None)
+            red = drawn("red", Kernel.surface("vec4(1.0, 0.0, 0.0, base_color.w)"))
+            rim = drawn("rim", Kernel.stdlib("surface.rim_fresnel", p0=2.0, p1=3.0, c0="#ff0000"))
+        middle, edge = (80, 45), (80, 24)
+        r, g, b = red.getpixel(middle)
+        self.assertGreater(r, 150)
+        self.assertLess(max(g, b), 20)
+        self.assertEqual(plain.getpixel(middle)[0], plain.getpixel(middle)[1])
+        self.assertLessEqual(abs(rim.getpixel(middle)[0] - plain.getpixel(middle)[0]), 3)
+        rr, rg, _ = rim.getpixel(edge)
+        self.assertGreater(rr - rg, 60)
 
     def test_look_bridge_feeds_rust_solver_results_into_python_kernel(self):
         import socket

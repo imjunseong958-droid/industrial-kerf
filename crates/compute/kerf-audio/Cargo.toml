@@ -1,0 +1,16 @@
+[package]
+name = "kerf-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "A program's sound mixed in Rust: sample-accurate envelopes, the audio effects, speed, and the bus graph"
+
+[dependencies]
+kerf-model = { path = "../../core/kerf-model" }
+
+[dev-dependencies]
+kerf-lang = { path = "../../core/kerf-lang" }
+
+[lints]
+workspace = true

@@ -607,7 +607,12 @@ impl KerfMcpRouter {
             &resolved,
             sequence.id.as_str(),
             "program-sound",
-            &json!({"from": from.flicks(), "to": to.flicks()}),
+            // What mixes the sound, and its version: another mixer is another sound.
+            &json!({
+                "from": from.flicks(),
+                "to": to.flicks(),
+                "mixer": kerf_engine::render::sound_mixer(),
+            }),
         )?;
         let sound = entry.path("sound.wav");
         if !entry.is_complete(&["sound.wav"]) {

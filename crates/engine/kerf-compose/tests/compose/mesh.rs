@@ -352,6 +352,38 @@ fn a_mesh_is_keyed_and_parented_as_a_clip_is() {
         "      set kind=ball width=0.2 height=0.2 length=0.2\n",
     );
     assert!(reach(&frame(carried, Pass::Ids))[0] > 160);
+    // Holding a rigid pose of its own between its keys (`geodesic=true`), it is carried across
+    // the frame all the same, and so it is past its last key.
+    let rigid = concat!(
+        "  track V1 video\n    clip rig gen=null@1 at=0f dur=24f\n      set x=0.25\n",
+        "  track V2 video\n    clip thing gen=mesh@1 at=0f dur=24f parent=rig\n",
+        "      set kind=ball width=0.2 height=0.2 length=0.2 y={0f:0 12f:0.01} geodesic=true\n",
+    );
+    assert!(reach(&frame_at(rigid, Pass::Ids, 6))[0] > 160);
+    assert!(reach(&frame_at(rigid, Pass::Ids, 18))[0] > 160);
+    // A parent that flips a picture across or down the frame flips it, rolled on the frame, as
+    // it flips one that holds no pose of its own: the same pixels, but for an edge's last bits.
+    for flip in ["scale_x=-1", "scale_y=-1", "scale_x=-1 rotation=30"] {
+        let under = |held: &str| {
+            let body = format!(
+                "  track V1 video\n    clip rig gen=null@1 at=0f dur=24f\n      set x=0.1 {flip}\n\
+                 \x20 track V2 video\n    clip thing gen=mesh@1 at=0f dur=24f parent=rig\n\
+                 \x20     set kind=car width=0.3 height=0.2 length=0.4 x=0.2 rotation=20{held}\n"
+            );
+            frame(&body, Pass::Ids)
+        };
+        let (plain, rigid) = (under(""), under(" geodesic=true"));
+        let there = (0..180)
+            .flat_map(|y| (0..320).map(move |x| (x, y)))
+            .filter(|&(x, y)| lit(&plain, x, y))
+            .count();
+        let apart = (0..180)
+            .flat_map(|y| (0..320).map(move |x| (x, y)))
+            .filter(|&(x, y)| lit(&plain, x, y) != lit(&rigid, x, y))
+            .count();
+        assert!(there > 1000, "{flip}: {there} pixels drawn");
+        assert!(apart <= 16, "{flip}: {apart} of {there} pixels apart");
+    }
     // Its opacity is its own, and at none it is not there.
     let clear = mesh("thing", 1, "kind=box opacity=0");
     assert_eq!(reach(&frame(&clear, Pass::Picture))[2], 0);
@@ -661,6 +693,362 @@ fn a_file_that_is_no_mesh_is_said_when_the_sequence_is_planned() {
     assert!(empty.contains("it has no triangles"), "{empty}");
     std::fs::write(folder.path().join("broken.glb"), b"glTF\x02\0\0\0").unwrap();
     assert!(from_file(folder.path(), "broken.glb", "", Pass::Picture).is_err());
+}
+
+/// A file whose accessor starts further into its buffer than any buffer goes is refused when
+/// the sequence is planned, and says so: it is not read, and it is no panic (an offset this
+/// large overflowed where the accessor's bytes were sought).
+#[test]
+fn a_file_whose_accessor_starts_past_any_buffer_is_said_when_the_sequence_is_planned() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let mut file = Writing::default();
+    let corners = [-1.0f32, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0];
+    let bytes: Vec<u8> = corners
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let points = file.accessor(&bytes, 5126, 3, ",\"byteOffset\":18446744073709551615");
+    file.glb(
+        folder.path(),
+        "far.glb",
+        &format!("{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}}}}]}}]"),
+    );
+    let refused = from_file(folder.path(), "far.glb", "", Pass::Picture)
+        .err()
+        .expect("a file whose accessor is past its bytes");
+    assert!(
+        refused.contains("clip `thing`") && refused.contains("cannot be read"),
+        "{refused}"
+    );
+}
+
+/// The sheet as a `.glb` named `name` in `folder`, with the views and accessors `change` says
+/// and the more of its primitive's JSON it gives, and what it draws, or why it does not.
+fn sheet_drawn(
+    folder: &std::path::Path,
+    name: &str,
+    change: impl FnOnce(&mut Writing) -> String,
+) -> Result<Frame, String> {
+    sheet_with(folder, name, |file| (change(file), String::new()))
+}
+
+/// [`sheet_drawn`], with the more of its mesh's JSON too.
+fn sheet_with(
+    folder: &std::path::Path,
+    name: &str,
+    change: impl FnOnce(&mut Writing) -> (String, String),
+) -> Result<Frame, String> {
+    let mut file = Writing::default();
+    let (points, indices) = file.sheet();
+    let (more, mesh) = change(&mut file);
+    file.glb(
+        folder,
+        name,
+        &format!(
+            "{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}},\"indices\":{indices}{more}}}]{mesh}}}]"
+        ),
+    );
+    posed(folder, name, "", "", Pass::Picture)
+        .map(|drawn| drawn.frame(Rate::FPS_24.time_of(3), 1.0))
+}
+
+/// A `.glb` is read by the bytes it has, as it always has been: one whose header says the
+/// wrong length or version draws as the file it is, and one whose chunks are not within its
+/// bytes, or that has no JSON, is refused.
+#[test]
+fn a_glb_is_drawn_by_the_bytes_it_has_whatever_its_header_says() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let twin = sheet_drawn(folder.path(), "sheet.glb", |_| String::new()).unwrap();
+    let whole = std::fs::read(folder.path().join("sheet.glb")).unwrap();
+    let json_end = 20 + u32::from_le_bytes(whole[12..16].try_into().unwrap());
+    let said = |at: usize, word: u32| {
+        let mut bytes = whole.clone();
+        bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        bytes
+    };
+    let drawn = |bytes: &[u8]| {
+        std::fs::write(folder.path().join("said.glb"), bytes).unwrap();
+        posed(folder.path(), "said.glb", "", "", Pass::Picture)
+            .map(|drawn| drawn.frame(Rate::FPS_24.time_of(3), 1.0))
+    };
+    for (what, bytes) in [
+        ("a length past its end", said(8, u32::MAX)),
+        (
+            "a length that ends before its buffer's chunk",
+            said(8, json_end),
+        ),
+        (
+            "a length that ends inside its buffer",
+            said(8, json_end + 12),
+        ),
+        ("a length short of its header and JSON", said(8, 4)),
+        ("version 1", said(4, 1)),
+    ] {
+        assert!(drawn(&bytes).as_ref() == Ok(&twin), "{what}");
+    }
+    for (what, bytes) in [
+        ("too short for a chunk", whole[..16].to_vec()),
+        ("its first chunk not JSON", said(16, 0)),
+        ("its JSON chunk past its end", said(12, u32::MAX)),
+        (
+            "its buffer's chunk past its end",
+            whole[..whole.len() - 1].to_vec(),
+        ),
+    ] {
+        let refused = drawn(&bytes).err().unwrap_or_else(|| panic!("{what} drew"));
+        assert!(refused.contains("cannot be read"), "{what}: {refused}");
+    }
+}
+
+/// An accessor is held to its buffer and not to its view, as it always has been: one longer
+/// than its view, of a view that runs past its buffer or says no length, or of no elements
+/// wherever it starts, draws as its conformant twin does.
+#[test]
+fn an_accessor_within_its_buffer_draws_as_its_twin_wherever_its_view_ends() {
+    let folder = tempfile::tempdir().expect("a folder");
+    // The sheet with a morph target of no corners, which moves it nowhere.
+    let none = |file: &mut Writing| {
+        let target = file.floats(3, &[]);
+        format!(",\"targets\":[{{\"POSITION\":{target}}}]")
+    };
+    let twin = sheet_drawn(folder.path(), "twin.glb", none).unwrap();
+    type Change = fn(&mut Writing) -> String;
+    let cases: [(&str, Change); 6] = [
+        ("an accessor longer than its view", |file| {
+            file.views[0] = "{\"buffer\":0,\"byteLength\":36}".into();
+            String::new()
+        }),
+        ("a view past its buffer", |file| {
+            file.views[0] = "{\"buffer\":0,\"byteLength\":4096}".into();
+            String::new()
+        }),
+        ("a view of no length", |file| {
+            file.views[0] = "{\"buffer\":0}".into();
+            String::new()
+        }),
+        ("an accessor of no elements past its view", |file| {
+            let target = file.floats(3, &[]);
+            file.accessors[target] = file.accessors[target].replace("}", ",\"byteOffset\":4096}");
+            format!(",\"targets\":[{{\"POSITION\":{target}}}]")
+        }),
+        (
+            "an accessor of no elements on a view past its buffer",
+            |file| {
+                let target = file.floats(3, &[]);
+                file.views[target] = "{\"buffer\":0,\"byteOffset\":4096,\"byteLength\":0}".into();
+                format!(",\"targets\":[{{\"POSITION\":{target}}}]")
+            },
+        ),
+        ("a conformant twin", |_| String::new()),
+    ];
+    for (what, change) in cases {
+        let drawn = sheet_drawn(folder.path(), "said.glb", change);
+        assert!(drawn.as_ref() == Ok(&twin), "{what}: {:?}", drawn.err());
+    }
+}
+
+/// Morph targets ask for no more than the file's bytes hold: a target that names no corners
+/// costs nothing however many there are, targets that read the same numbers are read once
+/// whatever their primitives are, and posing more of them than the reader before could hold
+/// is refused before it is begun.
+#[test]
+fn morph_targets_are_held_to_what_the_files_bytes_hold() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let twin = sheet_drawn(folder.path(), "twin.glb", |_| String::new()).unwrap();
+    let empty = sheet_with(folder.path(), "empty.glb", |_| {
+        let targets = vec!["{}"; 200_000].join(",");
+        let weights = vec!["1"; 200_000].join(",");
+        (
+            format!(",\"targets\":[{targets}]"),
+            format!(",\"weights\":[{weights}]"),
+        )
+    });
+    assert!(empty.as_ref() == Ok(&twin), "{:?}", empty.err());
+    // Thirty thousand corners, named by as many targets: read each, they would be 21 GB, and
+    // posed, 900 million additions a frame.
+    let mut file = Writing::default();
+    let corners: Vec<f32> = (0..90_000).map(|at| (at % 7) as f32).collect();
+    let points = file.floats(3, &corners);
+    let targets = vec![format!("{{\"POSITION\":{points}}}"); 30_000].join(",");
+    file.glb(
+        folder.path(),
+        "many.glb",
+        &format!(
+            "{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}},\"targets\":[{targets}]}}]}}]"
+        ),
+    );
+    let refused = posed(folder.path(), "many.glb", "", "", Pass::Picture)
+        .err()
+        .expect("thirty thousand targets of thirty thousand corners were read");
+    assert!(
+        refused.contains("its morph targets ask for more than can be posed"),
+        "{refused}"
+    );
+    // Ten thousand corners with no way they face told, so each triangle's corners are its
+    // own, and 52 targets that name one accessor of zeros, as a file whose targets are all
+    // zeros is left when its accessors that read the same are made one: drawn as with none.
+    for (name, targets) in [("one.glb", 52), ("one_twin.glb", 0)] {
+        let mut file = Writing::default();
+        let (points, _, indices) = grid(&mut file, 100);
+        let zeros = file.floats(3, &[0.0; 3 * 100 * 100]);
+        let targets = vec![format!("{{\"POSITION\":{zeros}}}"); targets].join(",");
+        file.glb(
+            folder.path(),
+            name,
+            &format!(
+                "{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}},\"indices\":{indices},\"targets\":[{targets}]}}]}}]"
+            ),
+        );
+    }
+    let drawn = |name: &str| {
+        posed(folder.path(), name, "", "", Pass::Picture)
+            .map(|drawn| drawn.frame(Rate::FPS_24.time_of(3), 1.0))
+    };
+    let one = drawn("one.glb");
+    assert!(
+        one.is_ok() && one == drawn("one_twin.glb"),
+        "{:?}",
+        one.err()
+    );
+    // Twenty parts of one mesh of a thousand corners, each a group of its triangles, sharing
+    // its corners, their faces and 52 targets, as three.js writes a mesh of many materials:
+    // drawn as the same parts with no targets are.
+    let parts = |file: &mut Writing, targets: usize| {
+        let (points, normals, indices) = grid(file, 32);
+        let targets: Vec<String> = (0..targets)
+            .map(|_| {
+                let target = file.floats(3, &[0.0; 3 * 32 * 32]);
+                format!("{{\"POSITION\":{target}}}")
+            })
+            .collect();
+        let part = format!(
+            "{{\"attributes\":{{\"POSITION\":{points},\"NORMAL\":{normals}}},\"indices\":{indices},\"targets\":[{}]}}",
+            targets.join(",")
+        );
+        format!(
+            "{SCENE},\"meshes\":[{{\"primitives\":[{}]}}]",
+            vec![part; 20].join(",")
+        )
+    };
+    for (name, targets) in [("parts.gltf", 52), ("parts_twin.gltf", 0)] {
+        let mut file = Writing::default();
+        let rest = parts(&mut file, targets);
+        file.gltf(folder.path(), name, &rest);
+    }
+    let parts = drawn("parts.gltf");
+    assert!(
+        parts.is_ok() && parts == drawn("parts_twin.gltf"),
+        "{:?}",
+        parts.err()
+    );
+    // A thousand corners with no way they face told, so each triangle's corners are its own,
+    // and 120 targets written as bytes, each a share of 127: drawn as the same with none, and
+    // where the first lifts the right half of its corners 127 shares, as where it lifts them
+    // 1 in floats.
+    let lift: Vec<f32> = (0..32 * 32)
+        .flat_map(|corner| [0.0, if corner % 32 < 16 { 0.0 } else { 1.0 }, 0.0])
+        .collect();
+    for (name, targets, up) in [
+        ("bytes.gltf", 120, 0),
+        ("bytes_twin.gltf", 0, 0),
+        ("bytes_moved.gltf", 120, 127),
+        ("bytes_floats.gltf", 120, 1),
+    ] {
+        let mut file = Writing::default();
+        let (points, _, indices) = grid(&mut file, 32);
+        let targets: Vec<String> = (0..targets)
+            .map(|target| {
+                let up = if target == 0 { up } else { 0 };
+                if up == 1 {
+                    return format!("{{\"POSITION\":{}}}", file.floats(3, &lift));
+                }
+                let lifted: Vec<u8> = (0..32 * 32)
+                    .flat_map(|corner| [0, if corner % 32 < 16 { 0 } else { up }, 0, 0])
+                    .collect();
+                let view = file.view(&lifted);
+                file.views[view] = file.views[view].replace("}", ",\"byteStride\":4}");
+                file.accessors.push(format!(
+                    "{{\"bufferView\":{view},\"componentType\":5120,\"normalized\":true,\"count\":1024,\"type\":\"VEC3\"}}"
+                ));
+                format!("{{\"POSITION\":{}}}", file.accessors.len() - 1)
+            })
+            .collect();
+        file.gltf(
+            folder.path(),
+            name,
+            &format!(
+                "{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}},\"indices\":{indices},\"targets\":[{}]}}],\"weights\":[1]}}]",
+                targets.join(",")
+            ),
+        );
+    }
+    let bytes = drawn("bytes.gltf");
+    assert!(
+        bytes.is_ok() && bytes == drawn("bytes_twin.gltf"),
+        "{:?}",
+        bytes.err()
+    );
+    let moved = drawn("bytes_moved.gltf");
+    assert!(
+        moved.is_ok() && moved != bytes && moved == drawn("bytes_floats.gltf"),
+        "{:?}",
+        moved.err()
+    );
+    // The same lift, named by 52 targets at weights 1/64 to 52/64, on triangles whose corners
+    // are each their own: one accessor named by all is drawn as 52 that each hold it.
+    let weights: Vec<String> = (1..=52).map(|at| format!("{}", at as f64 / 64.0)).collect();
+    for (name, shared) in [("lift_one.gltf", true), ("lift_each.gltf", false)] {
+        let mut file = Writing::default();
+        let (points, _, indices) = grid(&mut file, 32);
+        let one = file.floats(3, &lift);
+        let targets: Vec<String> = (0..52)
+            .map(|_| {
+                let target = if shared { one } else { file.floats(3, &lift) };
+                format!("{{\"POSITION\":{target}}}")
+            })
+            .collect();
+        file.gltf(
+            folder.path(),
+            name,
+            &format!(
+                "{SCENE},\"meshes\":[{{\"primitives\":[{{\"attributes\":{{\"POSITION\":{points}}},\"indices\":{indices},\"targets\":[{}]}}],\"weights\":[{}]}}]",
+                targets.join(","),
+                weights.join(",")
+            ),
+        );
+    }
+    let lifted = drawn("lift_one.gltf");
+    assert!(
+        lifted.is_ok() && lifted != bytes && lifted == drawn("lift_each.gltf"),
+        "{:?}",
+        lifted.err()
+    );
+}
+
+/// A sheet of `n` by `n` corners, 2 across and 1 up, facing the viewer: the accessors of its
+/// corners, the way they face, and its triangles.
+fn grid(file: &mut Writing, n: usize) -> (usize, usize, usize) {
+    let mut corners = Vec::new();
+    for row in 0..n {
+        for column in 0..n {
+            let (x, y) = (column as f32 / (n - 1) as f32, row as f32 / (n - 1) as f32);
+            corners.extend([2.0 * x - 1.0, y, 0.0]);
+        }
+    }
+    let mut triangles = Vec::new();
+    for row in 0..n - 1 {
+        for column in 0..n - 1 {
+            let at = (row * n + column) as u16;
+            let (right, up) = (at + 1, at + n as u16);
+            triangles.extend([at, right, up + 1, at, up + 1, up]);
+        }
+    }
+    let facing: Vec<f32> = (0..n * n).flat_map(|_| [0.0, 0.0, 1.0]).collect();
+    (
+        file.floats(3, &corners),
+        file.floats(3, &facing),
+        file.shorts(&triangles),
+    )
 }
 
 #[test]

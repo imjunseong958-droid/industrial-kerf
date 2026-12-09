@@ -677,4 +677,44 @@ mod tests {
             assert_eq!(interpolate(&p, &q, 0.5).px.len(), w * h * 4);
         }
     }
+
+    /// A picture of hashed blobs moved by `(dx, dy)`, its light and coverage from `seed`.
+    fn blobs(w: usize, h: usize, dx: f32, dy: f32, seed: u32) -> Image {
+        let mut img = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let (u, v) = (x as f32 - dx, y as f32 - dy);
+                let cell = |s: u32| {
+                    crate::hash_noise(
+                        (u.floor() as i64).div_euclid(5) as u32,
+                        (v.floor() as i64).div_euclid(4) as u32,
+                        seed * 4 + s,
+                    )
+                };
+                let a = 0.3 + 0.7 * cell(3);
+                let i = (y * w + x) * 4;
+                img.px[i..i + 4].copy_from_slice(&[2.0 * cell(0) * a, cell(1) * a, cell(2) * a, a]);
+            }
+        }
+        img
+    }
+
+    /// The in-between frames are, bit for bit, the ones kerf-draw's copy drew before it moved
+    /// here (retime=flow footage, and the frames the GPU flow is checked against, stay as they
+    /// were). The frames are wider than [`WORK_W`], so the flow runs on a reduced picture.
+    #[test]
+    fn in_between_frames_are_the_ones_drawn_before() {
+        let digest = |img: &Image| {
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for v in &img.px {
+                for b in v.to_bits().to_le_bytes() {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            h
+        };
+        let (a, b) = (blobs(700, 260, 0.0, 0.0, 6), blobs(700, 260, 4.5, -2.0, 6));
+        assert_eq!(digest(&interpolate(&a, &b, 0.25)), 0x5a6b_1667_31e1_eab1);
+        assert_eq!(digest(&interpolate(&a, &b, 0.5)), 0x7bb0_852f_5512_8dd8);
+    }
 }

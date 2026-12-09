@@ -267,27 +267,45 @@ fn geodesic_camera(
     Some(cam)
 }
 
-/// Evaluate a `gen=mesh@1` clip's rigid 6-DOF pose along shortest $SE(3)$ geodesics (or a $C^1$
-/// cumulative cubic Hermite spline when `cubic=true` and `key_times.len() >= 3`) when
-/// `geodesic=true` is enabled.
-fn geodesic_mesh_plane(
-    scene: &Scene,
+/// The rigid 6-DOF pose a `gen=mesh@1` clip holds of its own when it says `geodesic=true`, at
+/// `time` of the clip, in a world of `cw` × `ch` pixels from the frame's middle: between two of
+/// its keys along the shortest $SE(3)$ geodesic (or a $C^1$ cumulative cubic Hermite spline when
+/// `cubic=true` and it keys three or more moments), and anywhere else, on a key, before its first
+/// and after its last, and with fewer than two keys, as its numbers say. `None` for a clip that
+/// holds no such pose. With the pose, whether `time` is strictly between two keys: only there is
+/// it other than what its numbers say.
+pub(super) fn mesh_pose(
     clip: &Clip,
-    size: (f64, f64),
-    placement: &Placement,
-) -> Option<Plane> {
+    time: Time,
+    (cw, ch): (f64, f64),
+) -> Option<(kerf_geom::lie::Se3, bool)> {
     if !is_generator(clip, "mesh") {
         return None;
     }
     let def = Catalog::builtin().fx("mesh");
-    let at = placement.at();
-    if !matches!(
-        generated(def, clip, "geodesic", at),
-        Some(Value::Bool(true))
-    ) {
+    let flag = |name: &str| {
+        let Content::Generator { params, .. } = &clip.content else {
+            return false;
+        };
+        let value = match params.get(name) {
+            Some(param) => Some(param.value_at(time)),
+            None => def.and_then(|d| d.find(name)).map(|d| d.default.clone()),
+        };
+        matches!(value, Some(Value::Bool(true)))
+    };
+    if !flag("geodesic") {
         return None;
     }
-    let time = placement.time();
+    let pose_at = |t_clip: Time| -> kerf_geom::lie::Se3 {
+        let own = |name: &str| number(&param(clip, name).value_at(t_clip));
+        let rot = kerf_geom::lie::Quat::from_euler_yxz_deg(
+            own("rotate_x"),
+            own("rotate_y"),
+            own("rotation"),
+        );
+        let trans = [own("x") * cw, own("y") * ch, own("z") * ch];
+        kerf_geom::lie::Se3::new(rot, trans)
+    };
     let mut key_times: Vec<Time> = Vec::new();
     for name in ["x", "y", "z", "rotate_x", "rotate_y", "rotation"] {
         if let Param::Animated(keys) = param(clip, name) {
@@ -298,18 +316,15 @@ fn geodesic_mesh_plane(
     }
     key_times.sort_unstable();
     key_times.dedup();
-    if key_times.len() < 2 {
-        return None;
-    }
     let next_idx = key_times.partition_point(|&t| t <= time);
-    let (Some(left_idx), Some(&t1)) = (next_idx.checked_sub(1), key_times.get(next_idx)) else {
-        return None;
+    let between = next_idx
+        .checked_sub(1)
+        .and_then(|left| Some((key_times[left], *key_times.get(next_idx)?)))
+        .filter(|&(t0, t1)| (t1 - t0).flicks() > 0);
+    let Some((t0, t1)) = between else {
+        return Some((pose_at(time), false));
     };
-    let t0 = key_times[left_idx];
     let span = (t1 - t0).flicks() as f64;
-    if span <= 0.0 {
-        return None;
-    }
     let raw_t = ((time - t0).flicks() as f64 / span).clamp(0.0, 1.0);
     let mut interp = kerf_model::Interp::Linear;
     for name in ["rotate_x", "rotate_y", "rotation", "x", "y", "z"] {
@@ -321,19 +336,7 @@ fn geodesic_mesh_plane(
         }
     }
     let alpha = interp.curve(raw_t);
-    let (cw, ch) = (scene.camera.center.0 * 2.0, scene.camera.height);
-    let pose_at = |t_clip: Time| -> kerf_geom::lie::Se3 {
-        let own = |name: &str| number(&param(clip, name).value_at(t_clip));
-        let rot = kerf_geom::lie::Quat::from_euler_yxz_deg(
-            own("rotate_x"),
-            own("rotate_y"),
-            own("rotation"),
-        );
-        let trans = [own("x") * cw, own("y") * ch, own("z") * ch];
-        kerf_geom::lie::Se3::new(rot, trans)
-    };
-    let cubic = matches!(generated(def, clip, "cubic", at), Some(Value::Bool(true)));
-    let pose = if cubic && key_times.len() >= 3 {
+    let pose = if flag("cubic") && key_times.len() >= 3 {
         let keys: Vec<(f64, kerf_geom::lie::Se3)> = key_times
             .iter()
             .map(|&kt| (kt.seconds(), pose_at(kt)))
@@ -347,6 +350,20 @@ fn geodesic_mesh_plane(
     } else {
         pose_at(t0).interpolate(&pose_at(t1), alpha)
     };
+    Some((pose, time > t0))
+}
+
+/// Where a `gen=mesh@1` clip that holds a rigid pose of its own ([`mesh_pose`]) is in the world,
+/// its parents having taken it as one rigid thing.
+fn geodesic_mesh_plane(
+    scene: &Scene,
+    clip: &Clip,
+    size: (f64, f64),
+    placement: &Placement,
+) -> Option<Plane> {
+    let time = placement.time();
+    let (cw, ch) = (scene.camera.center.0 * 2.0, scene.camera.height);
+    let (pose, _) = mesh_pose(clip, time, (cw, ch))?;
     let (base, _) = lifted(
         &placement.to_output,
         size,
@@ -370,16 +387,22 @@ fn geodesic_mesh_plane(
     let mut across = times(rx, len_x * sx_sign);
     let mut down = times(ry, len_y * sy_sign);
     let mut middle = pose.trans;
-    let mut origin = minus(
+    // Its parents take it as one rigid thing, each in turn as it takes a camera or a light: its
+    // middle where they move a point, and its sides turned as they turn. Across the frame they
+    // move it as they move any clip, not only in depth, so a parent's `x`, `y` and `rotation`
+    // move it as much as its `z`, `rotate_x` and `rotate_y` do; for parents at their own size
+    // that is `outermost · … · parent · pose` in SE(3). Its sides are already as long as a
+    // parent's `scale` makes them (`to_output` holds it), so they are only turned here, and
+    // flipped where a parent flips a picture.
+    if let Some(rig) = scene.rigged.get(&clip.id) {
+        across = rig.side(across);
+        down = rig.side(down);
+        middle = rig.point(middle);
+    }
+    let origin = minus(
         minus(middle, times(across, size.0 / 2.0)),
         times(down, size.1 / 2.0),
     );
-    if let Some(carried) = scene.carried.get(&clip.id) {
-        across = carried.apply_vec(across);
-        down = carried.apply_vec(down);
-        middle = carried.apply(middle);
-        origin = carried.apply(origin);
-    }
     let perpendicular = cross(across, down);
     Some(Plane {
         origin,
@@ -708,6 +731,9 @@ pub(super) struct Scene {
     /// one thing with them, turned about places in the world and moved back, which keeps every
     /// length and every angle of it.
     carried: HashMap<Id, Affine3>,
+    /// How its parents move each parented clip in depth, by the clip, if it holds a rigid pose of
+    /// its own (`geodesic=true` on a mesh): each in turn takes it as one rigid thing ([`Rigid`]).
+    rigged: HashMap<Id, Rigid>,
     /// Deterministic `kerf-sim` poses and twists (in frame heights) for `physics=dynamic` clips.
     pub(super) simulated: HashMap<Id, (kerf_geom::lie::Se3, kerf_geom::lie::Twist)>,
     /// Deterministic `kerf-sim` DEC deformed vertex buffers for `physics=cloth` clips.
@@ -1042,8 +1068,9 @@ impl Scene {
         let (eye, forward) = (seen_by.eye, seen_by.forward);
         // Every clip in depth that shows, on a track that shows or not: an effect may read a
         // hidden one. What is on one parent goes where it takes all of it, worked out once.
-        let mut taken: HashMap<&Id, Option<Affine3>> = HashMap::new();
+        let mut taken: HashMap<&Id, (Option<Affine3>, Rigid)> = HashMap::new();
         let mut carried = HashMap::new();
+        let mut rigged = HashMap::new();
         let mut materials = HashMap::new();
         for shown in sequence.tracks.iter().flat_map(|track| &track.shown) {
             let clip = &shown.plan.clip;
@@ -1069,12 +1096,18 @@ impl Scene {
             if simulated.contains_key(&clip.id) {
                 continue;
             }
-            let by = *taken
+            let (by, rig) = taken
                 .entry(parent)
-                .or_insert_with(|| carried_by(&sequence.taken_by_parents(clip, at)));
+                .or_insert_with(|| {
+                    let taken = sequence.taken_by_parents(clip, at);
+                    let rigid = sequence.rigid_by_parents(clip, at, per, height);
+                    (carried_by(&taken), rigid)
+                })
+                .clone();
             if let Some(by) = by {
                 carried.insert(clip.id.clone(), by);
             }
+            rigged.insert(clip.id.clone(), rig);
         }
         // Where the camera's own line meets the plane at that `z`, or straight across from it on a
         // camera looking along the plane.
@@ -1093,6 +1126,7 @@ impl Scene {
             focus,
             aperture: read("aperture", 0.0) * height,
             carried,
+            rigged,
             simulated,
             simulated_surfaces,
             materials,
@@ -1228,6 +1262,7 @@ impl Scene {
             focus: self.focus,
             aperture: 0.0,
             carried: self.carried.clone(),
+            rigged: self.rigged.clone(),
             simulated: self.simulated.clone(),
             simulated_surfaces: self.simulated_surfaces.clone(),
             materials: self.materials.clone(),

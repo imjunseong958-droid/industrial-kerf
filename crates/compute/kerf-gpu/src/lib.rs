@@ -17,6 +17,7 @@
 
 use kerf_color::{HdrOutput, InputTransform};
 use kerf_draw::{Affine, Blend, Image, Landing, Rect};
+use kerf_raster::EwaFootprint;
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2027,7 +2028,7 @@ impl<'a> Frame<'a> {
 
     /// `from` on the way to `to`, a picture of its size, `along` of the way: two frames of
     /// footage cross-faded, as a moment between them shows them
-    /// (`kerf_raster::flow::mix`).
+    /// (`kerf_raster::flow::mix_rgba_slices`).
     pub fn between(&mut self, from: Picture, to: &Picture, along: f32) -> Picture {
         let gpu = self.gpu;
         let uniforms = Uniforms {
@@ -2930,8 +2931,8 @@ impl<'a> Frame<'a> {
     ///
     /// - At unit or magnifying scale (`lambda_max <= 1 + 1e-4`), reduces identically to
     ///   [`Self::composite`].
-    /// - Under isotropic or anisotropic minification, selects mip level
-    ///   `l = floor(0.5 * log2(max(lambda_min, 1)))` via `halve` and filters along the pushforward
+    /// - Under isotropic or anisotropic minification, halves [`EwaFootprint::halvings`] times
+    ///   via `halve` and filters along the pushforward
     ///   major eigenvector with up to 8 normalized Gaussian taps (`Σ w_i = 1.0`), eliminating
     ///   moiré on 4K downscales and steep perspective tilts.
     pub fn composite_ewa(
@@ -2943,33 +2944,20 @@ impl<'a> Frame<'a> {
         opacity: f32,
         mode: Blend,
     ) -> Picture {
-        let Some(inv) = m.inverse() else {
+        let Some(footprint) = EwaFootprint::of(m) else {
             return canvas;
         };
-        let (ux, uy, vx, vy) = (inv.a, inv.c, inv.b, inv.d);
-        let ga = ux * ux + vx * vx;
-        let gb = ux * uy + vx * vy;
-        let gc = uy * uy + vy * vy;
-        let half_tr = 0.5 * (ga + gc);
-        let diff = 0.5 * (ga - gc);
-        let disc = (diff * diff + gb * gb).sqrt();
-        let lambda_max = (half_tr + disc).max(0.0);
-        let lambda_min = (half_tr - disc).max(0.0);
-        if lambda_max <= 1.0 + 1e-4 {
+        if !footprint.minifies() {
             return self.composite(canvas, source, m, rect, opacity, mode);
         }
-        let mip_target = (0.5 * lambda_min.max(1.0).log2()).floor().clamp(0.0, 6.0) as u32;
         let mut cur_m = *m;
         let mut cur_rect = rect;
         let mut mip_pic: Option<Picture> = None;
         let gpu = self.gpu;
-        for _ in 0..mip_target {
+        for _ in 0..footprint.halvings((source.w as usize, source.h as usize)) {
             let (sw, sh) = mip_pic
                 .as_ref()
                 .map_or((source.w, source.h), |p| (p.w, p.h));
-            if sw < 4 || sh < 4 {
-                break;
-            }
             let src_view = mip_pic
                 .as_ref()
                 .map_or_else(|| source.view.clone(), |p| p.view.clone());
@@ -5871,7 +5859,7 @@ mod tests {
         //    variance scaling with target sigma across large radii (16, 32, 64 px).
         let img = test_picture(160, 120, 0.17);
         for &sigma in &[12.0f32, 28.0] {
-            let cpu = pyramid::dual_kawase_blur_cpu(&img, sigma, true);
+            let cpu = kerf_raster::pyramid::dual_kawase_blur(&img, sigma, true);
             let mut f = gpu.frame();
             let p = f.image(&img);
             let blurred = f.dual_kawase_blur(p, sigma, true).expect("kawase blur");
@@ -5932,14 +5920,15 @@ mod tests {
         //      dense O(r^2) 2D PSF ground truth
         //    - Preserves constant premultiplied color identically (< 1e-5)
         let (anamo_k, aw, ah) = pyramid::anamorphic_bokeh_psf(9.0, 4.0, 0.45, 0.35);
-        let psf_anamo = pyramid::LowRankPsf::decompose(&anamo_k, aw, ah, 3).expect("svd anamo");
+        let psf_anamo =
+            kerf_raster::pyramid::LowRankPsf::decompose(&anamo_k, aw, ah, 3).expect("svd anamo");
         assert!((psf_anamo.dc_sum() - 1.0).abs() < 1e-5);
         assert!(
             psf_anamo.energy_captured > 0.92,
             "low energy capture: {}",
             psf_anamo.energy_captured
         );
-        let cpu_lr = pyramid::convolve_low_rank_psf_cpu(&img, &psf_anamo, true);
+        let cpu_lr = kerf_raster::pyramid::convolve_low_rank_psf(&img, &psf_anamo, true);
         let cpu_2d = pyramid::convolve_2d_psf_cpu(&img, &anamo_k, aw, ah, true);
         let mut fp = gpu.frame();
         let pp = fp.image(&img);
@@ -5950,8 +5939,9 @@ mod tests {
         assert_close(&gpu_psf, &cpu_lr.px, 2e-4, "svd psf gpu vs cpu low-rank");
         assert_close(&gpu_psf, &cpu_2d.px, 2.5e-2, "svd psf gpu vs dense 2d");
 
-        let (hex_k, hw, hh) = pyramid::polygonal_bokeh_psf(7.0, 6, 0.25);
-        let psf_hex = pyramid::LowRankPsf::decompose(&hex_k, hw, hh, 3).expect("svd hex");
+        let (hex_k, hw, hh) = kerf_raster::pyramid::polygonal_bokeh_psf(7.0, 6, 0.25);
+        let psf_hex =
+            kerf_raster::pyramid::LowRankPsf::decompose(&hex_k, hw, hh, 3).expect("svd hex");
         assert!((psf_hex.dc_sum() - 1.0).abs() < 1e-5);
         assert!(psf_hex.energy_captured > 0.95);
         let mut fh = gpu.frame();

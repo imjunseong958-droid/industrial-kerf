@@ -7,7 +7,6 @@ pub mod dual;
 pub mod egraph;
 pub mod ir;
 pub mod program;
-pub mod spatial;
 pub mod stdlib;
 
 use std::ops::{Add, Div, Mul, Neg, Sub};

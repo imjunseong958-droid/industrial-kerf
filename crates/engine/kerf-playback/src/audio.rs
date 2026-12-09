@@ -2,7 +2,7 @@ use crate::loudness::{peak_and_rms, LoudnessMeter, LEVEL_FLOOR_DB};
 use crate::mix::{Mixer, Resampler, CHANNELS};
 use crate::timeline::PlaybackTimeline;
 use crate::{ClockSource, Levels, PlaybackError};
-use kerf_core::program::{ProgramSound, SAMPLE_RATE};
+use kerf_core::program::SAMPLE_RATE;
 use kerf_model::Id;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -666,7 +666,7 @@ struct AudioWorker {
     /// The audio tracks soloed, and the sound they mix (all of it when
     /// none is).
     solo: Vec<Id>,
-    sounds: Arc<[ProgramSound]>,
+    sounds: Option<kerf_audio::Program>,
     /// The program's level and loudness, measured as it is mixed.
     levels: LevelTap,
     loudness: Option<LoudnessMeter>,
@@ -962,7 +962,7 @@ impl AudioWorker {
                 return;
             };
             self.resampler = resampler;
-            self.mixer = Some(Mixer::new(Arc::clone(&self.sounds), self.position));
+            self.mixer = Some(Mixer::new(self.sounds.as_ref(), self.position));
             self.loudness = Some(LoudnessMeter::new(SAMPLE_RATE, CHANNELS));
             self.levels.clear();
         }

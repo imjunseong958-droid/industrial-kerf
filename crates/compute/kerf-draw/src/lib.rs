@@ -20,7 +20,6 @@
 pub mod blend;
 pub mod color;
 pub mod effect;
-pub mod flow;
 pub mod image;
 pub mod mask;
 pub mod source;

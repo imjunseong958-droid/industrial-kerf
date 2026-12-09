@@ -267,6 +267,7 @@ fn default_folder() -> Option<PathBuf> {
 /// one drew. A file is there whole or not at all: an encoder writes under
 /// another name, in `<root>/<stamp>/making`, and the file is renamed when the
 /// encoder ends well. Past a size limit the least recently joined go.
+#[derive(Clone, Debug)]
 pub struct Kept {
     root: PathBuf,
     folder: PathBuf,
@@ -336,22 +337,22 @@ impl Kept {
         Ok(path)
     }
 
+    /// Whether something is kept as `name`, without marking it as read.
+    pub fn has(&self, name: &str, extension: &str) -> bool {
+        self.path(name, extension).is_file()
+    }
+
+    /// Where an encoder writes, and a render keeps what it makes for itself while it runs:
+    /// what is left there once it is stale goes when the folder is tidied.
+    fn making_folder(&self) -> PathBuf {
+        self.folder.join("making")
+    }
+
     /// Put out the least recently joined stretches past the size limit, but
     /// none of `joined`, which a render has just used; and what older Kerfs
     /// and stopped encoders left behind.
     pub fn tidy(&self, joined: &[PathBuf]) {
-        let old = |path: &Path| {
-            std::fs::metadata(path)
-                .and_then(|data| data.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age > STALE)
-        };
-        let listed = |folder: &Path| -> Vec<PathBuf> {
-            std::fs::read_dir(folder)
-                .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-                .unwrap_or_default()
-        };
+        let old = stale;
         for other in listed(&self.root) {
             if other != self.folder && other.is_dir() && old(&other) {
                 // Tidying is best effort: what stays is tried again by the next render.
@@ -387,6 +388,108 @@ impl Kept {
             }
         }
     }
+}
+
+/// Whether `path` was last changed longer ago than [`STALE`].
+fn stale(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|data| data.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > STALE)
+}
+
+fn listed(folder: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(folder)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default()
+}
+
+/// A folder for the files a render writes for itself, a program's mixed sound and the media's
+/// decoded sound, which go when it is done with them: beside what `cache` keeps, where it
+/// keeps anything, and `sound` in Kerf's cache folder otherwise; `None` where neither can be
+/// made. They are as large as an hour of sound is, 1.4 GB, more than a system's temporary
+/// folder holds where it is memory. What a stopped render left goes once it is stale: tidied
+/// with the rest of what is kept, or here.
+pub fn scratch_folder(cache: &CacheFolder) -> Option<PathBuf> {
+    if let Some(kept) = Kept::open(cache) {
+        return Some(kept.making_folder());
+    }
+    let folder = kerf_paths::cache_dir()?.join("sound");
+    std::fs::create_dir_all(&folder).ok()?;
+    for file in listed(&folder) {
+        let ours = file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("kerf-"));
+        if ours && stale(&file) {
+            // Best effort: what stays is tried again by the next render.
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+    Some(folder)
+}
+
+/// How renders and the sound made for them in this process have decoded media's sound for the
+/// mixer, a block of ten seconds at a time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoundDecodes {
+    /// Decodes of a file from its start, each an FFmpeg, and the blocks read from them.
+    pub streams: u64,
+    pub streamed: u64,
+    /// Blocks decoded on their own, each an FFmpeg.
+    pub sought: u64,
+    /// The decodes from a start running now, and the most that ever ran at once.
+    pub open: u64,
+    pub most_open: u64,
+    /// Where nothing is kept, the scratch files made for decoded sound, one for each file
+    /// decoded from its start that has blocks to keep, and the bytes written to them.
+    pub scratch_files: u64,
+    pub scratch_bytes: u64,
+}
+
+static SCRATCH_FILES: AtomicU64 = AtomicU64::new(0);
+static SCRATCH_BYTES: AtomicU64 = AtomicU64::new(0);
+static STREAMS: AtomicU64 = AtomicU64::new(0);
+static STREAMED: AtomicU64 = AtomicU64::new(0);
+static SOUGHT: AtomicU64 = AtomicU64::new(0);
+static OPEN: AtomicU64 = AtomicU64::new(0);
+static MOST_OPEN: AtomicU64 = AtomicU64::new(0);
+
+/// [`SoundDecodes`] so far.
+pub fn sound_decodes() -> SoundDecodes {
+    SoundDecodes {
+        streams: STREAMS.load(Ordering::Relaxed),
+        streamed: STREAMED.load(Ordering::Relaxed),
+        sought: SOUGHT.load(Ordering::Relaxed),
+        open: OPEN.load(Ordering::Relaxed),
+        most_open: MOST_OPEN.load(Ordering::Relaxed),
+        scratch_files: SCRATCH_FILES.load(Ordering::Relaxed),
+        scratch_bytes: SCRATCH_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+pub(crate) fn count_stream_opened() {
+    STREAMS.fetch_add(1, Ordering::Relaxed);
+    let open = OPEN.fetch_add(1, Ordering::Relaxed) + 1;
+    MOST_OPEN.fetch_max(open, Ordering::Relaxed);
+}
+
+pub(crate) fn count_stream_closed() {
+    OPEN.fetch_sub(1, Ordering::Relaxed);
+}
+
+pub(crate) fn count_streamed() {
+    STREAMED.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn count_sought() {
+    SOUGHT.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn count_scratch(files: u64, bytes: u64) {
+    SCRATCH_FILES.fetch_add(files, Ordering::Relaxed);
+    SCRATCH_BYTES.fetch_add(bytes, Ordering::Relaxed);
 }
 
 #[cfg(test)]

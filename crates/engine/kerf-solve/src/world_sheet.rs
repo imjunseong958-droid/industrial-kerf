@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use kerf_geom::glb;
 use kerf_geom::lie::{Quat, Se3};
 use kerf_geom::place::Lens;
 use kerf_lang::legacy::{is_anchor_id, lift_world_anchor, AnchorFile, Lifted};
@@ -880,41 +881,15 @@ fn read_glb_json(path: &Path) -> Result<Option<Value>> {
 
 /// The JSON chunk of a binary glTF of `length` bytes, which a `.glb` starts with: 12 bytes of
 /// header (`glTF`, version 2, the file's length), then the chunk's own length and kind, then
-/// the chunk. Nothing past it is read.
+/// the chunk ([`glb::json_length`]). Nothing past it is read.
 fn json_chunk(file: &mut impl Read, length: u64) -> std::result::Result<Vec<u8>, String> {
-    const HEADER: usize = 20;
-    const JSON: u32 = 0x4E4F_534A;
-    if length < HEADER as u64 {
-        return Err(format!(
-            "its {length} bytes are too few for a `.glb`'s header and JSON chunk"
-        ));
+    if length < glb::HEAD as u64 {
+        return Err(glb::Error::TooShort { length }.to_string());
     }
-    let mut header = [0u8; HEADER];
+    let mut header = [0u8; glb::HEAD];
     file.read_exact(&mut header)
         .map_err(|error| format!("its header: {error}"))?;
-    let word = |at: usize| {
-        u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
-    };
-    if &header[..4] != b"glTF" {
-        return Err("it is not a `.glb`: it does not start with `glTF`".to_owned());
-    }
-    let (version, total, chunk, kind) = (word(4), u64::from(word(8)), word(12), word(16));
-    if version != 2 {
-        return Err(format!("it is glTF version {version}, and only 2 is read"));
-    }
-    if total > length {
-        return Err(format!(
-            "it is cut short: its header says {total} bytes and it has {length}"
-        ));
-    }
-    if kind != JSON {
-        return Err("its first chunk is not JSON".to_owned());
-    }
-    if HEADER as u64 + u64::from(chunk) > total {
-        return Err(format!(
-            "its JSON chunk of {chunk} bytes runs past its end at {total}"
-        ));
-    }
+    let chunk = glb::json_length(&header, length).map_err(|error| error.to_string())?;
     let mut json = vec![0u8; chunk as usize];
     file.read_exact(&mut json)
         .map_err(|error| format!("its JSON chunk: {error}"))?;
