@@ -2,8 +2,11 @@
 `contract` test writes from its types): this server reads what Kerf sends and answers as Kerf
 reads it. A change to either side alone fails one test or the other."""
 import json
+import math
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -215,6 +218,132 @@ class PosteriorV2ContractTest(unittest.TestCase):
         opened = service.open(asked)
         self.assertEqual(set(opened), set(CONTRACT_V2["session_opened"]))
         self.assertEqual(set(service.close(opened["session_id"])), set(CONTRACT_V2["session_closed"]))
+
+
+def _kerf_binary():
+    """The `kerf` to run: `KERF_BIN`, else one Cargo built for this checkout, else on the path."""
+    if os.environ.get("KERF_BIN"):
+        return os.environ["KERF_BIN"]
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+    targets = [os.environ.get("CARGO_TARGET_DIR"), os.path.join(root, "target")]
+    for target in filter(None, targets):
+        for profile in ("debug", "release"):
+            found = os.path.join(target, profile, "kerf")
+            if os.access(found, os.X_OK):
+                return found
+    return shutil.which("kerf")
+
+
+# Six frames, a cut after the third: a room the scene is inside, a box, a ball that moves, and a
+# camera that moves and then another.
+_SCENE = """kerf 1
+project name="pack"
+sequence s1 rate=24 size=64x36 audio=48000
+  track V1 video
+    clip room gen=mesh@1 at=0f dur=6f role=shell
+      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa
+  track V2 video
+    clip crate gen=mesh@1 at=0f dur=6f
+      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733 rotate_y=30
+  track V3 video
+    clip orb gen=mesh@1 at=0f dur=6f
+      set kind=ball width=0.3 length=0.3 height=0.3 color=#44aa66 x={0f:0.1 5f:0.3} z={0f:0.2 5f:0.5}
+  track V4 video
+    clip key gen=light@1 at=0f dur=6f
+      set kind=directional x=1 y=-1 z=0.5 intensity=1.5
+  track V5 video
+    clip cam1 gen=camera@1 at=0f dur=3f
+      set x={0f:-0.05 2f:0.05} pan={0f:-5 2f:5} fov=50
+    clip cam2 gen=camera@1 at=3f dur=3f
+      set x=0.2 y=-0.1 z=0.1 pan=-15 tilt=-10 fov=45
+"""
+
+
+@unittest.skipUnless(_kerf_binary(), "no kerf binary: build it with `cargo build -p kerf-cli`, or set KERF_BIN")
+class PackedByKerfTest(unittest.TestCase):
+    """A `.kpb2` file `kerf posterior pack` writes reads here as the catalog says, and what this
+    reader finds in it is what Kerf found."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        cls.document = os.path.join(cls.dir, "project.kerf")
+        with open(cls.document, "w", encoding="utf-8") as file:
+            file.write(_SCENE)
+
+    def kerf(self, *args, fails=False):
+        done = subprocess.run([_kerf_binary(), *args], capture_output=True, text=True, timeout=600,
+                              env={**os.environ, "KERF_GPU": "0"})
+        if fails:
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            return None
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def packed(self, name, *args):
+        out = os.path.join(self.dir, name)
+        report = self.kerf("posterior", "pack", self.document, "--cpu", "-o", out, *args)
+        with open(out, "rb") as file:
+            written = file.read()
+        self.assertEqual(report["bytes"], len(written))
+        container = kpb2.parse(written, "file")
+        container.verify_hashes()
+        return report, container, written
+
+    def test_each_tensor_is_the_catalogs_and_the_frames_follow_the_shots(self):
+        report, container, _ = self.packed("plain.kpb2", "--frames", "0..6")
+        catalog = {row["name"]: row for row in CONTRACT_V2["catalog"]}
+        frames, (width, height) = report["frames"], report["size"]
+        self.assertEqual((frames, width, height), (6, 64, 36))
+        self.assertEqual([entry["name"] for entry in container.entries], report["tensors"])
+        for entry in container.entries:
+            row = catalog[entry["name"]]
+            self.assertEqual(entry["dtype"], row["dtype"], entry["name"])
+            self.assertEqual(entry["shape"], [frames, height, width, row["channels"]], entry["name"])
+        names = {entry["name"] for entry in container.entries}
+        for row in CONTRACT_V2["catalog"]:
+            if row["required"] and row["stream"] in ("photometric", "geometric"):
+                self.assertIn(row["name"], names)
+        stream_c = container.manifest["stream_c"]
+        self.assertEqual([c["clock"]["continuity"] for c in stream_c],
+                         ["seek", "continuous", "continuous", "cut", "continuous", "continuous"])
+        self.assertEqual([c["clock"]["shot_id"] for c in stream_c], ["cam1"] * 3 + ["cam2"] * 3)
+        # Where a pixel sees no surface it is that of no mesh, at no depth and no place.
+        depth, ids, world = container.values("depth"), container.values("entity_id"), container.values("world_xyz")
+        seen = {entry["inst_id"] for c in stream_c for entry in c["entities"]}
+        self.assertTrue(seen)
+        for pixel, (far, which) in enumerate(zip(depth, ids)):
+            if which == 0:
+                self.assertEqual(far, math.inf)
+                self.assertTrue(all(math.isnan(v) for v in world[pixel * 3:pixel * 3 + 3]))
+            else:
+                self.assertIn(which, seen)
+                self.assertTrue(0 < far < math.inf)
+        path = os.path.join(self.dir, "plain.kpb2")
+        inspected = self.kerf("posterior", "inspect", "--verify", path)
+        self.assertEqual((inspected["frames"], inspected["size"]), (frames, [width, height]))
+        # A file changed after it was written is refused, with a failing exit.
+        with open(path, "rb") as file:
+            changed = bytearray(file.read())
+        changed[-100] ^= 0x01
+        with open(path, "wb") as file:
+            file.write(changed)
+        self.kerf("posterior", "inspect", "--verify", path, fails=True)
+
+    def test_a_held_out_frame_is_judged_here_as_kerf_judged_it(self):
+        report, container, _ = self.packed("held.kpb2", "--holdout", "anchors=near2,seed=7,exposure=0.75,patch=8")
+        here = kpb2.verify_cross_time_holdout(container)
+        self.assertEqual(here, {"targets": 6, "observed": report["observed"], "unobserved": report["unobserved"]})
+        self.assertGreater(here["observed"], 0)
+        kerf = self.kerf("posterior", "inspect", "--verify", os.path.join(self.dir, "held.kpb2"))
+        self.assertEqual(kerf["cross_time_holdout"], here)
+        # An unobserved pixel is one no other frame saw, and no frame is its own observation.
+        sources = container.values("obs_source_frame")
+        precision = container.values("precision")
+        pixels = len(sources) // 6
+        for at, source in enumerate(sources):
+            self.assertNotEqual(source, at // pixels)
+            self.assertEqual(precision[at] > 0, source >= 0)
 
 
 if __name__ == "__main__":

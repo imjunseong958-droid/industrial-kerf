@@ -484,12 +484,27 @@ kerf posterior contract           # the protocol as this kerf speaks it, as JSON
 kerf posterior check              # what the server serves, and where it reads a tensor differently
 kerf posterior probe              # a small scene with a cut through it, every observed pixel checked
 kerf posterior inspect shot.kpb2  # a .kpb2 file's tensors, hashes and holdout checked
+kerf posterior inspect --verify shot.kpb2   # also: each frame keeps what it observes
+kerf posterior pack shot.kerf --frames 0..48 --scale 0.5 -o shot.kpb2   # frames as training data
+kerf posterior pack shot.kerf --holdout anchors=near2,seed=7,exposure=0.75 -o held.kpb2
 ```
 
 `--provider <name>` picks one where there are several. `services/kerf-gen`
 serves Posterior v2 under `/v2` beside its generation API, with a reference
 model, `kerf-reference`; `kerf_gen.kpb2.Kpb2Dataset` reads `.kpb2` training
 files through a memory map.
+
+`kerf posterior pack` needs no provider, key or network. It writes the
+engine's own numbers: the picture as linear light (no gamma, clamp or tone
+map) and, per pixel, the surface the camera sees. A document's world is in
+frame heights and the catalog's lengths are metres, so lengths are multiplied
+by `--metres-per-frame-height` (1 unless said), which the file records. Where a
+pixel sees no surface, `depth` is `+inf`, `entity_id` 0, and the places,
+normals and motion NaN. With `--holdout`, each target frame's observations
+(`footage_rgb`, `obs_source_frame`) are only what other frames saw of it,
+reprojected through each mesh's own motion and checked against their depth;
+`target_rgb` is the frame as the engine drew it, and pixels no other frame saw
+are left unobserved.
 
 `services/kerf-gen` is Kerf's own server: the standard library's HTTP server,
 one request at a time on one GPU, with keys kept as their SHA-256 alone. It
