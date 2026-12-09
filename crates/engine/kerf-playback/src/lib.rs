@@ -25,6 +25,7 @@ mod timeline;
 
 pub use drawn::{drawing_settled, Drawers, OnFrame};
 pub use loudness::LEVEL_FLOOR_DB;
+pub use mix::live_mix;
 
 pub use timeline::{
     preview_plan, preview_plan_for, preview_plan_for_with_catalog, CaptionCue, ClipKind,

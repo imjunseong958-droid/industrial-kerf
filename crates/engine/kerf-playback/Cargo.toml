@@ -36,9 +36,7 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_System_Com
 
 [dev-dependencies]
 kerf-lang = { path = "../../core/kerf-lang" }
-kerf-media = { path = "../kerf-media" }
 kerf-model = { path = "../../core/kerf-model" }
-kerf-render = { path = "../kerf-render" }
 tempfile.workspace = true
 
 [lints]
