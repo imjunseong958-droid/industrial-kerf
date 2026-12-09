@@ -895,10 +895,6 @@ impl FrameBuffer {
         })
     }
 
-    /// How this picture lands in a `w` × `h` one through `m` using mip-assisted anisotropic EWA
-    /// matching `kerf_gpu::Frame::composite_ewa`: halves `floor(0.5 * log2(max(lambda_min, 1)))`
-    /// times (clamped to `0..=6`, stopping at `< 4` px), falling back identically to
-    /// [`Self::placement`] when `lambda_max <= 1.0001`.
     /// The picture at half its size, each pixel the mean of four, preserving [`Self::encoding`].
     pub fn downsample2(&self) -> Self {
         let (w, h) = ((self.w / 2).max(1), (self.h / 2).max(1));
