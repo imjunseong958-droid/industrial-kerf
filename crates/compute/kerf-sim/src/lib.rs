@@ -11,11 +11,14 @@
 //!   smooth $SE(3)$ tracking-camera planner for agent-directed scenes.
 //! - [`variational`]: incremental-potential formulation bridging `WorldSpec` to pluggable
 //!   [`kerf_oracle::PhysicsOptimizer`] solvers (including NeDO-compatible guarded minimizers).
+//! - [`surface`]: Discrete Exterior Calculus (DEC) variational soft-surface stretch/bi-Laplacian
+//!   bending and implicit heat-flow smoothing built on [`kerf_geom::dec::CotangentOperator`].
 
 pub mod avoid;
 pub mod cache;
 pub mod director;
 pub mod solver;
+pub mod surface;
 pub mod variational;
 pub mod world;
 
@@ -23,6 +26,11 @@ pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
 pub use cache::WorldTimeline;
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
+pub use surface::{
+    build_surface_variational_problem, smooth_surface_heat, solve_surface_step_pcg,
+    step_surface_variational, SurfaceMeshSpec, SurfacePin, SurfaceState, SurfaceVariationalEnergy,
+    MIN_SURFACE_COMPLIANCE,
+};
 pub use variational::{build_variational_problem, step_world_variational, WorldVariationalEnergy};
 pub use world::{
     Collider, Constraint, ParticleFieldSpec, RigidBody, SimParticle, TriangleMeshCollider,

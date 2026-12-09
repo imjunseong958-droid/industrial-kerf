@@ -850,7 +850,7 @@ impl Mesh {
         self.part_index_of(triangle).map(|i| &self.parts[i])
     }
 
-    /// Interpolated per-vertex [`KernelDomain::Surface`] linear RGB color at barycentric `shares`
+    /// Interpolated per-vertex `KernelDomain::Surface` linear RGB color at barycentric `shares`
     /// of `triangle`, multiplied by `part`'s baseColor texture when present (matching GPU
     /// `depth.wgsl` `raster_lit` interpolation).
     fn surface_color(
