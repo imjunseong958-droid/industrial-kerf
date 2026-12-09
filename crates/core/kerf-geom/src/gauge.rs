@@ -4,7 +4,9 @@
 //! Several inverse solvers in Kerf share the exact same quotient-bundle structure:
 //! - Projective $\mathrm{Sim}(3)$ camera-ray depth–scale drift in rigid 4D adjoint fitting;
 //! - Rigid $\mathrm{SE}(3)$ handle modes factored out of non-rigid cage deformation;
-//! - Unobservable Fisher-information nullspace directions in multi-frame scene matching.
+//! - Unobservable Fisher-information nullspace directions in multi-frame scene matching;
+//! - The $\mathrm{Sim}(3)$ datum of bundle adjustment (turning, moving and scaling every camera and
+//!   point together), taken out of the reduced right-hand side once the points are eliminated.
 //!
 //! Given vertical fiber generator columns $V = [v_1, \dots, v_k] \in \mathbb{R}^{n \times k}$,
 //! two-pass reorthogonalized modified Gram–Schmidt under the $W$-inner product

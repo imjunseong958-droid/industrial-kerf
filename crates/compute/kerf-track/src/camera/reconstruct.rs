@@ -221,14 +221,17 @@ impl Reconstruction {
         (cameras, points, sightings, paths)
     }
 
-    /// Adjust the cameras of `frames`, the first staying where it is, and what they see.
+    /// Adjust the cameras of `frames`, the first ending where it started, and what they see.
+    ///
+    /// No camera is held while they move: each step is the one that keeps the points' middle, turn
+    /// and size, all cameras alike, and the whole is brought back to the first camera at the end.
+    /// Holding the first camera instead weighs its errors as if it had none.
     fn adjusted(&mut self, seen: &Seen, frames: &[usize], focal: Focal, iterations: usize) {
         let (mut cameras, mut points, sightings, paths) = self.sightings(seen, frames);
         if sightings.is_empty() {
             return;
         }
-        let mut fixed = vec![false; cameras.len()];
-        fixed[0] = true;
+        let fixed = vec![false; cameras.len()];
         adjust(
             &mut cameras,
             &mut points,
@@ -238,6 +241,7 @@ impl Reconstruction {
                 own_focals: focal == Focal::Own,
                 fixed_points: false,
                 fixed,
+                back_to: Some(0),
                 huber: seen.noise,
                 iterations,
             },
@@ -347,6 +351,7 @@ impl Reconstruction {
             own_focals: false,
             fixed_points: true,
             fixed: vec![false],
+            back_to: None,
             huber,
             iterations: 40,
         };
