@@ -5,7 +5,6 @@
 //! Jacobians (`∂cdl_srgb / ∂θ`) and damped Levenberg-Marquardt nonlinear least squares.
 
 use crate::dual::Dual;
-use crate::fusion::{asc_cdl_srgb, luma709};
 use crate::Num;
 
 /// Number of optimizable CDL parameters: `slope[3], offset[3], power[3], saturation`.
@@ -69,6 +68,30 @@ pub struct AutoGradeSolution {
     pub after_rms: f32,
     pub iterations: usize,
     pub converged: bool,
+}
+
+/// Rec. 709 luma of `c`.
+#[inline(always)]
+fn luma709<N: Num>(c: [N; 3]) -> N {
+    N::lit(0.2126) * c[0] + N::lit(0.7152) * c[1] + N::lit(0.0722) * c[2]
+}
+
+/// Core ASC CDL transfer in sRGB-encoded space (`[0, 1]³`), generic over [`Num`] so CPU (`f32`),
+/// GPU SSA (`Sym`), and forward-mode AD (`Dual`) execute identical arithmetic.
+#[inline(always)]
+pub fn asc_cdl_srgb<N: Num>(
+    e: [N; 3],
+    slope: [N; 3],
+    offset: [N; 3],
+    power: [N; 3],
+    sat: N,
+) -> [N; 3] {
+    let (zero, one) = (N::lit(0.0), N::lit(1.0));
+    let pw = [power[0].max(zero), power[1].max(zero), power[2].max(zero)];
+    let v: [N; 3] =
+        std::array::from_fn(|k| (e[k] * slope[k] + offset[k]).clamp(zero, one).powf(pw[k]));
+    let l = luma709(v);
+    [0, 1, 2].map(|k| (l + sat * (v[k] - l)).clamp(zero, one))
 }
 
 /// Differentiable CDL evaluation in sRGB space with a safe lower floor (`1e-5`) before `powf`
