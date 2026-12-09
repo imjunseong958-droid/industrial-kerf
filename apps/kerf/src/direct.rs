@@ -1139,8 +1139,15 @@ pub(crate) fn run_edit(
                 "diff": diff,
             })
         } else {
-            let author =
-                kerf_tools::client_author(Some(args.author.as_deref().unwrap_or("kerf-cli")));
+            // What the person stages at their own command line is theirs, under the name
+            // they give it: no agent decides it.
+            let author = kerf_runtime::Author {
+                role: Some("CLI".to_owned()),
+                ..kerf_runtime::Author::new(
+                    kerf_runtime::AuthorKind::Person,
+                    args.author.as_deref().unwrap_or("kerf-cli"),
+                )
+            };
             let staged = runtime
                 .stage_script_proposal_by(
                     &crate::operation_key("cli-edit"),

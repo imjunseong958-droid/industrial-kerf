@@ -21,7 +21,7 @@ use kerf_engine::analysis::scene_match::{
 };
 use kerf_model::{Project, Sequence, Time};
 use serde_json::{json, Value};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 fn silhouette_json(r: &SilhouetteReport) -> Value {
     json!({
@@ -132,21 +132,6 @@ fn horizon_json(h: &HorizonEstimate) -> Value {
     })
 }
 
-fn safe_project_output(dir: &Path, field: &str, rel: &str) -> Result<PathBuf, McpError> {
-    let path = Path::new(rel);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-    {
-        return Err(McpError::new(
-            McpCode::InvalidArguments,
-            format!("`{field}` must be a relative path inside the project folder: `{rel}`"),
-        ));
-    }
-    Ok(dir.join(path))
-}
-
 impl KerfMcpRouter {
     /// Handle `look` with `proxy`.
     pub(super) fn look_proxy(
@@ -233,11 +218,19 @@ impl KerfMcpRouter {
                 ));
             }
             let matte_path = match &ab.matte_out {
-                Some(rel) => Some(safe_project_output(&self.dir, "autoBlock.matteOut", rel)?),
+                Some(rel) => Some(super::safe_project_output(
+                    &self.dir,
+                    "autoBlock.matteOut",
+                    rel,
+                )?),
                 None => None,
             };
             let trust_path = match &ab.trust_out {
-                Some(rel) => Some(safe_project_output(&self.dir, "autoBlock.trustOut", rel)?),
+                Some(rel) => Some(super::safe_project_output(
+                    &self.dir,
+                    "autoBlock.trustOut",
+                    rel,
+                )?),
                 None => None,
             };
             let kind = ab.kind.as_deref().unwrap_or("box");
@@ -470,7 +463,7 @@ impl KerfMcpRouter {
                 ));
             };
             let matte_path = resolve_matte_path(project, &self.dir, matte)?;
-            let out_path = safe_project_output(&self.dir, "trustOut", trust_rel)?;
+            let out_path = super::safe_project_output(&self.dir, "trustOut", trust_rel)?;
             let report = write_epistemic_trust_video(
                 &resolved,
                 Some(seq_id),
@@ -578,7 +571,7 @@ impl KerfMcpRouter {
             }
         }
         if let Some(rel) = &req.overlay {
-            let path = safe_project_output(&self.dir, "compare.overlay", rel)?;
+            let path = super::safe_project_output(&self.dir, "compare.overlay", rel)?;
             let worst = matched.frames[matched.worst_frame].at;
             let frame = overlay(resolved, &catalog, seq_id, &video, worst).map_err(engine_error)?;
             if let Some(parent) = path.parent() {
@@ -680,7 +673,7 @@ impl KerfMcpRouter {
             said["photoAfter"] = json!(round4(after));
         }
         if let Some(rel) = &req.overlay {
-            let path = safe_project_output(&self.dir, "fitScene.overlay", rel)?;
+            let path = super::safe_project_output(&self.dir, "fitScene.overlay", rel)?;
             let worst = fit.after.frames[fit.after.worst_frame].at;
             let frame =
                 overlay(&fit.fitted, &catalog, seq_id, &video, worst).map_err(engine_error)?;

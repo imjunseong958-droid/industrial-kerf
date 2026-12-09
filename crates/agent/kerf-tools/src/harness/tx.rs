@@ -620,11 +620,25 @@ pub(crate) struct Lowered {
     pub(crate) said: Map<String, Value>,
 }
 
+/// The most files one transaction attaches: each is read and kept in the content store before
+/// anything is staged, so an envelope of a great many would hold the project's tools for long.
+pub(crate) const MAX_ATTACHMENTS: usize = 64;
+
 impl KerfMcpRouter {
     /// `tx`: one transaction, as [`TransactionEnvelope`] says it.
     pub(crate) fn tx(&self, arguments: Value) -> Result<Value, McpError> {
         let envelope: TransactionEnvelope =
             super::input(super::tools::strip_top_level_nulls(arguments))?;
+        if envelope.attachments.len() > MAX_ATTACHMENTS {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!(
+                    "a transaction attaches at most {MAX_ATTACHMENTS} files, not {}: split it, \
+                     or attach what `solve` wrote by its `sha256`",
+                    envelope.attachments.len()
+                ),
+            ));
+        }
         let (revision, _) = self.runtime.get_document(false)?;
         if envelope.base_revision != revision {
             return Err(super::revision_conflict(envelope.base_revision, revision));
@@ -699,18 +713,21 @@ impl KerfMcpRouter {
         Ok(envelope_of(answer, None))
     }
 
-    /// The proposal `id` names, where it is one this router's own author staged: what an
+    /// The proposal `id` names, where it is one this router's own session staged: what an
     /// agent does to a proposal (`what`) it does only to its own. Another's, the person's or
-    /// another agent's, is the person's to decide.
-    fn own_proposal(&self, id: &str, what: &str) -> Result<String, McpError> {
+    /// another agent's of whatever name, is the person's to decide. kerfd checks it again
+    /// under its lock as it decides; a router of the person's own decides any.
+    pub(super) fn own_proposal(&self, id: &str, what: &str) -> Result<String, McpError> {
+        let Some(session) = self.decider() else {
+            return Ok(id.to_owned());
+        };
         let entry = self.proposal_entry(id)?;
-        let author = self.author();
-        if entry.author != author {
+        if entry.author.session.as_deref() != Some(session.as_str()) {
             return Err(McpError::new(
                 McpCode::Permissions,
                 format!(
-                    "{what} proposal {id} is the person's to decide: it is {}'s, not this agent's ({})",
-                    entry.author.name, author.name
+                    "{what} proposal {id} is the person's to decide: it is {}'s, not this agent's",
+                    entry.author.name
                 ),
             ));
         }
@@ -718,7 +735,7 @@ impl KerfMcpRouter {
     }
 
     /// The proposal `id` is a version of, as kerfd lists it.
-    fn proposal_entry(&self, id: &str) -> Result<kerf_runtime::ProposalEntry, McpError> {
+    pub(super) fn proposal_entry(&self, id: &str) -> Result<kerf_runtime::ProposalEntry, McpError> {
         self.runtime
             .get_state()?
             .proposals
@@ -733,18 +750,8 @@ impl KerfMcpRouter {
             .ok_or_else(|| super::not_pending(id))
     }
 
-    /// Note in `steps` the revision one of this router's own accepts left.
-    pub(crate) fn accepted_own(&self, revision: u64) {
-        let mut steps = self
-            .own_steps
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        steps.accepted.push(revision);
-        steps.undone.clear();
-    }
-
     /// Who kerfd records an agent's accept, undo or redo as.
-    fn actor(&self) -> &'static str {
+    pub(super) fn actor(&self) -> &'static str {
         if self.author().kind == kerf_runtime::AuthorKind::Mcp {
             "mcp"
         } else {
@@ -765,14 +772,16 @@ impl KerfMcpRouter {
     }
 
     /// Refuse to accept a proposal this agent may not: another's, or one brought forward onto
-    /// a later project, which makes there what no one looked at.
-    fn may_accept(&self, id: &str) -> Result<(), McpError> {
+    /// a later project, which makes there what no one looked at. kerfd checks both again under
+    /// its lock as it accepts.
+    pub(super) fn may_accept(&self, id: &str) -> Result<(), McpError> {
         self.own_proposal(id, "accepting")?;
-        if self
-            .proposal_entry(id)?
-            .versions
-            .iter()
-            .any(|version| version.forwarded)
+        if self.decider().is_some()
+            && self
+                .proposal_entry(id)?
+                .versions
+                .iter()
+                .any(|version| version.forwarded)
         {
             return Err(McpError::new(
                 McpCode::Permissions,
@@ -781,69 +790,57 @@ impl KerfMcpRouter {
                 ),
             ));
         }
-        self.edits_accepted("accepting a proposal")
+        Ok(())
     }
 
     fn tx_accept(&self, id: &str, revision: u64) -> Result<Value, McpError> {
         self.may_accept(id)?;
-        let state = self.runtime.accept_proposal(
+        self.edits_accepted("accepting a proposal")?;
+        let state = self.runtime.accept_proposal_by(
             id,
             self.actor(),
             &super::operation_key("agent-accept"),
             revision,
+            self.decider().as_deref(),
         )?;
-        self.accepted_own(state.revision);
         Ok(json!({"proposal": id, "status": "accepted", "revision": state.revision}))
     }
 
     /// Undo this agent's own accept, or redo its own undo, where it is the last thing that
-    /// happened to the project; any other step of the history is the person's.
+    /// happened to the project; any other step of the history is the person's. kerfd keeps
+    /// whose session took each step, and checks it under its lock; and refuses a step whose
+    /// files someone changed since, which stepping would write over.
     fn tx_history(&self, undo: bool, revision: u64) -> Result<Value, McpError> {
         self.edits_accepted(if undo { "undoing" } else { "redoing" })?;
-        let own = {
-            let steps = self
-                .own_steps
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let last = if undo {
-                steps.accepted.last()
-            } else {
-                steps.undone.last()
-            };
-            last == Some(&revision)
-        };
-        if !own {
-            return Err(McpError::new(
-                McpCode::Permissions,
-                if undo {
-                    "undoing the project's last change is the person's to decide: it is not an accept of this agent's own with nothing after it"
-                } else {
-                    "redoing is the person's to decide: what would come back is not what this agent's own undo just took back"
-                },
-            ));
-        }
         let key = super::operation_key(if undo { "agent-undo" } else { "agent-redo" });
-        let state = if undo {
-            self.runtime.undo_request(self.actor(), &key, revision)?
+        let by = self.decider();
+        let stepped = if undo {
+            self.runtime
+                .undo_request_by(self.actor(), &key, revision, by.as_deref())
         } else {
-            self.runtime.redo_request(self.actor(), &key, revision)?
+            self.runtime
+                .redo_request_by(self.actor(), &key, revision, by.as_deref())
         };
+        let state = stepped.map_err(|error| {
+            if error.code == kerf_runtime::ErrorCode::HistoryNotYours {
+                McpError::new(
+                    McpCode::Permissions,
+                    if undo {
+                        "undoing the project's last change is the person's to decide: it is not an accept of this agent's own with nothing after it"
+                    } else {
+                        "redoing is the person's to decide: what would come back is not what this agent's own undo just took back"
+                    },
+                )
+            } else {
+                McpError::from(error)
+            }
+        })?;
         let status = if state.revision == revision {
             "unchanged"
+        } else if undo {
+            "undone"
         } else {
-            let mut steps = self
-                .own_steps
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if undo {
-                steps.accepted.pop();
-                steps.undone.push(state.revision);
-                "undone"
-            } else {
-                steps.undone.pop();
-                steps.accepted.push(state.revision);
-                "redone"
-            }
+            "redone"
         };
         Ok(json!({"proposal": null, "status": status, "revision": state.revision}))
     }

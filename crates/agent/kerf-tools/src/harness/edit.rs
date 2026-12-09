@@ -8,9 +8,7 @@ use super::{diagnostics, not_pending, operation_key, parse};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_lang::{apply_script, apply_script_with, print_document, PrintOptions};
 use kerf_model::{MissingKind, Project};
-use kerf_runtime::{
-    Author, AuthorKind, CachedFacts, ErrorCode, FileChange, ProposalEntry, StateSnapshot,
-};
+use kerf_runtime::{Author, CachedFacts, ErrorCode, FileChange, ProposalEntry, StateSnapshot};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -49,6 +47,7 @@ impl KerfMcpRouter {
                     "`forward` is passed alone: it runs the proposal's own operations again, with no script of this edit's",
                 ));
             }
+            self.own_proposal(id, "bringing forward")?;
             return self.forward_at(id, None);
         }
         one_kind_asked(&input)?;
@@ -57,6 +56,14 @@ impl KerfMcpRouter {
         }
         script_asked(&input)?;
         let replaced = input.extend.as_deref().or(input.revise.as_deref());
+        // What an agent builds on or replaces is a proposal of its own; kerfd checks it again
+        // under its lock as it stages.
+        if let Some(id) = input.extend.as_deref() {
+            self.own_proposal(id, "extending")?;
+        }
+        if let Some(id) = input.revise.as_deref() {
+            self.own_proposal(id, "revising")?;
+        }
         let prior = self.replaced_proposal(&input, replaced)?;
         // `extend` runs the script on what the proposal makes; `revise` on
         // the project.
@@ -180,12 +187,7 @@ impl KerfMcpRouter {
         }
         // What the person lets an agent's edit be without their review.
         if !input.stage_only {
-            self.accept_if_permitted(&proposal_id, &author, revision, &mut result);
-        }
-        if result["status"] == "accepted"
-            && let Some(accepted) = result["revision"].as_u64()
-        {
-            self.accepted_own(accepted);
+            self.accept_if_permitted(&proposal_id, revision, &mut result);
         }
         // What a person would be asked to make, with what would refuse it: a recipe the edit
         // names is mended here, not after someone has tried to run it. A making is asked of
@@ -314,7 +316,7 @@ impl KerfMcpRouter {
         files: &[FileChange],
     ) -> Result<StateSnapshot, McpError> {
         self.runtime
-            .stage_proposal_writing(
+            .stage_proposal_writing_by(
                 &operation_key("agent-edit"),
                 revision,
                 script,
@@ -322,6 +324,7 @@ impl KerfMcpRouter {
                 author,
                 replaced,
                 files,
+                self.decider().as_deref(),
             )
             .map_err(|error| match error.code {
                 ErrorCode::ProposalPending => McpError::new(
@@ -392,26 +395,22 @@ impl KerfMcpRouter {
     }
 
     /// Accept the proposal `proposal_id` where the person's own permissions accept an agent's
-    /// edits, and say in `result` what they are and what came of it.
-    fn accept_if_permitted(
-        &self,
-        proposal_id: &str,
-        author: &Author,
-        revision: u64,
-        result: &mut Value,
-    ) {
+    /// edits, and it is this agent's own and never brought forward; and say in `result` what
+    /// the permissions are and what came of it. kerfd checks whose it is again under its lock.
+    fn accept_if_permitted(&self, proposal_id: &str, revision: u64, result: &mut Value) {
         match self.permissions() {
             Ok(permissions) if permissions.accepts_edits() => {
-                let accepted = self.runtime.accept_proposal(
-                    proposal_id,
-                    if author.kind == AuthorKind::Mcp {
-                        "mcp"
-                    } else {
-                        "agent"
-                    },
-                    &operation_key("agent-accept"),
-                    revision,
-                );
+                let accepted = self.may_accept(proposal_id).and_then(|()| {
+                    self.runtime
+                        .accept_proposal_by(
+                            proposal_id,
+                            self.actor(),
+                            &operation_key("agent-accept"),
+                            revision,
+                            self.decider().as_deref(),
+                        )
+                        .map_err(McpError::from)
+                });
                 result["permissions"] = json!(permissions.mode.name());
                 match accepted {
                     Ok(state) => {
@@ -448,7 +447,12 @@ impl KerfMcpRouter {
         }
         let snapshot = self
             .runtime
-            .forward_proposal(&operation_key("agent-forward"), revision, id)
+            .forward_proposal_by(
+                &operation_key("agent-forward"),
+                revision,
+                id,
+                self.decider().as_deref(),
+            )
             .map_err(|error| match error.code {
                 ErrorCode::ProposalNotPending | ErrorCode::ProposalNotFound => not_pending(id),
                 // The line and the clip that stopped it, as the runtime

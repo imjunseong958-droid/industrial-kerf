@@ -86,6 +86,7 @@ pub enum McpCode {
     CapabilityUnavailable,
     EmptySequence,
     HandlerFailed,
+    HistoryStale,
     InvalidArguments,
     InvalidCast,
     InvalidPreset,
@@ -132,6 +133,7 @@ impl McpCode {
             Self::CapabilityUnavailable => "CAPABILITY_UNAVAILABLE",
             Self::EmptySequence => "EMPTY_SEQUENCE",
             Self::HandlerFailed => "HANDLER_FAILED",
+            Self::HistoryStale => "HISTORY_STALE",
             Self::InvalidArguments => "INVALID_ARGUMENTS",
             Self::InvalidCast => "INVALID_CAST",
             Self::InvalidPreset => "INVALID_PRESET",
@@ -227,6 +229,11 @@ impl From<RuntimeError> for McpError {
         // The refusals an agent acts on keep their own code.
         let code = match error.code {
             ErrorCode::RevisionConflict => McpCode::RevisionConflict,
+            // What kerfd leaves to the person under its lock: another's proposal, or a step of
+            // the history that is not this agent's.
+            ErrorCode::ProposalNotYours | ErrorCode::HistoryNotYours => McpCode::Permissions,
+            ErrorCode::ProposalSuperseded => McpCode::ProposalSuperseded,
+            ErrorCode::HistoryStale => McpCode::HistoryStale,
             _ => McpCode::RuntimeError,
         };
         Self::new(code, error.message).with_details(json!({
@@ -257,14 +264,13 @@ pub struct KerfMcpRouter {
     permissions: Arc<Mutex<Option<permissions::Permissions>>>,
     /// Who the proposals and notes made through this router are by,
     /// shared by every copy: Kerf for the built-in agents, or the client
-    /// `kerf_mcp::McpServer` serves once it has said who it is.
+    /// `kerf_mcp::McpServer` serves once it has said who it is. Its `session` is minted when
+    /// the router is made and never changes: kerfd holds an agent to the proposals and the
+    /// steps of the history of that session, which no client can name for itself.
     author: Arc<Mutex<Author>>,
     /// Who is asked before anything here begins, shared by every copy; see
     /// [`KerfMcpRouter::draw_through`].
     drawing: Arc<Mutex<Option<DrawingGate>>>,
-    /// The revisions this router's own accepts and undos left, shared by every copy: what
-    /// an agent may undo or redo is only what it did itself, while nothing came after.
-    own_steps: Arc<Mutex<harness::OwnSteps>>,
     /// Cooperative cancellation token for synchronous tool calls (scripts, neural previews,
     /// indexing, transcription, loudness).
     cancel: kerf_engine::CancellationToken,
@@ -327,9 +333,11 @@ impl KerfMcpRouter {
             renders: Arc::default(),
             makings: Arc::default(),
             permissions: Arc::default(),
-            author: Arc::new(Mutex::new(Author::kerf())),
+            author: Arc::new(Mutex::new(Author {
+                session: Some(kerf_runtime::author::random_id()),
+                ..Author::kerf()
+            })),
             drawing: Arc::default(),
-            own_steps: Arc::default(),
             cancel: kerf_engine::CancellationToken::new(),
         })
     }
@@ -399,9 +407,24 @@ impl KerfMcpRouter {
     }
 
     /// Make the proposals and notes from now on, through this router and
-    /// every copy of it, by `author`.
+    /// every copy of it, by `author`: under the name and kind it says, and in this router's
+    /// own session whatever session it names. An author of kind [`AuthorKind::Person`] is the
+    /// person's own host (the editor's controls, the command line), which decides any proposal.
     pub fn set_author(&self, author: Author) {
-        *self.author.lock().unwrap_or_else(PoisonError::into_inner) = author;
+        let mut held = self.author.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = held.session.clone();
+        *held = Author { session, ..author };
+    }
+
+    /// The session kerfd holds this router's agent to, or none where the router is the
+    /// person's own.
+    pub(crate) fn decider(&self) -> Option<String> {
+        let author = self.author();
+        if author.kind == AuthorKind::Person {
+            None
+        } else {
+            author.session
+        }
     }
 
     /// What the person lets an agent do without asking, read from their own
@@ -533,7 +556,8 @@ impl KerfMcpRouter {
     }
 
     /// The tools for the built-in agent, named without the MCP namespace: the five it is
-    /// shown, and the names they had before, which a chat begun then still calls, unlisted.
+    /// shown, and the names they had before, which a chat begun then still calls, unlisted:
+    /// each of those is an alias of the tool that does it now, with that tool's gates.
     pub fn agent_tools(&self) -> ToolMap {
         let mut tools = ToolMap::new();
         for name in harness::FORMER_TOOL_NAMES {
@@ -556,7 +580,7 @@ impl KerfMcpRouter {
                         }
                         let scoped = router.with_cancellation(token);
                         scoped
-                            .call_base(name, input)
+                            .call_former(name, input)
                             .map_err(|error| error.to_string())
                     },
                 )
@@ -590,9 +614,25 @@ impl KerfMcpRouter {
         tools
     }
 
-    /// Run a tool by the name `tools/list` presented. The document and
-    /// frames come back whole: the document is the agent's context and
-    /// frames travel as images.
+    /// Run a tool `tools/list` lists, by the name it presented, for an MCP client: one of the
+    /// five, and no other. The names the tools had before are not served; what an agent did
+    /// by them, it does by the five, through their gates.
+    pub fn call_listed(&self, presented_name: &str, arguments: Value) -> Value {
+        let name = self.base_name(presented_name);
+        let answer = if harness::TOOL_NAMES.contains(&name) {
+            self.call_base(name, arguments)
+        } else {
+            Err(unknown_tool(name))
+        };
+        match answer {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error.shape()}),
+        }
+    }
+
+    /// Run a tool by the name `tools/list` presented, or by the name it had before, for a host
+    /// in this process. The document and frames come back whole: the document is the agent's
+    /// context and frames travel as images.
     pub fn call(&self, presented_name: &str, arguments: Value) -> Value {
         match self.answer(presented_name, arguments) {
             Ok(result) => json!({"ok": true, "result": result}),
@@ -616,14 +656,28 @@ impl KerfMcpRouter {
 
     /// What the tool `tools/list` presented as `presented_name` answers, or its refusal.
     fn answer(&self, presented_name: &str, arguments: Value) -> Result<Value, McpError> {
-        let name = if self.namespace.is_empty() {
+        self.call_base(self.base_name(presented_name), arguments)
+    }
+
+    /// `presented_name` without the MCP namespace.
+    fn base_name<'a>(&self, presented_name: &'a str) -> &'a str {
+        if self.namespace.is_empty() {
             presented_name
         } else {
             presented_name
                 .strip_prefix(&format!("{}.", self.namespace))
                 .unwrap_or(presented_name)
-        };
-        self.call_base(name, arguments)
+        }
+    }
+
+    /// A tool by the name it had before the five, as the built-in agent calls it: an alias of
+    /// the one that does it now.
+    fn call_former(&self, name: &str, arguments: Value) -> Result<Value, McpError> {
+        if self.cancel.is_cancelled() {
+            return Err(McpError::new(McpCode::Cancelled, "operation cancelled"));
+        }
+        let _drawing = self.begin_drawing(Begins::Call)?;
+        self.former(name, arguments)
     }
 
     fn definition(&self, base_name: &str) -> ToolDefinition {
@@ -663,12 +717,20 @@ impl KerfMcpRouter {
             "observe" => self.observe(arguments),
             "solve" => self.solve(arguments),
             "produce" => self.produce(arguments),
-            _ => Err(McpError::new(
-                McpCode::UnknownTool,
-                format!("unknown tool: {name}"),
-            )),
+            _ => Err(unknown_tool(name)),
         }
     }
+}
+
+/// The refusal of a tool by a name no tool has.
+fn unknown_tool(name: &str) -> McpError {
+    McpError::new(
+        McpCode::UnknownTool,
+        format!(
+            "unknown tool `{name}`: the tools are {}",
+            harness::TOOL_NAMES.join(", ")
+        ),
+    )
 }
 
 /// Bundled skills, then the user's (`~/.kerf/skills`), then the project's.

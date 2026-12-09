@@ -33,6 +33,7 @@ impl Runtime {
             self.state.proposals.clone(),
             None,
             Vec::new(),
+            None,
         )
     }
 
@@ -52,12 +53,13 @@ impl Runtime {
             self.state.proposals.clone(),
             None,
             Vec::new(),
+            None,
         )
     }
 
     /// Apply `edit`, which writes `files` besides the document, leaving `proposals`.
     /// `accepted` is the index of the proposal the edit accepts, whose receipt keeps the
-    /// state it leaves.
+    /// state it leaves; `by`, the session of the agent whose step it is in the history.
     #[expect(clippy::too_many_arguments, reason = "the fields of one edit request")]
     pub(super) fn apply_edit_request(
         &mut self,
@@ -68,6 +70,7 @@ impl Runtime {
         proposals: Vec<ProposalRecord>,
         accepted: Option<usize>,
         files: Vec<FileChange>,
+        by: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
         let operation = format!("{actor}:{key}");
         let fingerprint = format!("{actor}:{base_revision}:{}", edit.fingerprint());
@@ -76,13 +79,31 @@ impl Runtime {
         }
         self.check_revision(Some(base_revision))?;
         cas::check_changes(self.directory(), &files)?;
+        cas::check_not_media(self.directory(), &self.state.project, &files)?;
         let catalog = self.catalog();
         let edited = edit.run(&self.state.project, &catalog, &self.facts())?;
         let files_before = cas::snapshot(
             self.directory(),
             files.iter().map(|change| change.path.as_str()),
         )?;
-        let (mut candidate, change) = self.edit_candidate(edited, files, files_before);
+        // What each file held as it was kept is what it held when the proposal was staged, or
+        // the edit would write over what someone wrote since.
+        for (change, was) in files.iter().zip(&files_before) {
+            if let Some(before) = &change.before
+                && before.sha256 != was.sha256
+            {
+                return Err(RuntimeError::new(
+                    ErrorCode::ProposalStale,
+                    format!(
+                        "`{}` has changed since the proposal was staged, and accepting it would \
+                         write over that; revise the proposal",
+                        change.path
+                    ),
+                ));
+            }
+        }
+        let (mut candidate, change) =
+            self.edit_candidate(edited, files, files_before, by.map(str::to_owned));
         candidate.proposals = proposals;
         candidate.revision_time = Some(timestamp());
         if let Some(index) = accepted {
@@ -110,24 +131,50 @@ impl Runtime {
         )
     }
 
+    #[cfg(test)]
     pub fn undo_request(
         &mut self,
         actor: &str,
         key: &str,
         base_revision: u64,
     ) -> Result<StateSnapshot, RuntimeError> {
-        validate_request_identity(actor, key)?;
-        self.history_request(Direction::Undo, actor, key, base_revision)
+        self.undo_request_by(actor, key, base_revision, None)
     }
 
+    #[cfg(test)]
     pub fn redo_request(
         &mut self,
         actor: &str,
         key: &str,
         base_revision: u64,
     ) -> Result<StateSnapshot, RuntimeError> {
+        self.redo_request_by(actor, key, base_revision, None)
+    }
+
+    /// Undo, as the agent of the session `by` where one asks: only the step that session
+    /// took last.
+    pub fn undo_request_by(
+        &mut self,
+        actor: &str,
+        key: &str,
+        base_revision: u64,
+        by: Option<&str>,
+    ) -> Result<StateSnapshot, RuntimeError> {
         validate_request_identity(actor, key)?;
-        self.history_request(Direction::Redo, actor, key, base_revision)
+        self.history_request(Direction::Undo, actor, key, base_revision, by)
+    }
+
+    /// Redo, as the agent of the session `by` where one asks: only the step that session
+    /// took back last.
+    pub fn redo_request_by(
+        &mut self,
+        actor: &str,
+        key: &str,
+        base_revision: u64,
+        by: Option<&str>,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        validate_request_identity(actor, key)?;
+        self.history_request(Direction::Redo, actor, key, base_revision, by)
     }
 
     fn history_request(
@@ -136,6 +183,7 @@ impl Runtime {
         actor: &str,
         key: &str,
         base_revision: u64,
+        by: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
         let operation = format!("{actor}:{key}");
         let fingerprint = format!("{actor}:{base_revision}:{}", direction.name());
@@ -143,7 +191,22 @@ impl Runtime {
             return replayed;
         }
         self.check_revision(Some(base_revision))?;
-        self.history_step(direction, operation, fingerprint)
+        if let Some(session) = by {
+            let whose = self
+                .history(direction)
+                .last()
+                .map(|entry| entry.by.as_deref());
+            if whose != Some(Some(session)) {
+                return Err(RuntimeError::new(
+                    ErrorCode::HistoryNotYours,
+                    format!(
+                        "the step to {} is not this agent's own: the history is the person's to step",
+                        direction.name()
+                    ),
+                ));
+            }
+        }
+        self.history_step(direction, operation, fingerprint, by)
     }
 
     /// Restore the newest snapshot in the direction's stack. With nothing to
@@ -153,11 +216,13 @@ impl Runtime {
         direction: Direction,
         operation: String,
         fingerprint: String,
+        by: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
         let (mut candidate, action, change) = if self.history(direction).is_empty() {
             (self.state.clone(), JournalAction::Noop, None)
         } else {
-            let (project, past, future, change) = self.stepped(direction, None)?;
+            let (project, past, future, change) =
+                self.stepped(direction, Stepped::Now(by.map(str::to_owned)))?;
             let candidate = self.candidate_state(project, self.state.revision + 1, past, future);
             (candidate, direction.action(), Some(change))
         };
@@ -183,14 +248,16 @@ impl Runtime {
         }
     }
 
-    /// The project, past, and future after one undo or redo, and how to journal it. The
-    /// files the entry puts back are read as they are now, to be put back in turn, unless
-    /// `left` says what they were, as a journal replayed does. The caller has checked that
-    /// the stack to take from is not empty.
+    /// The project, past, and future after one undo or redo, and how to journal it. Now, the
+    /// step is refused where a file it puts back holds other than the step left there, and
+    /// the files are read as they are, to be put back in turn; the cast file has the lines
+    /// the step added taken out of it as it is, or added to it again. Replayed, the journal's
+    /// change says what each was and is. The caller has checked that the stack to take from is
+    /// not empty.
     pub(super) fn stepped(
         &self,
         direction: Direction,
-        left: Option<Vec<FileChange>>,
+        how: Stepped<'_>,
     ) -> Result<(Project, Vec<HistoryEntry>, Vec<HistoryEntry>, Change), RuntimeError> {
         let (mut from, mut to) = match direction {
             Direction::Undo => (self.state.past.clone(), self.state.future.clone()),
@@ -200,17 +267,28 @@ impl Runtime {
             .pop()
             .expect("history_step and replay check that the stack is not empty");
         let project = kernel::restore(&entry.project, &self.state.project);
-        let left = match left {
-            Some(left) => left,
-            None => cas::snapshot(
-                self.directory(),
-                entry.files.iter().map(|change| change.path.as_str()),
-            )?,
+        let (written, left, by) = match how {
+            Stepped::Replayed(change) => (
+                change.files.clone(),
+                change.files_before.clone(),
+                change.by.clone(),
+            ),
+            Stepped::Now(by) => {
+                self.check_not_stale(&entry, direction)?;
+                let written = self.step_files(&entry.files, direction)?;
+                let left = cas::snapshot(
+                    self.directory(),
+                    written.iter().map(|change| change.path.as_str()),
+                )?;
+                (written, left, by)
+            }
         };
         to.push(HistoryEntry {
             script: entry.script,
             project: Arc::new(self.state.project.clone()),
-            files: left.clone(),
+            files: with_lines_of(&entry.files, left.clone()),
+            after: settled(&written, &entry.files),
+            by: by.clone(),
         });
         bound_history(&mut to);
         let catalog = self.catalog();
@@ -218,13 +296,90 @@ impl Runtime {
             script: None,
             document: None,
             digest: digest(&project, &catalog),
-            files: entry.files,
+            files: written,
             files_before: left,
+            by,
         };
         Ok(match direction {
             Direction::Undo => (project, from, to, change),
             Direction::Redo => (project, to, from, change),
         })
+    }
+
+    /// Refuse to step `entry` where a file it puts back holds other than the step left there:
+    /// someone changed it since, and stepping would write over that.
+    fn check_not_stale(
+        &self,
+        entry: &HistoryEntry,
+        direction: Direction,
+    ) -> Result<(), RuntimeError> {
+        for after in &entry.after {
+            if cas::preimage(self.directory(), &after.path)?.sha256 != after.sha256 {
+                return Err(RuntimeError::new(
+                    ErrorCode::HistoryStale,
+                    format!(
+                        "`{}` has changed since the step to {} was taken, and stepping it would \
+                         write over that",
+                        after.path,
+                        direction.name()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// What stepping writes of `files`, an entry's: each as it says, but the cast file, whose
+    /// lines the step added are taken out of it as it is now (undo) or added to it (redo).
+    fn step_files(
+        &self,
+        files: &[FileChange],
+        direction: Direction,
+    ) -> Result<Vec<FileChange>, RuntimeError> {
+        use kerf_engine::recipe::cast::Cast;
+        files
+            .iter()
+            .map(|change| {
+                if change.lines.is_empty() {
+                    return Ok(change.clone());
+                }
+                let text = match direction {
+                    Direction::Undo => Cast::without(self.directory(), &change.lines),
+                    Direction::Redo => {
+                        Cast::with_added(self.directory(), &change.lines).map(|(text, _)| text)
+                    }
+                }
+                .map_err(|error| {
+                    RuntimeError::new(
+                        ErrorCode::HistoryStale,
+                        format!(
+                            "`{}` cannot take the step to {} as it is now: {error}",
+                            change.path,
+                            direction.name()
+                        ),
+                    )
+                })?;
+                // A file the step made, holding nothing else now, goes with it.
+                let made = change
+                    .before
+                    .as_ref()
+                    .is_some_and(|before| before.sha256.is_none());
+                if direction == Direction::Undo
+                    && made
+                    && (text.is_empty() || text.trim() == kerf_engine::recipe::cast::HEADER)
+                {
+                    return Ok(FileChange {
+                        path: change.path.clone(),
+                        ..FileChange::default()
+                    });
+                }
+                Ok(FileChange {
+                    path: change.path.clone(),
+                    sha256: Some(cas::put(self.directory(), text.as_bytes())?),
+                    ..FileChange::default()
+                })
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -281,6 +436,7 @@ impl Runtime {
             kernel::apply_ops(&self.state.project, &catalog, &ops)?,
             Vec::new(),
             Vec::new(),
+            None,
         );
         let media_id = media_id.to_string();
         let clip_id = clip_id.map(|clip| clip.to_string()).unwrap_or_default();
@@ -358,6 +514,7 @@ impl Runtime {
             kernel::replace_media(&self.state.project, &catalog, replacement)?,
             Vec::new(),
             Vec::new(),
+            None,
         );
         let operation = candidate.record_operation(operation, fingerprint);
         let proposals = candidate.proposals.clone();
@@ -398,6 +555,61 @@ impl Direction {
             Self::Redo => JournalAction::Redo,
         }
     }
+}
+
+/// How a step of the history is taken: now, by the agent of a session or the person (none);
+/// or replayed from the journal's change, which says what it wrote.
+pub(super) enum Stepped<'a> {
+    Now(Option<String>),
+    Replayed(&'a Change),
+}
+
+/// What an edit that wrote `files`, which held `before`, puts back when it is stepped back:
+/// `before`, but for each file it added lines to (the cast file), those lines, which it takes
+/// out of the file as it is then.
+pub(super) fn with_lines_of(files: &[FileChange], before: Vec<FileChange>) -> Vec<FileChange> {
+    before
+        .into_iter()
+        .map(|was| {
+            match files
+                .iter()
+                .find(|change| change.path == was.path && !change.lines.is_empty())
+            {
+                // What the file held before the step that first added the lines, which a step
+                // back and forth keeps: an undo of a step that made the file takes it away.
+                Some(added) => FileChange {
+                    path: was.path,
+                    lines: added.lines.clone(),
+                    before: added
+                        .before
+                        .clone()
+                        .or(Some(crate::Preimage { sha256: was.sha256 })),
+                    ..FileChange::default()
+                },
+                None => was,
+            }
+        })
+        .collect()
+}
+
+/// What each of `written` must still hold for its step to be taken back: each as written, but
+/// a file `merged` says lines of (the cast file), which is stepped by its lines and may hold
+/// more.
+pub(super) fn settled(written: &[FileChange], merged: &[FileChange]) -> Vec<FileChange> {
+    written
+        .iter()
+        .filter(|change| {
+            change.lines.is_empty()
+                && !merged
+                    .iter()
+                    .any(|by_lines| by_lines.path == change.path && !by_lines.lines.is_empty())
+        })
+        .map(|change| FileChange {
+            path: change.path.clone(),
+            sha256: change.sha256.clone(),
+            ..FileChange::default()
+        })
+        .collect()
 }
 
 /// A media file a request names: where it is, and the path the document

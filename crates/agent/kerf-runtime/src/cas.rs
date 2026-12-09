@@ -8,15 +8,23 @@
 //! longer: its references are counted from the history and the proposals, never kept apart.
 //!
 //! An edit writes only into the places [`WRITABLE`] names and the cast file, never through a
-//! link out of the project folder, never over a file the document's media names, and never
-//! a file bigger than [`MAX_FILE_BYTES`].
+//! link out of the project folder, never over a file the document's media is (by what the file
+//! is, not how its name is spelled), and never a file bigger than [`MAX_FILE_BYTES`].
+//!
+//! The files of a change are written whole or not at all, with the journal: kerfd notes what
+//! they held ([`INTENT_FILE`]), writes each beside where it goes, puts each in place, and only
+//! then journals the change. A file that cannot be put in place has those put in place before
+//! it put back, and the change is refused; a stop on the way is put back at the next start,
+//! unless the journal has the change ([`recover`]).
 
 use crate::{io_error, ErrorCode, FileChange, Preimage, RuntimeError};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 /// Where the blobs are, from the project folder.
 pub const CAS_FOLDER: &str = ".kerf/cas";
@@ -33,8 +41,19 @@ pub const WRITABLE: &[&str] = &["assets/", "media/", "guides/", ".kerf/fields/"]
 /// keeps both in the content store, for undo to put back.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The ending of the file a change is written to before it is published by a rename.
-const STAGED_SUFFIX: &str = ".kerf-new";
+/// What the files of the change being written held before it, while it is written: what a
+/// start puts back when a stop left the change written but not journaled.
+pub const INTENT_FILE: &str = ".kerf-runtime.files";
+
+/// What the name of a file a change is written to before it is put in place has in it.
+const STAGED_MARK: &str = ".kerf-new";
+
+/// Names a file of no folder may have on Windows, whatever follows them after a dot.
+const DEVICE_NAMES: &[&str] = &[
+    "con", "prn", "aux", "nul", "conin$", "conout$", "com0", "com1", "com2", "com3", "com4",
+    "com5", "com6", "com7", "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6",
+    "lpt7", "lpt8", "lpt9",
+];
 
 /// The folder the blobs of the project in `directory` are kept in.
 pub fn cas_dir(directory: &Path) -> PathBuf {
@@ -56,15 +75,37 @@ fn too_big(what: &str) -> RuntimeError {
     )
 }
 
+/// A new file at `path`, made here and now: never one there already, nor through a link
+/// someone put by that name.
+fn create_new(path: &Path) -> Result<File, RuntimeError> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(io_error)
+}
+
+/// A name for a file on its way, beside `path`, that no one could have put there before.
+fn on_its_way(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    path.with_file_name(format!(
+        ".{name}{STAGED_MARK}-{}",
+        crate::author::random_id()
+    ))
+}
+
 /// Keep `bytes` in the store of the project in `directory`, and say its name. A blob that is
-/// there already is left as it is.
+/// there already, whole, is left as it is.
 pub fn put(directory: &Path, bytes: &[u8]) -> Result<String, RuntimeError> {
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(too_big("a file"));
     }
     let name = blob_name(bytes);
     let path = cas_dir(directory).join(&name);
-    if !path.is_file() {
+    if blob_len(directory, &name) != Some(bytes.len() as u64) {
         fs::create_dir_all(cas_dir(directory)).map_err(io_error)?;
         crate::store::write_bytes_atomic(&path, bytes)?;
     }
@@ -73,19 +114,16 @@ pub fn put(directory: &Path, bytes: &[u8]) -> Result<String, RuntimeError> {
 
 /// Keep what the file at `source` holds in the store of the project in `directory`, read a
 /// piece at a time, and say its name and length. Refused for a file over [`MAX_FILE_BYTES`].
+/// A blob of that name the store holds already, whole, is left as it is.
 pub fn put_file(directory: &Path, source: &Path) -> Result<(String, u64), RuntimeError> {
     let mut file = File::open(source).map_err(io_error)?;
     if file.metadata().map_err(io_error)?.len() > MAX_FILE_BYTES {
         return Err(too_big(&format!("`{}`", source.display())));
     }
     fs::create_dir_all(cas_dir(directory)).map_err(io_error)?;
-    let staged = cas_dir(directory).join(format!(
-        ".put-{}-{}",
-        std::process::id(),
-        crate::store::sha256_hex(source.to_string_lossy().as_bytes())
-    ));
+    let staged = cas_dir(directory).join(format!(".put-{}", crate::author::random_id()));
     let copied = (|| {
-        let mut out = File::create(&staged).map_err(io_error)?;
+        let mut out = create_new(&staged)?;
         let (name, length) = copy_hashing(&mut file, &mut out)?;
         out.sync_all().map_err(io_error)?;
         Ok((name, length))
@@ -97,11 +135,10 @@ pub fn put_file(directory: &Path, source: &Path) -> Result<(String, u64), Runtim
             return Err(error);
         }
     };
-    let path = cas_dir(directory).join(&name);
-    if path.is_file() {
+    if blob_len(directory, &name) == Some(length) {
         let _ = fs::remove_file(&staged);
     } else {
-        crate::store::replace_file(&staged, &path)?;
+        crate::store::replace_file(&staged, &cas_dir(directory).join(&name))?;
     }
     Ok((name, length))
 }
@@ -164,6 +201,7 @@ pub fn blob_len(directory: &Path, name: &str) -> Option<u64> {
     check_name(name).ok()?;
     fs::metadata(cas_dir(directory).join(name))
         .ok()
+        .filter(fs::Metadata::is_file)
         .map(|meta| meta.len())
 }
 
@@ -205,15 +243,55 @@ fn check_name(name: &str) -> Result<(), RuntimeError> {
     }
 }
 
+/// `path` as a file system that does not tell letters' cases, or a character's composed and
+/// decomposed spellings, apart reads it: what two spellings of one file have the same of.
+pub fn folded(path: &str) -> String {
+    path.nfc().collect::<String>().to_lowercase()
+}
+
+/// Whether `character` changes how text around it reads without being seen: a control
+/// (Unicode `Cc`), a format character (`Cf`, the direction marks and isolates among them), or a
+/// line or paragraph separator. A path with one can say other than it is in a diff.
+fn unseen(character: char) -> bool {
+    let code = u32::from(character);
+    character.is_control()
+        || matches!(
+            code,
+            0x00AD
+                | 0x0600..=0x0605
+                | 0x061C
+                | 0x06DD
+                | 0x070F
+                | 0x0890..=0x0891
+                | 0x08E2
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x2028..=0x202E
+                | 0x2060..=0x2064
+                | 0x2066..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+                | 0x110BD
+                | 0x110CD
+                | 0x13430..=0x1343F
+                | 0x1BCA0..=0x1BCA3
+                | 0x1D173..=0x1D17A
+                | 0xE0001
+                | 0xE0020..=0xE007F
+        )
+}
+
 /// Refuses a file an edit may not write, by its name: one outside the project folder, the
 /// document, what kerfd keeps of its own or the store (in any case of letters, as a file
 /// system that does not tell them apart reads them), and anything outside the cast file and
-/// the places [`WRITABLE`] names.
+/// the places [`WRITABLE`] names. A name is refused, on every system, where any system would
+/// read it as another than it says: an empty part (`a//b`), a `:`, a part that ends in a dot
+/// or a space, a device's name (`NUL`, `COM1.txt`), and a character that is not seen.
 pub fn check_path(path: &str) -> Result<(), RuntimeError> {
     let refused = |why: String| {
         Err(RuntimeError::new(
             ErrorCode::InvalidRequest,
-            format!("an edit cannot write `{path}`: {why}"),
+            format!("an edit cannot write `{}`: {why}", path.escape_debug()),
         ))
     };
     let relative = Path::new(path);
@@ -226,7 +304,30 @@ pub fn check_path(path: &str) -> Result<(), RuntimeError> {
     {
         return refused("a file is named from the project folder, inside it, with `/`".into());
     }
-    let folded = path.to_lowercase();
+    if path.chars().any(unseen) {
+        return refused("its name has a control, format or direction character in it".into());
+    }
+    for part in path.split('/') {
+        if part.is_empty() {
+            return refused("its name has an empty part".into());
+        }
+        if part.contains(':') {
+            return refused("a `:` names a stream or a drive, not a file".into());
+        }
+        if part.ends_with('.') || part.ends_with(' ') {
+            return refused("a part that ends in a dot or a space is read without it".into());
+        }
+        let stem = part
+            .split('.')
+            .next()
+            .unwrap_or(part)
+            .trim_end()
+            .to_lowercase();
+        if DEVICE_NAMES.contains(&stem.as_str()) {
+            return refused(format!("`{part}` is a device's name"));
+        }
+    }
+    let folded = folded(path);
     if folded == crate::store::PROJECT_FILE {
         return refused("the document changes by the edit's operations".into());
     }
@@ -236,7 +337,7 @@ pub fn check_path(path: &str) -> Result<(), RuntimeError> {
     if folded == CAS_FOLDER || folded.starts_with(&format!("{CAS_FOLDER}/")) {
         return refused("the content store is written by content".into());
     }
-    if folded.ends_with(STAGED_SUFFIX) {
+    if folded.contains(STAGED_MARK) {
         return refused("kerfd writes a file by that name on its way".into());
     }
     if path == CAST_FILE {
@@ -302,17 +403,21 @@ pub fn check_on_disk(directory: &Path, path: &str) -> Result<(), RuntimeError> {
 }
 
 /// Check every change of `files` before an edit that writes them is kept: each path one an
-/// edit may write, once, not through a link, each blob in the store and not too big, and
-/// lines to merge only for the cast file.
+/// edit may write, once however it is spelled, not through a link, each blob in the store and
+/// not too big, and lines to merge only for the cast file.
 pub fn check_changes(directory: &Path, files: &[FileChange]) -> Result<(), RuntimeError> {
     let mut seen = BTreeSet::new();
     for change in files {
         check_path(&change.path)?;
         check_on_disk(directory, &change.path)?;
-        if !seen.insert(change.path.as_str()) {
+        if !seen.insert(folded(&change.path)) {
             return Err(RuntimeError::new(
                 ErrorCode::InvalidRequest,
-                format!("`{}` is written twice by one edit", change.path),
+                format!(
+                    "`{}` is written twice by one edit, as a file system that does not tell \
+                     letters' cases apart reads it",
+                    change.path
+                ),
             ));
         }
         if !change.lines.is_empty() && change.path != CAST_FILE {
@@ -343,34 +448,67 @@ pub fn check_changes(directory: &Path, files: &[FileChange]) -> Result<(), Runti
     Ok(())
 }
 
-/// Refuses a change of `files` that writes over a file a media of `project` names: the
-/// footage an edit is made of is the person's.
+/// What tells the file `path` is (or would be, written) from every other: where it is, read
+/// through every link and spelled as a file system that does not tell cases apart reads it
+/// (each part without a trailing dot or space, as Windows reads it); and on Unix, for a file
+/// that is there, its device and inode, which every name of it shares.
+fn identities(path: &Path) -> BTreeSet<String> {
+    let mut there = path.to_path_buf();
+    let mut rest = Vec::new();
+    let real = loop {
+        match kerf_paths::canonicalize(&there) {
+            Ok(real) => break real,
+            Err(_) => match (there.file_name().map(ToOwned::to_owned), there.parent()) {
+                (Some(name), Some(parent)) => {
+                    rest.push(name);
+                    there = parent.to_path_buf();
+                }
+                _ => break there,
+            },
+        }
+    };
+    let mut whole = real;
+    for name in rest.into_iter().rev() {
+        whole.push(name);
+    }
+    let parts: Vec<String> = whole
+        .components()
+        .map(|part| {
+            folded(&part.as_os_str().to_string_lossy())
+                .trim_end_matches(['.', ' '])
+                .to_owned()
+        })
+        .collect();
+    let mut identities = BTreeSet::from([format!("name:{}", parts.join("/"))]);
+    #[cfg(unix)]
+    if let Ok(meta) = fs::metadata(path) {
+        use std::os::unix::fs::MetadataExt;
+        identities.insert(format!("inode:{}:{}", meta.dev(), meta.ino()));
+    }
+    identities
+}
+
+/// Refuses a change of `files` that writes over a file a media of `project` is: the footage
+/// an edit is made of is the person's. A file is told by what it is ([`identities`]), not by
+/// how its name is spelled: another case of its letters, a link to its folder, another name of
+/// it (a hard link) are each that file.
 pub fn check_not_media(
     directory: &Path,
     project: &kerf_model::Project,
     files: &[FileChange],
 ) -> Result<(), RuntimeError> {
-    let normal = |path: &Path| -> PathBuf {
-        let mut out = PathBuf::new();
-        for part in path.components() {
-            match part {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    out.pop();
-                }
-                other => out.push(other),
-            }
-        }
-        out
-    };
-    let named: BTreeSet<PathBuf> = project
+    if files.is_empty() {
+        return Ok(());
+    }
+    let media: BTreeSet<String> = project
         .media
         .iter()
-        .map(|media| normal(&directory.join(&media.path)))
+        .map(|media| directory.join(&media.path))
+        .filter(|path| fs::symlink_metadata(path).is_ok())
+        .flat_map(|path| identities(&path))
         .collect();
     for change in files {
-        let path = normal(&directory.join(&change.path));
-        if named.contains(&path) && path.exists() {
+        if !identities(&directory.join(&change.path)).is_disjoint(&media) {
             return Err(RuntimeError::new(
                 ErrorCode::InvalidRequest,
                 format!(
@@ -413,153 +551,374 @@ pub fn snapshot(
         .collect()
 }
 
-/// The files of a change, each written beside where it goes and not yet in its place: what
-/// [`Staged::publish`] puts in place by a rename each, once the change is journaled.
+/// What [`INTENT_FILE`] keeps while a change's files are written: the journal record that
+/// will keep the change, the files written on their way, and what the files held before.
+#[derive(Debug, Serialize, Deserialize)]
+struct Intent {
+    sequence: u64,
+    temporaries: Vec<String>,
+    before: Vec<FileChange>,
+}
+
+/// What a test has happen just before a file is put in place: given the file's path, it may
+/// change the file, and says whether putting it in place fails.
+#[cfg(test)]
+pub(crate) type PlacingHook = Box<dyn FnMut(&str) -> bool>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_PLACING: std::cell::RefCell<Option<PlacingHook>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Have `hook` run just before each file a change writes is put in place, on this thread: it
+/// may change the file there, and putting it in place fails where it says so.
+#[cfg(test)]
+pub(crate) fn before_placing(hook: Option<PlacingHook>) {
+    BEFORE_PLACING.with(|placing| *placing.borrow_mut() = hook);
+}
+
+/// The files of a change, each written beside where it goes and not yet in its place, with
+/// what each held before: what [`Staged::publish`] puts in place, and puts back where it
+/// cannot.
 #[derive(Debug, Default)]
 pub struct Staged {
-    renames: Vec<(PathBuf, PathBuf)>,
-    removals: Vec<PathBuf>,
+    directory: PathBuf,
+    /// Each file to write: where it was written on its way, and its path.
+    renames: Vec<(PathBuf, String)>,
+    removals: Vec<String>,
+    before: Vec<FileChange>,
+    placed: Vec<String>,
+    intent: bool,
 }
 
-/// Where the file `path` is written on its way to it.
-fn staged_path(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file");
-    path.with_file_name(format!(".{name}{STAGED_SUFFIX}"))
-}
-
-/// Write each file `files` says beside where it goes, checked as an edit's are; refused, with
-/// nothing left behind, where one cannot be. A file that holds it already is not written.
-pub fn stage(directory: &Path, files: &[FileChange]) -> Result<Staged, RuntimeError> {
-    let mut staged = Staged::default();
+/// Write each file `files` says beside where it goes, checked as an edit's are, after noting
+/// in [`INTENT_FILE`] what `before` says each held, for the journal record `sequence`; refused,
+/// with nothing left behind, where one cannot be. A file that holds it already is not written.
+pub fn stage(
+    directory: &Path,
+    files: &[FileChange],
+    before: &[FileChange],
+    sequence: u64,
+) -> Result<Staged, RuntimeError> {
+    let mut staged = Staged {
+        directory: directory.to_path_buf(),
+        before: before.to_vec(),
+        ..Staged::default()
+    };
+    if files.is_empty() {
+        return Ok(staged);
+    }
+    let mut planned = Vec::new();
     for change in files {
-        if let Err(error) = staged.add(directory, change) {
+        check_path(&change.path)?;
+        check_on_disk(directory, &change.path)?;
+        let path = directory.join(&change.path);
+        match &change.sha256 {
+            Some(name) => {
+                check_name(name)?;
+                if !hash_file(&path)?.is_some_and(|(now, _)| now == *name) {
+                    planned.push((on_its_way(&path), change.path.clone(), name.clone()));
+                }
+            }
+            None => staged.removals.push(change.path.clone()),
+        }
+    }
+    let intent = Intent {
+        sequence,
+        temporaries: planned
+            .iter()
+            .map(|(temporary, ..)| {
+                temporary
+                    .strip_prefix(directory)
+                    .unwrap_or(temporary)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect(),
+        before: before.to_vec(),
+    };
+    write_intent(directory, &intent)?;
+    staged.intent = true;
+    for (temporary, relative, name) in planned {
+        if let Err(error) = write_on_its_way(directory, &relative, &temporary, &name) {
             staged.discard();
             return Err(error);
         }
+        staged.renames.push((temporary, relative));
     }
     Ok(staged)
 }
 
+fn write_intent(directory: &Path, intent: &Intent) -> Result<(), RuntimeError> {
+    let bytes = serde_json::to_vec(intent)
+        .map_err(|error| RuntimeError::new(ErrorCode::SerializeError, error.to_string()))?;
+    crate::store::write_bytes_atomic(&directory.join(INTENT_FILE), &bytes)
+}
+
+fn remove_intent(directory: &Path) {
+    let _ = fs::remove_file(directory.join(INTENT_FILE));
+    crate::store::sync_parent_dir(directory);
+}
+
+/// Write the blob `name` to `temporary`, beside the project's file `relative`, made new.
+fn write_on_its_way(
+    directory: &Path,
+    relative: &str,
+    temporary: &Path,
+    name: &str,
+) -> Result<(), RuntimeError> {
+    if let Some(parent) = temporary.parent() {
+        fs::create_dir_all(parent).map_err(io_error)?;
+    }
+    // Made now, a folder on its way may not be a link out.
+    check_on_disk(directory, relative)?;
+    let copied = (|| {
+        let mut from = File::open(cas_dir(directory).join(name)).map_err(|error| {
+            RuntimeError::new(
+                ErrorCode::InvalidRequest,
+                format!("the content store has no blob {name}: {error}"),
+            )
+        })?;
+        let mut to = create_new(temporary)?;
+        let (written, _) = copy_hashing(&mut from, &mut to)?;
+        to.sync_all().map_err(io_error)?;
+        if written != *name {
+            return Err(RuntimeError::new(
+                ErrorCode::InvalidJournal,
+                format!("blob {name} in the content store does not hold what its name says"),
+            ));
+        }
+        Ok(())
+    })();
+    if copied.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    copied
+}
+
 impl Staged {
-    fn add(&mut self, directory: &Path, change: &FileChange) -> Result<(), RuntimeError> {
-        check_path(&change.path)?;
-        check_on_disk(directory, &change.path)?;
-        let path = directory.join(&change.path);
-        let Some(name) = &change.sha256 else {
-            self.removals.push(path);
+    /// Take back what [`stage`] wrote.
+    pub fn discard(mut self) {
+        for (temporary, _) in std::mem::take(&mut self.renames) {
+            let _ = fs::remove_file(temporary);
+        }
+        if self.intent {
+            remove_intent(&self.directory);
+        }
+    }
+
+    /// What the file `path` held before the change, as [`stage`] was told.
+    fn was(&self, path: &str) -> Option<&FileChange> {
+        self.before.iter().find(|before| before.path == path)
+    }
+
+    /// Put each file in its place, and remove each the change removes. Each is read once more
+    /// just before, and must still hold what it held before the change: one changed since by
+    /// someone else is not written over. Where one cannot be put in place, those put in place
+    /// before it are put back as they were, and the change is refused.
+    pub fn publish(&mut self) -> Result<(), RuntimeError> {
+        let renames = std::mem::take(&mut self.renames);
+        let removals = std::mem::take(&mut self.removals);
+        let mut failed = None;
+        let mut left = Vec::new();
+        for (temporary, path) in renames {
+            if failed.is_some() {
+                left.push(temporary);
+                continue;
+            }
+            match self.place(&path, Some(&temporary)) {
+                Ok(()) => self.placed.push(path),
+                Err(error) => {
+                    left.push(temporary);
+                    failed = Some(error);
+                }
+            }
+        }
+        if failed.is_none() {
+            for path in removals {
+                match self.place(&path, None) {
+                    Ok(()) => self.placed.push(path),
+                    Err(error) => {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        for temporary in left {
+            let _ = fs::remove_file(temporary);
+        }
+        let Some(error) = failed else {
             return Ok(());
         };
-        check_name(name)?;
-        if hash_file(&path)?.is_some_and(|(now, _)| now == *name) {
-            return Ok(());
+        Err(match self.roll_back() {
+            Ok(()) => error,
+            Err(back) => RuntimeError::new(
+                error.code,
+                format!(
+                    "{}; and not every file it had written could be put back ({}): the next \
+                     start puts them back",
+                    error.message, back.message
+                ),
+            ),
+        })
+    }
+
+    /// Put the file `path` in place from `temporary`, or remove it without one, where it still
+    /// holds what it held before the change.
+    fn place(&self, path: &str, temporary: Option<&Path>) -> Result<(), RuntimeError> {
+        let target = self.directory.join(path);
+        #[cfg(test)]
+        let fails = BEFORE_PLACING
+            .with(|placing| placing.borrow_mut().as_mut().is_some_and(|hook| hook(path)));
+        let now = hash_file(&target)?.map(|(name, _)| name);
+        if let Some(was) = self.was(path)
+            && was.lines.is_empty()
+            && now != was.sha256
+        {
+            return Err(RuntimeError::new(
+                ErrorCode::ProposalStale,
+                format!(
+                    "`{path}` was changed by someone else while this edit was being written: \
+                     nothing of it was written"
+                ),
+            ));
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(io_error)?;
+        #[cfg(test)]
+        if fails {
+            return Err(RuntimeError::new(
+                ErrorCode::IoError,
+                format!("`{path}` could not be put in place (as a test asked)"),
+            ));
         }
-        // Made now, a folder on its way may not be a link out.
-        check_on_disk(directory, &change.path)?;
-        let temporary = staged_path(&path);
-        let copied = (|| {
-            let mut from = File::open(cas_dir(directory).join(name)).map_err(|error| {
-                RuntimeError::new(
-                    ErrorCode::InvalidRequest,
-                    format!("the content store has no blob {name}: {error}"),
-                )
-            })?;
-            let mut to = File::create(&temporary).map_err(io_error)?;
-            let (written, _) = copy_hashing(&mut from, &mut to)?;
-            to.sync_all().map_err(io_error)?;
-            if written != *name {
-                return Err(RuntimeError::new(
-                    ErrorCode::InvalidJournal,
-                    format!("blob {name} in the content store does not hold what its name says"),
-                ));
-            }
-            Ok(())
-        })();
-        if let Err(error) = copied {
-            let _ = fs::remove_file(&temporary);
-            return Err(error);
+        check_on_disk(&self.directory, path)?;
+        match temporary {
+            Some(temporary) => crate::store::replace_file(temporary, &target)?,
+            None => match fs::remove_file(&target) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(io_error(error))
+                }
+                _ => {}
+            },
         }
-        self.renames.push((temporary, path));
+        if let Some(parent) = target.parent() {
+            crate::store::sync_parent_dir(parent);
+        }
         Ok(())
     }
 
-    /// Take back what [`stage`] wrote.
-    pub fn discard(self) {
-        for (temporary, _) in self.renames {
-            let _ = fs::remove_file(temporary);
-        }
+    /// Put each file put in place back as it was before the change.
+    fn roll_back(&mut self) -> Result<(), RuntimeError> {
+        let placed = std::mem::take(&mut self.placed);
+        let back: Vec<FileChange> = placed
+            .iter()
+            .filter_map(|path| self.was(path).cloned())
+            .collect();
+        write_now(&self.directory, &back)?;
+        remove_intent(&self.directory);
+        self.intent = false;
+        Ok(())
     }
 
-    /// Put each file in its place, and remove each the change removes.
-    pub fn publish(self) -> Result<(), RuntimeError> {
-        let mut first_error = None;
-        for (temporary, path) in self.renames {
-            let placed = crate::store::replace_file(&temporary, &path);
-            if let Some(parent) = path.parent() {
-                crate::store::sync_parent_dir(parent);
-            }
-            if let Err(error) = placed {
-                first_error.get_or_insert(error);
-            }
-        }
-        for path in self.removals {
-            match fs::remove_file(&path) {
-                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    first_error.get_or_insert(io_error(error));
-                }
-                _ => {}
-            }
-        }
-        first_error.map_or(Ok(()), Err)
+    /// Take back what was put in place, once the journal could not keep the change.
+    pub fn take_back(mut self) -> Result<(), RuntimeError> {
+        self.roll_back()
     }
+
+    /// Done: the journal keeps the change, so nothing is to be put back.
+    pub fn settle(self) {
+        if self.intent {
+            remove_intent(&self.directory);
+        }
+    }
+}
+
+/// Have each file of `files` hold what it says now, written beside and put in place, or
+/// removed where it says none: what is put back, with nothing journaled to say otherwise.
+fn write_now(directory: &Path, files: &[FileChange]) -> Result<(), RuntimeError> {
+    let mut first_error = None;
+    for change in files {
+        if !change.lines.is_empty() {
+            continue;
+        }
+        let done = (|| {
+            check_path(&change.path)?;
+            check_on_disk(directory, &change.path)?;
+            let target = directory.join(&change.path);
+            match &change.sha256 {
+                Some(name) => {
+                    if hash_file(&target)?.is_some_and(|(now, _)| now == *name) {
+                        return Ok(());
+                    }
+                    let temporary = on_its_way(&target);
+                    write_on_its_way(directory, &change.path, &temporary, name)?;
+                    crate::store::replace_file(&temporary, &target).inspect_err(|_| {
+                        let _ = fs::remove_file(&temporary);
+                    })
+                }
+                None => match fs::remove_file(&target) {
+                    Err(error) if !absent(&error) => Err(io_error(error)),
+                    _ => Ok(()),
+                },
+            }
+        })();
+        if let Err(error) = done {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Have the files of `files` hold what each says, each written whole or not at all, and
 /// removed where it says none. A file that holds it already is not written again.
 pub fn materialize(directory: &Path, files: &[FileChange]) -> Result<(), RuntimeError> {
-    stage(directory, files)?.publish()
+    for change in files {
+        check_path(&change.path)?;
+        check_on_disk(directory, &change.path)?;
+    }
+    write_now(directory, files)
 }
 
-/// Finish the files of `change`, the newest change a journal holds, after a stop between its
-/// record and its files: each file that still holds what it held before the change is put in
-/// place from what was written beside it, or removed where the change removes it. A file that holds anything else was changed
-/// since, by the person, and is left; so is a file to write that has nothing written beside
-/// it.
-pub(crate) fn finish(directory: &Path, files: &[FileChange], files_before: &[FileChange]) {
-    for change in files {
-        if check_path(&change.path).is_err() || check_on_disk(directory, &change.path).is_err() {
-            continue;
-        }
-        let path = directory.join(&change.path);
-        let temporary = staged_path(&path);
-        let now = hash_file(&path).ok().flatten().map(|(name, _)| name);
-        let was = files_before
-            .iter()
-            .find(|before| before.path == change.path)
-            .and_then(|before| before.sha256.clone());
-        if now != change.sha256 && now == was {
-            let staged_holds = hash_file(&temporary)
-                .ok()
-                .flatten()
-                .is_some_and(|(name, _)| Some(name) == change.sha256);
-            // A file to write is finished only from what was written beside it: without that,
-            // nothing says a stop left it, and a person may have taken it away since.
-            let done = match &change.sha256 {
-                Some(_) if staged_holds => crate::store::replace_file(&temporary, &path),
-                Some(_) => Ok(()),
-                None => materialize(directory, std::slice::from_ref(change)),
-            };
-            if let Err(error) = done {
-                log::warn!("{}: not finished: {}", change.path, error.message);
+/// What a start does of a change a stop left on its way, by [`INTENT_FILE`]: its files written
+/// on their way are taken away, and unless the journal, which holds records to `journaled`,
+/// kept the change, each of its files is put back as it was before it.
+pub(crate) fn recover(directory: &Path, journaled: u64) {
+    let path = directory.join(INTENT_FILE);
+    let Ok(bytes) = fs::read(&path) else {
+        return;
+    };
+    match serde_json::from_slice::<Intent>(&bytes) {
+        Ok(intent) => {
+            for temporary in &intent.temporaries {
+                let named_so = Path::new(temporary)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with('.') && name.contains(STAGED_MARK));
+                if named_so
+                    && Path::new(temporary)
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(_)))
+                {
+                    let _ = fs::remove_file(directory.join(temporary));
+                }
+            }
+            if intent.sequence > journaled {
+                if let Err(error) = write_now(directory, &intent.before) {
+                    log::warn!(
+                        "the files of a change a stop left unjournaled were not all put back: {}",
+                        error.message
+                    );
+                    return;
+                }
+                log::info!(
+                    "the files of a change a stop left unjournaled were put back as they were"
+                );
             }
         }
-        let _ = fs::remove_file(&temporary);
+        Err(error) => log::warn!("{}: not read: {error}", path.display()),
     }
+    remove_intent(directory);
 }
 
 /// The blobs named by `files`.
@@ -598,6 +957,7 @@ mod tests {
             "project.kerf",
             "Project.kerf",
             ".kerf-runtime.journal",
+            ".kerf-runtime.files",
             ".kerf/cas/00",
             ".KERF/cas/00",
             "./cast.kerfcast",
@@ -607,6 +967,7 @@ mod tests {
             "a/b.txt",
             "assets/",
             "assets/x.png.kerf-new",
+            "assets/.x.png.kerf-new-0123",
         ] {
             assert!(check_path(path).is_err(), "{path}");
         }
@@ -618,6 +979,125 @@ mod tests {
         ] {
             assert!(check_path(path).is_ok(), "{path}");
         }
+    }
+
+    #[test]
+    fn a_name_any_system_reads_as_another_is_refused_on_every_system() {
+        for path in [
+            "assets//x.png",
+            "assets/a:b.png",
+            "media/a.mov:stream",
+            "media/a.mov.",
+            "media/a.mov ",
+            "assets/dir./x.png",
+            "assets/NUL",
+            "assets/con.txt",
+            "assets/Com1.png",
+            "assets/lpt9.glb",
+            "assets/a\nb.png",
+            "assets/x.png\n--- files",
+            "assets/\u{202E}gnp.exe",
+            "assets/a\u{200B}b.png",
+            "assets/a\u{2066}b.png",
+            "assets/a\u{0007}.png",
+        ] {
+            assert!(check_path(path).is_err(), "{}", path.escape_debug());
+        }
+        // A name that only looks like a device's is not one.
+        for path in ["assets/console.png", "assets/null.glb", "assets/com10.png"] {
+            assert!(check_path(path).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn two_spellings_of_one_file_are_one_file_written_twice() {
+        let directory = tempfile::tempdir().unwrap();
+        let one = put(directory.path(), b"one").unwrap();
+        let two = put(directory.path(), b"two").unwrap();
+        let change = |path: &str, name: &str| FileChange {
+            path: path.into(),
+            sha256: Some(name.into()),
+            ..FileChange::default()
+        };
+        for (first, second) in [
+            ("assets/x.png", "assets/X.png"),
+            ("assets/caf\u{e9}.png", "assets/cafe\u{301}.png"),
+        ] {
+            let both = [change(first, &one), change(second, &two)];
+            assert!(check_changes(directory.path(), &both).is_err(), "{second}");
+        }
+    }
+
+    #[test]
+    fn a_media_file_is_known_whatever_case_its_name_is_written_in() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir_all(directory.path().join("media")).unwrap();
+        fs::write(directory.path().join("media/Interview.mov"), b"footage").unwrap();
+        let project = kerf_lang::parse_document(
+            "kerf 1\nproject\nmedia m1 path=media/Interview.mov rate=24 dur=24f video=1920x1080\n",
+            kerf_model::Catalog::builtin(),
+        )
+        .unwrap()
+        .project;
+        let name = put(directory.path(), b"over").unwrap();
+        for path in [
+            "media/Interview.mov",
+            "media/interview.MOV",
+            "media/INTERVIEW.mov",
+        ] {
+            let over = [FileChange {
+                path: path.into(),
+                sha256: Some(name.clone()),
+                ..FileChange::default()
+            }];
+            assert!(
+                check_not_media(directory.path(), &project, &over).is_err(),
+                "{path}"
+            );
+        }
+        let beside = [FileChange {
+            path: "media/Interview-2.mov".into(),
+            sha256: Some(name),
+            ..FileChange::default()
+        }];
+        check_not_media(directory.path(), &project, &beside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_media_file_reached_by_a_link_or_another_name_of_it_is_still_the_media() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir_all(directory.path().join("media")).unwrap();
+        fs::create_dir_all(directory.path().join("assets")).unwrap();
+        fs::write(directory.path().join("media/a.mov"), b"footage").unwrap();
+        std::os::unix::fs::symlink("../media", directory.path().join("assets/f")).unwrap();
+        fs::hard_link(
+            directory.path().join("media/a.mov"),
+            directory.path().join("assets/same.mov"),
+        )
+        .unwrap();
+        let project = kerf_lang::parse_document(
+            "kerf 1\nproject\nmedia m1 path=media/a.mov rate=24 dur=24f video=1920x1080\n",
+            kerf_model::Catalog::builtin(),
+        )
+        .unwrap()
+        .project;
+        let name = put(directory.path(), b"over").unwrap();
+        for path in ["assets/f/a.mov", "assets/same.mov"] {
+            let over = [FileChange {
+                path: path.into(),
+                sha256: Some(name.clone()),
+                ..FileChange::default()
+            }];
+            assert!(
+                check_not_media(directory.path(), &project, &over).is_err(),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            fs::read(directory.path().join("media/a.mov")).unwrap(),
+            b"footage"
+        );
     }
 
     #[test]
@@ -637,7 +1117,12 @@ mod tests {
             fs::read(directory.path().join("assets/b.txt")).unwrap(),
             b"kerf-cast 1\n"
         );
-        assert!(!directory.path().join("assets/.b.txt.kerf-new").exists());
+        assert_eq!(
+            fs::read_dir(directory.path().join("assets"))
+                .unwrap()
+                .count(),
+            1
+        );
         let was = snapshot(directory.path(), ["assets/b.txt", "none.txt"]).unwrap();
         assert_eq!(was[0].sha256.as_deref(), Some(name.as_str()));
         assert_eq!(was[1].sha256, None);
@@ -657,6 +1142,21 @@ mod tests {
             ..FileChange::default()
         }];
         assert!(check_changes(directory.path(), &missing).is_err());
+    }
+
+    #[test]
+    fn a_blob_cut_short_is_written_again_and_not_kept_as_it_was() {
+        let directory = tempfile::tempdir().unwrap();
+        let name = blob_name(b"whole");
+        fs::create_dir_all(cas_dir(directory.path())).unwrap();
+        fs::write(cas_dir(directory.path()).join(&name), b"wh").unwrap();
+        assert_eq!(put(directory.path(), b"whole").unwrap(), name);
+        assert_eq!(get(directory.path(), &name).unwrap(), b"whole");
+        fs::write(cas_dir(directory.path()).join(&name), b"w").unwrap();
+        let source = directory.path().join("whole.txt");
+        fs::write(&source, b"whole").unwrap();
+        put_file(directory.path(), &source).unwrap();
+        assert_eq!(get(directory.path(), &name).unwrap(), b"whole");
     }
 
     #[cfg(unix)]

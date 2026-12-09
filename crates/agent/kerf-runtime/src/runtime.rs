@@ -357,12 +357,12 @@ impl Runtime {
             }
         }
 
-        let written = match &event {
+        let (written, written_before) = match &event {
             JournalEvent::Mutation {
                 change: Some(change),
                 ..
-            } => change.files.clone(),
-            _ => Vec::new(),
+            } => (change.files.clone(), change.files_before.clone()),
+            _ => (Vec::new(), Vec::new()),
         };
         let held_before = held_blobs(&self.state);
         let sequence = self.journal_sequence + 1;
@@ -371,31 +371,31 @@ impl Runtime {
             record.time = candidate.revision_time.clone();
         }
         let record = seal_journal_record(record)?;
-        // The files an edit writes are written beside where they go first: one that cannot be
-        // refuses the edit, with nothing journaled. They are put in place once the record is.
-        let staged = cas::stage(self.directory(), &written)?;
+        // The files an edit writes are written beside where they go, then put in place, before
+        // the journal keeps the edit: one that cannot be refuses the edit, with every file as
+        // it was and nothing journaled. What they held is noted first, for a start to put back
+        // what a stop on the way left (`cas::recover`).
+        let mut staged = cas::stage(self.directory(), &written, &written_before, sequence)?;
+        staged.publish()?;
         // The journal is the authoritative durable commit. Publish the
         // document only after the record is safely appended; startup can then
         // replay a committed record and repair a stale document without
         // mistaking it for an external edit.
         if let Err(error) = append_journal_record(&self.journal_path, &record) {
-            staged.discard();
+            if let Err(back) = staged.take_back() {
+                log::warn!(
+                    "the files of an edit the journal did not keep were not all put back; the \
+                     next start puts them back: {}",
+                    back.message
+                );
+            }
             return Err(error);
         }
+        staged.settle();
 
         self.state = candidate;
         self.journal_sequence = sequence;
         self.journal_records_since_checkpoint += 1;
-        // As the document is, the files an edit writes are published once the journal has
-        // them. A start finishes those of the newest record that a stop left half written,
-        // but never writes them over what a person may have changed in the folder since.
-        if let Err(error) = staged.publish() {
-            log::warn!(
-                "the files of revision {} were not all put in place: {}",
-                self.state.revision,
-                error.message
-            );
-        }
         cas::release(self.directory(), &held_before, &held_blobs(&self.state));
         if project_changed {
             if self.materialize_project().is_ok() {
@@ -444,28 +444,33 @@ impl Runtime {
     }
 
     /// The state after an edit that writes `files` besides the document, which held
-    /// `files_before`, with a history entry, and how to journal it.
+    /// `files_before`, with a history entry, `by` the agent's session whose step it is, and
+    /// how to journal it.
     fn edit_candidate(
         &self,
         edited: Edited,
         files: Vec<FileChange>,
         files_before: Vec<FileChange>,
+        by: Option<String>,
     ) -> (DurableState, Change) {
         let catalog = self.catalog();
         let Edited { project, script } = edited;
+        let mut past = self.state.past.clone();
+        past.push(HistoryEntry {
+            script: script.clone(),
+            project: Arc::new(self.state.project.clone()),
+            files: edits::with_lines_of(&files, files_before.clone()),
+            after: edits::settled(&files, &files),
+            by: by.clone(),
+        });
         let change = Change {
-            script: Some(script.clone()),
+            script: Some(script),
             document: None,
             digest: digest(&project, &catalog),
             files,
-            files_before: files_before.clone(),
+            files_before,
+            by,
         };
-        let mut past = self.state.past.clone();
-        past.push(HistoryEntry {
-            script,
-            project: Arc::new(self.state.project.clone()),
-            files: files_before,
-        });
         bound_history(&mut past);
         (
             self.candidate_state(project, self.state.revision + 1, past, Vec::new()),
@@ -544,23 +549,28 @@ impl Runtime {
                 author,
                 revises,
                 files,
+                by_session,
             } => Ok(RuntimeResponse::State(self.stage_script_proposal_by(
                 &request_key,
                 base_revision,
                 &script,
                 source.as_deref(),
-                &author.unwrap_or_else(Author::kerf),
+                // Who names no author is the person, whose proposals no agent decides.
+                &author.unwrap_or_else(Author::person),
                 revises.as_deref(),
                 &files,
+                by_session.as_deref(),
             )?)),
             RuntimeRequest::ForwardProposal {
                 proposal_id,
                 request_key,
                 base_revision,
-            } => Ok(RuntimeResponse::State(self.forward_proposal(
+                by_session,
+            } => Ok(RuntimeResponse::State(self.forward_proposal_by(
                 &request_key,
                 base_revision,
                 &proposal_id,
+                by_session.as_deref(),
             )?)),
             RuntimeRequest::GetProposalDocuments { proposal_id } => {
                 let (before, after) = self.proposal_documents(&proposal_id)?;
@@ -570,19 +580,23 @@ impl Runtime {
                 actor,
                 idempotency_key,
                 base_revision,
-            } => Ok(RuntimeResponse::State(self.undo_request(
+                by_session,
+            } => Ok(RuntimeResponse::State(self.undo_request_by(
                 &actor,
                 &idempotency_key,
                 base_revision,
+                by_session.as_deref(),
             )?)),
             RuntimeRequest::Redo {
                 actor,
                 idempotency_key,
                 base_revision,
-            } => Ok(RuntimeResponse::State(self.redo_request(
+                by_session,
+            } => Ok(RuntimeResponse::State(self.redo_request_by(
                 &actor,
                 &idempotency_key,
                 base_revision,
+                by_session.as_deref(),
             )?)),
             RuntimeRequest::Import {
                 actor,
@@ -721,27 +735,31 @@ impl Runtime {
                 actor,
                 idempotency_key,
                 base_revision,
-            } => Ok(RuntimeResponse::State(self.accept_proposal(
+                by_session,
+            } => Ok(RuntimeResponse::State(self.accept_proposal_by(
                 &proposal_id,
                 &actor,
                 &idempotency_key,
                 base_revision,
+                by_session.as_deref(),
             )?)),
             RuntimeRequest::RejectProposal {
                 proposal_id,
                 actor,
                 idempotency_key,
                 base_revision,
+                by_session,
             } => match (actor, idempotency_key, base_revision) {
-                (None, None, None) => {
+                (None, None, None) if by_session.is_none() => {
                     Ok(RuntimeResponse::State(self.reject_proposal(&proposal_id)?))
                 }
                 (Some(actor), Some(idempotency_key), Some(base_revision)) => {
-                    Ok(RuntimeResponse::State(self.reject_proposal_request(
+                    Ok(RuntimeResponse::State(self.reject_proposal_request_by(
                         &proposal_id,
                         &actor,
                         &idempotency_key,
                         base_revision,
+                        by_session.as_deref(),
                     )?))
                 }
                 _ => Err(RuntimeError::new(

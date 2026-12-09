@@ -35,7 +35,8 @@ use std::sync::{Mutex, OnceLock};
 pub const FILE: &str = "cast.kerfcast";
 
 /// The first line of a cast file.
-const HEADER: &str = "kerf-cast 1";
+/// The first line of a cast file, which says what it is.
+pub const HEADER: &str = "kerf-cast 1";
 
 /// What a cast file says of two kinds: who and what is in a shot, and how a
 /// shot looks.
@@ -312,6 +313,30 @@ impl Cast {
         std::fs::write(directory.join(FILE), text)
             .map_err(|error| EngineError::msg(format!("cannot write `{FILE}`: {error}")))?;
         Ok(added)
+    }
+
+    /// The cast file of the project in `directory` as it is, without the lines `lines` added
+    /// to it ([`Cast::with_added`]): what undoing the edit that added them writes, which keeps
+    /// whatever else was added since. A line the file no longer has is left out already.
+    pub fn without(directory: &Path, lines: &[String]) -> Result<String> {
+        let adds = Self::parse(&format!("{HEADER}\n{}\n", lines.join("\n")))?;
+        let mut gone: Vec<String> = adds
+            .entries
+            .iter()
+            .map(|(kind, name, entry)| line(*kind, name, entry))
+            .collect();
+        let text = std::fs::read_to_string(directory.join(FILE)).unwrap_or_default();
+        let mut kept = String::with_capacity(text.len());
+        for each in text.split_inclusive('\n') {
+            let said = each.trim_end_matches(['\n', '\r']);
+            match gone.iter().position(|line| line == said) {
+                Some(at) => {
+                    gone.remove(at);
+                }
+                None => kept.push_str(each),
+            }
+        }
+        Ok(kept)
     }
 
     /// What [`Cast::add`] would write as the cast file of the project in `directory`, and the

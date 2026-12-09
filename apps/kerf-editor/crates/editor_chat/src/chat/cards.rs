@@ -7,7 +7,7 @@
 
 use super::menus::Menu;
 use super::picture::cut_frames;
-use super::script::{colour_change, describe_script_line, script_summary};
+use super::script::{self, colour_change, describe_script_line, script_summary};
 use super::turns::link;
 use super::ChatView;
 use editor_session::commands::RevealPicture;
@@ -376,7 +376,7 @@ impl ChatView {
         // A colour change on one clip is said in a line of its own.
         let colour =
             timeline.and_then(|proposed| colour_change(session.timeline(), proposed, &changes));
-        let rows: Vec<(String, String, String)> = if changes.is_empty() {
+        let mut rows: Vec<(String, String, String)> = if changes.is_empty() {
             // Without its timeline, the script's lines say what it does, in words.
             version
                 .script
@@ -391,8 +391,15 @@ impl ChatView {
                 })
                 .collect()
         } else {
-            changes.iter().map(|change| change.row(fps)).collect()
+            let mut rows: Vec<(String, String, String)> =
+                changes.iter().map(|change| change.row(fps)).collect();
+            // What no clip shows, from the diff: the script's own lines say it otherwise.
+            rows.extend(script::world_rows(&version.document_diff));
+            rows
         };
+        // Every file it writes or deletes is a row of its own, and counted: the review shows
+        // each effect it has.
+        rows.extend(script::file_rows(&version.document_diff));
         // The changed lines of the document, else the script.
         let mut script: Vec<String> = version
             .document_diff

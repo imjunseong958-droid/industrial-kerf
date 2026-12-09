@@ -50,12 +50,14 @@ impl Runtime {
             &Author::kerf(),
             None,
             &[],
+            None,
         )
     }
 
     /// Stage `script` as a proposal by `author`, beside any already open, that writes
     /// `files` besides the document when it is accepted. With `revises`, it replaces that
-    /// open proposal as its next version, which keeps the versions before it.
+    /// open proposal as its next version, which keeps the versions before it: where the agent
+    /// of the session `by` asks, only a proposal that session staged, by its newest version.
     #[expect(
         clippy::too_many_arguments,
         reason = "the fields of one staging request"
@@ -69,6 +71,7 @@ impl Runtime {
         author: &Author,
         revises: Option<&str>,
         files: &[FileChange],
+        by: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
         if request_key.trim().is_empty() {
             return Err(RuntimeError::new(
@@ -124,6 +127,7 @@ impl Runtime {
                         format!("only an open proposal can be revised: {id}"),
                     ));
                 }
+                check_decider(&self.state.proposals[index], id, by, Decision::Revise)?;
                 Some(index)
             }
             None => {
@@ -147,6 +151,12 @@ impl Runtime {
 
         cas::check_changes(self.directory(), files)?;
         cas::check_not_media(self.directory(), &self.state.project, files)?;
+        // A proposal's author is said by who asks, but its session is the one that asked: an
+        // agent's own proposals are told by it, and no client names it.
+        let author = &Author {
+            session: by.map(str::to_owned).or_else(|| author.session.clone()),
+            ..author.clone()
+        };
         let catalog = self.catalog();
         let edited = edit.run(&self.state.project, &catalog, &self.facts())?;
         // What each file holds now is kerfd's to record, not the asker's.
@@ -269,11 +279,24 @@ impl Runtime {
     /// Refused, leaving the proposal as it was, where a line would not be
     /// the edit it was, with the clip that stopped it; and for a proposal
     /// whose project is no longer kept, which is revised instead.
+    #[cfg(test)]
     pub fn forward_proposal(
         &mut self,
         request_key: &str,
         base_revision: u64,
         proposal_id: &str,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        self.forward_proposal_by(request_key, base_revision, proposal_id, None)
+    }
+
+    /// [`Runtime::forward_proposal`], as the agent of the session `by` where one asks: only a
+    /// proposal that session staged.
+    pub fn forward_proposal_by(
+        &mut self,
+        request_key: &str,
+        base_revision: u64,
+        proposal_id: &str,
+        by: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
         if request_key.trim().is_empty() || proposal_id.trim().is_empty() {
             return Err(RuntimeError::new(
@@ -300,6 +323,7 @@ impl Runtime {
         let index = find_proposal(&self.state.proposals, proposal_id)
             .ok_or_else(|| proposal_not_found(proposal_id))?;
         let record = &self.state.proposals[index];
+        check_decider(record, proposal_id, by, Decision::Forward)?;
         let PendingProposal::Pending {
             proposal_id: newest,
             base_revision: made,
@@ -342,6 +366,7 @@ impl Runtime {
         let files = proposal_version(record, proposal_id)
             .map(|version| version.files)
             .unwrap_or_default();
+        cas::check_not_media(self.directory(), &self.state.project, &files)?;
         let source = edited.script.clone();
         self.stage_edited(
             request_key,
@@ -357,12 +382,28 @@ impl Runtime {
 
     /// Apply a previously staged proposal, or one of its earlier versions,
     /// as exactly one canonical request. The other open proposals go stale.
+    #[cfg(test)]
     pub fn accept_proposal(
         &mut self,
         proposal_id: &str,
         actor: &str,
         key: &str,
         base_revision: u64,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        self.accept_proposal_by(proposal_id, actor, key, base_revision, None)
+    }
+
+    /// [`Runtime::accept_proposal`], as the agent of the session `by` where one asks: only a
+    /// proposal that session staged, by its newest version, and none brought forward, which
+    /// makes on the project as it is what no one reviewed. The step is that session's in the
+    /// history, for it to undo.
+    pub fn accept_proposal_by(
+        &mut self,
+        proposal_id: &str,
+        actor: &str,
+        key: &str,
+        base_revision: u64,
+        by: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
         validate_request_identity(actor, key)?;
         if proposal_id.trim().is_empty() {
@@ -376,6 +417,7 @@ impl Runtime {
         let record = self.state.proposals[index].clone();
         match &record.lifecycle {
             PendingProposal::Pending { .. } => {
+                check_decider(&record, proposal_id, by, Decision::Accept)?;
                 let version = proposal_version(&record, proposal_id)
                     .ok_or_else(|| proposal_not_found(proposal_id))?;
                 let checked = self.check_revision(Some(base_revision)).and_then(|()| {
@@ -428,6 +470,7 @@ impl Runtime {
                     proposals,
                     Some(index),
                     files,
+                    by,
                 )
             }
             PendingProposal::Accepted {
@@ -496,6 +539,7 @@ impl Runtime {
                     return Ok(FileChange {
                         path: change.path,
                         sha256: Some(sha256),
+                        lines: change.lines,
                         ..FileChange::default()
                     });
                 }
@@ -566,12 +610,27 @@ impl Runtime {
     /// It need not be the one the proposal was made on. Rejecting changes
     /// nothing in the project, so a stale proposal is rejected as a current
     /// one is.
+    #[cfg(test)]
     pub fn reject_proposal_request(
         &mut self,
         proposal_id: &str,
         actor: &str,
         key: &str,
         base_revision: u64,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        self.reject_proposal_request_by(proposal_id, actor, key, base_revision, None)
+    }
+
+    /// [`Runtime::reject_proposal_request`], as the agent of the session `by` where one asks:
+    /// only a proposal that session staged, by its newest version, so that it never takes
+    /// away a version someone made since it looked.
+    pub fn reject_proposal_request_by(
+        &mut self,
+        proposal_id: &str,
+        actor: &str,
+        key: &str,
+        base_revision: u64,
+        by: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
         validate_request_identity(actor, key)?;
         if proposal_id.trim().is_empty() {
@@ -595,6 +654,9 @@ impl Runtime {
         let index = find_proposal(&self.state.proposals, proposal_id)
             .ok_or_else(|| proposal_not_found(proposal_id))?;
         let record = self.state.proposals[index].clone();
+        if matches!(record.lifecycle, PendingProposal::Pending { .. }) {
+            check_decider(&record, proposal_id, by, Decision::Reject)?;
+        }
         match record.lifecycle {
             PendingProposal::Pending {
                 proposal_id: current_id,
@@ -723,10 +785,10 @@ pub(super) fn freshness_at(base_revision: u64, revision: u64) -> ProposalFreshne
 }
 
 /// Who made `record` and its versions; a proposal staged before they were
-/// kept reads as Kerf's v1.
+/// kept reads as the person's v1, which no agent decides.
 fn proposal_meta(record: &ProposalRecord) -> ProposalMeta {
     let mut meta = record.meta.clone().unwrap_or_else(|| ProposalMeta {
-        author: Author::kerf(),
+        author: Author::person(),
         version: 1,
         supersedes: None,
         versions: Vec::new(),
@@ -778,6 +840,71 @@ fn proposal_version(record: &ProposalRecord, proposal_id: &str) -> Option<Propos
         .versions
         .into_iter()
         .find(|version| version.proposal_id == proposal_id)
+}
+
+/// What an agent asks kerfd to do to a proposal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Revise,
+    Forward,
+    Accept,
+    Reject,
+}
+
+/// Refuse the agent of the session `by`, where one asks, `decision` on `record` by its version
+/// `proposal_id`, unless that session staged it and `proposal_id` is its newest version; and
+/// an accept of one any version of which was brought forward, which makes on the project as
+/// it is what no one reviewed. Checked here, under kerfd's lock, so that nothing comes between
+/// the check and the decision. The person (no session) decides any.
+fn check_decider(
+    record: &ProposalRecord,
+    proposal_id: &str,
+    by: Option<&str>,
+    decision: Decision,
+) -> Result<(), RuntimeError> {
+    let Some(session) = by else {
+        return Ok(());
+    };
+    let meta = proposal_meta(record);
+    let what = match decision {
+        Decision::Revise => "revising",
+        Decision::Forward => "bringing forward",
+        Decision::Accept => "accepting",
+        Decision::Reject => "rejecting",
+    };
+    if meta.author.session.as_deref() != Some(session) {
+        return Err(RuntimeError::new(
+            ErrorCode::ProposalNotYours,
+            format!(
+                "{what} proposal {proposal_id} is the person's to decide: it is {}'s, not this agent's",
+                meta.author.name
+            ),
+        ));
+    }
+    if let PendingProposal::Pending {
+        proposal_id: newest,
+        ..
+    } = &record.lifecycle
+        && newest != proposal_id
+    {
+        return Err(RuntimeError::new(
+            ErrorCode::ProposalSuperseded,
+            format!(
+                "{proposal_id} is an earlier version of a proposal now at {newest}: {what} it would \
+                 pass over what came since; look again"
+            ),
+        ));
+    }
+    if decision == Decision::Accept && meta.versions.iter().any(|version| version.forwarded) {
+        return Err(RuntimeError::new(
+            ErrorCode::ProposalNotYours,
+            format!(
+                "proposal {proposal_id} was brought forward onto a later project, where what it \
+                 makes is the person's to review"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The proposal that `proposal_id` names, by any of its versions' ids.
@@ -904,14 +1031,51 @@ fn files_said(directory: &std::path::Path, files: &[FileChange]) -> String {
                 change.lines.join("; ")
             )),
             Some(name) => out.push_str(&format!(
-                "+file {} {} {} bytes sha256 {}\n",
+                "+file {} {} {} bytes sha256 {}{}\n",
                 change.path,
                 if there { "overwrite" } else { "new" },
                 cas::blob_len(directory, name).unwrap_or_default(),
-                &name[..name.len().min(12)]
+                &name[..name.len().min(12)],
+                if there {
+                    was(directory, change)
+                } else {
+                    String::new()
+                }
             )),
-            None => out.push_str(&format!("-file {} delete\n", change.path)),
+            None => out.push_str(&format!(
+                "-file {} delete{}\n",
+                change.path,
+                was(directory, change)
+            )),
         }
     }
     out
+}
+
+/// What a file a change overwrites or deletes holds, by its size and the start of its hash,
+/// so that a reviewer sees which file goes, not only its name.
+fn was(directory: &std::path::Path, change: &FileChange) -> String {
+    let sha256 = change
+        .before
+        .as_ref()
+        .and_then(|before| before.sha256.clone())
+        .or_else(|| {
+            cas::preimage(directory, &change.path)
+                .ok()
+                .and_then(|now| now.sha256)
+        });
+    let size = std::fs::symlink_metadata(directory.join(&change.path))
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| meta.len());
+    match (size, sha256) {
+        (Some(size), Some(sha256)) => {
+            format!(
+                " (was {size} bytes sha256 {})",
+                &sha256[..sha256.len().min(12)]
+            )
+        }
+        (None, Some(sha256)) => format!(" (was sha256 {})", &sha256[..sha256.len().min(12)]),
+        _ => String::new(),
+    }
 }

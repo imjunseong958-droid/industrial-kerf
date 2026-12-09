@@ -910,6 +910,8 @@ impl Worker {
             return Ok(router.clone());
         }
         let router = KerfMcpRouter::new(&self.directory, Some(&self.binary))?;
+        // The editor's own controls are the person's: a preset they apply is their proposal.
+        router.set_author(kerf_runtime::Author::person());
         crate::tools::begin_on_drawers(&router, &self.shared);
         self.router = Some(router.clone());
         Ok(router)

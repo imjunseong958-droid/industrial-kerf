@@ -66,6 +66,7 @@ fn two_proposals_wait_together_and_accepting_one_stales_the_other() {
             &cursor(),
             None,
             &[],
+            None,
         )
         .unwrap();
     let cursor_id = staged_id(&both);
@@ -157,7 +158,7 @@ fn state_from_the_one_proposal_slot_still_loads() {
     let state = runtime.snapshot();
     assert_eq!(pending_id(&state), proposal_id);
     let entry = &state.proposals[0];
-    assert_eq!(entry.author, Author::kerf());
+    assert_eq!(entry.author, Author::person());
     assert_eq!(entry.version, 1);
     assert_eq!(entry.versions.len(), 1);
     assert_eq!(entry.versions[0].proposal_id, proposal_id);
@@ -259,6 +260,7 @@ fn a_proposals_files_are_written_with_it_and_undo_and_redo_put_them_back() {
             &cursor(),
             None,
             &files,
+            None,
         )
         .unwrap();
     let id = staged_id(&staged);
@@ -294,6 +296,7 @@ fn a_proposals_files_are_written_with_it_and_undo_and_redo_put_them_back() {
         &cursor(),
         None,
         &missing,
+        None,
     );
     assert!(refused.is_err());
     assert_eq!(runtime.snapshot().proposals.len(), 1);
@@ -359,6 +362,7 @@ fn a_person_reviews_the_files_a_proposal_writes_and_it_writes_none_outside_its_p
             &cursor(),
             None,
             &files,
+            None,
         )
         .unwrap();
     let diff = &staged.proposals[0].document_diff;
@@ -375,7 +379,20 @@ fn a_person_reviews_the_files_a_proposal_writes_and_it_writes_none_outside_its_p
         rows[1].starts_with("+file assets/old.png overwrite 5 bytes sha256 "),
         "{diff}"
     );
-    assert_eq!(rows[2], "-file assets/gone.txt delete");
+    let old = crate::cas::blob_name(b"old");
+    assert!(
+        rows[1].ends_with(&format!(" (was 3 bytes sha256 {})", &old[..12])),
+        "{diff}"
+    );
+    let gone = crate::cas::blob_name(b"gone");
+    assert_eq!(
+        rows[2],
+        format!(
+            "-file assets/gone.txt delete (was 4 bytes sha256 {})",
+            &gone[..12]
+        )
+    );
+    assert!(!rows[0].contains("(was"), "{diff}");
 
     for path in [
         ".git/config",
@@ -392,6 +409,7 @@ fn a_person_reviews_the_files_a_proposal_writes_and_it_writes_none_outside_its_p
             &cursor(),
             None,
             &[written(&dir, path, b"[core]\n\tfsmonitor = touch /tmp/x\n")],
+            None,
         );
         assert!(refused.is_err(), "{path}");
     }
@@ -418,6 +436,7 @@ fn a_person_reviews_the_files_a_proposal_writes_and_it_writes_none_outside_its_p
         &cursor(),
         None,
         &[written(&dir, "media/a.mov", b"not the footage")],
+        None,
     );
     assert!(refused.is_err());
     assert_eq!(fs::read(dir.join("media/a.mov")).unwrap(), b"footage");
@@ -439,6 +458,7 @@ fn an_accept_never_writes_over_a_file_changed_since_its_proposal_was_staged() {
             &cursor(),
             None,
             &[written(&dir, "assets/prop.glb", b"v2")],
+            None,
         )
         .unwrap();
     let id = staged_id(&staged);
@@ -483,6 +503,7 @@ fn two_proposals_that_each_add_to_the_cast_keep_both_once_accepted() {
             &cursor(),
             None,
             &[cast_adding(&dir, &["cast Ada \"a keeper\""])],
+            None,
         )
         .unwrap();
     let ada = staged_id(&ada);
@@ -495,6 +516,7 @@ fn two_proposals_that_each_add_to_the_cast_keep_both_once_accepted() {
             &cursor(),
             None,
             &[cast_adding(&dir, &["cast Bob \"a smith\""])],
+            None,
         )
         .unwrap();
     let bob = staged_id(&bob);
@@ -535,6 +557,7 @@ fn an_accept_whose_files_cannot_be_written_is_refused_and_journals_nothing() {
             &cursor(),
             None,
             &[written(&dir, "assets/sub/prop.glb", b"glTF")],
+            None,
         )
         .unwrap();
     let id = staged_id(&staged);
@@ -555,41 +578,370 @@ fn an_accept_whose_files_cannot_be_written_is_refused_and_journals_nothing() {
 }
 
 #[test]
-fn a_start_finishes_the_files_of_a_change_a_stop_left_unwritten() {
-    let project = Project::new("files-finish");
+fn a_start_keeps_the_files_of_a_journaled_change_and_puts_back_those_of_one_it_never_kept() {
+    let project = Project::new("files-intent");
     let mut runtime = project.open();
     let dir = project.0.clone();
+    fs::create_dir_all(dir.join("assets")).unwrap();
+    fs::write(dir.join("assets/prop.glb"), b"v1").unwrap();
     let staged = runtime
         .stage_script_proposal_by(
-            "finish-1",
+            "intent-1",
             0,
             "marker add at=0f as=m1",
             None,
             &cursor(),
             None,
-            &[written(&dir, "assets/prop.glb", b"glTF")],
+            &[written(&dir, "assets/prop.glb", b"v2")],
+            None,
         )
         .unwrap();
-    let id = staged_id(&staged);
     runtime
-        .accept_proposal(&id, "agent", "accept-1", 0)
+        .accept_proposal(&staged_id(&staged), "agent", "accept-1", 0)
         .unwrap();
+    assert!(!dir.join(crate::cas::INTENT_FILE).exists());
+    let journaled = runtime.journal_sequence;
     drop(runtime);
-    // As a stop between the journal's record and the file's rename leaves it: written beside
-    // where it goes, and not yet in its place.
-    fs::rename(
-        dir.join("assets/prop.glb"),
-        dir.join("assets/.prop.glb.kerf-new"),
+
+    // As a stop just after the journal kept the change leaves it: the note of its files and a
+    // file still on its way. The change stands; what was on its way goes.
+    let v1 = crate::cas::put(&dir, b"v1").unwrap();
+    let intent = |sequence: u64, before: &str| {
+        json!({
+            "sequence": sequence,
+            "temporaries": ["assets/.prop.glb.kerf-new-0123"],
+            "before": [{ "path": "assets/prop.glb", "sha256": before }],
+        })
+        .to_string()
+    };
+    fs::write(dir.join(crate::cas::INTENT_FILE), intent(journaled, &v1)).unwrap();
+    fs::write(dir.join("assets/.prop.glb.kerf-new-0123"), b"v").unwrap();
+    let reopened = project.open();
+    assert_eq!(reopened.snapshot().revision, 1);
+    assert_eq!(fs::read(dir.join("assets/prop.glb")).unwrap(), b"v2");
+    assert!(!dir.join("assets/.prop.glb.kerf-new-0123").exists());
+    assert!(!dir.join(crate::cas::INTENT_FILE).exists());
+    drop(reopened);
+
+    // As a stop leaves the next change when it had put a file in place and the journal never
+    // kept it: the file is put back as it was, so the files agree with the document.
+    let v2 = crate::cas::blob_name(b"v2");
+    fs::write(dir.join("assets/prop.glb"), b"v3").unwrap();
+    fs::write(
+        dir.join(crate::cas::INTENT_FILE),
+        intent(journaled + 1, &v2),
     )
     .unwrap();
     let reopened = project.open();
     assert_eq!(reopened.snapshot().revision, 1);
-    assert_eq!(fs::read(dir.join("assets/prop.glb")).unwrap(), b"glTF");
-    assert!(!dir.join("assets/.prop.glb.kerf-new").exists());
-    // A file the person took away since, with nothing beside it, stays away.
-    drop(reopened);
-    fs::remove_file(dir.join("assets/prop.glb")).unwrap();
+    assert_eq!(fs::read(dir.join("assets/prop.glb")).unwrap(), b"v2");
+    assert!(!dir.join(crate::cas::INTENT_FILE).exists());
+}
+
+/// Whether any file of `dir` is one a change wrote on its way and left.
+fn on_its_way_left(dir: &Path) -> Vec<String> {
+    let mut left = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            left.extend(on_its_way_left(&path));
+        } else if path.to_string_lossy().contains(".kerf-new") {
+            left.push(path.display().to_string());
+        }
+    }
+    left
+}
+
+#[test]
+fn an_accept_whose_file_cannot_be_put_in_place_leaves_document_journal_and_files_agreeing() {
+    let project = Project::new("files-rename");
+    let mut runtime = project.open();
+    let dir = project.0.clone();
+    fs::create_dir_all(dir.join("assets")).unwrap();
+    fs::write(dir.join("assets/a.glb"), b"a1").unwrap();
+    fs::write(dir.join("assets/b.glb"), b"b1").unwrap();
+    let staged = runtime
+        .stage_script_proposal_by(
+            "rename-1",
+            0,
+            "marker add at=0f as=m1",
+            None,
+            &cursor(),
+            None,
+            &[
+                written(&dir, "assets/a.glb", b"a2"),
+                written(&dir, "assets/b.glb", b"b2"),
+            ],
+            None,
+        )
+        .unwrap();
+    let id = staged_id(&staged);
+    let journal = fs::read(&runtime.journal_path).unwrap_or_default();
+
+    // The second file's rename fails, after the first is in place.
+    crate::cas::before_placing(Some(Box::new(|path| path == "assets/b.glb")));
+    let refused = runtime.accept_proposal(&id, "agent", "accept-1", 0);
+    crate::cas::before_placing(None);
+    assert!(refused.is_err());
+    assert_eq!(runtime.snapshot().revision, 0);
+    assert!(runtime.snapshot().proposals[0].is_pending());
+    assert_eq!(fs::read(&runtime.journal_path).unwrap_or_default(), journal);
+    assert_eq!(fs::read(dir.join("assets/a.glb")).unwrap(), b"a1");
+    assert_eq!(fs::read(dir.join("assets/b.glb")).unwrap(), b"b1");
+    assert!(!dir.join(crate::cas::INTENT_FILE).exists());
+    assert_eq!(on_its_way_left(&dir), Vec::<String>::new());
+
+    // A file someone changes while the accept writes is not written over, nor any other.
+    let theirs = dir.clone();
+    crate::cas::before_placing(Some(Box::new(move |path| {
+        if path == "assets/b.glb" {
+            fs::write(theirs.join(path), b"theirs").unwrap();
+        }
+        false
+    })));
+    let refused = runtime
+        .accept_proposal(&id, "agent", "accept-2", 0)
+        .unwrap_err();
+    crate::cas::before_placing(None);
+    assert_eq!(
+        refused.code,
+        ErrorCode::ProposalStale,
+        "{}",
+        refused.message
+    );
+    assert_eq!(runtime.snapshot().revision, 0);
+    assert_eq!(fs::read(dir.join("assets/a.glb")).unwrap(), b"a1");
+    assert_eq!(fs::read(dir.join("assets/b.glb")).unwrap(), b"theirs");
+    assert_eq!(on_its_way_left(&dir), Vec::<String>::new());
+    drop(runtime);
     let reopened = project.open();
-    assert_eq!(reopened.snapshot().revision, 1);
+    assert_eq!(reopened.snapshot().revision, 0);
+    assert_eq!(fs::read(dir.join("assets/a.glb")).unwrap(), b"a1");
+}
+
+#[test]
+fn an_undo_never_takes_away_what_someone_did_since_to_the_files_of_its_step() {
+    let project = Project::new("files-carol");
+    let mut runtime = project.open();
+    let dir = project.0.clone();
+    let staged = runtime
+        .stage_script_proposal_by(
+            "carol-1",
+            0,
+            "marker add at=0f as=m1",
+            None,
+            &cursor(),
+            None,
+            &[
+                cast_adding(&dir, &["cast Ada \"a keeper\""]),
+                written(&dir, "assets/prop.glb", b"glTF"),
+            ],
+            None,
+        )
+        .unwrap();
+    runtime
+        .accept_proposal(&staged_id(&staged), "agent", "accept-1", 0)
+        .unwrap();
+    // Carol adds herself to the cast: an undo takes out only what the step added.
+    let cast_path = dir.join(crate::cas::CAST_FILE);
+    let mut cast = fs::read_to_string(&cast_path).unwrap();
+    cast.push_str("cast Carol \"a cook\"\n");
+    fs::write(&cast_path, &cast).unwrap();
+    runtime.undo_request("agent", "undo-1", 1).unwrap();
+    let cast = fs::read_to_string(&cast_path).unwrap();
+    assert!(
+        cast.contains("cast Carol") && !cast.contains("cast Ada"),
+        "{cast}"
+    );
     assert!(!dir.join("assets/prop.glb").exists());
+    runtime.redo_request("agent", "redo-1", 2).unwrap();
+    let cast = fs::read_to_string(&cast_path).unwrap();
+    assert!(
+        cast.contains("cast Carol") && cast.contains("cast Ada"),
+        "{cast}"
+    );
+    assert_eq!(fs::read(dir.join("assets/prop.glb")).unwrap(), b"glTF");
+
+    // Carol changes the prop: an undo would take her change away, and is refused as stale.
+    fs::write(dir.join("assets/prop.glb"), b"Carol's").unwrap();
+    let refused = runtime.undo_request("agent", "undo-2", 3).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::HistoryStale, "{}", refused.message);
+    assert_eq!(runtime.snapshot().revision, 3);
+    assert_eq!(fs::read(dir.join("assets/prop.glb")).unwrap(), b"Carol's");
+    let cast = fs::read_to_string(&cast_path).unwrap();
+    assert!(
+        cast.contains("cast Carol") && cast.contains("cast Ada"),
+        "{cast}"
+    );
+    // Put back as the step left it, the undo goes through.
+    fs::write(dir.join("assets/prop.glb"), b"glTF").unwrap();
+    runtime.undo_request("agent", "undo-3", 3).unwrap();
+    assert!(!dir.join("assets/prop.glb").exists());
+}
+
+/// An agent's author, as its session asks.
+fn agent_of(session: &str) -> Author {
+    Author {
+        session: Some(session.into()),
+        ..cursor()
+    }
+}
+
+#[test]
+fn kerfd_lets_an_agent_decide_only_the_newest_version_of_its_own_proposal() {
+    let project = Project::new("decider");
+    let mut runtime = project.open();
+    let mine = Some("session-mine");
+    let other = Some("session-other");
+    let staged = runtime
+        .stage_script_proposal_by(
+            "mine-1",
+            0,
+            "marker add at=0f as=m1",
+            None,
+            &cursor(),
+            None,
+            &[],
+            mine,
+        )
+        .unwrap();
+    let v1 = staged_id(&staged);
+    assert_eq!(staged.proposals[0].author.session.as_deref(), mine);
+
+    // Another agent session of the same name decides none of it.
+    let not_yours = |result: Result<StateSnapshot, RuntimeError>| {
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::ProposalNotYours, "{}", error.message);
+    };
+    not_yours(runtime.stage_script_proposal_by(
+        "other-1",
+        0,
+        "marker add at=1f as=m2",
+        None,
+        &cursor(),
+        Some(&v1),
+        &[],
+        other,
+    ));
+    not_yours(runtime.accept_proposal_by(&v1, "agent", "other-accept", 0, other));
+    not_yours(runtime.reject_proposal_request_by(&v1, "agent", "other-reject", 0, other));
+    not_yours(runtime.forward_proposal_by("other-forward", 0, &v1, other));
+    // Nor by naming that session as its author: who asks is the session.
+    let named = runtime
+        .stage_script_proposal_by(
+            "other-2",
+            0,
+            "marker add at=2f as=m3",
+            None,
+            &agent_of("session-mine"),
+            None,
+            &[],
+            other,
+        )
+        .unwrap();
+    let theirs = staged_id(&named);
+    assert_eq!(named.proposals[0].author.session.as_deref(), other);
+    not_yours(runtime.accept_proposal_by(&theirs, "agent", "mine-takes", 0, mine));
+
+    // A person's proposal, and one staged before authors were kept, are the person's.
+    let persons = runtime
+        .stage_script_proposal_by(
+            "person-1",
+            0,
+            "marker add at=3f as=m4",
+            None,
+            &Author::person(),
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    let persons = staged_id(&persons);
+    not_yours(runtime.accept_proposal_by(&persons, "agent", "takes-persons", 0, mine));
+    not_yours(runtime.reject_proposal_request_by(&persons, "agent", "drops-persons", 0, mine));
+
+    // The agent revises its own; a decision on v1 it sent before finds a newer version.
+    let revised = runtime
+        .stage_script_proposal_by(
+            "mine-2",
+            0,
+            "marker add at=0f as=m1b",
+            None,
+            &cursor(),
+            Some(&v1),
+            &[],
+            mine,
+        )
+        .unwrap();
+    let v2 = staged_id(&revised);
+    for refused in [
+        runtime.reject_proposal_request_by(&v1, "agent", "mine-reject-v1", 0, mine),
+        runtime.accept_proposal_by(&v1, "agent", "mine-accept-v1", 0, mine),
+    ] {
+        let error = refused.unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::ProposalSuperseded,
+            "{}",
+            error.message
+        );
+    }
+    assert!(entry(&runtime.snapshot(), &v2).is_pending());
+
+    // Its own newest version it accepts, and the step is its own to undo, not another's.
+    runtime
+        .accept_proposal_by(&v2, "agent", "mine-accept", 0, mine)
+        .unwrap();
+    let error = runtime
+        .undo_request_by("agent", "other-undo", 1, other)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::HistoryNotYours, "{}", error.message);
+    runtime
+        .undo_request_by("agent", "mine-undo", 1, mine)
+        .unwrap();
+    let error = runtime
+        .redo_request_by("agent", "other-redo", 2, other)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::HistoryNotYours, "{}", error.message);
+    // The person steps any.
+    runtime.redo_request("ui", "person-redo", 2).unwrap();
+    let error = runtime
+        .undo_request_by("agent", "mine-undo-2", 3, mine)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::HistoryNotYours, "{}", error.message);
+}
+
+#[test]
+fn an_agent_never_accepts_a_proposal_brought_forward_onto_a_later_project() {
+    let project = Project::new("forwarded");
+    let mut runtime = project.open();
+    let mine = Some("session-mine");
+    let staged = runtime
+        .stage_script_proposal_by(
+            "mine-1",
+            0,
+            "marker add at=0f as=m1",
+            None,
+            &cursor(),
+            None,
+            &[],
+            mine,
+        )
+        .unwrap();
+    let id = staged_id(&staged);
+    runtime
+        .apply_script_request("ui", "person-1", "marker add at=9f as=p", 0)
+        .unwrap();
+    let forwarded = runtime
+        .forward_proposal_by("mine-forward", 1, &id, mine)
+        .unwrap();
+    let newest = staged_id(&forwarded);
+    let error = runtime
+        .accept_proposal_by(&newest, "agent", "mine-accept", 1, mine)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ProposalNotYours, "{}", error.message);
+    // The person reviews it and accepts.
+    runtime
+        .accept_proposal(&newest, "ui", "person-accept", 1)
+        .unwrap();
 }

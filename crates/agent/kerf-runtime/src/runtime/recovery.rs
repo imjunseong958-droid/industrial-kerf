@@ -2,7 +2,7 @@
 //! checkpoint, replaying the journal records written after it, and writing
 //! the checkpoint the next opening starts from.
 
-use super::edits::Direction;
+use super::edits::{settled, with_lines_of, Direction, Stepped};
 use super::proposals::{bound_bases, made_on};
 use super::renders::bound_jobs;
 use super::{
@@ -143,13 +143,7 @@ impl Runtime {
         let mut recognized_projection = checkpoint_project
             .as_ref()
             .is_some_and(|project| projection_matches(&runtime.project_path, project, catalog));
-        // The files of the newest change, which a stop may have left between its record and
-        // its files.
-        let mut newest_files = None;
         for record in records {
-            if let Some(change) = &record.change {
-                newest_files = Some((change.files.clone(), change.files_before.clone()));
-            }
             runtime.replay_journal_record(record)?;
             if !recognized_projection
                 && checkpoint_project.is_some()
@@ -159,9 +153,8 @@ impl Runtime {
             }
         }
 
-        if let Some((files, files_before)) = newest_files {
-            crate::cas::finish(runtime.directory(), &files, &files_before);
-        }
+        // A change whose files a stop left written but not journaled has them put back.
+        crate::cas::recover(runtime.directory(), runtime.journal_sequence);
 
         if recognized_projection {
             // The projection was known to equal an authoritative state before
@@ -255,7 +248,9 @@ impl Runtime {
                 self.state.past.push(HistoryEntry {
                     script: edited.script,
                     project: Arc::new(before),
-                    files: change.files_before.clone(),
+                    files: with_lines_of(&change.files, change.files_before.clone()),
+                    after: settled(&change.files, &change.files),
+                    by: change.by.clone(),
                 });
                 bound_history(&mut self.state.past);
                 self.state.future.clear();
@@ -279,7 +274,7 @@ impl Runtime {
                     .as_ref()
                     .ok_or_else(|| missing(direction.name()))?;
                 let (project, past, future, _) =
-                    self.stepped(direction, Some(change.files_before.clone()))?;
+                    self.stepped(direction, Stepped::Replayed(change))?;
                 verify_change(change, &project, &catalog, record.sequence)?;
                 self.state.project = project;
                 self.state.past = past;

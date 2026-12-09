@@ -25,10 +25,10 @@ pub(crate) const MAX_STATE_BYTES: usize = 4096;
 const SOLVE_CACHE: &str = ".kerf/cache/solve";
 
 /// `look`'s arguments `observe` takes, by its `op`.
-const FRAME_FIELDS: &[&str] = &[
+pub(super) const FRAME_FIELDS: &[&str] = &[
     "at", "sheet", "from", "to", "width", "pass", "media", "sequence", "proposal",
 ];
-const MEASURE_FIELDS: &[&str] = &[
+pub(super) const MEASURE_FIELDS: &[&str] = &[
     "media",
     "at",
     "from",
@@ -58,11 +58,11 @@ const MEASURE_FIELDS: &[&str] = &[
     "pick",
     "world",
 ];
-const CATALOG_FIELDS: &[&str] = &[
+pub(super) const CATALOG_FIELDS: &[&str] = &[
     "skill", "help", "preset", "presets", "effect", "effects", "font", "area", "file",
 ];
 /// `look`'s solvers, each of which `solve` takes as its one key.
-const SOLVERS: &[&str] = &[
+pub(super) const SOLVERS: &[&str] = &[
     "track",
     "trackCamera",
     "fit",

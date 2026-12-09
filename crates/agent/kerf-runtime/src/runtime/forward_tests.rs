@@ -46,7 +46,7 @@ fn cursor() -> Author {
 fn propose(runtime: &mut Runtime, key: &str, script: &str) -> String {
     let revision = runtime.state.revision;
     let staged = runtime
-        .stage_script_proposal_by(key, revision, script, None, &cursor(), None, &[])
+        .stage_script_proposal_by(key, revision, script, None, &cursor(), None, &[], None)
         .unwrap();
     staged.proposals[0].proposal_id.clone()
 }

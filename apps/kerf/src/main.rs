@@ -908,9 +908,16 @@ pub(crate) fn in_step(state: &kerf_runtime::StateSnapshot) -> Result<()> {
     Ok(())
 }
 
+/// The router of the person's own commands: what it stages is theirs, and it decides any
+/// proposal, as they do in the editor.
 fn open_router(directory: &Path, kerfd: Option<&Path>) -> Result<KerfMcpRouter> {
     let kerfd = kerf_paths::find_kerfd(kerfd);
-    KerfMcpRouter::new(directory, kerfd.as_deref()).map_err(|error| anyhow!(error))
+    let router = KerfMcpRouter::new(directory, kerfd.as_deref()).map_err(|error| anyhow!(error))?;
+    router.set_author(kerf_runtime::Author {
+        role: Some("CLI".to_owned()),
+        ..kerf_runtime::Author::new(kerf_runtime::AuthorKind::Person, "kerf-cli")
+    });
+    Ok(router)
 }
 
 fn run_look(

@@ -12,6 +12,7 @@ mod autograde;
 mod director;
 mod edit;
 mod footage;
+mod former;
 mod look;
 pub mod manual;
 mod mesh;
@@ -60,15 +61,51 @@ const MAX_INLINE_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 /// The tools every agent and MCP client uses, and the names they had before.
 pub use kerf_protocol::{FORMER_TOOL_NAMES, TOOL_NAMES};
 
-/// What an agent did itself to the history, through one router and its copies: the revision
-/// each of its accepts left, and each of its undos. It undoes only an accept of its own that
-/// nothing came after, and redoes only an undo of its own likewise.
-#[derive(Debug, Default)]
-pub(crate) struct OwnSteps {
-    /// Each revision one of its accepts left, newest last.
-    pub(crate) accepted: Vec<u64>,
-    /// Each revision one of its undos left, newest last.
-    pub(crate) undone: Vec<u64>,
+/// Where a tool writes the file an agent named as its argument `field`, `rel`: in the project's
+/// cache (`.kerf/cache/`), or where an edit may write a file ([`kerf_runtime::cas::check_path`]:
+/// not the document, kerfd's own files, a hidden file or another place of the project);
+/// never through a link out of the project folder, and never over a file of the project's
+/// media, however its name is spelled.
+pub(super) fn safe_project_output(dir: &Path, field: &str, rel: &str) -> Result<PathBuf, McpError> {
+    let refused = |why: String| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!(
+                "`{field}` cannot be written at `{}`: {why}",
+                rel.escape_debug()
+            ),
+        )
+    };
+    let normal = rel.trim_start_matches("./");
+    let in_cache = normal.starts_with(".kerf/cache/")
+        && !normal.contains('\\')
+        && Path::new(normal)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+    if !in_cache {
+        kerf_runtime::cas::check_path(normal).map_err(|error| refused(error.message))?;
+    }
+    kerf_runtime::cas::check_on_disk(dir, normal).map_err(|error| refused(error.message))?;
+    not_over_media(dir, normal).map_err(refused)?;
+    Ok(dir.join(normal))
+}
+
+/// Refuse a file `path` of the project in `dir` that is a file of its media, by the media
+/// the project's document names: whatever case its letters are in, through a link to its
+/// folder, or by another name of it.
+pub(super) fn not_over_media(dir: &Path, path: &str) -> Result<(), String> {
+    let text = match fs::read_to_string(dir.join("project.kerf")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("the project's media could not be read: {error}")),
+    };
+    let project = kerf_runtime::parse_document_with_catalog(&text, Catalog::builtin())
+        .map_err(|error| format!("the project's media could not be read: {}", error.message))?;
+    let file = kerf_runtime::FileChange {
+        path: path.to_owned(),
+        ..kerf_runtime::FileChange::default()
+    };
+    kerf_runtime::cas::check_not_media(dir, &project, &[file]).map_err(|error| error.message)
 }
 
 /// As many frames as one tool result carries to a model.

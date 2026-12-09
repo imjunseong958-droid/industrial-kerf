@@ -458,6 +458,105 @@ pub fn describe_script_line(
     (description, detail)
 }
 
+/// The files a proposal writes, as rows of its card: each `+file` and `-file` line of its
+/// document diff, which say where, what it holds, and what a file it writes over or deletes
+/// held. A row says what it does, then the rest of its line.
+pub fn file_rows(document_diff: &str) -> Vec<(String, String, String)> {
+    document_diff
+        .lines()
+        .filter_map(|line| {
+            let (doing, rest) = if let Some(rest) = line.strip_prefix("+file ") {
+                ("Writes", rest)
+            } else {
+                ("Deletes", line.strip_prefix("-file ")?)
+            };
+            let (path, said) = rest.split_once(' ').unwrap_or((rest, ""));
+            let said = said.strip_prefix("delete").unwrap_or(said).trim();
+            Some((format!("{doing} {path}"), said.to_owned(), String::new()))
+        })
+        .collect()
+}
+
+/// The changes of a proposal's document diff that are no clip's, as rows of its card: a
+/// sequence's 4D world set or removed, and a clip's part in it (`role=`) changed.
+pub fn world_rows(document_diff: &str) -> Vec<(String, String, String)> {
+    let changed: Vec<(char, &str)> = document_diff
+        .lines()
+        .filter(|line| !line.starts_with("+++") && !line.starts_with("---"))
+        .filter_map(|line| {
+            let sign = line
+                .chars()
+                .next()
+                .filter(|sign| *sign == '+' || *sign == '-')?;
+            Some((sign, line[1..].trim()))
+        })
+        .collect();
+    let mut rows = Vec::new();
+    let world = |sign: char| {
+        changed
+            .iter()
+            .any(|(had, text)| *had == sign && (*text == "world" || text.starts_with("world ")))
+    };
+    match (world('+'), world('-')) {
+        (true, false) => rows.push(("Sets the 4D world".to_owned(), String::new(), String::new())),
+        (true, true) => rows.push((
+            "Changes the 4D world".to_owned(),
+            String::new(),
+            String::new(),
+        )),
+        (false, true) => rows.push((
+            "Removes the 4D world".to_owned(),
+            String::new(),
+            String::new(),
+        )),
+        (false, false) => {}
+    }
+    // A clip line's `role=`, by its id, on each side.
+    let role_of = |sign: char| {
+        changed
+            .iter()
+            .filter(|(had, _)| *had == sign)
+            .filter_map(|(_, text)| {
+                let id = text.strip_prefix("clip ")?.split_whitespace().next()?;
+                let role = text
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("role="))
+                    .unwrap_or_default();
+                Some((id.to_owned(), role.trim_matches('"').to_owned()))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (after, before) = (role_of('+'), role_of('-'));
+    for (id, role) in &after {
+        let was = before.get(id).cloned().unwrap_or_default();
+        if *role != was {
+            rows.push(if role.is_empty() {
+                (
+                    format!("Takes {id}'s role"),
+                    format!("was {was}"),
+                    String::new(),
+                )
+            } else {
+                (
+                    format!("Makes {id} the {role}"),
+                    String::new(),
+                    String::new(),
+                )
+            });
+        }
+    }
+    for (id, was) in &before {
+        if !was.is_empty() && !after.contains_key(id) {
+            rows.push((
+                format!("Takes {id}'s role"),
+                format!("was {was}"),
+                String::new(),
+            ));
+        }
+    }
+    rows
+}
+
 /// What a script does, in a line: its first line that says something,
 /// else "Proposal vN".
 pub fn script_summary(script: &str, version: u32) -> String {

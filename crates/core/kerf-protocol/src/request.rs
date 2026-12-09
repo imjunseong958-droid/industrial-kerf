@@ -71,6 +71,11 @@ pub enum RuntimeRequest {
         /// in the project's content store.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<FileChange>,
+        /// The session of the agent asking, where an agent asks: kerfd then does it only to a
+        /// proposal that session staged, by its newest version (and accepts none brought
+        /// forward), or steps only history that session made.
+        #[serde(rename = "bySession", default, skip_serializing_if = "Option::is_none")]
+        by_session: Option<String>,
     },
     /// Bring a stale open proposal onto the project as it is, at
     /// `baseRevision`: its operations run again there, each place they name
@@ -86,6 +91,11 @@ pub enum RuntimeRequest {
         request_key: String,
         #[serde(rename = "baseRevision")]
         base_revision: u64,
+        /// The session of the agent asking, where an agent asks: kerfd then does it only to a
+        /// proposal that session staged, by its newest version (and accepts none brought
+        /// forward), or steps only history that session made.
+        #[serde(rename = "bySession", default, skip_serializing_if = "Option::is_none")]
+        by_session: Option<String>,
     },
     Undo {
         actor: String,
@@ -93,6 +103,11 @@ pub enum RuntimeRequest {
         idempotency_key: String,
         #[serde(rename = "baseRevision")]
         base_revision: u64,
+        /// The session of the agent asking, where an agent asks: kerfd then does it only to a
+        /// proposal that session staged, by its newest version (and accepts none brought
+        /// forward), or steps only history that session made.
+        #[serde(rename = "bySession", default, skip_serializing_if = "Option::is_none")]
+        by_session: Option<String>,
     },
     Redo {
         actor: String,
@@ -100,6 +115,11 @@ pub enum RuntimeRequest {
         idempotency_key: String,
         #[serde(rename = "baseRevision")]
         base_revision: u64,
+        /// The session of the agent asking, where an agent asks: kerfd then does it only to a
+        /// proposal that session staged, by its newest version (and accepts none brought
+        /// forward), or steps only history that session made.
+        #[serde(rename = "bySession", default, skip_serializing_if = "Option::is_none")]
+        by_session: Option<String>,
     },
     /// Add the media file at `path` and cut all of it in at the end of the
     /// program. A relative path is read against the project folder, and a
@@ -214,6 +234,11 @@ pub enum RuntimeRequest {
         idempotency_key: String,
         #[serde(rename = "baseRevision")]
         base_revision: u64,
+        /// The session of the agent asking, where an agent asks: kerfd then does it only to a
+        /// proposal that session staged, by its newest version (and accepts none brought
+        /// forward), or steps only history that session made.
+        #[serde(rename = "bySession", default, skip_serializing_if = "Option::is_none")]
+        by_session: Option<String>,
     },
     RejectProposal {
         #[serde(rename = "proposalId")]
@@ -232,6 +257,11 @@ pub enum RuntimeRequest {
             skip_serializing_if = "Option::is_none"
         )]
         base_revision: Option<u64>,
+        /// The session of the agent asking, where an agent asks: kerfd then does it only to a
+        /// proposal that session staged, by its newest version (and accepts none brought
+        /// forward), or steps only history that session made.
+        #[serde(rename = "bySession", default, skip_serializing_if = "Option::is_none")]
+        by_session: Option<String>,
     },
 }
 

@@ -93,6 +93,7 @@ impl Runtime {
             digest: digest(&candidate.project, &catalog),
             files: Vec::new(),
             files_before: Vec::new(),
+            by: None,
         };
         self.commit_projection_import(
             candidate,
@@ -193,6 +194,7 @@ impl Runtime {
             digest: digest(&candidate.project, &catalog),
             files: Vec::new(),
             files_before: Vec::new(),
+            by: None,
         };
         self.commit_projection_import(
             candidate,
