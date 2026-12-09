@@ -685,3 +685,518 @@ fn hardened_semantics_nan_depth_nearest_ids_velocity_and_hdr_grain() {
     assert_eq!(d_param[0].deriv, 0.0);
     assert_eq!(d_col[0].deriv, 1.0);
 }
+
+#[test]
+fn surface_domain_pbr_shader_masks_fingerprint_composition_and_mix() {
+    use kerf_kernel::program::{
+        pack_surface_points, CpuScratch, KernelDomain, SurfacePoint, SURFACE_POINT_VEC4S,
+        SURFACE_WORKGROUP_SIZE,
+    };
+
+    let pbr_src = r#"
+        let n = normalize(normal);
+        let v = normalize(view_dir);
+        let l = normalize(vec3(0.4, 0.8, 0.45));
+        let h = normalize(v + l);
+        let ndotl = max(dot(n, l), 0.0);
+        let ndoth = max(dot(n, h), 0.0);
+        let ndotv = max(dot(n, v), 0.0);
+        let f0 = mix(vec3(0.04), base_color.xyz, metallic);
+        let fresnel = f0 + (vec3(1.0) - f0) * pow(1.0 - ndotv, 5.0);
+        let r = clamp(roughness, 0.08, 1.0);
+        let spec_exp = 2.0 / (r * r) - 1.5;
+        let spec = fresnel * pow(ndoth, spec_exp) * p0;
+        let diff = base_color.xyz * (1.0 - metallic) * ndotl;
+        let cavity = 1.0 + clamp(curvature, -2.0, 2.0) * p1;
+        let pulse = 0.02 * sin(world_pos.x * 3.0 + time) + 0.01 * hash21(uv * 16.0);
+        let lit = max((diff + spec) * cavity + vec3(pulse), vec3(0.0));
+        vec4(srgb_to_lin(clamp(lin_to_srgb(lit), vec3(0.0), vec3(1.0))), base_color.w)
+    "#;
+
+    let prog = CompiledProgram::compile_surface(pbr_src).expect("surface PBR shader compiles");
+    assert_eq!(prog.domain(), KernelDomain::Surface);
+    let m = prog.inputs();
+    for flag in [
+        InputMask::COLOR,
+        InputMask::WORLD_POS,
+        InputMask::SURFACE_NORMAL,
+        InputMask::VIEW_DIR,
+        InputMask::ROUGHNESS,
+        InputMask::METALLIC,
+        InputMask::CURVATURE,
+        InputMask::UV,
+    ] {
+        assert!(m.contains(flag), "missing expected InputMask bit {flag:?}");
+    }
+    assert!(!m.needs_aov_layout());
+    assert!(m.needs_surface_inputs());
+    assert!(m.is_pointwise_in_color());
+
+    // Identical constant expression must yield distinct fingerprints across Image vs Surface.
+    let img_const = CompiledProgram::compile("vec4(0.25, 0.5, 0.75, 1.0)").unwrap();
+    let srf_const = CompiledProgram::compile_surface("vec4(0.25, 0.5, 0.75, 1.0)").unwrap();
+    assert_ne!(img_const.fingerprint(), srf_const.fingerprint());
+
+    let shader = prog
+        .emit_surface_wgsl()
+        .expect("emit_surface_wgsl succeeds");
+    assert_eq!(shader.domain, KernelDomain::Surface);
+    assert_eq!(shader.entry_point, "fused_surface");
+    assert!(shader
+        .wgsl
+        .contains(&format!("@workgroup_size({SURFACE_WORKGROUP_SIZE}, 1, 1)")));
+    assert!(shader.wgsl.contains("fn fused_surface("));
+    assert!(!shader.wgsl.contains("texture_2d"));
+    assert_eq!(prog.wgsl_cached().wgsl, shader.wgsl);
+
+    // Multi-stage Surface composition chains `base_color`, preserves alpha on `vec3` return,
+    // and cancels adjacent `lin_to_srgb ∘ srgb_to_lin` gauge boundaries.
+    let stage1 = r#"
+        let s = lin_to_srgb(base_color.xyz);
+        let graded = clamp((s - vec3(0.5)) * p0 + vec3(0.5) + c0.xyz * 0.05, vec3(0.0), vec3(1.0));
+        srgb_to_lin(graded)
+    "#;
+    let fused =
+        CompiledProgram::compose_surface(&[pbr_src, stage1]).expect("compose_surface succeeds");
+    assert_eq!(fused.domain(), KernelDomain::Surface);
+    assert_eq!(fused.stage_count(), 2);
+    assert!(
+        fused.stats().gauge_cancellations > 0,
+        "expected E-Graph gauge cancellation across composed surface stages, got {:?}",
+        fused.stats()
+    );
+    let p_stage1 = CompiledProgram::compile_surface(stage1).unwrap();
+
+    let pt = SurfacePoint {
+        uv: [0.37, 0.62],
+        world_pos: [0.4, -0.2, 0.9],
+        normal: [0.2, 0.85, 0.48],
+        view_dir: [0.1, 0.5, 0.86],
+        base_color: [0.65, 0.32, 0.18, 0.82],
+        roughness: 0.35,
+        metallic: 0.25,
+        curvature: 0.67,
+    };
+    assert_eq!(pack_surface_points(&[pt]).len(), SURFACE_POINT_VEC4S);
+
+    let st0 = StageParams {
+        p: [0.8, 0.18, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ..StageParams::default()
+    };
+    let st1 = StageParams {
+        p: [1.15, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        c0: [0.9, 0.6, 0.4, 1.0],
+        ..StageParams::default()
+    };
+    let u_fused = ProgramUniforms {
+        time: 0.75,
+        progress: 0.4,
+        onset: 0.2,
+        mix: 1.0,
+        audio: [0.1, 0.2, 0.3, 0.4],
+        stages: vec![st0, st1],
+    };
+    let mut scratch = CpuScratch::new();
+    let out_fused = fused.eval_surface(&pt, &u_fused, &mut scratch);
+
+    let u0 = ProgramUniforms {
+        stages: vec![st0],
+        ..u_fused.clone()
+    };
+    let mid = prog.eval_surface(&pt, &u0, &mut scratch);
+    let pt_mid = SurfacePoint {
+        base_color: mid,
+        ..pt
+    };
+    let u1 = ProgramUniforms {
+        stages: vec![st1],
+        ..u_fused.clone()
+    };
+    let out_seq = p_stage1.eval_surface(&pt_mid, &u1, &mut scratch);
+    for c in 0..4 {
+        assert!(
+            (out_fused[c] - out_seq[c]).abs() < 1e-5,
+            "channel {c} fused={out_fused:?} seq={out_seq:?}"
+        );
+    }
+    assert!((out_fused[3] - pt.base_color[3]).abs() < 1e-6);
+
+    // Dry/wet mix parity (`mix = 0.0` short-circuit and `mix = 0.5` blend) across eval & Dual AD.
+    let mut u_zero = u_fused.clone();
+    u_zero.mix = 0.0;
+    assert_eq!(
+        fused.eval_surface(&pt, &u_zero, &mut scratch),
+        pt.base_color
+    );
+    let dz_curv = fused.eval_surface_dual(&pt, &u_zero, DualSeed::Curvature);
+    let dz_col = fused.eval_surface_dual(&pt, &u_zero, DualSeed::ColorChannel(1));
+    assert_eq!(dz_curv[1].deriv, 0.0);
+    assert_eq!(dz_col[1].deriv, 1.0);
+
+    let mut u_half = u_fused.clone();
+    u_half.mix = 0.5;
+    let out_half = fused.eval_surface_slice(&[pt], &u_half)[0];
+    let dual_full = fused.eval_surface_dual(&pt, &u_fused, DualSeed::ColorChannel(0));
+    let dual_half = fused.eval_surface_dual(&pt, &u_half, DualSeed::ColorChannel(0));
+    for c in 0..4 {
+        let expected = pt.base_color[c] + 0.5 * (out_fused[c] - pt.base_color[c]);
+        let expected_d = if c == 0 { 0.5 } else { 0.0 } + 0.5 * dual_full[c].deriv;
+        assert!((out_half[c] - expected).abs() < 1e-6);
+        assert!((dual_half[c].value - expected).abs() < 1e-5);
+        assert!(
+            (dual_half[c].deriv - expected_d).abs() < 1e-5,
+            "mix=0.5 deriv mismatch ch {c}: got {} expected {expected_d}",
+            dual_half[c].deriv
+        );
+    }
+
+    // Dry-path ColorChannel derivative when shader ignores base_color.
+    let srf_const = CompiledProgram::compile_surface("vec4(0.25, 0.5, 0.75, 1.0)").unwrap();
+    let d_const_half = srf_const.eval_surface_dual(&pt, &u_half, DualSeed::ColorChannel(2));
+    assert!((d_const_half[2].deriv - 0.5).abs() < 1e-6);
+
+    // NaN / negative / >1 mix semantics + non-finite base_color bypass at mix >= 1.0.
+    for bad_mix in [-0.5f32, f32::NAN] {
+        let mut um = u_fused.clone();
+        um.mix = bad_mix;
+        assert_eq!(fused.eval_surface(&pt, &um, &mut scratch), pt.base_color);
+        let dm = fused.eval_surface_dual(&pt, &um, DualSeed::Curvature);
+        assert_eq!(dm[0].deriv, 0.0);
+    }
+    let mut pt_inf = pt;
+    pt_inf.base_color[0] = f32::INFINITY;
+    let u_over = ProgramUniforms {
+        mix: 1.5,
+        ..ProgramUniforms::default()
+    };
+    assert_eq!(
+        srf_const.eval_surface(&pt_inf, &u_over, &mut scratch),
+        [0.25, 0.5, 0.75, 1.0]
+    );
+    assert_eq!(
+        srf_const.eval_surface_dual(&pt_inf, &u_over, DualSeed::ColorChannel(0))[0].value,
+        0.25
+    );
+    // Empty packed slice defaults mix to 0.0 (matching zero-filled WGSL uniforms).
+    assert_eq!(
+        fused.eval_surface_packed(&pt, &[], &mut scratch),
+        pt.base_color
+    );
+    // `eval_surface_packed` honors `packed[0][3]` directly.
+    let mut packed_mod = u_fused.pack();
+    packed_mod[0][3] = 0.0;
+    assert_eq!(
+        fused.eval_surface_packed(&pt, &packed_mod, &mut scratch),
+        pt.base_color
+    );
+    // Empty `uniforms.stages` reads 0.0 safely without panicking.
+    let u_empty_stages = ProgramUniforms {
+        stages: Vec::new(),
+        ..ProgramUniforms::default()
+    };
+    assert!(fused
+        .eval_surface(&pt, &u_empty_stages, &mut scratch)
+        .iter()
+        .all(|v| v.is_finite()));
+
+    // Conditional storage-buffer loads omit unused slots in WGSL.
+    let const_wgsl = srf_const.emit_surface_wgsl().unwrap().wgsl;
+    assert!(!const_wgsl.contains("src[base + 1u]"));
+    assert!(!const_wgsl.contains("src[base + 4u]"));
+
+    // Pairwise fingerprint distinctness across all surface inputs, stage counts, and low-bit avalanche.
+    let img_const = CompiledProgram::compile("vec4(0.25, 0.5, 0.75, 1.0)").unwrap();
+    assert_ne!(
+        img_const.fingerprint().0 & !(1u64 << 63),
+        srf_const.fingerprint().0 & !(1u64 << 63),
+        "domain bit should avalanche across lower 63 bits of h1"
+    );
+    let distinct_srcs = [
+        "vec4(world_pos.x, 0.0, 0.0, 1.0)",
+        "vec4(world_pos.y, 0.0, 0.0, 1.0)",
+        "vec4(world_pos.z, 0.0, 0.0, 1.0)",
+        "vec4(normal.x, 0.0, 0.0, 1.0)",
+        "vec4(normal.y, 0.0, 0.0, 1.0)",
+        "vec4(normal.z, 0.0, 0.0, 1.0)",
+        "vec4(view_dir.x, 0.0, 0.0, 1.0)",
+        "vec4(view_dir.y, 0.0, 0.0, 1.0)",
+        "vec4(view_dir.z, 0.0, 0.0, 1.0)",
+        "vec4(roughness, 0.0, 0.0, 1.0)",
+        "vec4(metallic, 0.0, 0.0, 1.0)",
+        "vec4(curvature, 0.0, 0.0, 1.0)",
+        "vec4(uv.x, 0.0, 0.0, 1.0)",
+        "vec4(uv.y, 0.0, 0.0, 1.0)",
+    ];
+    let mut fps = std::collections::HashSet::new();
+    for src in distinct_srcs {
+        let fp = CompiledProgram::compile_surface(src).unwrap().fingerprint();
+        assert!(fps.insert(fp), "fingerprint collision on `{src}`");
+    }
+    let s1_id = CompiledProgram::compose_surface(&["base_color"]).unwrap();
+    let s2_id = CompiledProgram::compose_surface(&["base_color", "base_color"]).unwrap();
+    assert_ne!(s1_id.fingerprint(), s2_id.fingerprint());
+
+    // Image identifier `b` sets both `AUX` and `UV`.
+    let img_b = CompiledProgram::compile("b").unwrap();
+    assert!(img_b.inputs().contains(InputMask::AUX));
+    assert!(img_b.inputs().contains(InputMask::UV));
+}
+
+#[test]
+fn surface_domain_forward_mode_ad_matches_finite_differences_all_seeds() {
+    use kerf_kernel::program::{CpuScratch, SurfacePoint};
+
+    let stage0 = r#"
+        let n = normalize(normal);
+        let v = normalize(view_dir);
+        let r = clamp(roughness, 0.1, 0.95);
+        let m = clamp(metallic, 0.0, 1.0);
+        let k = curvature;
+        let pos_term = sin(world_pos.x * 1.7 + pos.y * 0.9 - world_pos.z * 1.3);
+        let fres = pow(1.0 - max(dot(n, v), 0.05), 3.0);
+        let c_r = base_color.x * (0.4 + 0.6 * m) + 0.8 * fres * (1.0 - r) + 0.4 * v.x + 0.35 * k * p0 + 0.35 * pos_term;
+        let c_g = base_color.y * exp(-r * 0.8) + 0.5 * uv.x * uv.y + 0.4 * v.y + 0.35 * cos(time * 1.4 + u * 2.1);
+        let c_b = base_color.z * (1.0 - 0.35 * m) + 0.45 * (n.x * v.y + v.z - n.z * pos.z) + 0.3 * k * k;
+        let c_a = base_color.w * (0.7 + 0.3 * p1);
+        vec4(c_r, c_g, c_b, c_a)
+    "#;
+    let stage1 = r#"
+        vec4(base_color.xyz + vec3(p5 * 0.4, p0 * 0.25, 0.0), base_color.w)
+    "#;
+    let prog =
+        CompiledProgram::compose_surface(&[stage0, stage1]).expect("AD surface shader compiles");
+    let base_pt = SurfacePoint {
+        uv: [0.42, 0.71],
+        world_pos: [0.35, -0.45, 0.6],
+        normal: [0.25, 0.78, 0.57],
+        view_dir: [-0.18, 0.46, 0.87],
+        base_color: [0.55, 0.4, 0.72, 0.9],
+        roughness: 0.44,
+        metallic: 0.33,
+        curvature: 0.52,
+    };
+    let base_u = ProgramUniforms {
+        time: 0.85,
+        progress: 0.37,
+        onset: 0.1,
+        mix: 0.8,
+        audio: [0.0; 4],
+        stages: vec![
+            StageParams {
+                p: [1.3, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ..StageParams::default()
+            },
+            StageParams {
+                p: [0.5, 0.0, 0.0, 0.0, 0.0, -0.3, 0.0, 0.0],
+                ..StageParams::default()
+            },
+        ],
+    };
+    let eps = 2e-4f32;
+    let mut scratch = CpuScratch::new();
+
+    type SeedPerturb = Box<dyn Fn(&mut SurfacePoint, &mut ProgramUniforms, f32)>;
+    let seeds: Vec<(DualSeed, SeedPerturb)> = vec![
+        (
+            DualSeed::Param { stage: 0, index: 0 },
+            Box::new(|_, u, d| u.stages[0].p[0] += d),
+        ),
+        (
+            DualSeed::Param { stage: 0, index: 1 },
+            Box::new(|_, u, d| u.stages[0].p[1] += d),
+        ),
+        (
+            DualSeed::Param { stage: 1, index: 0 },
+            Box::new(|_, u, d| u.stages[1].p[0] += d),
+        ),
+        (
+            DualSeed::Param { stage: 1, index: 5 },
+            Box::new(|_, u, d| u.stages[1].p[5] += d),
+        ),
+        (DualSeed::Time, Box::new(|_, u, d| u.time += d)),
+        (DualSeed::Progress, Box::new(|_, u, d| u.progress += d)),
+        (DualSeed::UvX, Box::new(|p, _, d| p.uv[0] += d)),
+        (DualSeed::UvY, Box::new(|p, _, d| p.uv[1] += d)),
+        (
+            DualSeed::ColorChannel(0),
+            Box::new(|p, _, d| p.base_color[0] += d),
+        ),
+        (
+            DualSeed::ColorChannel(1),
+            Box::new(|p, _, d| p.base_color[1] += d),
+        ),
+        (
+            DualSeed::ColorChannel(2),
+            Box::new(|p, _, d| p.base_color[2] += d),
+        ),
+        (
+            DualSeed::ColorChannel(3),
+            Box::new(|p, _, d| p.base_color[3] += d),
+        ),
+        (
+            DualSeed::WorldPos(0),
+            Box::new(|p, _, d| p.world_pos[0] += d),
+        ),
+        (
+            DualSeed::WorldPos(1),
+            Box::new(|p, _, d| p.world_pos[1] += d),
+        ),
+        (
+            DualSeed::WorldPos(2),
+            Box::new(|p, _, d| p.world_pos[2] += d),
+        ),
+        (DualSeed::Normal(0), Box::new(|p, _, d| p.normal[0] += d)),
+        (DualSeed::Normal(1), Box::new(|p, _, d| p.normal[1] += d)),
+        (DualSeed::Normal(2), Box::new(|p, _, d| p.normal[2] += d)),
+        (DualSeed::ViewDir(0), Box::new(|p, _, d| p.view_dir[0] += d)),
+        (DualSeed::ViewDir(1), Box::new(|p, _, d| p.view_dir[1] += d)),
+        (DualSeed::ViewDir(2), Box::new(|p, _, d| p.view_dir[2] += d)),
+        (DualSeed::Roughness, Box::new(|p, _, d| p.roughness += d)),
+        (DualSeed::Metallic, Box::new(|p, _, d| p.metallic += d)),
+        (DualSeed::Curvature, Box::new(|p, _, d| p.curvature += d)),
+    ];
+
+    let mut any_nonzero = 0usize;
+    for (seed, perturb) in &seeds {
+        let dual = prog.eval_surface_dual(&base_pt, &base_u, *seed);
+        let mut pt_p = base_pt;
+        let mut u_p = base_u.clone();
+        perturb(&mut pt_p, &mut u_p, eps);
+        let mut pt_m = base_pt;
+        let mut u_m = base_u.clone();
+        perturb(&mut pt_m, &mut u_m, -eps);
+        let fp = prog.eval_surface(&pt_p, &u_p, &mut scratch);
+        let fm = prog.eval_surface(&pt_m, &u_m, &mut scratch);
+        let mut max_abs_deriv = 0.0f32;
+        for c in 0..4 {
+            let fd = (fp[c] - fm[c]) / (2.0 * eps);
+            let err = (dual[c].deriv - fd).abs();
+            let tol = 2e-3 + 2e-3 * dual[c].deriv.abs();
+            assert!(
+                err < tol,
+                "AD mismatch for {seed:?} ch {c}: dual={} fd={} err={err} tol={tol}",
+                dual[c].deriv,
+                fd
+            );
+            max_abs_deriv = max_abs_deriv.max(dual[c].deriv.abs());
+        }
+        if max_abs_deriv > 0.02 {
+            any_nonzero += 1;
+        }
+    }
+    assert_eq!(
+        any_nonzero,
+        seeds.len(),
+        "every tested DualSeed must have a strongly non-zero derivative (> 0.02)"
+    );
+
+    // Out-of-range axes & overflowing stage indices return 0 derivative without panicking or aliasing.
+    for bad in [
+        DualSeed::ColorChannel(4),
+        DualSeed::WorldPos(3),
+        DualSeed::Normal(3),
+        DualSeed::ViewDir(3),
+        DualSeed::Param { stage: 0, index: 8 },
+        DualSeed::Param {
+            stage: usize::MAX,
+            index: 0,
+        },
+        DualSeed::Param {
+            stage: 1usize << (usize::BITS - 2),
+            index: 0,
+        },
+    ] {
+        let d = prog.eval_surface_dual(&base_pt, &base_u, bad);
+        assert!(
+            d.iter().all(|v| v.deriv == 0.0),
+            "expected 0 deriv for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn surface_and_image_domains_are_strictly_isolated() {
+    use kerf_kernel::program::{CpuScratch, SurfacePoint};
+
+    let forbidden_in_surface = [
+        "sample(color, uv)",
+        "sample(aux, uv)",
+        "vec4(depth(uv), 0.0, 0.0, 1.0)",
+        "vec4(normal(uv), 1.0)",
+        "vec4(velocity(uv), 0.0, 1.0)",
+        "ids(uv)",
+        "vec4(px, 0.0, 1.0)",
+        "vec4(size, 0.0, 1.0)",
+        "a",
+        "b",
+        "if curvature > 0.0 { vec4(px, 0.0, 1.0) } else { base_color }",
+        "for i in 0..2 with acc = base_color { let z = depth(uv); acc + vec4(z) }",
+    ];
+    for src in forbidden_in_surface {
+        assert!(
+            CompiledProgram::compile_surface(src).is_err(),
+            "Surface domain must reject image construct `{src}`"
+        );
+    }
+    assert!(CompiledProgram::compose_surface(&["base_color", "vec4(px, 0.0, 1.0)"]).is_err());
+
+    let forbidden_in_image = [
+        "vec4(world_pos, 1.0)",
+        "vec4(pos, 1.0)",
+        "vec4(view_dir, 1.0)",
+        "base_color",
+        "vec4(roughness, 0.0, 0.0, 1.0)",
+        "vec4(metallic, 0.0, 0.0, 1.0)",
+        "vec4(curvature, 0.0, 0.0, 1.0)",
+        "vec4(normal, 1.0)",
+        "if uv.x > 0.5 { vec4(curvature) } else { color }",
+    ];
+    for src in forbidden_in_image {
+        assert!(
+            CompiledProgram::compile(src).is_err(),
+            "Image domain must reject surface construct `{src}`"
+        );
+    }
+    assert!(CompiledProgram::compose(&["color", "vec4(roughness)"]).is_err());
+
+    // Local `let` bindings named `pos` / `normal` remain valid inside Image kernels.
+    let shadowed = CompiledProgram::compile(
+        "let pos = uv; let normal = normal(uv); vec4(normal * 0.5 + vec3(pos.x * 0.1), 1.0)",
+    );
+    assert!(
+        shadowed.is_ok(),
+        "local let shadowing must stay valid in Image domain"
+    );
+
+    // Calling emit_surface_wgsl on an Image program fails cleanly.
+    let img = CompiledProgram::compile("color").unwrap();
+    let srf = CompiledProgram::compile_surface("base_color").unwrap();
+    assert!(img.emit_surface_wgsl().is_err());
+
+    // Empty Surface composition chain fails cleanly.
+    assert!(CompiledProgram::compose_surface(&[]).is_err());
+
+    // Cross-domain CPU / Dual calls panic explicitly rather than silently using zeroed inputs.
+    let px = [0.5f32, 0.25, 0.75, 1.0];
+    let u = ProgramUniforms::default();
+    let ctx = EvalContext {
+        color: ImageView::new(&px, 1, 1),
+        aux: None,
+        depth: None,
+        normal: None,
+        velocity: None,
+        ids: None,
+        uniforms: &u,
+    };
+    let pt = SurfacePoint::default();
+    assert!(std::panic::catch_unwind(|| srf.eval_pixel(&ctx, 0, 0)).is_err());
+    assert!(std::panic::catch_unwind(|| srf.eval_image(&ctx)).is_err());
+    assert!(std::panic::catch_unwind(|| srf.eval_dual(&ctx, 0, 0, DualSeed::Time)).is_err());
+    assert!(std::panic::catch_unwind(|| {
+        let mut sc = CpuScratch::new();
+        img.eval_surface(&pt, &u, &mut sc)
+    })
+    .is_err());
+    assert!(std::panic::catch_unwind(|| img.eval_surface_slice(&[], &u)).is_err());
+    assert!(std::panic::catch_unwind(|| img.eval_surface_dual(&pt, &u, DualSeed::Time)).is_err());
+}

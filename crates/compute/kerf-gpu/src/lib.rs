@@ -381,6 +381,51 @@ pub fn aov_kernel_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+/// Number of packed `vec4<f32>` slots per point in a Surface-domain storage buffer
+/// (matching `kerf_kernel::program::SURFACE_POINT_VEC4S`).
+pub const SURFACE_POINT_VEC4S: usize = 5;
+
+/// The bind group layout of a Surface-domain compute kernel (`fn fused_surface`): uniform buffer
+/// at binding 0, read-only packed `array<vec4<f32>>` at binding 1, and read-write `array<vec4<f32>>`
+/// output at binding 2.
+pub fn surface_kernel_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("kerf-surface-kernel"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
 /// The device to draw on and its queue: the GPU wgpu reaches, and where it reaches none that
 /// works, the machine's OpenCL GPU (kerf-gpu-cl), which is how an accelerator with no graphics
 /// queue draws. `KERF_GPU=opencl` asks for OpenCL's whatever wgpu reaches, and `KERF_GPU=software`
@@ -1070,6 +1115,163 @@ impl Gpu {
 
     pub fn max_storage_buffer_binding_size(&self) -> u64 {
         self.device.limits().max_storage_buffer_binding_size
+    }
+
+    /// Execute a compiled Surface-domain compute pipeline ([`surface_kernel_layout`]: uniform
+    /// binding 0, read-only storage `src` binding 1, read-write storage `dst` binding 2) over
+    /// `point_count` packed surface points (`packed_points.len() == point_count * SURFACE_POINT_VEC4S`),
+    /// returning `point_count` RGBA `vec4<f32>` outputs or `None` on invalid inputs, device limits,
+    /// validation/OOM failure, or timeout.
+    ///
+    /// `workgroup_size` must match the pipeline's compiled `@workgroup_size.x` (e.g. `64`).
+    pub fn dispatch_surface_kernel(
+        &self,
+        layout: &wgpu::BindGroupLayout,
+        pipeline: &wgpu::ComputePipeline,
+        uniforms: &[[f32; 4]],
+        packed_points: &[[f32; 4]],
+        point_count: usize,
+        workgroup_size: u32,
+    ) -> Option<Vec<[f32; 4]>> {
+        if self.failed.load(Ordering::Relaxed) || workgroup_size == 0 {
+            return None;
+        }
+        let needed_vec4s = point_count.checked_mul(SURFACE_POINT_VEC4S)?;
+        if point_count == 0 {
+            return packed_points.is_empty().then(Vec::new);
+        }
+        if uniforms.is_empty() || packed_points.len() != needed_vec4s {
+            return None;
+        }
+        let uni_bytes = (uniforms.len() as u64).checked_mul(16)?;
+        let src_bytes = (packed_points.len() as u64).checked_mul(16)?;
+        let dst_bytes = (point_count as u64).checked_mul(16)?;
+        let expected_bytes = usize::try_from(dst_bytes).ok()?;
+        let limits = self.device.limits();
+        if workgroup_size > limits.max_compute_workgroup_size_x
+            || workgroup_size > limits.max_compute_invocations_per_workgroup
+            || uni_bytes > limits.max_uniform_buffer_binding_size
+            || uni_bytes > limits.max_buffer_size
+            || src_bytes > limits.max_storage_buffer_binding_size
+            || src_bytes > limits.max_buffer_size
+            || dst_bytes > limits.max_storage_buffer_binding_size
+            || dst_bytes > limits.max_buffer_size
+        {
+            return None;
+        }
+        let count_u32 = u32::try_from(point_count).ok()?;
+        let groups = count_u32.div_ceil(workgroup_size);
+        if groups == 0
+            || groups > limits.max_compute_workgroups_per_dimension
+            || groups.checked_mul(workgroup_size).is_none()
+        {
+            return None;
+        }
+
+        let (staging, submission) = {
+            let _one_at_a_time = self.building.lock().unwrap_or_else(PoisonError::into_inner);
+            let oom_scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let val_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let uni_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kerf-surface-uniforms"),
+                    contents: bytemuck::cast_slice(uniforms),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+            let src_buf = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("kerf-surface-src"),
+                    contents: bytemuck::cast_slice(packed_points),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+            let dst_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kerf-surface-dst"),
+                size: dst_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kerf-surface-readback"),
+                size: dst_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("kerf-surface-bg"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uni_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: src_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: dst_buf.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kerf-surface-enc"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("kerf-surface-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&dst_buf, 0, &staging, 0, Some(dst_bytes));
+            let submission = self.queue.submit([encoder.finish()]);
+            let val_err = now(val_scope.pop());
+            let oom_err = now(oom_scope.pop());
+            if val_err.is_some() || oom_err.is_some() || self.failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            (staging, submission)
+        };
+
+        let slice = staging.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        let waited = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(FRAME_TIMEOUT),
+        });
+        if waited.is_err() || !matches!(receiver.recv_timeout(FRAME_TIMEOUT), Ok(Ok(()))) {
+            return None;
+        }
+        let mapped = match slice.get_mapped_range() {
+            Ok(m) => m,
+            Err(_) => {
+                staging.unmap();
+                return None;
+            }
+        };
+        let out = if mapped.len() == expected_bytes {
+            let mut buf = vec![[0.0f32; 4]; point_count];
+            bytemuck::cast_slice_mut::<[f32; 4], u8>(&mut buf).copy_from_slice(&mapped);
+            Some(buf)
+        } else {
+            None
+        };
+        drop(mapped);
+        staging.unmap();
+        if self.failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        out
     }
 
     /// Start a frame.
