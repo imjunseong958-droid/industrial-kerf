@@ -335,10 +335,17 @@ pub struct SurfaceAovs {
     pub words: Vec<u32>,
 }
 
+/// A later subsample stands for a pixel only where it is nearer than the one that does by more
+/// than this. The subsamples of a surface that faces the camera are as far ahead as each other
+/// but for rounding, which a GPU does its own way: without the margin, which of them a pixel
+/// stands for, and so every number of the pixel, would differ from device to device.
+pub const SURFACE_PICK_NEARER: f32 = 0.9999;
+
 /// One pixel of [`SurfaceAovs`].
 ///
 /// A pixel stands for one of its 2x2 subsamples: the nearest of those covered, the first in
-/// reading order of those as near. Every number is that subsample's, so they all describe the
+/// reading order of those as near, where as near is to within a ten-thousandth
+/// ([`SURFACE_PICK_NEARER`]). Every number is that subsample's, so they all describe the
 /// same point of the same surface. Where no subsample is covered every number is zero, and
 /// `entity`, `primitive` and `triangle` are `None`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -690,7 +697,7 @@ pub fn surface_aovs(
                 let (px, py) = sub(s);
                 // A subsample the buffer has a triangle at is covered by it, by `visibility`.
                 let hit = locate(tris.triangle(ti), px, py);
-                if pick.is_none_or(|(_, _, best)| hit.0 < best.0) {
+                if pick.is_none_or(|(_, _, best)| hit.0 < best.0 * SURFACE_PICK_NEARER) {
                     pick = Some((s, ti, hit));
                 }
             }

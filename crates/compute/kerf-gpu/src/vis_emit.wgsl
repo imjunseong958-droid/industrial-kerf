@@ -2,8 +2,10 @@
 // visibility buffer `vis_raster.wgsl` made, in 32-bit numbers, with nothing clamped or encoded.
 //
 // A pixel stands for one of its 2x2 subsamples: the nearest one covered, the first of those as
-// near. Every number of the pixel is that subsample's, so they all describe one point of one
-// surface; which subsamples are covered is said alongside. `SURFACE_AOV_WORDS` in
+// near, where as near is to within a ten-thousandth (`PICK_NEARER`): the subsamples of a surface
+// that faces the camera are as far ahead as each other but for rounding, which differs between
+// devices and must not choose among them. Every number of the pixel is that subsample's, so they
+// all describe one point of one surface; which subsamples are covered is said alongside. `SURFACE_AOV_WORDS` in
 // `kerf-raster/src/zbuf.rs` says what each word of a pixel is, and `surface_aovs` there makes
 // the same numbers on the CPU.
 
@@ -29,6 +31,9 @@ const CANON_FLOATS: u32 = 10u;
 // Set in a triangle's source number where its mesh has no rest pose to place it in
 // (`CANON_REST_UNKNOWN` in zbuf.rs).
 const REST_UNKNOWN: u32 = 0x80000000u;
+// A later subsample stands for the pixel only where it is nearer than the one that does by more
+// than this (`SURFACE_PICK_NEARER` in zbuf.rs).
+const PICK_NEARER: f32 = 0.9999;
 
 fn unit3(v: vec3<f32>) -> vec3<f32> {
     let l = sqrt(dot(v, v));
@@ -57,7 +62,7 @@ fn vis_emit_aovs(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         covered |= 1u << s;
         let hit = locate(raster_tri(ti * stride), subsample_x(id.xy, s), subsample_y(id.xy, s));
-        if pick_tri == VIS_EMPTY || hit.ahead < pick_hit.ahead {
+        if pick_tri == VIS_EMPTY || hit.ahead < pick_hit.ahead * PICK_NEARER {
             pick = s;
             pick_tri = ti;
             pick_hit = hit;
