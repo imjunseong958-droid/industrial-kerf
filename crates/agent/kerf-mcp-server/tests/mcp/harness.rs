@@ -9645,22 +9645,31 @@ fn python_available() -> bool {
 
 /// The `kerf` this workspace builds, for a script an agent runs to call, with the Python that
 /// runs the script: a test of what such a script may do never passes for want of either.
-/// `cargo test` and `cargo nextest run` build it with the workspace; one package's tests alone
-/// do not (`cargo build -p kerf-cli --bin kerf`).
+/// It is the one built for the same target folder and profile as this test: the nearest folder
+/// above this test that holds a `kerf`, as Cargo puts a package's binaries in the profile's
+/// folder and its tests below it (`deps/`, or `build/<package>/<hash>/`). It is another
+/// package's, so Cargo names it no `CARGO_BIN_EXE_*`. `cargo test` and `cargo nextest run`
+/// build it with the workspace; one package's tests alone do not
+/// (`cargo build -p kerf-cli --bin kerf`, with the same profile).
 fn kerf_a_script_calls() -> PathBuf {
     assert!(
         python_available(),
         "a script is run with Python 3: install it, as `python3` on the PATH"
     );
-    let kerf = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/debug")
-        .join(format!("kerf{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        kerf.is_file(),
-        "build kerf first: cargo build -p kerf-cli --bin kerf (no {})",
-        kerf.display()
-    );
-    kerf
+    let this = std::env::current_exe().expect("this test's own path");
+    let name = format!("kerf{}", std::env::consts::EXE_SUFFIX);
+    let kerf = this
+        .ancestors()
+        .skip(1)
+        .map(|folder| folder.join(&name))
+        .find(|kerf| kerf.is_file());
+    kerf.unwrap_or_else(|| {
+        panic!(
+            "build kerf first: cargo build -p kerf-cli --bin kerf, with this test's profile \
+             (no `{name}` in any folder above {})",
+            this.display()
+        )
+    })
 }
 
 /// An agent with no shell of its own authors 3D by code: `run` keeps its Python script in the
@@ -12362,9 +12371,367 @@ print(json.dumps(said))
     assert!(outside.path().join("kernel.json").is_file());
 }
 
+/// A script, run by `agent` with the `script` tool, that runs `kerf` as each of `steps` says:
+/// `{"name", "args", "env"?, "cwd"?}`, or `{"name", "worker": [line, …]}` for the lines a
+/// worker answers in turn, each its words or `{"args", "cwd"}` as the SDK asks. What each said, by its name: `{"ok", "said"}`, or a worker's answers.
+fn kerf_steps(agent: &KerfMcpRouter, kerf: &Path, steps: Value) -> Value {
+    let script = r#"
+import json, os, subprocess, sys
+kerf, steps = sys.argv[1], json.loads(sys.argv[2])
+said = {}
+for step in steps:
+    env = dict(os.environ, **step.get("env", {}))
+    if "worker" in step:
+        worker = subprocess.Popen([kerf, "worker"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, env=env)
+        answers = []
+        for line in step["worker"]:
+            line = line if isinstance(line, dict) else {"args": line}
+            worker.stdin.write(json.dumps(line) + "\n")
+            worker.stdin.flush()
+            answers.append(json.loads(worker.stdout.readline()))
+        worker.stdin.close()
+        worker.wait()
+        said[step["name"]] = answers
+    else:
+        done = subprocess.run([kerf, "--errors", "json", *step["args"]], capture_output=True,
+                              text=True, env=env, cwd=step.get("cwd"))
+        said[step["name"]] = {"ok": done.returncode == 0,
+                              "said": (done.stdout + done.stderr)[-800:]}
+print(json.dumps(said))
+"#;
+    let ran = ok(
+        agent,
+        "script",
+        json!({"script": script, "name": "steps",
+               "args": [kerf.to_str().unwrap(), steps.to_string()]}),
+    );
+    assert_eq!(ran["status"], "ran", "{ran}");
+    serde_json::from_str(ran["stdout"].as_str().unwrap().trim())
+        .unwrap_or_else(|error| panic!("{error}: {ran}"))
+}
+
+/// Asserts `said[name]` was refused with `PERMISSIONS`, or ran, as `refused` says.
+fn refused_or_ran(said: &Value, name: &str, refused: bool) {
+    let step = &said[name];
+    if refused {
+        assert_eq!(step["ok"], false, "{name}: {said}");
+        assert!(
+            step["said"].as_str().unwrap().contains("PERMISSIONS"),
+            "{name}: {said}"
+        );
+    } else {
+        assert_eq!(step["ok"], true, "{name}: {said}");
+    }
+}
+
+/// Every file a script an agent runs has `kerf` write is checked where it really lands, before
+/// anything is written, however it is named: each output a `scene` or `picture` spec names
+/// (`out` and every `…_out`), directly and through the worker, which classes each line it
+/// answers as `kerf` does; an `--out` FFmpeg would read as a protocol (`file:`), which is
+/// written at the very path checked; a cache a variable moves into a project, which may only
+/// be that project's `.kerf/cache`; and a file in a project the script neither started in nor
+/// named, which is still a project. Where a tool may write (the cache, a folder in no project,
+/// and a spec's outputs beside it there, as the SDK writes them), it runs.
+#[test]
+fn every_file_a_script_has_kerf_write_is_checked_where_it_really_lands() {
+    use kerf_mcp::permissions::{Mode, Permissions};
+    let kerf = kerf_a_script_calls();
+    let dir = TempDir::new().unwrap();
+    let agent = scene_router(dir.path());
+    agent.set_permissions(Some(Permissions {
+        mode: Mode::Auto,
+        runs: Some(true),
+        ..Permissions::default()
+    }));
+    std::fs::create_dir_all(dir.path().join(".kerf/cache")).unwrap();
+    let project = kerf_paths::canonicalize(dir.path()).unwrap();
+    let document = std::fs::read(project.join("project.kerf")).unwrap();
+    let outside = TempDir::new().unwrap();
+    let elsewhere = kerf_paths::canonicalize(outside.path()).unwrap();
+    // A second project, which the script neither starts in nor names.
+    let other = TempDir::new().unwrap();
+    let other = kerf_paths::canonicalize(other.path()).unwrap();
+    std::fs::write(other.join("project.kerf"), scene_document(0.0)).unwrap();
+    std::fs::create_dir_all(other.join(".kerf/cache")).unwrap();
+    let at = |root: &Path, name: &str| root.join(name).to_str().unwrap().to_owned();
+    let spec = |name: &str, spec: Value| {
+        let path = elsewhere.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, spec.to_string()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let over_the_document = spec(
+        "doc.json",
+        json!({"op": "build", "name": "x", "ops": [], "out": at(&project, "project.kerf")}),
+    );
+    // A nested `…_out` of an op the check knows nothing more of.
+    let nested = spec(
+        "nested.json",
+        json!({"op": "project", "out": at(&elsewhere, "atlas.png"),
+               "maps": [{"filled_out": at(&project, "project.kerf")}]}),
+    );
+    std::fs::write(elsewhere.join("rgb.bin"), [0u8; 4 * 4 * 3]).unwrap();
+    let picture = spec(
+        "mask.json",
+        json!({"op": "mask", "rgb_path": "rgb.bin", "width": 4, "height": 4,
+               "border_frac": 0.25, "threshold": 30.0, "out": at(&project, "mask.u8")}),
+    );
+    let sdk = spec(
+        "sdk/scene.json",
+        json!({"op": "build", "name": "x", "ops": [], "out": "scene.glb"}),
+    );
+    std::fs::write(
+        project.join(".kerf/cache/scene.json"),
+        json!({"op": "build", "name": "x", "ops": [], "out": "cached.glb"}).to_string(),
+    )
+    .unwrap();
+    let kernel = |root: &Path, name: &str| json!(["contract", "kernel", "--out", at(root, name)]);
+    let mut steps = vec![
+        json!({"name": "scene", "args": ["scene", over_the_document]}),
+        json!({"name": "nested", "args": ["scene", nested]}),
+        json!({"name": "picture", "args": ["picture", picture]}),
+        json!({"name": "sdk", "args": ["scene", sdk]}),
+        json!({"name": "cache_spec", "args": ["scene", ".kerf/cache/scene.json"]}),
+        json!({"name": "other_project", "cwd": at(&elsewhere, ""),
+               "args": kernel(&other, "kernel.json")}),
+        json!({"name": "other_cache", "cwd": at(&elsewhere, ""),
+               "args": kernel(&other, ".kerf/cache/kernel.json")}),
+        json!({"name": "frames_in_the_project", "env": {"KERF_FRAME_CACHE": at(&project, "")},
+               "args": kernel(&elsewhere, "k1.json")}),
+        json!({"name": "sections_in_assets",
+               "env": {"KERF_SECTION_CACHE": at(&project, "assets/sections")},
+               "args": kernel(&elsewhere, "k2.json")}),
+        json!({"name": "models_in_the_project",
+               "env": {"KERF_GENERATION_CACHE": at(&project, "guides")},
+               "args": kernel(&elsewhere, "k5.json")}),
+        json!({"name": "crashes_in_the_project", "env": {"KERF_CRASH_DIR": at(&project, "")},
+               "args": kernel(&elsewhere, "k6.json")}),
+        json!({"name": "frames_in_the_cache",
+               "env": {"KERF_FRAME_CACHE": at(&project, ".kerf/cache/frames")},
+               "args": kernel(&elsewhere, "k3.json")}),
+        // Each line checked as it would run: from the folder it names.
+        json!({"name": "worker", "worker": [
+            {"args": ["picture", "mask.json"], "cwd": at(&elsewhere, "")},
+            {"args": ["scene", ".kerf/cache/scene.json"], "cwd": at(&project, "")},
+            ["scene", over_the_document],
+            ["scene", sdk],
+        ]}),
+    ];
+    // Kerf's own cache folder, where it is moved by the system's variable.
+    if cfg!(target_os = "linux") {
+        steps.push(json!({"name": "cache_home_in_the_project",
+                          "env": {"XDG_CACHE_HOME": at(&project, "")},
+                          "args": kernel(&elsewhere, "k4.json")}));
+    }
+    if ffmpeg_available() {
+        steps.push(json!({"name": "protocol", "cwd": at(&elsewhere, ""),
+                          "args": ["frame", at(&project, "project.kerf"),
+                                   "--out", format!("file:{}", at(&project, "frame.png"))]}));
+    }
+    let said = kerf_steps(&agent, &kerf, Value::Array(steps));
+
+    for refused in [
+        "scene",
+        "nested",
+        "picture",
+        "other_project",
+        "frames_in_the_project",
+        "sections_in_assets",
+        "models_in_the_project",
+        "crashes_in_the_project",
+    ] {
+        refused_or_ran(&said, refused, true);
+    }
+    for ran in ["sdk", "cache_spec", "other_cache", "frames_in_the_cache"] {
+        refused_or_ran(&said, ran, false);
+    }
+    if cfg!(target_os = "linux") {
+        refused_or_ran(&said, "cache_home_in_the_project", true);
+    }
+    let answers = said["worker"].as_array().unwrap();
+    for (index, refused) in [(0, true), (1, false), (2, true), (3, false)] {
+        let answer = &answers[index];
+        if refused {
+            assert_eq!(answer["code"], 1, "{index}: {said}");
+            assert!(
+                answer["stderr"].as_str().unwrap().contains("PERMISSIONS"),
+                "{index}: {said}"
+            );
+        } else {
+            assert_eq!(answer["code"], 0, "{index}: {said}");
+        }
+    }
+    assert!(elsewhere.join("sdk/scene.glb").is_file());
+    assert!(project.join(".kerf/cache/cached.glb").is_file());
+    assert!(other.join(".kerf/cache/kernel.json").is_file());
+    assert!(!other.join("kernel.json").exists());
+    assert!(!project.join("mask.u8").exists());
+    assert!(!project.join("assets").exists());
+    assert_eq!(
+        std::fs::read(project.join("project.kerf")).unwrap(),
+        document
+    );
+    assert_eq!(
+        std::fs::read_to_string(other.join("project.kerf")).unwrap(),
+        scene_document(0.0)
+    );
+    if ffmpeg_available() {
+        // Written where it was checked: a folder named `file:` where the script was.
+        refused_or_ran(&said, "protocol", false);
+        assert!(!project.join("frame.png").exists());
+        let checked = elsewhere.join(format!("file:{}", at(&project, "frame.png")));
+        assert!(checked.is_file(), "{said}");
+    }
+}
+
+/// What `index` and `world segment` write, from a script an agent runs, lands only where a
+/// tool may write: the project's cache, by a name of its own. A label map is never written
+/// where the document is; an index entry's file that is a link is replaced, never written
+/// through; an entry that is a link out of the cache is not written in; and a derived cache
+/// that leads back to the project is refused.
+#[cfg(unix)]
+#[test]
+fn index_and_segment_from_a_script_write_only_in_the_projects_cache() {
+    use kerf_mcp::permissions::{Mode, Permissions};
+    use std::os::unix::fs::symlink;
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg is not installed");
+        return;
+    }
+    let kerf = kerf_a_script_calls();
+    let dir = TempDir::new().unwrap();
+    let truth = kerf_lang::parse_document(&scene_document(0.2), kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    std::fs::create_dir_all(dir.path().join("media")).unwrap();
+    kerf_engine::render::still::write_guide_mp4(
+        &truth,
+        Some("s1"),
+        kerf_compose::Pass::Picture,
+        (320, 180),
+        12,
+        12,
+        &dir.path().join("media/a.mov"),
+    )
+    .unwrap();
+    let agent = scene_router(dir.path());
+    agent.set_permissions(Some(Permissions {
+        mode: Mode::Auto,
+        runs: Some(true),
+        ..Permissions::default()
+    }));
+    let project = kerf_paths::canonicalize(dir.path()).unwrap();
+    let document = std::fs::read(project.join("project.kerf")).unwrap();
+    let words = |words: &[&str]| -> Value {
+        let mut all = vec!["--dir", project.to_str().unwrap()];
+        all.extend_from_slice(words);
+        json!(all)
+    };
+    let index = words(&["index", "media/a.mov"]);
+    let segment = |out: &str| {
+        words(&[
+            "world",
+            "segment",
+            "media/a.mov",
+            "--out-dir",
+            out,
+            "--max-frames",
+            "3",
+            "--work-width",
+            "64",
+        ])
+    };
+    let said = kerf_steps(
+        &agent,
+        &kerf,
+        json!([
+            {"name": "index", "args": index},
+            {"name": "segment_at_the_root", "args": segment(".")},
+            {"name": "segment_in_the_cache", "args": segment(".kerf/cache/segment")},
+            {"name": "worker", "worker": [
+                {"args": ["world", "segment", "media/a.mov", "--out-dir", ".",
+                          "--max-frames", "3", "--work-width", "64"],
+                 "cwd": project.to_str().unwrap()},
+                {"args": ["world", "segment", "media/a.mov", "--out-dir", ".kerf/cache/worker",
+                          "--max-frames", "3", "--work-width", "64"],
+                 "cwd": project.to_str().unwrap()},
+            ]},
+        ]),
+    );
+    refused_or_ran(&said, "index", false);
+    refused_or_ran(&said, "segment_at_the_root", true);
+    refused_or_ran(&said, "segment_in_the_cache", false);
+    assert!(!project.join("labels_0000.u8").exists());
+    assert!(project.join(".kerf/cache/segment/labels_0000.u8").is_file());
+    let answers = said["worker"].as_array().unwrap();
+    assert_eq!(answers[0]["code"], 1, "{said}");
+    assert!(
+        answers[0]["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("PERMISSIONS"),
+        "{said}"
+    );
+    assert_eq!(answers[1]["code"], 0, "{said}");
+    assert!(project.join(".kerf/cache/worker/labels_0000.u8").is_file());
+
+    // The entry's file is made a link to the document, and the entry made again.
+    let derived = project.join(".kerf/cache/derived");
+    let entry = std::fs::read_dir(&derived)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.join("manifest.json").is_file())
+        .expect("an index entry");
+    let file = std::fs::read_dir(&entry)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().is_some_and(|name| name != "manifest.json"))
+        .expect("an index entry's file");
+    std::fs::remove_file(entry.join("manifest.json")).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    symlink(project.join("project.kerf"), &file).unwrap();
+    let said = kerf_steps(&agent, &kerf, json!([{"name": "index", "args": index}]));
+    refused_or_ran(&said, "index", false);
+    assert_eq!(
+        std::fs::read(project.join("project.kerf")).unwrap(),
+        document
+    );
+    assert!(
+        !std::fs::symlink_metadata(&file)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link was written through, not replaced"
+    );
+
+    // The entry is a link out of the cache, to a folder of the project.
+    std::fs::create_dir_all(project.join("assets")).unwrap();
+    std::fs::remove_dir_all(&entry).unwrap();
+    symlink(project.join("assets"), &entry).unwrap();
+    kerf_steps(&agent, &kerf, json!([{"name": "index", "args": index}]));
+    assert_eq!(
+        std::fs::read_dir(project.join("assets")).unwrap().count(),
+        0,
+        "the entry was written through its link"
+    );
+
+    // The derived cache leads back to the project folder.
+    std::fs::remove_dir_all(&derived).unwrap();
+    symlink("../..", &derived).unwrap();
+    let said = kerf_steps(&agent, &kerf, json!([{"name": "index", "args": index}]));
+    refused_or_ran(&said, "index", true);
+    assert_eq!(
+        std::fs::read(project.join("project.kerf")).unwrap(),
+        document
+    );
+}
+
 /// The script `script` keeps in the project is never written through a file with another name
-/// (a hard link) at `scripts/<name>.py`: the file that name shares, here the document, is left
-/// as it was, and the script is kept by a name of its own.
+/// (a hard link) at `scripts/<name>.py`: the script is refused, and the file
+/// that name shares, here the document, is left as it was.
 #[cfg(unix)]
 #[test]
 fn a_script_is_never_kept_through_a_second_name_of_a_kept_file() {

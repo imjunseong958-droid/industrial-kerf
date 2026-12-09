@@ -185,8 +185,8 @@ fn answer(line: &str) -> serde_json::Value {
     }
     SAID.with(|said| *said.borrow_mut() = Some(String::new()));
     let ran = match &args.command {
-        Some(Command::Scene { spec }) => direct::run_scene(spec),
-        Some(Command::Picture { spec }) => direct::run_picture(spec),
+        Some(Command::Scene { spec }) => direct::run_scene(spec, requested.as_deref()),
+        Some(Command::Picture { spec }) => direct::run_picture(spec, requested.as_deref()),
         Some(Command::Index { media, flash_luma }) => {
             direct::run_index(media, *flash_luma, requested.as_deref())
         }

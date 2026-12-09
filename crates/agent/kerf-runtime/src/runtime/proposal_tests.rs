@@ -1049,13 +1049,13 @@ fn an_agent_never_accepts_a_proposal_brought_forward_onto_a_later_project() {
 
 /// A note of a change that no change of this project's journal could have left (of a record
 /// far past the journal's, with or without a blob the store holds, naming only a file an edit
-/// writes; or a folder by the note's name) never holds the project: the start sets it aside by
-/// a name of its own, never deleted nor followed, and the project opens as its journal says
-/// and takes an edit.
+/// writes; of the journal's next record naming a file no edit writes, the document; or a folder
+/// by the note's name) never holds the project: the start sets it aside by a name of its own,
+/// never deleted nor followed, and the project opens as its journal says and takes an edit.
 #[test]
 fn a_note_no_change_of_this_journal_left_is_set_aside_and_edits_go_on() {
     let note = crate::cas::INTENT_FILE;
-    for name in ["far", "far blob", "folder"] {
+    for name in ["far", "far blob", "kept path", "folder"] {
         let project = Project::new(&format!("note-{name}"));
         let dir = project.0.clone();
         fs::create_dir_all(&dir).unwrap();
@@ -1070,6 +1070,11 @@ fn a_note_no_change_of_this_journal_left_is_set_aside_and_edits_go_on() {
                 json!({"sequence": 999999, "temporaries": [],
                     "before": [{"path": "assets/a.glb", "sha256": "ab".repeat(32)}]})
                 .to_string(),
+            )
+            .unwrap(),
+            "kept path" => fs::write(
+                dir.join(note),
+                r#"{"sequence":1,"temporaries":[],"before":[{"path":"project.kerf"}]}"#,
             )
             .unwrap(),
             _ => fs::create_dir_all(dir.join(note).join("inside")).unwrap(),
@@ -1098,37 +1103,56 @@ fn a_note_no_change_of_this_journal_left_is_set_aside_and_edits_go_on() {
 }
 
 /// The note of the journal's next change whose blob the store no longer holds is still
-/// kerfd's, never set aside: it holds every change, saying what the person can do, and the
-/// file it names is left as it is.
+/// kerfd's, never set aside: it holds every change, saying what the person can do, after every
+/// start, and the file it names is left as it is. So too where the append of that change may
+/// have landed (`unsure`): the start reads the journal, which does not keep it, and from then on
+/// each change says what to do, not that it waits for a start; and once the note is moved out
+/// of the project folder, edits go on.
 #[test]
 fn a_note_of_the_next_change_whose_blob_is_gone_refuses_saying_what_to_do() {
-    let project = Project::new("note-blob");
-    let dir = project.0.clone();
-    fs::create_dir_all(dir.join("assets")).unwrap();
-    fs::write(dir.join("assets/a.glb"), b"written by the change").unwrap();
-    let note = json!({"sequence": 1, "temporaries": [],
-        "before": [{"path": "assets/a.glb", "sha256": "ab".repeat(32)}]});
-    fs::write(dir.join(crate::cas::INTENT_FILE), note.to_string()).unwrap();
-    let mut runtime = project.open();
-    let refused = runtime
-        .apply_script_request("ui", "next", "marker add at=0f as=m1", 0)
-        .unwrap_err();
-    assert_eq!(refused.code, ErrorCode::IoError, "{}", refused.message);
-    assert!(
-        refused.message.contains(crate::cas::INTENT_FILE)
-            && refused.message.contains("out of the project folder"),
-        "{}",
-        refused.message
-    );
-    assert_eq!(runtime.snapshot().revision, 0);
-    assert!(
-        dir.join(crate::cas::INTENT_FILE).is_file(),
-        "the note stays"
-    );
-    assert_eq!(
-        fs::read(dir.join("assets/a.glb")).unwrap(),
-        b"written by the change"
-    );
+    for unsure in [false, true] {
+        let project = Project::new(&format!("note-blob-{unsure}"));
+        let dir = project.0.clone();
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("assets/a.glb"), b"written by the change").unwrap();
+        let note = json!({"sequence": 1, "temporaries": [], "unsure": unsure,
+            "before": [{"path": "assets/a.glb", "sha256": "ab".repeat(32)}]});
+        fs::write(dir.join(crate::cas::INTENT_FILE), note.to_string()).unwrap();
+        for start in 0..2 {
+            let mut runtime = project.open();
+            for attempt in 0..2 {
+                let refused = runtime
+                    .apply_script_request("ui", "next", "marker add at=0f as=m1", 0)
+                    .unwrap_err();
+                assert_eq!(refused.code, ErrorCode::IoError, "{}", refused.message);
+                assert!(
+                    refused.message.contains(crate::cas::INTENT_FILE)
+                        && refused.message.contains("out of the project folder"),
+                    "unsure {unsure}, start {start}, change {attempt}: {}",
+                    refused.message
+                );
+            }
+            assert_eq!(runtime.snapshot().revision, 0);
+        }
+        assert!(
+            dir.join(crate::cas::INTENT_FILE).is_file(),
+            "the note stays"
+        );
+        assert_eq!(
+            fs::read(dir.join("assets/a.glb")).unwrap(),
+            b"written by the change"
+        );
+        // Moved out, as the refusal says: edits go on.
+        fs::rename(
+            dir.join(crate::cas::INTENT_FILE),
+            dir.join("..").join(format!("moved-note-{unsure}")),
+        )
+        .unwrap();
+        let mut runtime = project.open();
+        runtime
+            .apply_script_request("ui", "next", "marker add at=0f as=m1", 0)
+            .unwrap();
+    }
 }
 
 /// The note of a change the journal does not keep, whose files cannot be put back yet, holds

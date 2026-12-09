@@ -1534,6 +1534,99 @@ set color=#00ff00\n";
     assert!(report.get("view").is_none(), "{report}");
 }
 
+/// A cache folder a variable moves onto a folder of the person's own is tidied of what Kerf
+/// wrote there and of nothing else: their folders and files stay, however old and whatever
+/// folder they are in, and a stale folder of another Kerf's stretches still goes.
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
+)]
+fn a_cache_moved_onto_a_persons_folder_is_tidied_only_of_what_kerf_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("long.kerf");
+    // Long enough to be kept in stretches.
+    std::fs::write(
+        &doc,
+        "kerf 1\nproject name=\"tidy\"\nsequence s1 rate=12 size=64x36\n  track V1 video\n    clip card gen=solid@1 at=0f dur=48f\n",
+    )
+    .unwrap();
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+    let age = |path: &Path| {
+        std::fs::File::open(path)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+    };
+    let stamp = "0123456789abcdef";
+    let key = "ab0123456789abcdef0123456789abcd";
+    let mut theirs = Vec::new();
+    let mut kerfs = Vec::new();
+    for name in ["frames", "sections"] {
+        let folder = dir.path().join(name);
+        for file in [
+            "assets/kept.txt".to_owned(),
+            "scripts/old/run.py".to_owned(),
+            format!("{stamp}/ab/notes.txt"),
+            format!("{stamp}/notes/{key}.png"),
+        ] {
+            let path = folder.join(&file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "the person's").unwrap();
+            age(&path);
+            theirs.push(path);
+        }
+        let kept = folder.join(format!("{stamp}/ab/{key}.mp4"));
+        std::fs::write(&kept, "a stretch an older Kerf kept").unwrap();
+        age(&kept);
+        if name == "sections" {
+            // The stretches are tidied as the render ends.
+            kerfs.push(kept);
+        }
+        for folder in [
+            folder.join("assets"),
+            folder.join("scripts/old"),
+            folder.join("scripts"),
+            folder.join(format!("{stamp}/ab")),
+            folder.join(format!("{stamp}/notes")),
+            folder.join(stamp),
+        ] {
+            age(&folder);
+        }
+    }
+    let out = dir.path().join("out.mp4");
+    let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .args([
+            "render",
+            doc.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .env("KERF_FRAME_CACHE", dir.path().join("frames"))
+        .env("KERF_SECTION_CACHE", dir.path().join("sections"))
+        .env_remove("KERF_ACTING_AS")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("kerf runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for path in &theirs {
+        assert_eq!(
+            std::fs::read_to_string(path).ok().as_deref(),
+            Some("the person's"),
+            "{} was taken away",
+            path.display()
+        );
+    }
+    for path in &kerfs {
+        assert!(!path.exists(), "{} was not tidied", path.display());
+    }
+}
+
 #[test]
 fn direct_frame_and_render_multipass_work_without_kerfd() {
     let dir = tempfile::tempdir().unwrap();

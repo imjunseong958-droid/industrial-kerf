@@ -1136,7 +1136,9 @@ pub fn materialize(directory: &Path, files: &[FileChange]) -> Result<(), Runtime
 ///   hold.
 ///
 /// Its files written on their way are taken away, through no link. A note whose journal append
-/// may have landed (`unsure`) is decided only by a start, which reads the journal.
+/// may have landed (`unsure`) is decided only by a start, which reads the journal; one the start
+/// finds the journal does not keep, and cannot put back, is kept as a note of the next record,
+/// so each change after it refuses saying what the person can do.
 pub(crate) fn settle_intent(
     directory: &Path,
     journaled: u64,
@@ -1153,7 +1155,7 @@ pub(crate) fn settle_intent(
         .then(|| fs::read(&path).ok())
         .flatten()
         .and_then(|bytes| serde_json::from_slice::<Intent>(&bytes).ok());
-    let Some(intent) = read.filter(|intent| of_this_journal(intent, journaled)) else {
+    let Some(mut intent) = read.filter(|intent| of_this_journal(intent, journaled)) else {
         set_aside(directory, &path);
         return Ok(());
     };
@@ -1183,6 +1185,18 @@ pub(crate) fn settle_intent(
                 "the files of a change a stop left unjournaled were not all put back: {}",
                 error.message
             );
+            // A start has read the journal, which does not keep the change: it is no longer
+            // unsure, and each change from now on refuses saying what the person can do,
+            // not that it waits for a start that has come.
+            if intent.unsure && starting {
+                intent.unsure = false;
+                if let Err(kept) = write_intent(directory, &intent) {
+                    log::warn!(
+                        "`{INTENT_FILE}` could not be kept as decided: {}",
+                        kept.message
+                    );
+                }
+            }
             return Err(RuntimeError::new(
                 ErrorCode::IoError,
                 format!(

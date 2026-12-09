@@ -296,6 +296,15 @@ pub(crate) fn resolve_document(
     Ok(std::path::absolute(&path).unwrap_or(path))
 }
 
+/// `path` as another program is given it, FFmpeg above all: in full, from the root. FFmpeg
+/// reads a name that starts with a word and a colon (`file:`, `pipe:`, `concat:`) as a
+/// protocol, and one that starts with `-` as an option, so a file named so is written or read
+/// as that file only from the root; and in full it is the very path a script's `kerf` checked
+/// ([`crate::acting`]).
+pub(crate) fn for_a_program(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn project_folder(document: &Path) -> &Path {
     document
         .parent()
@@ -320,7 +329,7 @@ pub(crate) fn run_frame(args: &FrameArgs, requested_dir: Option<&Path>) -> Resul
             pass,
             matte: args.matte.clone(),
             gpu: args.gpu,
-            out: args.out.clone(),
+            out: for_a_program(&args.out),
         },
     )?;
     crate::say!("{}", serde_json::to_string(&report)?);
@@ -337,7 +346,8 @@ pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Res
     let path = resolve_document(args.project.as_deref(), requested_dir)?;
     let pass = parse_pass(&args.pass)?;
     let (document, catalog, _) = load_project_document_with_catalog(&path)?;
-    if let Some(parent) = args.out.parent()
+    let out = for_a_program(&args.out);
+    if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
@@ -349,7 +359,7 @@ pub(crate) fn run_render(args: &RenderArgs, requested_dir: Option<&Path>) -> Res
         args.sequence.as_deref(),
         None,
         &kerf_engine::render::RenderOptions {
-            output: args.out.to_string_lossy().into_owned(),
+            output: out.to_string_lossy().into_owned(),
             draft: args.draft,
             preset,
             pass,
@@ -457,7 +467,8 @@ pub(crate) fn run_bundle(args: &BundleArgs, requested_dir: Option<&Path>) -> Res
     if pass_specs.is_empty() {
         bail!("--passes cannot be empty");
     }
-    if let Some(parent) = args.out.parent()
+    let out = for_a_program(&args.out);
+    if let Some(parent) = out.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
@@ -524,7 +535,7 @@ pub(crate) fn run_bundle(args: &BundleArgs, requested_dir: Option<&Path>) -> Res
             clean_plate: args.clean_plate,
             extra_passes: &extra_passes,
         },
-        &args.out,
+        &out,
     )?;
     let mut payload = json!({
         "out": args.out,
@@ -875,13 +886,16 @@ pub(crate) fn run_loudness(
 const DERIVED_WITH_NO_PROJECT: &str = "derived";
 
 /// `kerf picture <spec.json>`: what the engine makes of one picture, as one line of JSON.
-pub(crate) fn run_picture(spec: &Path) -> Result<()> {
+/// `requested` is the project folder named, against which an agent's script has its outputs
+/// checked ([`crate::acting::spec_written_where_a_tool_may`]).
+pub(crate) fn run_picture(spec: &Path, requested: Option<&Path>) -> Result<()> {
     let raw =
         std::fs::read_to_string(spec).map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
     let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.to_path_buf());
     let base = abs
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    crate::acting::spec_written_where_a_tool_may(&raw, &base, requested)?;
     let parsed: kerf_engine::analysis::picture::PictureSpec = serde_json::from_str(&raw)
         .map_err(|e| crate::coded(crate::USAGE, format!("parsing PictureSpec JSON: {e}")))?;
     let report = kerf_engine::analysis::picture::run_picture_spec(&parsed, &base)
@@ -892,13 +906,16 @@ pub(crate) fn run_picture(spec: &Path) -> Result<()> {
 
 /// `kerf scene <spec>`: a 3D scene's `.glb`, a procedural texture, a PNG, a multi-frame UV
 /// camera projection (`op: "project"`), or a UV-free novel-view VDTM render (`op: "vdtm"`).
-pub(crate) fn run_scene(spec: &Path) -> Result<()> {
+/// `requested` is the project folder named, against which an agent's script has its outputs
+/// checked ([`crate::acting::spec_written_where_a_tool_may`]).
+pub(crate) fn run_scene(spec: &Path, requested: Option<&Path>) -> Result<()> {
     let raw =
         std::fs::read_to_string(spec).map_err(|e| anyhow!("reading {}: {e}", spec.display()))?;
     let abs = std::path::absolute(spec).unwrap_or_else(|_| spec.to_path_buf());
     let base = abs
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    crate::acting::spec_written_where_a_tool_may(&raw, &base, requested)?;
     let parsed: kerf_engine::analysis::scene_glb::SceneRequest = serde_json::from_str(&raw)
         .map_err(|e| crate::coded(crate::USAGE, format!("parsing the scene spec's JSON: {e}")))?;
     let said = kerf_engine::analysis::scene_glb::run_scene_request(&parsed, &base)
@@ -941,6 +958,7 @@ pub(crate) fn run_index(
                 .join(DERIVED_WITH_NO_PROJECT),
         ),
     };
+    let media = &for_a_program(media);
     let probe = kerf_engine::info(&media.to_string_lossy())?;
     let index = kerf_engine::media_index(media, &cache, &CancellationToken::new())?;
     let mut said = serde_json::to_value(&index)?;
@@ -1279,7 +1297,7 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
                 video.clone()
             };
             let result = kerf_engine::analysis::camera_track::track_video_file_cameras(
-                &resolved,
+                &for_a_program(&resolved),
                 !*no_split_cuts,
                 *max_frames,
                 *fov,
@@ -1317,10 +1335,13 @@ pub(crate) fn run_world(args: &WorldArgs, requested_dir: Option<&Path>) -> Resul
             out_dir,
             png,
         } => {
-            let base_dir = requested_dir
-                .map(Path::to_path_buf)
-                .or_else(|| std::env::current_dir().ok())
-                .unwrap_or_else(|| PathBuf::from("."));
+            // In full, so the video and the label maps are named from the root to FFmpeg.
+            let base_dir = for_a_program(
+                &requested_dir
+                    .map(Path::to_path_buf)
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from(".")),
+            );
             // As `world track` reads its video: under `--dir`, unless it is only found from here.
             let video_path = match requested_dir {
                 Some(dir)
@@ -1359,7 +1380,7 @@ pub(crate) fn run_python(
         bail!("python script not found: {}", args.script.display());
     }
     let mut cmd = kerf_tools::script::python_command(
-        &args.script,
+        &for_a_program(&args.script),
         &args.args,
         args.python.as_deref(),
         requested_dir,

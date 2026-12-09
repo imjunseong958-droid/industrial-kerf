@@ -700,8 +700,8 @@ fn run() -> Result<()> {
         Some(Command::Index { media, flash_luma }) => {
             return direct::run_index(media, *flash_luma, requested.as_deref());
         }
-        Some(Command::Picture { spec }) => return direct::run_picture(spec),
-        Some(Command::Scene { spec }) => return direct::run_scene(spec),
+        Some(Command::Picture { spec }) => return direct::run_picture(spec, requested.as_deref()),
+        Some(Command::Scene { spec }) => return direct::run_scene(spec, requested.as_deref()),
         Some(Command::Qc { project, sequence }) => {
             return direct::run_qc(
                 project.as_deref(),
