@@ -283,16 +283,18 @@ fn bend(
             }
         }
         // The sum taken back to a motion: `x = vec((r v r* + 2 d r*)) / |r|²`.
-        let blend = match sum.blend_with_jacobian(at) {
-            Some(blend) if all > 1e-9 => blend,
-            _ => {
-                points.push(at);
-                slots.push([NO_HANDLE; 4]);
-                if with_moves {
-                    moves.push([[0.0; 3]; 24]);
-                }
-                continue;
+        let blend = if all <= 1e-9 {
+            None
+        } else {
+            sum.blend_with_jacobian(at)
+        };
+        let Some(blend) = blend else {
+            points.push(at);
+            slots.push([NO_HANDLE; 4]);
+            if with_moves {
+                moves.push([[0.0; 3]; 24]);
             }
+            continue;
         };
         points.push(blend.point);
         slots.push(slot_of);
