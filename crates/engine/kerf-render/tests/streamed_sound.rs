@@ -222,13 +222,49 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     assert_eq!((did.scratch_files, did.scratch_bytes), (0, 0), "{did:?}");
 
     // Backward, from 25 seconds in to 5: blocks 2, 1 and 0 are asked for in that order, and the
-    // decode that reaches block 2 keeps the two it passes, in one scratch file.
-    let before = sound_decodes();
-    let backward = project(
-        &one,
-        "  track A1 audio\n    clip r1 media=m src=5s at=0s dur=20s speed=-1\n",
+    // decode that reaches block 2 keeps the two it passes, in one scratch file. Read backward
+    // across block 2's start, the clip asks for block 1 and then block 2 again, by when forty
+    // other blocks have been read, of short clips of forty other files on another track, which
+    // a render holds no more of in memory: block 2 is still not decoded again.
+    let wav = dir.path().join("short.wav");
+    let source = "anoisesrc=color=white:sample_rate=48000:seed=7:amplitude=0.2:d=1";
+    let made = run(
+        ffmpeg,
+        &[
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            source,
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            wav.to_str().expect("UTF-8"),
+        ],
     );
-    let heard = mixed(&backward, dir.path(), &cancel).expect("the mix");
+    assert!(made.is_some(), "FFmpeg makes the file");
+    let short = decoded(&wav);
+    let mut others = one.clone();
+    let mut clips = "  track A1 audio\n    clip r1 media=m src=5s at=0s dur=20s speed=-1\n\
+                     \x20 track A2 audio\n"
+        .to_owned();
+    for other in 0..40 {
+        let path = dir.path().join(format!("short{other}.wav"));
+        std::fs::copy(&wav, &path).expect("a copy");
+        others.push_str(&format!(
+            "media w{other} path=\"{}\" rate=25 dur=1s audio=2ch@48000\n",
+            path.display()
+        ));
+        clips.push_str(&format!(
+            "    clip v{other} media=w{other} src=0f at={}f dur=2f\n",
+            2 * other
+        ));
+    }
+    let before = sound_decodes();
+    let heard = mixed(&project(&others, &clips), dir.path(), &cancel).expect("the mix");
     let did = since(before);
     let reversed: Vec<f32> = whole[at(5)..at(25)]
         .as_chunks::<2>()
@@ -238,15 +274,25 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
         .flatten()
         .copied()
         .collect();
-    assert!(heard == reversed, "the clip backward is the file backward");
-    assert_eq!((did.streams, did.streamed), (1, 3), "{did:?}");
+    // Two twenty-fifths of a second of each short file, one after another.
+    let mut beside = short[..2 * RATE * 2 / 25].repeat(40);
+    beside.resize(reversed.len(), 0.0);
+    let both: Vec<f32> = reversed.iter().zip(&beside).map(|(a, b)| a + b).collect();
+    assert!(heard == both, "the clip backward is the file backward");
+    assert_eq!(
+        (did.streams, did.streamed, did.sought),
+        (1, 3, 40),
+        "{did:?}"
+    );
     assert_eq!(
         (did.scratch_files, did.scratch_bytes),
         (1, 2 * BLOCK_BYTES),
         "{did:?}"
     );
 
-    // Out of order: from 41, 11, 31 and 1 seconds in, two seconds each.
+    // Out of order: from 41, 11, 31 and 1 seconds in, two seconds each. The decode that reaches
+    // block 4 keeps blocks 0, 1 and 3, one after another in its scratch file, which is as long
+    // as they are, with no room left for block 2.
     let before = sound_decodes();
     let shuffled = project(
         &one,
@@ -261,6 +307,11 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     let pieces = [41, 11, 31, 1].map(|from| &whole[at(from)..at(from + 2)]);
     assert!(heard == pieces.concat(), "each piece is the file's");
     assert_eq!((did.streams, did.streamed), (1, 5), "{did:?}");
+    assert_eq!(
+        (did.scratch_files, did.scratch_bytes),
+        (1, 3 * BLOCK_BYTES),
+        "{did:?}"
+    );
 
     // Past the end: from 52 seconds in for 20, over the last block and two past it, which are
     // known to be empty once the decode has ended, and are not decoded.
@@ -307,23 +358,39 @@ fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     );
     assert_eq!(did.streams, 10, "{did:?}");
     assert!(did.most_open <= 3, "{did:?}");
+
+    // All ten at once, on ten tracks, for 25 seconds, with no more than four decodes allowed to
+    // run: each one past the fourth stops the one clips read least lately, which first reads on
+    // to keep the two blocks its clip has still to read. None starts again: each file is
+    // decoded once as far as it is read, three blocks, thirty in all.
+    let overlapping: String = (0..10)
+        .map(|copy| {
+            format!("  track A{copy} audio\n    clip t{copy} media=c{copy} src=0s at=0s dur=25s\n")
+        })
+        .collect();
+    let ten: Vec<f32> = whole[..at(25)]
+        .iter()
+        .map(|one| (0..10).fold(0.0f32, |sum, _| sum + one))
+        .collect();
+    kerf_render::set_decode_ceiling(Some(4));
+    let before = sound_decodes();
+    let heard = mixed(&project(&all, &overlapping), dir.path(), &cancel).expect("the mix");
+    let did = since(before);
+    kerf_render::set_decode_ceiling(None);
+    assert!(heard == ten, "ten copies, four decodes at a time");
+    assert_eq!(
+        (did.streams, did.streamed, did.most_open),
+        (10, 30, 4),
+        "{did:?}"
+    );
+
     // All ten at once, on ten tracks, for 25 seconds, across two blocks' borders: more files than
     // decodes kept running for files no clip reads, and no decode a clip reads is stopped for
     // another, so all ten run and none starts again. Each file is decoded once as far as it is
     // read: three blocks, thirty in all.
     let before = sound_decodes();
-    let mut clips = String::new();
-    for copy in 0..10 {
-        clips.push_str(&format!(
-            "  track A{copy} audio\n    clip t{copy} media=c{copy} src=0s at=0s dur=25s\n"
-        ));
-    }
-    let heard = mixed(&project(&all, &clips), dir.path(), &cancel).expect("the mix");
+    let heard = mixed(&project(&all, &overlapping), dir.path(), &cancel).expect("the mix");
     let did = since(before);
-    let ten: Vec<f32> = whole[..at(25)]
-        .iter()
-        .map(|one| (0..10).fold(0.0f32, |sum, _| sum + one))
-        .collect();
     assert!(heard == ten, "ten copies at once");
     assert_eq!(
         (did.streams, did.streamed, did.most_open),
