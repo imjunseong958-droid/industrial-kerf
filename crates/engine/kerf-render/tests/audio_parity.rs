@@ -105,7 +105,20 @@ struct Media {
 }
 
 impl Media {
-    fn new() -> Self {
+    /// `None`, and the test skipped, where FFmpeg is not there to hold the mixer to.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test asks whether FFmpeg runs before holding the mixer to it"
+    )]
+    fn new() -> Option<Self> {
+        if Command::new(resolve_ffmpeg_bin())
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("skipped: ffmpeg is not on PATH");
+            return None;
+        }
         let dir = tempfile::tempdir().expect("a folder");
         let mut signals = HashMap::new();
         for (name, sound) in [("m.wav", music()), ("h.wav", hiss())] {
@@ -113,10 +126,10 @@ impl Media {
             wav(&path, &sound);
             signals.insert(path.to_str().expect("UTF-8").to_owned(), Arc::new(sound));
         }
-        Self {
+        Some(Self {
             dir,
             signals: Arc::new(Signals(signals)),
-        }
+        })
     }
 
     fn project(&self, body: &str) -> Project {
@@ -215,7 +228,9 @@ type Case<'a> = (&'a str, &'a str, fn(&Off) -> bool);
 
 /// Run each case, show them all, then hold each to its bound.
 fn hold(cases: &[Case]) {
-    let media = Media::new();
+    let Some(media) = Media::new() else {
+        return;
+    };
     let results: Vec<(&str, Off, bool)> = cases
         .iter()
         .map(|(name, body, within)| {
@@ -413,7 +428,9 @@ fn what_the_mixer_does_its_own_way_sounds_like_ffmpeg() {
 /// limiter, a bus that turns it down): alone on a clip, FFmpeg's is the mixer's clipped.
 #[test]
 fn ffmpegs_echoes_clip_where_the_mixers_do_not() {
-    let media = Media::new();
+    let Some(media) = Media::new() else {
+        return;
+    };
     let project = media.project(
         "  track A1 audio\n    clip c1 media=h src=0s at=0s dur=3s\n      fx audio.delay time_ms=60 feedback=0.8 mix=0.9\n",
     );
@@ -437,7 +454,9 @@ fn ffmpegs_echoes_clip_where_the_mixers_do_not() {
 #[test]
 fn denoising_is_in_time_where_ffmpegs_is_late() {
     const LATE: usize = 1200;
-    let media = Media::new();
+    let Some(media) = Media::new() else {
+        return;
+    };
     let project = media.project(
         "  track A1 audio\n    clip c1 media=m src=0s at=0s dur=3s\n      fx audio.denoise reduction_db=12 noise_db=-40\n",
     );
@@ -463,4 +482,72 @@ fn denoising_is_in_time_where_ffmpegs_is_late() {
     let off = rms(dry.iter().zip(&mixer).map(|(a, b)| f64::from(a - b)))
         / rms(dry.iter().map(|a| f64::from(*a)));
     assert!(off < 0.05, "{off}");
+}
+
+/// Sequences nested as deep as a render nests them are mixed, and one deeper is refused by both,
+/// however the nesting is reached: straight down, or through a sequence the program also holds
+/// higher up. A clip that is not heard is not looked into by either.
+#[test]
+fn the_mixer_nests_sequences_as_deep_as_a_render_does() {
+    // `n1` holds `n2`, ... `n{depth}` holds media; `top` is the program's tracks.
+    let project = |depth: usize, top: &str| {
+        let mut text = format!(
+            "kerf 1\nproject name=\"nesting\"\n\
+             media m path=\"m.wav\" rate=24 dur={SECONDS}s audio=2ch@48000\n\
+             sequence s1 rate=24 size=64x36 audio=48000\n{top}"
+        );
+        for level in 1..=depth {
+            let source = if level == depth {
+                "media=m".to_owned()
+            } else {
+                format!("seq=n{}", level + 1)
+            };
+            text.push_str(&format!(
+                "sequence n{level} rate=24 size=64x36 audio=48000\n  track B1 audio\n    clip c{level} {source} src=0s at=0s dur=1s\n"
+            ));
+        }
+        kerf_lang::parse_document(&text, Catalog::builtin())
+            .unwrap_or_else(|errors| panic!("{errors:?}"))
+            .project
+    };
+    let holding = |sequence: &str| {
+        format!("  track A1 audio\n    clip t1 seq={sequence} src=0s at=0s dur=1s\n")
+    };
+    let mut cases = Vec::new();
+    for depth in 13..=17 {
+        cases.push((format!("{depth} deep"), project(depth, &holding("n1"))));
+    }
+    for depth in 13..=17 {
+        // `n8` is planned first where it is shallow, then reached again eight deeper.
+        let top = format!(
+            "{}  track A2 audio\n    clip t2 seq=n1 src=0s at=0s dur=1s\n",
+            holding("n8")
+        );
+        cases.push((format!("{depth} deep, and its 8th held too"), project(depth, &top)));
+    }
+    // Played from past the end of what it holds (which a document cannot say, but a model
+    // edited can hold): not heard at all.
+    let mut unheard = project(20, &holding("n1"));
+    if let kerf_model::Content::Sequence { source_in, .. } =
+        &mut unheard.sequences[0].tracks[0].clips[0].content
+    {
+        *source_in = kerf_model::Time::from_seconds(2.0).expect("a time");
+    }
+    cases.push(("too deep, unheard".into(), unheard));
+    let mut mixed = Vec::new();
+    for (name, project) in &cases {
+        let render = compile_program(project, Catalog::builtin(), &ProgramOptions::default());
+        let mixer = Program::new(project, Catalog::builtin(), None);
+        eprintln!(
+            "{name}: render {:?}, mixer {:?}",
+            render.as_ref().err(),
+            mixer.as_ref().err()
+        );
+        assert_eq!(render.is_ok(), mixer.is_ok(), "{name}");
+        mixed.push(mixer.is_ok());
+    }
+    assert!(
+        mixed.contains(&true) && mixed.contains(&false),
+        "the cases reach the limit from both sides"
+    );
 }

@@ -115,24 +115,26 @@ impl Program {
         catalog: &Catalog,
         sequence: Option<&str>,
     ) -> Result<Self, PlanError> {
-        let sequence = match sequence {
-            Some(id) => project
-                .sequence(id)
-                .ok_or_else(|| PlanError::Invalid(format!("no sequence `{id}`")))?,
-            None => project
-                .sequences
-                .first()
-                .ok_or_else(|| PlanError::Invalid("the project has no sequence".into()))?,
-        };
-        let mut planner = Planner {
-            project,
-            catalog,
-            nesting: vec![sequence.id.clone()],
-            planned: HashMap::new(),
-        };
+        let sequence = first_or(project, sequence)?;
+        let mut planner = Planner::new(project, catalog, None);
         Ok(Self {
-            sequence: planner.sequence(sequence, None)?,
+            sequence: planner.sequence(sequence, None)?.0,
         })
+    }
+
+    /// The sound of `sequence` as far as it can be mixed, and what could not be and was left
+    /// out: a clip (its sound and effects), a track whose transitions cannot be, a bus's effect.
+    /// For what hears one track, which a fault elsewhere should not silence; a render refuses
+    /// what this leaves out ([`Self::new`]).
+    pub fn lenient(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+    ) -> Result<(Self, Vec<PlanError>), PlanError> {
+        let sequence = first_or(project, sequence)?;
+        let mut planner = Planner::new(project, catalog, Some(Vec::new()));
+        let (sequence, _) = planner.sequence(sequence, None)?;
+        Ok((Self { sequence }, planner.left.unwrap_or_default()))
     }
 
     /// How long the sequence is.
@@ -162,12 +164,59 @@ impl Program {
     }
 }
 
+/// Sequence `id` of `project`, or its first.
+fn first_or<'a>(project: &'a Project, id: Option<&str>) -> Result<&'a Sequence, PlanError> {
+    match id {
+        Some(id) => project
+            .sequence(id)
+            .ok_or_else(|| PlanError::Invalid(format!("no sequence `{id}`"))),
+        None => project
+            .sequences
+            .first()
+            .ok_or_else(|| PlanError::Invalid("the project has no sequence".into())),
+    }
+}
+
 struct Planner<'a> {
     project: &'a Project,
     catalog: &'a Catalog,
+    /// The nested sequences being planned, outermost first; not the one planned first, which a
+    /// render's graph does not count either.
     nesting: Vec<Id>,
-    /// Nested sequences planned, by id and the angle they are heard by.
-    planned: HashMap<(Id, Option<Id>), Arc<SeqPlan>>,
+    /// Nested sequences planned, by id and the angle they are heard by, each with how deep the
+    /// sequences nested in it go (0 for none), so that one planned where it was shallow is
+    /// planned again where reusing it would nest too deep.
+    planned: HashMap<(Id, Option<Id>), (Arc<SeqPlan>, usize)>,
+    /// What was left out, for a plan that leaves out what cannot be mixed rather than failing.
+    left: Option<Vec<PlanError>>,
+    /// How many were left out for where they were nested, which a plan reused elsewhere would
+    /// not have to leave out.
+    left_for_nesting: usize,
+}
+
+impl<'a> Planner<'a> {
+    fn new(project: &'a Project, catalog: &'a Catalog, left: Option<Vec<PlanError>>) -> Self {
+        Self {
+            project,
+            catalog,
+            nesting: Vec::new(),
+            planned: HashMap::new(),
+            left,
+            left_for_nesting: 0,
+        }
+    }
+
+    /// Fail with `error`, or leave out what it is about.
+    fn leave<T>(&mut self, error: PlanError, for_nesting: bool) -> Result<Option<T>, PlanError> {
+        match &mut self.left {
+            None => Err(error),
+            Some(left) => {
+                left.push(error);
+                self.left_for_nesting += usize::from(for_nesting);
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// A clip as a track shows it: its span with transition handles and the crossfades it plays
@@ -197,7 +246,7 @@ impl<'a> Planner<'a> {
         &mut self,
         sequence: &'a Sequence,
         angle: Option<&Id>,
-    ) -> Result<Arc<SeqPlan>, PlanError> {
+    ) -> Result<(Arc<SeqPlan>, usize), PlanError> {
         let order = sequence.buses_in_order();
         let place = |id: &Id| order.iter().position(|bus| bus.id == *id);
         let lost = order.len();
@@ -205,9 +254,13 @@ impl<'a> Planner<'a> {
         for bus in &order {
             let mut effects = Vec::new();
             for effect in bus.effects.iter().filter(|effect| effect.enabled) {
-                effects.push(EffectPlan::lower(self.catalog, effect).ok_or_else(|| {
-                    unsupported(&bus.id, format!("effect `{}` on sound", effect.fx))
-                })?);
+                match EffectPlan::lower(self.catalog, effect) {
+                    Some(plan) => effects.push(plan),
+                    None => {
+                        let what = format!("effect `{}` on sound", effect.fx);
+                        self.leave::<()>(unsupported(&bus.id, what), false)?;
+                    }
+                }
             }
             buses.push(BusPlan {
                 to: bus.to.as_ref().map(|to| place(to).unwrap_or(lost)),
@@ -217,12 +270,22 @@ impl<'a> Planner<'a> {
             });
         }
         let mut tracks = Vec::new();
+        // How deep the sequences nested in this one go.
+        let mut depth = 0;
         for track in sequence.tracks.iter().filter(|track| heard(track, angle)) {
+            let shown = match self.shown(track, sequence) {
+                Ok(shown) => shown,
+                Err(error) => {
+                    self.leave::<()>(error, false)?;
+                    continue;
+                }
+            };
             let mut voices = Vec::new();
-            for item in self.shown(track, sequence)? {
+            for item in shown {
                 if item.clip.enabled
-                    && let Some(voice) = self.voice(&item)?
+                    && let Some((voice, nested)) = self.voice(&item)?
                 {
+                    depth = depth.max(nested);
                     voices.push(voice);
                 }
             }
@@ -233,11 +296,12 @@ impl<'a> Planner<'a> {
                 voices,
             });
         }
-        Ok(Arc::new(SeqPlan {
+        let plan = SeqPlan {
             tracks,
             buses,
             duration: sequence.duration(),
-        }))
+        };
+        Ok((Arc::new(plan), depth))
     }
 
     /// A property of a clip or bus, or the catalog's default.
@@ -314,46 +378,13 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn voice(&mut self, item: &Shown<'a>) -> Result<Option<VoicePlan>, PlanError> {
+    /// A clip as it is heard, and how deep the sequences nested in what it plays go, counting
+    /// it (0 for media); `None` for a clip not heard, which is not looked into further, as a
+    /// render does not look into it.
+    fn voice(&mut self, item: &Shown<'a>) -> Result<Option<(VoicePlan, usize)>, PlanError> {
         let clip = item.clip;
         let Some(map) = clip.time_map() else {
             return Ok(None);
-        };
-        let source = match &clip.content {
-            Content::Media { media, .. } => {
-                let media = self.project.media(media.as_str()).ok_or_else(|| {
-                    PlanError::Invalid(format!("clip `{}` uses missing media", clip.id))
-                })?;
-                if media.audio.is_none() {
-                    return Ok(None);
-                }
-                SourcePlan::Media(media.path.clone())
-            }
-            Content::Sequence { sequence, .. } => {
-                if self.nesting.len() >= MAX_NESTING || self.nesting.contains(sequence) {
-                    return Err(unsupported(&clip.id, "sequences nested this deep"));
-                }
-                let nested = self.project.sequence(sequence.as_str()).ok_or_else(|| {
-                    PlanError::Invalid(format!(
-                        "clip `{}` uses missing sequence `{sequence}`",
-                        clip.id
-                    ))
-                })?;
-                let key = (sequence.clone(), clip.angle.clone());
-                let plan = match self.planned.get(&key) {
-                    Some(plan) => plan.clone(),
-                    None => {
-                        self.nesting.push(sequence.clone());
-                        let plan = self.sequence(nested, clip.angle.as_ref());
-                        self.nesting.pop();
-                        let plan = plan?;
-                        self.planned.insert(key, plan.clone());
-                        plan
-                    }
-                };
-                SourcePlan::Nested(plan)
-            }
-            Content::Generator { .. } | Content::Caption { .. } => return Ok(None),
         };
         // Heard over its span, kept inside the length of its media or nested sequence.
         let (mut lo, mut hi) = (item.from, item.to);
@@ -371,11 +402,59 @@ impl<'a> Planner<'a> {
         if lo >= hi {
             return Ok(None);
         }
+        let (source, depth) = match &clip.content {
+            Content::Media { media, .. } => {
+                let Some(media) = self.project.media(media.as_str()) else {
+                    let missing = format!("clip `{}` uses missing media", clip.id);
+                    return self.leave(PlanError::Invalid(missing), false);
+                };
+                if media.audio.is_none() {
+                    return Ok(None);
+                }
+                (SourcePlan::Media(media.path.clone()), 0)
+            }
+            Content::Sequence { sequence, .. } => {
+                if self.nesting.len() >= MAX_NESTING || self.nesting.contains(sequence) {
+                    let deep = unsupported(&clip.id, "sequences nested this deep");
+                    return self.leave(deep, true);
+                }
+                let Some(nested) = self.project.sequence(sequence.as_str()) else {
+                    let missing =
+                        format!("clip `{}` uses missing sequence `{sequence}`", clip.id);
+                    return self.leave(PlanError::Invalid(missing), false);
+                };
+                let key = (sequence.clone(), clip.angle.clone());
+                // Planned here, it would be planned one deeper than those planning it now.
+                let room = MAX_NESTING - self.nesting.len() - 1;
+                let (plan, depth) = match self.planned.get(&key) {
+                    Some((plan, depth)) if *depth <= room => (plan.clone(), *depth),
+                    reused => {
+                        let reused = reused.is_some();
+                        let left = self.left_for_nesting;
+                        self.nesting.push(sequence.clone());
+                        let planned = self.sequence(nested, clip.angle.as_ref());
+                        self.nesting.pop();
+                        let planned = planned?;
+                        // Kept only as it would be planned anywhere.
+                        if !reused && self.left_for_nesting == left {
+                            self.planned.insert(key, planned.clone());
+                        }
+                        planned
+                    }
+                };
+                (SourcePlan::Nested(plan), depth + 1)
+            }
+            Content::Generator { .. } | Content::Caption { .. } => return Ok(None),
+        };
         let mut effects = Vec::new();
         for effect in clip.effects.iter().filter(|effect| effect.enabled) {
-            effects.push(EffectPlan::lower(self.catalog, effect).ok_or_else(|| {
-                unsupported(&clip.id, format!("effect `{}` on sound", effect.fx))
-            })?);
+            match EffectPlan::lower(self.catalog, effect) {
+                Some(plan) => effects.push(plan),
+                None => {
+                    let what = format!("effect `{}` on sound", effect.fx);
+                    return self.leave(unsupported(&clip.id, what), false);
+                }
+            }
         }
         let fade = |fade: Option<(Time, Time, bool)>| {
             fade.map(|(start, end, equal_power)| Fade {
@@ -384,7 +463,7 @@ impl<'a> Planner<'a> {
                 equal_power,
             })
         };
-        Ok(Some(VoicePlan {
+        let voice = VoicePlan {
             lo,
             hi,
             from: item.from,
@@ -396,6 +475,7 @@ impl<'a> Planner<'a> {
             effects,
             fade_in: fade(item.fade_in),
             fade_out: fade(item.fade_out),
-        }))
+        };
+        Ok(Some((voice, depth)))
     }
 }
