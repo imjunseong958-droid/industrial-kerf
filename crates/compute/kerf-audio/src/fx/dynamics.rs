@@ -1,9 +1,8 @@
-//! Effects whose gain follows the sound: the compressor, the gate and the de-esser (FFmpeg's
-//! `acompressor`, `agate` and `deesser`), and Kerf's own limiter.
+//! Effects whose gain follows the sound: the compressor, the gate, the limiter and the de-esser,
+//! FFmpeg's `acompressor`, `agate`, `alimiter` and `deesser`.
 
 use super::Processor;
-use crate::RATE;
-use std::collections::VecDeque;
+use crate::{CHANNELS, RATE};
 
 /// FFmpeg's attack and release coefficients for a time in milliseconds.
 fn coefficient(ms: f64) -> f64 {
@@ -156,95 +155,157 @@ impl Processor for Gate {
     }
 }
 
-/// How far the limiter looks ahead: 5 ms, FFmpeg's `alimiter` attack.
-const LOOKAHEAD: usize = (RATE as usize) / 200;
+/// Frames `alimiter` holds a sample before it goes out (its 5 ms attack is a buffer of 240), which
+/// it makes up for with `latency=true` by dropping that many from its start.
+const HELD: usize = (RATE as usize) / 200 - 1;
 
-/// `audio.limiter`: a peak limiter that looks [`LOOKAHEAD`] ahead, so no sample leaves it over
-/// the limit, and that its output is that much behind its input says.
+/// `audio.limiter`: FFmpeg's `alimiter` as kerf lowers it (a 5 ms attack, no auto-release, no
+/// auto-level, its look-ahead made up for), sample for sample.
 ///
-/// Each sample needs the gain `min(1, limit / peak)`. The gain applied is the least needed over
-/// the samples ahead, averaged over the look-ahead so that it comes down along a ramp rather than
-/// at once; every term of that average is a least over a window that holds the sample itself, so
-/// the average is no more than what the sample needs. It comes back up with the release, as a
-/// one-pole curve.
+/// Each frame goes into a ring of 240 and comes out of it 239 frames later times a gain `att`
+/// that moves by `delta` every frame. A frame over the limit going in sets `delta` to reach
+/// `limit / peak` by the time it comes out, or queues where the gain must turn next; a frame
+/// coming out that a turn was queued for sets the gain to what it needs and `delta` to the
+/// release, `(1 - att) / (rate · release)` from the gain when it went in. What comes out is
+/// clipped to the limit.
 pub(crate) struct Limiter {
     limit: f64,
+    /// In seconds.
     release: f64,
-    /// The frames that came in and have not gone out.
-    delay: VecDeque<[f64; 2]>,
-    /// The needed gains of the last `LOOKAHEAD + 1` frames, and the least of them by a
-    /// monotonic queue of (index, gain).
-    needed: VecDeque<(u64, f64)>,
-    /// The least needed gains of the last `LOOKAHEAD` frames, summed for their average.
-    least: VecDeque<f64>,
-    sum: f64,
-    gain: f64,
-    count: u64,
+    /// Interleaved frames: `size` values, `CHANNELS` to a frame.
+    buffer: Vec<f64>,
+    size: usize,
+    pos: usize,
+    nextpos: Vec<i64>,
+    nextdelta: Vec<f64>,
+    nextiter: usize,
+    /// A C `int` in FFmpeg, which a stale turn can take below nought.
+    nextlen: i64,
+    att: f64,
+    delta: f64,
 }
 
 impl Limiter {
     pub(crate) fn new() -> Self {
+        let size = (HELD + 1) * CHANNELS;
+        // FFmpeg allocates its queues 100 ms long, and indexes them modulo `size`.
+        let queued = RATE as usize * CHANNELS / 10 + CHANNELS;
         Self {
             limit: 1.0,
-            release: 1.0,
-            delay: VecDeque::from(vec![[0.0; 2]; LOOKAHEAD]),
-            needed: VecDeque::new(),
-            least: VecDeque::from(vec![1.0; LOOKAHEAD]),
-            sum: LOOKAHEAD as f64,
-            gain: 1.0,
-            count: 0,
+            release: 0.05,
+            buffer: vec![0.0; queued],
+            size,
+            pos: 0,
+            nextpos: vec![-1; queued],
+            nextdelta: vec![0.0; queued],
+            nextiter: 0,
+            nextlen: 0,
+            att: 1.0,
+            delta: 0.0,
         }
+    }
+
+    fn peak_at(&self, at: usize) -> f64 {
+        (0..CHANNELS).fold(0.0, |peak: f64, c| peak.max(self.buffer[at + c].abs()))
     }
 }
 
 impl Processor for Limiter {
     fn set(&mut self, values: &[f64]) {
-        self.limit = 10f64.powf(values[0].clamp(-24.0, 0.0) / 20.0);
-        let release_ms = values[1].clamp(1.0, 8000.0);
-        self.release = 1.0 - (-1000.0 / (release_ms * f64::from(RATE))).exp();
+        self.limit = super::printed(10f64.powf(values[0].clamp(-24.0, 0.0) / 20.0));
+        self.release = super::printed(values[1].clamp(1.0, 8000.0)) / 1000.0;
     }
 
     fn latency(&self) -> usize {
-        LOOKAHEAD
+        HELD
     }
 
     fn run(&mut self, frames: &mut [f32]) {
+        let (size, channels, rate) = (self.size, CHANNELS, f64::from(RATE));
+        let limit = self.limit;
         for frame in frames.as_chunks_mut::<2>().0 {
-            let input = [f64::from(frame[0]), f64::from(frame[1])];
-            let peak = input[0].abs().max(input[1].abs());
-            let need = if peak > self.limit {
-                self.limit / peak
-            } else {
-                1.0
-            };
-            // The least needed gain over this frame and the LOOKAHEAD before it.
-            while self.needed.back().is_some_and(|(_, gain)| *gain >= need) {
-                self.needed.pop_back();
+            let mut peak: f64 = 0.0;
+            for c in 0..channels {
+                let sample = f64::from(frame[c]);
+                self.buffer[self.pos + c] = sample;
+                peak = peak.max(sample.abs());
             }
-            self.needed.push_back((self.count, need));
-            while self
-                .needed
-                .front()
-                .is_some_and(|(at, _)| *at + (LOOKAHEAD as u64) < self.count)
-            {
-                self.needed.pop_front();
+            if peak > limit {
+                let patt = (limit / peak).min(1.0);
+                let rdelta = (1.0 - patt) / (rate * self.release);
+                let delta = (limit / peak - self.att) / size as f64 * channels as f64;
+                if delta < self.delta {
+                    self.delta = delta;
+                    self.nextpos[0] = self.pos as i64;
+                    self.nextpos[1] = -1;
+                    self.nextdelta[0] = rdelta;
+                    self.nextlen = 1;
+                    self.nextiter = 0;
+                } else {
+                    let mut found = false;
+                    let mut i = self.nextiter as i64;
+                    while i < self.nextiter as i64 + self.nextlen {
+                        let j = i as usize % size;
+                        let ppeak = match usize::try_from(self.nextpos[j]) {
+                            Ok(at) => self.peak_at(at),
+                            Err(_) => 0.0,
+                        };
+                        let span = ((size as i64 - self.nextpos[j] + self.pos as i64)
+                            % size as i64)
+                            / channels as i64;
+                        let pdelta = (limit / peak - limit / ppeak) / span as f64;
+                        if pdelta < self.nextdelta[j] {
+                            self.nextdelta[j] = pdelta;
+                            found = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if found {
+                        self.nextlen = i - self.nextiter as i64 + 1;
+                        let next = (self.nextiter as i64 + self.nextlen) as usize;
+                        self.nextpos[next % size] = self.pos as i64;
+                        self.nextdelta[next % size] = rdelta;
+                        self.nextpos[(next + 1) % size] = -1;
+                        self.nextlen += 1;
+                    }
+                }
             }
-            self.count += 1;
-            let least = self.needed.front().map_or(1.0, |(_, gain)| *gain);
-            self.sum += least - self.least.pop_front().unwrap_or(1.0);
-            self.least.push_back(least);
-            let ramp = self.sum / LOOKAHEAD as f64;
-            // Down at once along the ramp, back up at the release.
-            self.gain = if ramp < self.gain {
-                ramp
-            } else {
-                self.gain + (ramp - self.gain) * self.release
-            };
-            self.delay.push_back(input);
-            let out = self.delay.pop_front().unwrap_or([0.0; 2]);
-            let gain = self.gain.min(1.0);
-            frame[0] = (out[0] * gain) as f32;
-            frame[1] = (out[1] * gain) as f32;
+            let out = (self.pos + channels) % size;
+            let peak = self.peak_at(out);
+            self.att += self.delta;
+            let mut output = [0.0f64; 2];
+            for (c, value) in output.iter_mut().enumerate() {
+                *value = self.buffer[out + c] * self.att;
+            }
+            if out as i64 == self.nextpos[self.nextiter] {
+                self.delta = self.nextdelta[self.nextiter];
+                self.att = limit / peak;
+                self.nextlen -= 1;
+                self.nextpos[self.nextiter] = -1;
+                self.nextiter = (self.nextiter + 1) % size;
+            }
+            if self.att > 1.0 {
+                self.att = 1.0;
+                self.delta = 0.0;
+                self.nextiter = 0;
+                self.nextlen = 0;
+                self.nextpos[0] = -1;
+            }
+            if self.att <= 0.0 {
+                self.att = 0.000_000_000_000_1;
+                self.delta = (1.0 - self.att) / (rate * self.release);
+            }
+            if self.att != 1.0 && (1.0 - self.att) < 0.000_000_000_000_1 {
+                self.att = 1.0;
+            }
+            if self.delta != 0.0 && self.delta.abs() < 0.000_000_000_000_01 {
+                self.delta = 0.0;
+            }
+            for (value, made) in frame.iter_mut().zip(output) {
+                *value = made.clamp(-limit, limit) as f32;
+            }
+            self.pos = (self.pos + channels) % size;
         }
     }
 }

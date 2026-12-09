@@ -328,7 +328,7 @@ fn linear_effects_are_ffmpegs_filters() {
 }
 
 #[test]
-fn ffmpegs_compressor_gate_and_deesser_are_ported() {
+fn ffmpegs_dynamics_are_ported() {
     let clip = "  track A1 audio\n    clip c1 media=m src=0s at=0s dur=3s\n";
     let with = |fx: &str| format!("{clip}      fx {fx}\n");
     let dynamics = |off: &Off| off.share < 1e-5 && off.length == 0;
@@ -355,6 +355,21 @@ fn ffmpegs_compressor_gate_and_deesser_are_ported() {
             same,
         ),
         (
+            "limiter",
+            &format!("{clip}      set gain=8\n      fx audio.limiter limit_db=-3 release_ms=60\n"),
+            dynamics,
+        ),
+        (
+            "a limiter pushed hard, letting go fast",
+            &format!("{clip}      set gain=18\n      fx audio.limiter limit_db=-9 release_ms=10\n"),
+            dynamics,
+        ),
+        (
+            "a limiter on a bus that two tracks feed",
+            "  bus b\n    fx audio.limiter limit_db=-6 release_ms=200\n  track A1 audio bus=b\n    clip c1 media=m src=0s at=0s dur=3s\n      set gain=6\n  track A2 audio bus=b\n    clip c2 media=h src=0s at=0.5s dur=2s\n      set gain=6\n",
+            dynamics,
+        ),
+        (
             "a compressor on a bus that two tracks feed",
             "  bus b\n    fx audio.compressor threshold_db=-24 ratio=6 attack_ms=3 release_ms=90\n  track A1 audio bus=b\n    clip c1 media=m src=0s at=0s dur=3s\n  track A2 audio bus=b\n    clip c2 media=h src=0s at=0.5s dur=2s\n",
             dynamics,
@@ -366,12 +381,6 @@ fn ffmpegs_compressor_gate_and_deesser_are_ported() {
 fn what_the_mixer_does_its_own_way_sounds_like_ffmpeg() {
     let clip = "  track A1 audio\n    clip c1 media=m src=0s at=0s dur=3s\n";
     hold(&[
-        // Kerf's own look-ahead limiter against `alimiter`: as loud, and near.
-        (
-            "limiter",
-            &format!("{clip}      set gain=8\n      fx audio.limiter limit_db=-3 release_ms=60\n"),
-            |off| off.level.abs() < 0.5 && off.share < 0.1 && off.length == 0,
-        ),
         // Pitch-keeping speed by WSOLA against `atempo`: other grains, so other samples, but as
         // long and as loud.
         (
