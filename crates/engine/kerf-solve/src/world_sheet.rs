@@ -3,12 +3,13 @@
 //! `kerf world sheet` prints it and an agent's `look` with `world` returns it, both from here.
 //!
 //! A world is the clips of the first sequence of its `project.kerf` and the `.glb` files they
-//! name. The document says what shows: the camera's keys, the lights, each object's place,
-//! material and physics. The anchor, the `.glb` that the disabled clip `world_meta` names, says
-//! in the `extras` of its JSON what the document cannot: the camera's keys before its delta,
-//! each object's base track, and what else a world keeps that no clip holds
-//! (`kerf.world.v2`). Only the header and the JSON chunk of a `.glb` are read: its
-//! geometry may be tens of megabytes, and none of it is in the sheet.
+//! name. The document's clips say what shows: the camera's keys, the lights, each object's
+//! place, material and physics. The sequence's `world` ([`kerf_model::world`]) says what they
+//! cannot: the camera's keys before its delta, each object's base track, and what else a world
+//! keeps that no clip holds. A world saved before a document said that kept it in the `extras`
+//! of an anchor `.glb` that a disabled clip `world_meta` names (`kerf.world.v2`): it is read as
+//! the world it says ([`lift_world_anchors`]). Only the header and the JSON chunk of a `.glb`
+//! are read: its geometry may be tens of megabytes, and none of it is in the sheet.
 //!
 //! The numbers are those `World.matrix_sheet()` of `sdk/python/kerf/world.py` gives for the same
 //! world, rounded as Python rounds them. Places are in frame heights, x right, y down and z
@@ -22,6 +23,8 @@ use std::path::{Path, PathBuf};
 
 use kerf_geom::lie::{Quat, Se3};
 use kerf_geom::place::Lens;
+use kerf_lang::legacy::{is_anchor_id, lift_world_anchor, AnchorFile, Lifted};
+use kerf_model::world::{place_in_world, LightSaid, PoseKey};
 use kerf_model::{Catalog, Clip, Content, Domain, Param, Project, Sequence, Time};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -44,25 +47,13 @@ fn of_before(folder: &Path) -> &'static str {
         ""
     }
 }
-/// The clip that names the world's anchor file, which is no object of the world.
-const ANCHOR_CLIP: &str = "world_meta";
-
-/// Whether a clip id is the anchor's: `world_meta`, or `world_meta_<n>`, which the SDK takes
-/// where a document has deleted that id (an undone proposal's clip) and never gives it again.
-fn is_anchor(id: &str) -> bool {
-    id == ANCHOR_CLIP
-        || id
-            .strip_prefix(ANCHOR_CLIP)
-            .and_then(|rest| rest.strip_prefix('_'))
-            .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
-}
-/// The schema of the anchor's `asset.extras.kerf`.
-pub const ANCHOR_SCHEMA: &str = "kerf.world.v2";
+/// The schema of the `asset.extras.kerf` of a world's anchor of before, which is still read.
+pub const ANCHOR_SCHEMA: &str = kerf_lang::legacy::ANCHOR_SCHEMA;
 /// What an object a Kerf of before `cli` contract 2 made from footage named its `.glb` by: such
 /// a world is refused, as the Python SDK refuses it, not read as if it were authored.
 const FOOTAGE_OBJECT_SCHEMA: &str = "kerf.world.object.v1";
 
-/// A camera's numbers, as its clip and the anchor's keys name them.
+/// A camera's numbers, as its clip names them.
 const LENS: [&str; 7] = ["x", "y", "z", "pan", "tilt", "roll", "fov"];
 /// The numbers that place an object.
 const POSE: [&str; 6] = ["x", "y", "z", "rotate_x", "rotate_y", "rotation"];
@@ -150,13 +141,50 @@ pub fn sheet_of_at(
     at: Time,
 ) -> Result<Option<Value>> {
     let at = if at.is_negative() { Time::ZERO } else { at };
-    let seq = match sequence {
-        Some(id) => project.sequences.iter().find(|s| s.id.as_str() == id),
-        None => project.sequences.first(),
+    let index = match sequence {
+        Some(id) => project.sequences.iter().position(|s| s.id.as_str() == id),
+        None => (!project.sequences.is_empty()).then_some(0),
     };
-    seq.filter(|sequence| clips_of(sequence).any(|(clip, _)| is_world_clip(clip)))
-        .map(|sequence| World::of(sequence, folder).sheet(at))
-        .transpose()
+    let Some(index) = index
+        .filter(|&index| clips_of(&project.sequences[index]).any(|(clip, _)| is_world_clip(clip)))
+    else {
+        return Ok(None);
+    };
+    // A world of before is read as the world its anchor says, its anchor clip no object of it.
+    let mut lifted = None;
+    let mut anchor_missing = false;
+    if clips_of(&project.sequences[index]).any(|(clip, _)| is_anchor_id(clip.id.as_str())) {
+        let mut project = project.clone();
+        match lift_world_anchor(&mut project, index, &mut read_anchor(folder)) {
+            Lifted::Unread { why, .. } => return Err(EngineError::msg(why)),
+            Lifted::Missing { .. } => anchor_missing = true,
+            Lifted::Lifted { .. } | Lifted::Nothing => {}
+        }
+        lifted = Some(project);
+    }
+    let project = lifted.as_ref().unwrap_or(project);
+    let mut world = World::of(&project.sequences[index], folder);
+    world.anchor_missing = anchor_missing;
+    world.sheet(at).map(Some)
+}
+
+/// Lift each sequence's world of before, the anchor `.glb` its `world_meta` clip names from
+/// `folder`, into the world the sequence says ([`kerf_lang::legacy::lift_world_anchor`]): what
+/// each did, by sequence. A program that reads a world of before reads it so, and writes it as
+/// the document says it.
+pub fn lift_world_anchors(project: &mut Project, folder: &Path) -> Vec<Lifted> {
+    (0..project.sequences.len())
+        .map(|index| lift_world_anchor(project, index, &mut read_anchor(folder)))
+        .collect()
+}
+
+/// What reads an anchor file a clip names from `folder`.
+fn read_anchor(folder: &Path) -> impl FnMut(&str) -> AnchorFile + '_ {
+    move |file| match read_glb_json(&folder.join(file)) {
+        Ok(Some(gltf)) => AnchorFile::Read(gltf),
+        Ok(None) => AnchorFile::Missing,
+        Err(error) => AnchorFile::Unread(error.to_string()),
+    }
 }
 
 /// Every clip of `sequence` in the document's order, with whether it shows: enabled, on an
@@ -248,6 +276,10 @@ fn key_times(clip: &Clip, names: &[&str]) -> Vec<Time> {
 /// A sequence read as a world.
 struct World<'a> {
     sequence: &'a Sequence,
+    /// What the sequence says of its world beyond its clips.
+    kept: Option<&'a kerf_model::World>,
+    /// Its world is of before, and the anchor file its clip names is not there.
+    anchor_missing: bool,
     /// Where the files its clips name are named from.
     folder: &'a Path,
     /// How many frame heights a frame width is.
@@ -260,6 +292,8 @@ impl<'a> World<'a> {
     fn of(sequence: &'a Sequence, folder: &'a Path) -> Self {
         Self {
             sequence,
+            kept: sequence.world.as_ref(),
+            anchor_missing: false,
             folder,
             aspect: f64::from(sequence.width) / f64::from(sequence.height.max(1)),
             clips: clips_of(sequence)
@@ -269,22 +303,22 @@ impl<'a> World<'a> {
     }
 
     fn sheet(&self, at: Time) -> Result<Value> {
-        let anchor = self.anchor()?;
         let mut objects = Vec::new();
         let mut lights = Vec::new();
         for (clip, shows) in clips_of(self.sequence) {
-            if is_anchor(clip.id.as_str()) {
+            if is_anchor_id(clip.id.as_str()) {
+                // A world's anchor of before whose file is not there, which is no object.
                 continue;
             }
             if is_object(clip) {
-                objects.push(self.object(clip, shows, &anchor, at)?);
+                objects.push(self.object(clip, shows, at)?);
             } else if generator(clip) == Some("light") && shows {
                 // A light that does not show is not one of the world's, as `World.load` has it.
                 lights.push((self.light(clip, at), self.light_in_full(clip, at)));
             }
         }
         let in_full: Vec<&Value> = lights.iter().map(|(_, in_full)| in_full).collect();
-        let lights = if anchor.lit_it_itself(&in_full) {
+        let lights = if self.lit_it_itself(&in_full) {
             Vec::new()
         } else {
             lights.into_iter().map(|(light, _)| light).collect()
@@ -296,17 +330,14 @@ impl<'a> World<'a> {
             json!([self.sequence.width, self.sequence.height]),
         );
         sheet.insert("fps".into(), json!(rounded(self.sequence.rate.fps(), 3)));
-        sheet.insert(
-            "duration_s".into(),
-            json!(rounded(self.duration(&anchor), 3)),
-        );
+        sheet.insert("duration_s".into(), json!(rounded(self.duration(), 3)));
         if at != Time::ZERO {
             sheet.insert("at_s".into(), json!(rounded(at.seconds(), 3)));
         }
-        sheet.insert("camera".into(), self.camera(&anchor, at));
+        sheet.insert("camera".into(), self.camera(at));
         sheet.insert("objects".into(), Value::Array(objects));
         sheet.insert("lights".into(), Value::Array(lights));
-        if anchor.missing {
+        if self.anchor_missing {
             sheet.insert("anchor_missing".into(), json!(true));
         }
         Ok(Value::Object(sheet))
@@ -325,33 +356,10 @@ impl<'a> World<'a> {
         }
     }
 
-    /// The clip that names the anchor file.
-    fn anchor_clip(&self) -> Option<&Clip> {
-        clips_of(self.sequence)
-            .map(|(clip, _)| clip)
-            .find(|clip| is_anchor(clip.id.as_str()))
-    }
-
-    fn anchor(&self) -> Result<Anchor> {
-        let Some(file) = self.anchor_clip().and_then(|clip| self.file_of(clip)) else {
-            return Ok(Anchor::default());
-        };
-        Ok(match read_glb(&file)? {
-            Some(gltf) => Anchor {
-                says: gltf.kerf(ANCHOR_SCHEMA).cloned().unwrap_or_default(),
-                missing: false,
-            },
-            None => Anchor {
-                says: Map::new(),
-                missing: true,
-            },
-        })
-    }
-
-    /// How long the world is: what the anchor says where a clip's length cannot, and
+    /// How long the world is: what it keeps where a clip's length cannot say it, and
     /// otherwise its clips' length less the frame they are padded by to show their last moment.
-    fn duration(&self, anchor: &Anchor) -> f64 {
-        let told = anchor.says.get("duration_s").and_then(Value::as_f64);
+    fn duration(&self) -> f64 {
+        let told = self.kept.and_then(|kept| kept.seconds);
         if let Some(told) = told.filter(|told| told.is_finite() && *told > 0.0) {
             return told;
         }
@@ -365,7 +373,7 @@ impl<'a> World<'a> {
     }
 
     /// The world's camera: the clip `cam`, or the first camera, or one at rest.
-    fn camera(&self, anchor: &Anchor, at: Time) -> Value {
+    fn camera(&self, at: Time) -> Value {
         let is_camera = |clip: &&Clip| generator(clip) == Some("camera");
         let clip = self
             .clips
@@ -433,14 +441,14 @@ impl<'a> World<'a> {
                 (keys, first, sampled, active_id)
             }
         };
-        // A delta is applied where the anchor keeps the keys from before it and the document's
+        // A delta is applied where the world keeps the keys from before it and the document's
         // are no longer those.
-        let delta_applied = anchor
-            .says
-            .get("camera_base_keys")
-            .and_then(Value::as_array)
+        let delta_applied = self
+            .kept
+            .map(|kept| &kept.base_camera)
+            .filter(|base| !base.is_empty())
             .is_some_and(|base| {
-                let base: Vec<LensKey> = base.iter().map(lens_key_of).collect();
+                let base: Vec<LensKey> = base.iter().map(|key| (key.t, key.lens())).collect();
                 !same_keys(&base, &keys)
             });
         let pose_obj = |[x, y, z, pan, tilt, roll, fov]: [f64; 7]| {
@@ -471,11 +479,7 @@ impl<'a> World<'a> {
     fn light(&self, clip: &Clip, at: Time) -> Value {
         let time = clip.time_at(at);
         let kind = words(clip, "kind", time);
-        let pos = [
-            number(clip, "x", time) * self.aspect,
-            number(clip, "y", time),
-            number(clip, "z", time),
-        ];
+        let pos = self.place(clip, time);
         let mut light = Map::new();
         light.insert("id".into(), json!(clip.id.as_str()));
         light.insert("pos".into(), places(pos));
@@ -495,8 +499,8 @@ impl<'a> World<'a> {
         Value::Object(light)
     }
 
-    /// Everything a light clip says, as the anchor says it of a light the SDK wrote on its own
-    /// (`auto_lights_said`): what the sheet leaves out or rounds is here as it is.
+    /// Everything a light clip says, as a world keeps it of a light an author wrote on its own
+    /// ([`said_in_full`]): what the sheet leaves out or rounds is here as it is.
     fn light_in_full(&self, clip: &Clip, at: Time) -> Value {
         let time = clip.time_at(at);
         let coeffs = words(clip, "sh_coeffs", time);
@@ -510,11 +514,7 @@ impl<'a> World<'a> {
         json!({
             "id": clip.id.as_str(),
             "kind": words(clip, "kind", time),
-            "pos": [
-                number(clip, "x", time) * self.aspect,
-                number(clip, "y", time),
-                number(clip, "z", time),
-            ],
+            "pos": self.place(clip, time),
             "color": words(clip, "color", time),
             "intensity": number(clip, "intensity", time),
             "shadow": number(clip, "shadow", time),
@@ -524,14 +524,21 @@ impl<'a> World<'a> {
         })
     }
 
+    /// Where a clip's `x`, `y` and `z` put it at its own time `time`, in the world's units.
+    fn place(&self, clip: &Clip, time: Time) -> Vector {
+        let [x, y, z] = ["x", "y", "z"].map(|name| number(clip, name, time));
+        place_in_world([x, y, z], self.aspect)
+    }
+
     /// Where a clip's own numbers put it at sequence time `at`: in the world, or in its
     /// parent where one carries it.
     fn own_pose(&self, clip: &Clip, at: Time) -> Se3 {
         let time = clip.time_at(at);
-        let [x, y, z, rotate_x, rotate_y, rotation] = POSE.map(|name| number(clip, name, time));
+        let [rotate_x, rotate_y, rotation] =
+            ["rotate_x", "rotate_y", "rotation"].map(|name| number(clip, name, time));
         Se3::new(
             Quat::from_euler_yxz_deg(rotate_x, rotate_y, rotation),
-            [x * self.aspect, y, z],
+            self.place(clip, time),
         )
     }
 
@@ -551,7 +558,7 @@ impl<'a> World<'a> {
         pose
     }
 
-    fn object(&self, clip: &Clip, shows: bool, anchor: &Anchor, at: Time) -> Result<Value> {
+    fn object(&self, clip: &Clip, shows: bool, at: Time) -> Result<Value> {
         let title = generator(clip) == Some("title");
         let missing = match self.file_of(clip).filter(|_| !title) {
             None => false,
@@ -571,7 +578,7 @@ impl<'a> World<'a> {
                 Some(_) => false,
             },
         };
-        let record = anchor.object(clip.id.as_str());
+        let record = self.kept.and_then(|kept| kept.entity(clip.id.as_str()));
         let time = clip.time_at(at);
         let pose = self.pose(clip, at);
         let (rotate_x, rotate_y, rotation) = pose.rot.to_euler_yxz_deg();
@@ -602,22 +609,29 @@ impl<'a> World<'a> {
             }),
         );
         object.insert("physics".into(), json!(words(clip, "physics", time)));
-        // The track it is held to, as the anchor keeps it.
-        let base = track_of(record.and_then(|record| record.get("base_track")));
+        // The track it is held to, as the world keeps it.
+        let base: Track = record
+            .map(|record| {
+                record
+                    .base
+                    .iter()
+                    .map(|key| (key.t, pose_of(key)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let retime = record
-            .and_then(|record| record.get("retime"))
-            .and_then(numbers::<2>)
+            .and_then(|record| record.retime)
             .unwrap_or([1.0, 0.0]);
         if let Some(delta) = self.edit(clip, &base, retime) {
             object.insert("se3_delta".into(), places(delta));
         }
         // A parent that does not show is not named by the clip, which is then where it is in
-        // the world; the anchor keeps its name.
+        // the world; the world keeps its name.
         let parent = clip.parent.as_ref().map(|id| id.as_str()).or_else(|| {
             record
-                .and_then(|record| record.get("parent_id"))
-                .and_then(Value::as_str)
-                .filter(|parent| !parent.is_empty())
+                .and_then(|record| record.parent.as_ref())
+                .and_then(|parent| parent.as_ref())
+                .map(|parent| parent.as_str())
         });
         if let Some(parent) = parent {
             object.insert("parent".into(), json!(parent));
@@ -626,6 +640,27 @@ impl<'a> World<'a> {
             object.insert("missing".into(), json!(true));
         }
         Ok(Value::Object(object))
+    }
+
+    /// Whether `lights`, the document's, are the ones an author wrote on its own for a world
+    /// that has an object to light and no light: those are not the world's. The world names
+    /// them and says each in full as it was written, so a light the document has changed since
+    /// is the world's again, as `World.load` has it.
+    fn lit_it_itself(&self, lights: &[&Value]) -> bool {
+        let Some(wrote) = self
+            .kept
+            .map(|kept| &kept.auto_lights)
+            .filter(|wrote| !wrote.is_empty())
+        else {
+            return false;
+        };
+        lights.len() == wrote.len()
+            && lights.iter().zip(wrote).all(|(light, wrote)| {
+                light.get("id").and_then(Value::as_str) == Some(wrote.id.as_str())
+                    && wrote.said.as_ref().is_none_or(|said| {
+                        says_the_same(light, &said_in_full(wrote.id.as_str(), said), 5e-5)
+                    })
+            })
     }
 
     /// How far an object is from where its `base` track has it, at the first of its keys
@@ -649,7 +684,22 @@ impl<'a> World<'a> {
     }
 }
 
-/// Whether a light as its clip says it now is the light the anchor says was written: numbers
+/// A light an author wrote, as [`World::light_in_full`] says a light clip.
+fn said_in_full(id: &str, said: &LightSaid) -> Value {
+    json!({
+        "id": id,
+        "kind": said.kind,
+        "pos": said.at,
+        "color": said.color,
+        "intensity": said.intensity,
+        "shadow": said.shadow,
+        "size": said.size,
+        "image": said.image,
+        "sh_coeffs": said.sh,
+    })
+}
+
+/// Whether a light as its clip says it now is the light the world says was written: numbers
 /// to within `near`, which is what a document's text keeps of one (`World.load` compares the
 /// same way), and the light probe's coefficients to the six places they are written with.
 fn says_the_same(now: &Value, was: &Value, near: f64) -> bool {
@@ -669,48 +719,6 @@ fn says_the_same(now: &Value, was: &Value, near: f64) -> bool {
                 })
         }
         _ => now == was,
-    }
-}
-
-/// What the world's anchor file says in its `asset.extras.kerf`.
-#[derive(Default)]
-struct Anchor {
-    says: Map<String, Value>,
-    /// The clip names a file that is not there.
-    missing: bool,
-}
-
-impl Anchor {
-    /// What it keeps of the object `id`: only what a clip and the object's own file do not say.
-    fn object(&self, id: &str) -> Option<&Value> {
-        self.says.get("objects")?.get(id)
-    }
-
-    /// Whether `lights`, the document's, are the ones `World.to_project` wrote on its own for a
-    /// world that has an object to light and no light: those are not the world's. The anchor
-    /// names them and says each in full as it was written, so a light the document has changed
-    /// since is the world's again, as `World.load` has it.
-    fn lit_it_itself(&self, lights: &[&Value]) -> bool {
-        let list = |name: &str| self.says.get(name).and_then(Value::as_array);
-        let Some(ids) = list("auto_lights").filter(|ids| !ids.is_empty()) else {
-            return false;
-        };
-        let named = lights.len() == ids.len()
-            && lights
-                .iter()
-                .zip(ids)
-                .all(|(light, id)| light.get("id") == Some(id));
-        named
-            && match list("auto_lights_said") {
-                Some(said) => {
-                    said.len() == lights.len()
-                        && lights
-                            .iter()
-                            .zip(said)
-                            .all(|(now, was)| says_the_same(now, was, 5e-5))
-                }
-                None => true,
-            }
     }
 }
 
@@ -748,44 +756,17 @@ fn is_sh9(text: &str) -> bool {
             .all(|number| number.parse::<f64>().is_ok_and(f64::is_finite))
 }
 
-/// The first `N` numbers of a JSON list.
-fn numbers<const N: usize>(value: &Value) -> Option<[f64; N]> {
-    let list = value.as_array().filter(|list| list.len() >= N)?;
-    let mut numbers = [0.0; N];
-    for (number, value) in numbers.iter_mut().zip(list) {
-        *number = value.as_f64().filter(|number| number.is_finite())?;
-    }
-    Some(numbers)
-}
-
-/// A pose as a world's files hold one: its move `t`, and its turn as the quaternion `q`
-/// (x, y, z, w) or else as `euler_deg`.
-fn pose_of(value: &Value) -> Option<Se3> {
-    let said = value.as_object()?;
-    let rot = if let Some([x, y, z, w]) = said.get("q").and_then(numbers::<4>) {
+/// A key of a track as a world keeps it: its move, and its turn as the quaternion `q`
+/// (x, y, z, w) or else as `turn` in degrees.
+fn pose_of(key: &PoseKey) -> Se3 {
+    let rot = if let Some([x, y, z, w]) = key.q {
         Quat::new(w, x, y, z).normalized()
-    } else if let Some([x, y, z]) = said.get("euler_deg").and_then(numbers::<3>) {
+    } else if let Some([x, y, z]) = key.turn {
         Quat::from_euler_yxz_deg(x, y, z)
     } else {
         Quat::IDENTITY
     };
-    let trans = said.get("t").and_then(numbers::<3>).unwrap_or_default();
-    Some(Se3::new(rot, trans))
-}
-
-/// A track as a file writes one: `[[seconds, pose], …]`, in order.
-fn track_of(value: Option<&Value>) -> Track {
-    value
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|key| {
-            let [at, pose] = key.as_array()?.as_slice() else {
-                return None;
-            };
-            Some((at.as_f64().filter(|at| at.is_finite())?, pose_of(pose)?))
-        })
-        .collect()
+    Se3::new(rot, key.at)
 }
 
 /// Where a track is at `seconds`: held before its first key and after its last, and between
@@ -806,23 +787,6 @@ fn track_at(track: &Track, seconds: f64) -> Option<Se3> {
             pair[0].1.interpolate(&pair[1].1, along)
         });
     Some(between.unwrap_or(last.1))
-}
-
-/// A camera key as `CameraKey.to_dict()` writes one.
-fn lens_key_of(value: &Value) -> LensKey {
-    let number =
-        |name: &str, default: f64| value.get(name).and_then(Value::as_f64).unwrap_or(default);
-    let lens = LENS.map(|name| {
-        number(
-            name,
-            if name == "fov" {
-                Lens::RESTING.fov
-            } else {
-                0.0
-            },
-        )
-    });
-    (number("t", 0.0), lens)
 }
 
 /// Whether two cameras' keys are the same to what a document's five decimals keep: Python's
@@ -885,6 +849,19 @@ impl Gltf {
 /// The JSON of the `.glb` at `path`, of which only the header and the JSON chunk are read.
 /// None where there is no such file; a file that is not a `.glb` is refused by name.
 fn read_glb(path: &Path) -> Result<Option<Gltf>> {
+    let Some(json) = read_glb_json(path)? else {
+        return Ok(None);
+    };
+    Gltf::deserialize(&json).map(Some).map_err(|error| {
+        EngineError::msg(format!(
+            "reading {}: its JSON chunk is not glTF: {error}",
+            path.display()
+        ))
+    })
+}
+
+/// The JSON chunk of the `.glb` at `path`, read as [`read_glb`] reads it, whole.
+fn read_glb_json(path: &Path) -> Result<Option<Value>> {
     let unread = |why: String| EngineError::msg(format!("reading {}: {why}", path.display()));
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -896,9 +873,12 @@ fn read_glb(path: &Path) -> Result<Option<Gltf>> {
         .map_err(|error| unread(error.to_string()))?
         .len();
     let json = json_chunk(&mut file, length).map_err(unread)?;
-    serde_json::from_slice(&json)
-        .map(Some)
-        .map_err(|error| unread(format!("its JSON chunk is not glTF: {error}")))
+    let json: Value = serde_json::from_slice(&json)
+        .map_err(|error| unread(format!("its JSON chunk is not glTF: {error}")))?;
+    // What is JSON and no glTF is refused here as one that is not JSON is.
+    Gltf::deserialize(&json)
+        .map_err(|error| unread(format!("its JSON chunk is not glTF: {error}")))?;
+    Ok(Some(json))
 }
 
 /// The JSON chunk of a binary glTF of `length` bytes, which a `.glb` starts with: 12 bytes of

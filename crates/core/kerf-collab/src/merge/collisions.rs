@@ -115,6 +115,9 @@ impl Renames {
             for marker in &mut sequence.markers {
                 rename(&mut marker.id);
             }
+            if let Some(world) = &mut sequence.world {
+                world.ids_mut().for_each(rename);
+            }
             for track in &mut sequence.tracks {
                 if let Some(new) = tracks.and_then(|tracks| tracks.get(&track.id)) {
                     track.id = new.clone();

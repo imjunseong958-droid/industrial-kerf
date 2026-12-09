@@ -164,6 +164,7 @@ pub fn initial_project(name: &str, template: Template, rate: Rate) -> Project {
         buses: Vec::new(),
         tracks: Vec::new(),
         markers: Vec::new(),
+        world: None,
     });
     project
 }

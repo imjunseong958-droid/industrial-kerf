@@ -592,6 +592,7 @@ pub fn from_timeline(
         start: rate.time_of(timeline.start),
         tracks: Vec::new(),
         markers: Vec::new(),
+        world: None,
     };
     for wire in &timeline.tracks {
         let kind = match wire.kind {

@@ -597,6 +597,154 @@ def _is_document(text: str) -> bool:
     return False
 
 
+# What a clip is to a 4D world, as its `role=` says: a thing in front (`foreground`, which a
+# document leaves unsaid), an environment shell around the scene (`shell`), or a backdrop
+# plate (`plate`). `--clean-bg` stills keep the meshes of the last two.
+ROLES = ("foreground", "shell", "plate")
+
+# A mesh named this way, with no role written, reads as a shell, as it did before roles: the
+# one place such a name still means anything.
+_LEGACY_SHELL_PREFIX = "bg_shell"
+
+
+def _coerce_role(value: Any) -> str:
+    role = str(value).strip()
+    if role not in ROLES:
+        raise ValueError(f"clip `role` must be one of {ROLES}, got {value!r}")
+    return role
+
+
+def _role_unsaid(clip_id: str, content: str) -> str:
+    """The role a clip whose line writes none has."""
+    mesh = content.split("@", 1)[0] == "gen=mesh"
+    return "shell" if mesh and clip_id.startswith(_LEGACY_SHELL_PREFIX) else "foreground"
+
+
+def _role_written(clip: _ClipNode) -> str | None:
+    """The role a clip's line writes: its own where it is not a thing in front, and where an
+    unwritten one would read as another, so a document says each role itself."""
+    if clip.role is None or clip.role == "foreground" == _role_unsaid(clip.id, clip.content):
+        return None
+    return clip.role
+
+
+class _Unsaid:
+    """A sequence's world left as its document has it."""
+
+    def __repr__(self) -> str:
+        return "UNSAID"
+
+
+UNSAID: Any = _Unsaid()
+
+
+def _world_num(value: Any) -> str:
+    """A number of a world block as the engine prints one: the shortest decimal that reads
+    back as the same double, never in exponent form, with no `.0` on a whole number."""
+    from decimal import Decimal
+
+    fv = float(value)
+    if not math.isfinite(fv):
+        raise ValueError(f"a world's numbers are finite, got {value!r}")
+    if fv == 0.0:
+        return "0"
+    text = format(Decimal(repr(fv)), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def _world_nums(values: Iterable[Any]) -> str:
+    return ",".join(_world_num(v) for v in values)
+
+
+def _world_name(text: str) -> str:
+    """A light's kind or color: bare where it is a plain name, quoted where it is not."""
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", text):
+        return text
+    return _quote(text)
+
+
+def _world_said(value: Any) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _world_num(value)
+    return _quote(str(value))
+
+
+def world_lines(world: dict[str, Any] | None, depth: int = 1) -> list[str]:
+    """A sequence's 4D world as the lines its document writes under the sequence's line,
+    `depth` levels in: the form `kerf check --view` gives it as (`world` of a sequence).
+
+    Places (`at`, `mid`, `min`, `max`) are in the world's units, heights of the frame from its
+    middle with +x right, +y down and +z in; a `camera` key is a camera clip's own numbers, `x`
+    in widths. What an object `has` and `said` is written in the order of its names, so one
+    world has one spelling. None, or a world that says nothing, has no lines.
+    """
+    if not world:
+        return []
+    pad = "  " * depth
+    head = "world"
+    if world.get("fps") is not None:
+        head += f" fps={_world_num(world['fps'])}"
+    if world.get("seconds") is not None:
+        head += f" seconds={_world_num(world['seconds'])}"
+    for key, word in (("light_order", "lights"), ("object_order", "objects")):
+        if world.get(key):
+            head += f" {word}=" + ",".join(str(i) for i in world[key])
+    lines = [pad + head]
+    inner = pad + "  "
+    for key in world.get("base_camera") or []:
+        lines.append(
+            inner
+            + "camera "
+            + " ".join(f"{n}={_world_num(key[n])}" for n in ("t", "x", "y", "z", "pan", "tilt", "roll", "fov"))
+        )
+    for light in world.get("auto_lights") or []:
+        line = f"{inner}light {light['id']}"
+        said = light.get("said")
+        if said is not None:
+            line += (
+                f" kind={_world_name(str(said['kind']))} at={_world_nums(said['pos'])}"
+                f" color={_world_name(str(said['color']))} intensity={_world_num(said['intensity'])}"
+                f" shadow={_world_num(said['shadow'])}"
+            )
+            if said.get("size") is not None:
+                line += f" size={_world_num(said['size'])}"
+            if said.get("image") is not None:
+                line += f" image={_quote(str(said['image']))}"
+            if said.get("sh_coeffs") is not None:
+                line += f" sh={_world_nums(said['sh_coeffs'])}" if said["sh_coeffs"] else ' sh=""'
+        lines.append(line)
+    for obj in world.get("objects") or []:
+        line = f"{inner}object {obj['id']}"
+        if obj.get("retime") is not None:
+            line += f" retime={_world_nums(obj['retime'])}"
+        if "parent" in obj:
+            line += f" parent={obj['parent']}" if obj["parent"] else ' parent=""'
+        for key in ("mid", "min", "max"):
+            if obj.get(key) is not None:
+                line += f" {key}={_world_nums(obj[key])}"
+        lines.append(line)
+        for key in obj.get("base") or []:
+            kline = f"{inner}  key t={_world_num(key['t'])} at={_world_nums(key['at'])}"
+            if key.get("turn") is not None:
+                kline += f" turn={_world_nums(key['turn'])}"
+            if key.get("q") is not None:
+                kline += f" q={_world_nums(key['q'])}"
+            lines.append(kline)
+        for word in ("has", "said"):
+            values = obj.get(word) or {}
+            if values:
+                lines.append(
+                    f"{inner}  {word} " + " ".join(f"{n}={_world_said(values[n])}" for n in sorted(values))
+                )
+    return lines
+
+
 def _coerce_enabled(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -618,6 +766,8 @@ class _ClipNode:
     parent: str | None = None
     name: str | None = None
     enabled: bool = True
+    # The clip's role (`ROLES`), or None to leave a live clip's as its document has it.
+    role: str | None = None
 
 
 class ClipRef:
@@ -632,9 +782,12 @@ class ClipRef:
         return self._node.id
 
     def set(self, **props: Any) -> ClipRef:
-        """Set clip parameters. `enabled=False` turns the clip off (it stays in the document)."""
+        """Set clip parameters. `enabled=False` turns the clip off (it stays in the document),
+        and `role="shell"` or `"plate"` makes a mesh part of a 4D world's environment."""
         if "enabled" in props:
             self._node.enabled = _coerce_enabled(props.pop("enabled"))
+        if "role" in props:
+            self._node.role = _coerce_role(props.pop("role"))
         self._node.props.update(props)
         return self
 
@@ -696,6 +849,9 @@ class Sequence:
         self._track_order: list[str] = []
         self._transitions: list[tuple[str, str, str, str, str, str, str, dict[str, Any]]] = []
         self._auto_idx = 0
+        # The sequence's 4D world (`world_lines`' form), None for none, or `UNSAID` to leave a
+        # live document's as it is.
+        self.world: Any = UNSAID
 
     def _next_id(self, prefix: str) -> str:
         return self._project._next_id(prefix)
@@ -726,8 +882,11 @@ class Sequence:
         tr = self.track(track, kind=kind, name=track_name)
         cid = self._project._claim_id(id) if id else self._next_id("c")
         clip_props = dict(props or {})
-        # `enabled` is a clip attribute, not a generator parameter: every builder takes `enabled=False`.
+        # `enabled` and `role` are a clip's attributes, not a generator's parameters: every
+        # builder takes `enabled=False` and `role=`.
         enabled = _coerce_enabled(clip_props.pop("enabled", True))
+        role = _coerce_role(clip_props.pop("role")) if clip_props.get("role") is not None else None
+        clip_props.pop("role", None)
         node = _ClipNode(
             id=cid,
             content=content,
@@ -738,6 +897,7 @@ class Sequence:
             parent=parent.id if isinstance(parent, ClipRef) else parent,
             name=name,
             enabled=enabled,
+            role=role,
         )
         tr.clips.append(node)
         return ClipRef(self, node)
@@ -1120,6 +1280,8 @@ class Sequence:
             hdr += f" name={_quote(self.name)}"
         hdr += f" rate={_fmt_num(self.rate)} size={w}x{h} audio={self.audio_hz}"
         lines = [hdr]
+        if isinstance(self.world, dict):
+            lines.extend(world_lines(self.world, 1))
         for tid in self._track_order:
             tr = self._tracks[tid]
             tl = f"  track {tr.id} {tr.kind}"
@@ -1134,6 +1296,8 @@ class Sequence:
                     cl += " enabled=false"
                 if clip.parent:
                     cl += f" parent={clip.parent}"
+                if _role_written(clip) is not None:
+                    cl += f" role={clip.role}"
                 lines.append(cl)
                 if clip.props:
                     kv = " ".join(
@@ -1198,8 +1362,10 @@ def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str,
     reads). An empty text holds none and asks no engine.
 
     Each clip records its track, its first frame and its length in frames from its sequence's
-    start, its fx stack, whether it is enabled, its parent, and the names of the parameters
-    it sets. Each sequence records its clock: what its line gives it but its name.
+    start, its fx stack, whether it is enabled, its parent, its role, and the names of the
+    parameters it sets. Each sequence records its clock (what its line gives it but its name),
+    its world (`worlds`, None for none) and, where it still has one, the clip of a world of
+    before (`legacy_anchors`, as the engine's view says it).
     """
     scan: dict[str, Any] = {
         "media": {},
@@ -1209,6 +1375,8 @@ def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str,
         "transitions": {},
         "retired": set(),
         "clocks": {},
+        "worlds": {},
+        "legacy_anchors": {},
     }
     if not doc_text.strip():
         return scan
@@ -1221,6 +1389,9 @@ def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str,
         tracks = scan["tracks"].setdefault(sid, set())
         clips = scan["clips"].setdefault(sid, {})
         transitions = scan["transitions"].setdefault(sid, set())
+        scan["worlds"][sid] = seq.get("world") or None
+        if seq.get("legacyAnchor"):
+            scan["legacy_anchors"][sid] = seq["legacyAnchor"]
         for track in seq.get("tracks") or []:
             tid = str(track["id"])
             tracks.add(tid)
@@ -1237,6 +1408,7 @@ def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str,
                     "enabled": bool(clip.get("enabled", True)),
                     "parent": clip.get("parent") or None,
                     "props": names,
+                    "role": str(clip.get("role") or "foreground"),
                 }
     for words in view.get("lines") or []:
         bare = [said for key, said in words if key is None]
@@ -1357,6 +1529,9 @@ class Project:
         `replace_clips=True`. A clip's `enabled` state always follows this project: a live clip
         is turned off or back on to match.
 
+        A sequence whose `world` is set writes it (`world set`, or `world remove` for None)
+        where the document's differs; one left `UNSAID` keeps the document's.
+
         `exact=True` makes each clip this project places match it exactly: parameters the live
         clip sets but this project does not are reset to their defaults, and a parent this project
         does not give is let go. Given parameter names instead of `True`, only those are reset.
@@ -1447,6 +1622,8 @@ class Project:
                             set_parts.append(f"name={_quote(clip.name)}")
                         if bool(live.get("enabled", True)) != clip.enabled:
                             set_parts.append(f"enabled={'true' if clip.enabled else 'false'}")
+                        if clip.role is not None and live.get("role", "foreground") != clip.role:
+                            set_parts.append(f"role={clip.role}")
                         for k, v in clip.props.items():
                             if v is not None:
                                 set_parts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
@@ -1517,6 +1694,7 @@ class Project:
                         # `overwrite` cannot place a clip switched off; a `set` right after does.
                         kv = " ".join(
                             ([] if clip.enabled else ["enabled=false"])
+                            + ([f"role={clip.role}"] if _role_written(clip) is not None else [])
                             + [
                                 f"{k}={_fmt_value(v, rate_f, key=k)}"
                                 for k, v in clip.props.items()
@@ -1548,6 +1726,18 @@ class Project:
             for cid in delete_clips:
                 if cid in known_clips and cid not in placed:
                     lines.append(f"delete {cid}")
+
+            if seq.world is not UNSAID:
+                # A document whose world is still kept in an anchor clip says none itself: the
+                # world it reads as is written, whatever it is.
+                live_world = existing["worlds"].get(sid)
+                legacy = sid in existing["legacy_anchors"]
+                ours = world_lines(seq.world if isinstance(seq.world, dict) else None, 1)
+                if ours and (legacy or ours != world_lines(live_world, 1)):
+                    lines.append("world set" + ours[0].strip()[len("world"):])
+                    lines.extend(line[2:] for line in ours[1:])
+                elif not ours and (legacy or live_world):
+                    lines.append("world remove")
 
             for tr_id, _owner, a, b, fx, dur, align, params in seq._transitions:
                 pkv = " ".join(
