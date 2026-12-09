@@ -2,9 +2,121 @@
 //! the sliced-OT auto-grade, and the EWA pullback metric.
 
 use kerf_kernel::autograde::asc_cdl_srgb;
-use kerf_kernel::dual::{derivative, gradient, jacobian, Dual};
+use kerf_kernel::dual::{derivative, gradient, jacobian, Dual, Jet};
 use kerf_kernel::ir::Graph;
 use kerf_kernel::Num;
+
+/// Every rule of [`Num`], the kinks of `abs`, `min`, `max`, `floor` and the branches of `pow`
+/// included, on four inputs.
+fn every_rule<N: Num>(v: [N; 4]) -> N {
+    let [a, b, c, d] = v;
+    let grade = asc_cdl_srgb([a, b, c], [d, b, a], [c, a, d], [b, d, c], a + d);
+    let curve = (a.pow(2.2) + b.pow(0.5) + c.pow(1.0) + d.pow(0.0)).powf(b.abs() + N::lit(0.3));
+    let wave = (a.sin() * b.cos() + c.tan())
+        .atan2(d - a)
+        .hypot(a.exp().ln() + b.log10());
+    let grid =
+        (a * N::lit(7.3)).fract() + (b * N::lit(3.1)).floor() + c.rem_euclid(d + N::lit(1.7));
+    let pick = a.min(b).max(c.clamp(N::lit(-0.2), N::lit(0.4))) + d.hash21(a);
+    let [branch] = a.if_at_most(b, || [a / b], || [b * a]);
+    let [strict] = c.if_less(d, || [c.sqrt()], || [d.srgb_to_linear()]);
+    grade[0] * grade[1] - grade[2] + curve / (wave + N::lit(2.0)) + grid * pick + branch - strict
+}
+
+/// Bit for bit, or both NaN: Rust leaves the sign and payload of a NaN unspecified (RFC 3514),
+/// so two evaluations of one expression may give NaNs that differ in their bits.
+fn same(a: f32, b: f32) -> bool {
+    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
+}
+
+/// A jet's lane `j` is the [`Dual`] seeded on input `j`, bit for bit: one ten-lane pass is the
+/// ten single-direction passes it replaces, through every [`Num`] rule and the auto-grade's CDL.
+#[test]
+fn a_jet_pass_is_its_dual_passes_bit_for_bit() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut unit = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 40) as f32 / (1u64 << 24) as f32
+    };
+    for trial in 0..2_000 {
+        // Inputs in and out of `[0, 1]`, with exact zeros and ties some of the time.
+        let mut at: [f32; 4] = std::array::from_fn(|_| unit() * 2.4 - 0.7);
+        if trial % 7 == 0 {
+            at[1] = at[0];
+        }
+        if trial % 11 == 0 {
+            at[2] = 0.0;
+        }
+        let jet = every_rule(std::array::from_fn(|i| Jet::<4>::variable(at[i], i)));
+        for axis in 0..4 {
+            let dual = every_rule(std::array::from_fn(|i| {
+                if i == axis {
+                    Dual::variable(at[i])
+                } else {
+                    Dual::constant(at[i])
+                }
+            }));
+            assert!(same(dual.value, jet.value), "{at:?}");
+            assert!(same(dual.deriv, jet.grad[axis]), "{at:?} axis {axis}");
+        }
+    }
+
+    // The auto-grade's shape: ten parameters, three channels, one pass.
+    let theta = [1.2f32, 0.9, 1.1, 0.03, -0.02, 0.01, 1.3, 0.8, 1.05, 1.2];
+    for e in [[0.28f32, 0.42, 0.19], [0.0, 1.0, 0.5], [0.9, 0.05, 0.6]] {
+        let grade = |p: [Jet<10>; 10]| {
+            let lit = |x: f32| Jet::<10>::constant(x);
+            asc_cdl_srgb(
+                e.map(lit),
+                [p[0], p[1], p[2]],
+                [p[3], p[4], p[5]],
+                [p[6], p[7], p[8]],
+                p[9],
+            )
+        };
+        let jets = grade(std::array::from_fn(|j| Jet::variable(theta[j], j)));
+        let duals = |col: usize| {
+            asc_cdl_srgb(
+                e.map(Dual::constant),
+                [0, 1, 2].map(|j| {
+                    if j == col {
+                        Dual::variable(theta[j])
+                    } else {
+                        Dual::constant(theta[j])
+                    }
+                }),
+                [3, 4, 5].map(|j| {
+                    if j == col {
+                        Dual::variable(theta[j])
+                    } else {
+                        Dual::constant(theta[j])
+                    }
+                }),
+                [6, 7, 8].map(|j| {
+                    if j == col {
+                        Dual::variable(theta[j])
+                    } else {
+                        Dual::constant(theta[j])
+                    }
+                }),
+                if col == 9 {
+                    Dual::variable(theta[9])
+                } else {
+                    Dual::constant(theta[9])
+                },
+            )
+        };
+        for col in 0..10 {
+            let out = duals(col);
+            for ch in 0..3 {
+                assert!(same(out[ch].value, jets[ch].value));
+                assert!(same(out[ch].deriv, jets[ch].grad[col]), "{e:?} col {col}");
+            }
+        }
+    }
+}
 
 #[test]
 fn ssa_graph_simplifies_algebra_and_cancels_color_gauge_round_trips() {

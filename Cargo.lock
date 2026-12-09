@@ -4007,6 +4007,9 @@ dependencies = [
 [[package]]
 name = "kerf-kernel"
 version = "0.1.8"
+dependencies = [
+ "kerf-geom",
+]
 
 [[package]]
 name = "kerf-lang"
