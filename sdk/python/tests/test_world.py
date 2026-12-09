@@ -1180,6 +1180,8 @@ class RoundTrips(WorldCase):
             ('between="', 'between="a,'),
             ("easing=\"0:", "easing=\"x:"),
             ("easing=\"0:x=ease-in", "easing=\"0:x=1e999,0,0,1"),
+            ("easing=\"0:x=ease-in", "easing=\"0:x=2,0,3,1"),
+            ("easing=\"0:x=ease-in", "easing=\"0:x=0.3,0,0.7,0_1"),
             ('straight="', 'straight="0.5,'),
         ):
             with self.subTest(hostile=hostile):
@@ -1191,10 +1193,46 @@ class RoundTrips(WorldCase):
                 written = doc.read_text(encoding="utf-8")
                 for name in ("x", "y", "z", "rotate_x", "rotate_y", "rotation"):
                     self.assertEqual(keyed_numbers(written, "c", name), keyed_numbers(first, "c", name), name)
+        # A frame said as a number, not as text, is read as that frame.
         doc.write_text(first.replace(has, re.sub(r'between="[^"]*"', "between=12", has)), encoding="utf-8")
-        World.load(doc.parent).save()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = World.load(doc.parent)
+        self.assertEqual([str(w.message) for w in caught if "cannot be read" in str(w.message)], [])
+        self.assertEqual(set(loaded.obj("c")._said_between), {12})
+        loaded.save()
         for name in ("x", "y", "z", "rotate_x", "rotate_y", "rotation"):
             self.assertEqual(keyed_numbers(doc.read_text(encoding="utf-8"), "c", name), keyed_numbers(first, "c", name), name)
+
+    def test_a_chain_of_scaled_parents_keyed_together_saves_as_it_loads(self):
+        """A mesh carried two parents down, under parents that are scaled, every one of them
+        keyed at the same times: loading what was saved and saving it writes the same text,
+        and so does doing that again. So does a document whose world block has no line for the
+        mesh at the end of the chain (one added in an editor): its clip is written back as the
+        document has it."""
+        self.need_kerf()
+        root = self.tmp / "w"
+        w = World(size=(384, 216), fps=10, duration_s=2.0, out_dir=root)
+        box = Scene3D("box")
+        box.box((0.9, 0.25, 0.4))
+        a = w.add_scene3d("a", box, height=0.2).set_scale(1.4)
+        b = w.add_scene3d("b", box, height=0.1, parent=a).set_scale(0.6)
+        c = w.add_scene3d("c", box, height=0.16, parent=b)
+        for i in range(3):
+            t = float(i)
+            a.set_pose(-0.3 + 0.2 * i, 0.1 - 0.05 * i, 0.1 * i, rx=10 * i, ry=-20 * i, rz=50 * i, at=t)
+            there = a.effective_pose_at(t) @ SE3.from_kerf_euler_deg(30 * i, 15, -20 * i, (0.05, 0.1, 0.06))
+            b.set_pose(*there.t, rx=there.to_kerf_euler_deg()[0], ry=there.to_kerf_euler_deg()[1], rz=there.to_kerf_euler_deg()[2], at=t)
+            there = there @ SE3.from_kerf_euler_deg(-20 * i, 25 * i, 10, (0.12, -0.04, 0.03))
+            c.set_pose(*there.t, rx=there.to_kerf_euler_deg()[0], ry=there.to_kerf_euler_deg()[1], rz=there.to_kerf_euler_deg()[2], at=t)
+        doc = w.save()
+        first = doc.read_text(encoding="utf-8")
+        for cycle in (1, 2):
+            World.load(root).save()
+            self.assertEqual(doc.read_text(encoding="utf-8"), first, f"load -> save #{cycle}")
+        doc.write_text(re.sub(r"    object c [^\n]*\n(      [^\n]*\n)*", "", first), encoding="utf-8")
+        World.load(root).save()
+        self.assertEqual(set_line(doc.read_text(encoding="utf-8"), "c"), set_line(first, "c"))
 
     def test_random_worlds_come_back_equal_and_saving_them_again_changes_nothing(self):
         """For any world, `load(save(w))` equals `w`, and saving the loaded world changes no file."""
