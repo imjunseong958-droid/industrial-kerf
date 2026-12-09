@@ -16,7 +16,6 @@
 //! kernels (kerf-gpu-cl). `KERF_GPU=opencl` asks for it whatever wgpu reaches.
 
 use kerf_color::{HdrOutput, InputTransform};
-use kerf_draw::correct::Correction;
 use kerf_draw::{Affine, Blend, Image, Landing, Rect};
 use std::any::Any;
 use std::collections::HashMap;
@@ -28,7 +27,6 @@ use wgpu::util::DeviceExt;
 pub mod depth;
 mod flow;
 pub mod focus;
-pub mod inpaint;
 pub mod kept;
 pub mod motion;
 pub mod pass;
@@ -85,14 +83,11 @@ pub struct Gpu {
     layout: wgpu::BindGroupLayout,
     decode: wgpu::ComputePipeline,
     fill: wgpu::ComputePipeline,
-    multiply: wgpu::ComputePipeline,
-    wipe: wgpu::ComputePipeline,
     halve: wgpu::ComputePipeline,
     composite: wgpu::ComputePipeline,
     composite_ewa: wgpu::ComputePipeline,
     input_layout: wgpu::BindGroupLayout,
     input: wgpu::ComputePipeline,
-    correct: wgpu::ComputePipeline,
     planes_light_layout: wgpu::BindGroupLayout,
     planes_light: wgpu::ComputePipeline,
     planes_codes_layout: wgpu::BindGroupLayout,
@@ -123,7 +118,6 @@ pub struct Gpu {
     motion: OnceLock<Option<motion::Kernels>>,
     pass: OnceLock<Option<pass::Kernels>>,
     pyramid: OnceLock<Option<pyramid::Kernels>>,
-    inpaint: OnceLock<Option<inpaint::Kernels>>,
     mask: OnceLock<Option<(wgpu::BindGroupLayout, wgpu::ComputePipeline)>>,
     kept: Mutex<kept::Store<Kept>>,
 }
@@ -268,7 +262,8 @@ pub enum AsDecoded<'a> {
         alpha: bool,
         input: &'a InputTransform,
     },
-    /// As [`Frame::yuv`] takes it.
+    /// A decoded frame as its planes, opaque and taken into linear light as sRGB-encoded, as
+    /// [`Frame::rgba8`] takes the same frame made into RGBA.
     Yuv(Yuv<'a>),
     /// A decoded frame as its planes, taken into linear light by its `InputTransform`, as
     /// [`Frame::rgba16`] takes the same frame made into 16-bit RGBA.
@@ -530,9 +525,9 @@ fn watch_for_failure(device: &wgpu::Device) -> Arc<AtomicBool> {
     failed
 }
 
-/// The kernels of `picture.wgsl` and their layout: decode, fill, multiply, wipe, halve, composite,
-/// composite_ewa, correct, by_weight, plus, and between.
-fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::ComputePipeline; 11]) {
+/// The kernels of `picture.wgsl` and their layout: decode, fill, halve, composite, composite_ewa,
+/// by_weight, plus, and between.
+fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::ComputePipeline; 8]) {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("kerf-picture"),
         source: wgpu::ShaderSource::Wgsl(include_str!("picture.wgsl").into()),
@@ -553,15 +548,12 @@ fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::Comp
             cache: None,
         })
     };
-    let (decode, fill, multiply, wipe, halve, composite, composite_ewa, correct) = (
+    let (decode, fill, halve, composite, composite_ewa) = (
         kernel("decode"),
         kernel("fill"),
-        kernel("multiply"),
-        kernel("wipe"),
         kernel("halve"),
         kernel("composite"),
         kernel("composite_ewa"),
-        kernel("correct"),
     );
     let (by_weight, plus, between) = (kernel("by_weight"), kernel("plus"), kernel("between"));
     (
@@ -569,12 +561,9 @@ fn picture_kernels(device: &wgpu::Device) -> (wgpu::BindGroupLayout, [wgpu::Comp
         [
             decode,
             fill,
-            multiply,
-            wipe,
             halve,
             composite,
             composite_ewa,
-            correct,
             by_weight,
             plus,
             between,
@@ -1003,10 +992,8 @@ impl Gpu {
         let failed = watch_for_failure(&device);
 
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let (
-            layout,
-            [decode, fill, multiply, wipe, halve, composite, composite_ewa, correct, by_weight, plus, between],
-        ) = picture_kernels(&device);
+        let (layout, [decode, fill, halve, composite, composite_ewa, by_weight, plus, between]) =
+            picture_kernels(&device);
         let smear = smear_kernel(&device, &layout);
         let (input_layout, input) = input_kernel(&device);
         let (finish_layout, finish) = finish_kernel(&device);
@@ -1027,14 +1014,11 @@ impl Gpu {
             layout,
             decode,
             fill,
-            multiply,
-            wipe,
             halve,
             composite,
             composite_ewa,
             input_layout,
             input,
-            correct,
             planes_light_layout,
             planes_light,
             planes_codes_layout,
@@ -1064,7 +1048,6 @@ impl Gpu {
             motion: OnceLock::new(),
             pass: OnceLock::new(),
             pyramid: OnceLock::new(),
-            inpaint: OnceLock::new(),
             mask: OnceLock::new(),
             kept: Mutex::new(kept::Store::new(KEPT_BYTES)),
         })
@@ -1871,42 +1854,6 @@ impl<'a> Frame<'a> {
         pass.dispatch_workgroups(groups.0, groups.1, 1);
     }
 
-    /// Run `pipeline` with caller-constructed bind groups (`0..groups.len()`) on `workgroups`.
-    pub fn dispatch_groups(
-        &mut self,
-        pipeline: &wgpu::ComputePipeline,
-        groups: &[&wgpu::BindGroup],
-        workgroups: (u32, u32, u32),
-    ) {
-        let mut pass = self
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("kerf-kernel-groups"),
-                timestamp_writes: None,
-            });
-        pass.set_pipeline(pipeline);
-        for (i, group) in groups.iter().enumerate() {
-            pass.set_bind_group(i as u32, *group, &[]);
-        }
-        pass.dispatch_workgroups(workgroups.0, workgroups.1, workgroups.2);
-    }
-
-    /// A pooled GPU-side storage buffer of at least `bytes` bytes, returned to the pool after submit.
-    pub fn storage_buffer(&mut self, bytes: u64) -> wgpu::Buffer {
-        self.working_buffer(bytes)
-    }
-
-    /// A uniform buffer initialized with `bytes`.
-    pub fn uniform_buffer(&self, bytes: &[u8]) -> wgpu::Buffer {
-        self.gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("kerf-uniforms"),
-                contents: bytes,
-                usage: wgpu::BufferUsages::UNIFORM,
-            })
-    }
-
     fn kernel(
         &mut self,
         pipeline: &wgpu::ComputePipeline,
@@ -2150,12 +2097,6 @@ impl<'a> Frame<'a> {
                 input,
             },
         )
-    }
-
-    /// A decoded frame as its planes, opaque and taken into linear light as sRGB-encoded, as
-    /// [`Self::rgba8`] takes the same frame made into RGBA.
-    pub fn yuv(&mut self, yuv: &Yuv<'_>) -> Picture {
-        self.taken(None, AsDecoded::Yuv(*yuv))
     }
 
     /// The picture of the frame of footage that `holder` holds, which `of` reads from it. More
@@ -2688,63 +2629,6 @@ impl<'a> Frame<'a> {
         Some(picture)
     }
 
-    /// `picture` with every value by `coverage`, one number a pixel.
-    pub fn multiply(&mut self, picture: Picture, coverage: &[f32]) -> Picture {
-        let gpu = self.gpu;
-        let (w, h) = (picture.w, picture.h);
-        let bytes: &[u8] = bytemuck::cast_slice(coverage);
-        let view = self
-            .upload(wgpu::TextureFormat::R32Float, (w, h), bytes, w * 4)
-            .create_view(&Default::default());
-        let out = self.kernel(
-            &gpu.multiply,
-            &Uniforms::default(),
-            &picture.view,
-            Some(&view),
-            (w, h),
-        );
-        self.release(picture);
-        out
-    }
-
-    /// `picture` multiplied by an analytic directional wipe (`kerf_draw::wipe::coverage_within`)
-    /// evaluated directly on the GPU without uploading a coverage texture.
-    pub fn wipe(
-        &mut self,
-        picture: Picture,
-        within: Option<Rect>,
-        angle: f64,
-        softness: f64,
-        progress: f64,
-    ) -> Picture {
-        let gpu = self.gpu;
-        let (w, h) = (picture.w, picture.h);
-        if w == 0 || h == 0 {
-            return picture;
-        }
-        let frame_rect = within.unwrap_or_else(|| Rect::new(0.0, 0.0, f64::from(w), f64::from(h)));
-        let (dy, dx) = angle.to_radians().sin_cos();
-        let low = dx.min(0.0) + dy.min(0.0);
-        let span = (dx.max(0.0) + dy.max(0.0) - low).max(1e-6);
-        let soft = softness.max(0.001);
-        let front = progress * (1.0 + soft);
-        let (fw, fh) = (frame_rect.w.max(1e-9), frame_rect.h.max(1e-9));
-        let uniforms = Uniforms {
-            rect: [
-                frame_rect.x as f32,
-                frame_rect.y as f32,
-                (1.0 / fw) as f32,
-                (1.0 / fh) as f32,
-            ],
-            range: [dx as f32, dy as f32, low as f32, (1.0 / span) as f32],
-            p: [front as f32, (1.0 / soft) as f32, 0.0, 0.0],
-            ..Uniforms::default()
-        };
-        let out = self.kernel(&gpu.wipe, &uniforms, &picture.view, None, (w, h));
-        self.release(picture);
-        out
-    }
-
     /// `picture` multiplied by analytic SDF + exact polygon winding masks evaluated directly on
     /// the GPU (`kerf_draw::mask::coverage`), returning `None` only if the mask kernel failed to
     /// build.
@@ -2911,37 +2795,6 @@ impl<'a> Frame<'a> {
         }
         self.release(picture);
         Some(out)
-    }
-
-    /// `picture` through `color.basic`'s `correction`.
-    pub fn correct(&mut self, picture: Picture, correction: &Correction) -> Picture {
-        let gpu = self.gpu;
-        let parts = u32::from(correction.exposure != 0.0)
-            | u32::from(correction.eq()) << 1
-            | u32::from(correction.balance()) << 2
-            | u32::from(correction.vibrance != 0.0) << 3;
-        let [red, green, blue] = correction.shadows;
-        let uniforms = Uniforms {
-            a: [0, parts, 0, 0],
-            p: [
-                correction.gain,
-                correction.contrast,
-                correction.brightness,
-                correction.saturation,
-            ],
-            rect: [
-                correction.gamma,
-                correction.highlights,
-                correction.vibrance,
-                0.0,
-            ],
-            range: [red, green, blue, 0.0],
-            ..Uniforms::default()
-        };
-        let size = (picture.w, picture.h);
-        let out = self.kernel(&gpu.correct, &uniforms, &picture.view, None, size);
-        self.release(picture);
-        out
     }
 
     /// `source` placed through `m`, its pixels to `canvas`'s, cropped to `rect` of it, over
@@ -4291,12 +4144,9 @@ mod tests {
             ("flow_splat", include_str!("flow_splat.wgsl")),
             ("motion_shape", include_str!("motion_shape.wgsl")),
             ("motion_particles", include_str!("motion_particles.wgsl")),
-            ("motion_warp", include_str!("motion_warp.wgsl")),
             ("motion_sound", include_str!("motion_sound.wgsl")),
             ("flow_metrics", include_str!("flow_metrics.wgsl")),
             ("pyramid", include_str!("pyramid.wgsl")),
-            ("poisson_mg", include_str!("poisson_mg.wgsl")),
-            ("patchmatch", include_str!("patchmatch.wgsl")),
         ] {
             let kernels = written_for_opencl(source).unwrap_or_else(|why| panic!("{name}: {why}"));
             assert!(kernels > 0, "{name} has no kernel");
@@ -4604,51 +4454,6 @@ mod tests {
     }
 
     #[test]
-    fn corrections_match_the_cpu() {
-        let Some(gpu) = shared() else {
-            return;
-        };
-        let source = test_picture(48, 32, 0.15);
-        let cases: &[&[(&str, f64)]] = &[
-            &[("exposure", 0.5)],
-            &[("exposure", -1.2)],
-            &[("contrast", 1.4)],
-            &[("brightness", 0.1)],
-            &[("saturation", 1.6)],
-            &[("gamma", 1.4)],
-            &[("contrast", 1.2), ("gamma", 0.8), ("saturation", 0.5)],
-            &[("temperature", 400.0), ("tint", 0.2)],
-            &[("shadows", 0.3), ("highlights", -0.2)],
-            &[("vibrance", 0.6)],
-            &[("vibrance", -0.6)],
-            &[
-                ("exposure", 0.3),
-                ("contrast", 1.1),
-                ("temperature", -300.0),
-                ("vibrance", 0.3),
-            ],
-        ];
-        for case in cases {
-            let correction = Correction::new(&|name| {
-                case.iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| *value)
-                    .unwrap_or(match name {
-                        "mix" | "contrast" | "saturation" | "gamma" => 1.0,
-                        _ => 0.0,
-                    })
-            });
-            let mut cpu = source.clone();
-            cpu.map_encoded(|rgb| correction.apply(rgb));
-            let mut frame = gpu.frame();
-            let picture = frame.image(&source);
-            let out = frame.correct(picture, &correction);
-            let floats = frame.read_floats(&out).expect("read back");
-            assert_close(&floats, &cpu.px, 4e-3, &format!("{case:?}"));
-        }
-    }
-
-    #[test]
     fn sixteen_bit_frames_come_back_as_the_cpu_makes_them() {
         let Some(gpu) = shared() else {
             return;
@@ -4838,40 +4643,15 @@ mod tests {
     }
 
     #[test]
-    fn analytic_wipe_and_sdf_masks_match_reference() {
+    fn analytic_sdf_masks_match_reference() {
         let Some(gpu) = shared() else {
             return;
         };
         let (w, h) = (160usize, 112usize);
         let white = FrameBuffer::from_px(w, h, vec![1.0f32; w * h * 4]);
 
-        // 1. Analytic GPU wipe (full-frame and sub-rect `within`) vs CPU `wipe::coverage_within`.
-        for (within, angle, softness, progress) in [
-            (None, 0.0, 0.0, 0.35),
-            (None, 37.0, 0.12, 0.55),
-            (None, 215.0, 0.25, 0.72),
-            (Some(Rect::new(20.0, 14.0, 110.0, 80.0)), 125.0, 0.08, 0.48),
-        ] {
-            let cpu = match within {
-                Some(r) => kerf_draw::wipe::coverage_within(w, h, r, angle, softness, progress),
-                None => kerf_draw::wipe::coverage(w, h, angle, softness, progress),
-            };
-            let mut frame = gpu.frame();
-            let pic = frame.image(&white);
-            let out = frame.wipe(pic, within, angle, softness, progress);
-            let gpu_px = frame.read_floats(&out).expect("read back");
-            let mut worst = 0.0f32;
-            for (g, c) in gpu_px.as_chunks::<4>().0.iter().zip(cpu.iter()) {
-                worst = worst.max((g[0] - *c).abs());
-            }
-            assert!(
-                worst <= 1e-4,
-                "wipe angle={angle} softness={softness} progress={progress}: worst {worst}"
-            );
-        }
-
-        // 2. Analytic SDF Rect, Ellipse (regular + 16:1 extreme aspect + degenerate), Polygon with
-        //    variable soft edges, inverted, and Subtract-first / Difference / Lighten / Darken.
+        // Analytic SDF Rect, Ellipse (regular + 16:1 extreme aspect + degenerate), Polygon with
+        // variable soft edges, inverted, and Subtract-first / Difference / Lighten / Darken.
         let eval = |specs: &[MaskSpec]| -> Vec<f32> {
             let mut frame = gpu.frame();
             let pic = frame.image(&white);
@@ -5678,18 +5458,7 @@ mod tests {
             prev_var = std_eff;
         }
 
-        // 4. Dual Kawase Glow runs cleanly and brightens highlight regions monotonically.
-        let mut fg = gpu.frame();
-        let pg = fg.image(&img);
-        let glowed = fg
-            .dual_kawase_glow(pg, 16.0, 0.4, 0.2, 0.75)
-            .expect("kawase glow");
-        let px_glow = fg.read_floats(&glowed).expect("read glow");
-        let base_energy: f32 = img.px.iter().sum();
-        let glow_energy: f32 = px_glow.iter().sum();
-        assert!(glow_energy > base_energy);
-
-        // 5. SVD Low-Rank 2D PSF (anamorphic elliptical bokeh & hexagonal iris bokeh):
+        // 4. SVD Low-Rank 2D PSF (anamorphic elliptical bokeh & hexagonal iris bokeh):
         //    - Exact DC gain = 1.0
         //    - High Frobenius energy capture (> 0.92 at rank 3)
         //    - GPU separable O(kr) matches CPU low-rank reference (< 2e-4) AND stays close to
@@ -5725,253 +5494,6 @@ mod tests {
             .expect("gpu hex const");
         let gpu_hc = fh.read_floats(&out_hc).expect("read hex const");
         assert_close(&gpu_hc, &constant.px, 1e-5, "svd psf premul const");
-    }
-
-    #[test]
-    fn wave6_multigrid_poisson_and_checkerboard_patchmatch_invariants() {
-        let Some(gpu) = shared() else {
-            eprintln!("no GPU; skipping wave6_multigrid_poisson_and_checkerboard_patchmatch");
-            return;
-        };
-
-        // 1. Inhomogeneous Poisson PDE `∇²u = f` on `Ω` with Dirichlet boundary `∂Ω ∪ Ω^c`:
-        //    - Monotone residual norm decay `||r_k||_2 / ||r_0||_2` across V-cycles 0..=4
-        //    - Boundary & exterior pixels untouched (`0 LSB`, bit-identical)
-        //    - Solution converges accurately to exact discrete ground truth `u*`
-        let (w, h) = (160usize, 160usize);
-        let mut exact = Image::new(w, h);
-        let mut hole = vec![false; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                let fx = x as f32 / w as f32;
-                let fy = y as f32 / h as f32;
-                let r = 0.30
-                    + 0.40 * fx
-                    + 0.15 * fy
-                    + 0.12
-                        * (std::f32::consts::TAU * fx).sin()
-                        * (std::f32::consts::TAU * fy).sin();
-                let g = 0.25 + 0.35 * fy + 0.15 * (std::f32::consts::PI * fx).sin();
-                let b = 0.20 + 0.30 * fx + 0.20 * (std::f32::consts::PI * fy).sin();
-                let at = (y * w + x) * 4;
-                exact.px[at..at + 4].copy_from_slice(&[r, g, b, 1.0]);
-                if (40..120).contains(&x) && (40..120).contains(&y) {
-                    hole[y * w + x] = true;
-                }
-            }
-        }
-        // Compute exact discrete Laplacian `f = Δ_h u*` and zero interior in initial guess `u0`.
-        let mut rhs_img = Image::new(w, h);
-        let mut init_img = exact.clone();
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                if !hole[idx] {
-                    continue;
-                }
-                let at = idx * 4;
-                let mut sum = [0.0f32; 4];
-                let mut cnt = 0.0f32;
-                for (nx, ny) in [
-                    (x.wrapping_sub(1), y),
-                    (x + 1, y),
-                    (x, y.wrapping_sub(1)),
-                    (x, y + 1),
-                ] {
-                    if nx < w && ny < h {
-                        let na = (ny * w + nx) * 4;
-                        for c in 0..4 {
-                            sum[c] += exact.px[na + c];
-                        }
-                        cnt += 1.0;
-                    }
-                }
-                for c in 0..4 {
-                    rhs_img.px[at + c] = sum[c] - exact.px[at + c] * cnt;
-                    init_img.px[at + c] = 0.0;
-                }
-            }
-        }
-
-        let mut res_norms = Vec::with_capacity(6);
-        let mut final_u = Vec::new();
-        for v_cycles in 0..=5usize {
-            let mut f = gpu.frame();
-            let u0 = f.image(&init_img);
-            let rhs = f.image(&rhs_img);
-            let mask = f.upload_bool_mask(w as u32, h as u32, &hole);
-            let solved = f
-                .solve_poisson_multigrid(u0, Some(&rhs), &mask, v_cycles)
-                .expect("mg solve");
-            let r_pic = f
-                .poisson_residual_picture(&solved, Some(&rhs), &mask)
-                .expect("mg res");
-            let r_vals = f.read_floats(&r_pic).expect("read res");
-            let norm = r_vals
-                .iter()
-                .map(|&v| f64::from(v) * f64::from(v))
-                .sum::<f64>()
-                .sqrt();
-            res_norms.push(norm);
-            if v_cycles == 5 {
-                let mut f2 = gpu.frame();
-                let u0b = f2.image(&init_img);
-                let rhsb = f2.image(&rhs_img);
-                let maskb = f2.upload_bool_mask(w as u32, h as u32, &hole);
-                let solvedb = f2
-                    .solve_poisson_multigrid(u0b, Some(&rhsb), &maskb, 5)
-                    .expect("mg solve 5");
-                final_u = f2.read_floats(&solvedb).expect("read solved 5");
-            }
-        }
-        for k in 1..res_norms.len() {
-            assert!(
-                res_norms[k] < res_norms[k - 1],
-                "Poisson Multigrid residual did not strictly decrease at V-cycle {k}: {res_norms:?}"
-            );
-        }
-        let ratio = res_norms[5] / res_norms[0].max(1e-12);
-        assert!(
-            ratio < 5e-4,
-            "Poisson Multigrid residual ratio after 5 V-cycles too high: {ratio:.3e} ({res_norms:?})"
-        );
-        for (idx, &is_hole) in hole.iter().enumerate() {
-            let at = idx * 4;
-            if !is_hole {
-                for c in 0..4 {
-                    assert_eq!(
-                        final_u[at + c].to_bits(),
-                        exact.px[at + c].to_bits(),
-                        "Poisson Multigrid modified exterior pixel {idx} channel {c}"
-                    );
-                }
-            } else {
-                for c in 0..4 {
-                    let err = (final_u[at + c] - exact.px[at + c]).abs();
-                    assert!(
-                        err < 2e-3,
-                        "Poisson Multigrid solution error at interior pixel {idx} ch {c}: {err:.3e}"
-                    );
-                }
-            }
-        }
-
-        // 2. Checkerboard parallel GPU PatchMatch (`patchmatch_fill`):
-        //    - Exact bit-identical determinism on identical seed
-        //    - Exact 0 LSB preservation outside hole `Ω`
-        //    - Accurate repeating-texture reconstruction inside hole (`PSNR >= 24 dB`)
-        let (pw, ph) = (160usize, 128usize);
-        let mut pat = Image::new(pw, ph);
-        let mut pm_hole = vec![false; pw * ph];
-        for y in 0..ph {
-            for x in 0..pw {
-                let stripe = ((x / 8) + (y / 8)) % 2 == 0;
-                let r = if stripe { 0.78 } else { 0.22 };
-                let g = if (x % 16) < 8 { 0.65 } else { 0.18 };
-                let b = if (y % 16) < 8 { 0.55 } else { 0.24 };
-                let at = (y * pw + x) * 4;
-                pat.px[at..at + 4].copy_from_slice(&[r, g, b, 1.0]);
-                if (62..94).contains(&x) && (46..78).contains(&y) {
-                    pm_hole[y * pw + x] = true;
-                }
-            }
-        }
-        let mut corrupted = pat.clone();
-        for (idx, &is_hole) in pm_hole.iter().enumerate() {
-            if is_hole {
-                let at = idx * 4;
-                corrupted.px[at..at + 4].copy_from_slice(&[0.0, 0.95, 0.0, 1.0]);
-            }
-        }
-        let run_pm = |seed: u32| -> Vec<f32> {
-            let mut f = gpu.frame();
-            let p = f.image(&corrupted);
-            let out = f.patchmatch_fill(p, &pm_hole, 7, seed).expect("pm fill");
-            f.read_floats(&out).expect("read pm")
-        };
-        let pm_a = run_pm(42);
-        let pm_b = run_pm(42);
-        assert_eq!(pm_a.len(), pm_b.len(), "PatchMatch output length mismatch");
-        for (i, (&a, &b)) in pm_a.iter().zip(&pm_b).enumerate() {
-            assert_eq!(
-                a.to_bits(),
-                b.to_bits(),
-                "PatchMatch not deterministic at float index {i}: {a} vs {b}"
-            );
-        }
-        let mut mse = 0.0f64;
-        let mut hole_cnt = 0usize;
-        for (idx, &is_hole) in pm_hole.iter().enumerate() {
-            let at = idx * 4;
-            if !is_hole {
-                for c in 0..4 {
-                    assert_eq!(
-                        pm_a[at + c].to_bits(),
-                        corrupted.px[at + c].to_bits(),
-                        "PatchMatch modified exterior pixel {idx} ch {c}"
-                    );
-                }
-            } else {
-                for c in 0..3 {
-                    let d = f64::from(pm_a[at + c] - pat.px[at + c]);
-                    mse += d * d;
-                }
-                hole_cnt += 1;
-            }
-        }
-        mse /= (hole_cnt * 3) as f64;
-        let psnr = if mse > 1e-12 {
-            -10.0 * mse.log10()
-        } else {
-            99.0
-        };
-        assert!(
-            psnr >= 24.0,
-            "PatchMatch repeating-texture reconstruction PSNR too low: {psnr:.2} dB"
-        );
-
-        // 3. GPU `clone_stroke` and `heal_stroke` leave exterior pixels bit-identical (`0 LSB`).
-        let mut cov = vec![0.0f32; 32 * 32];
-        for y in 4..28 {
-            for x in 4..28 {
-                let d = ((x as f32 - 15.5).hypot(y as f32 - 15.5) / 12.0).clamp(0.0, 1.0);
-                cov[y * 32 + x] = 1.0 - d;
-            }
-        }
-        let spec = inpaint::GpuStrokeSpec {
-            left: 56,
-            top: 44,
-            width: 32,
-            height: 32,
-            coverage: cov,
-            from: [-32.0, -24.0],
-            opacity: 1.0,
-        };
-        for is_heal in [false, true] {
-            let mut f = gpu.frame();
-            let p = f.image(&corrupted);
-            let out = if is_heal {
-                f.heal_stroke(p, None, &spec).expect("heal")
-            } else {
-                f.clone_stroke(p, None, &spec).expect("clone")
-            };
-            let got = f.read_floats(&out).expect("read stroke");
-            for y in 0..ph {
-                for x in 0..pw {
-                    let inside = (56..88).contains(&x) && (44..76).contains(&y);
-                    if !inside {
-                        let at = (y * pw + x) * 4;
-                        for c in 0..4 {
-                            assert_eq!(
-                                got[at + c].to_bits(),
-                                corrupted.px[at + c].to_bits(),
-                                "stroke(heal={is_heal}) modified exterior ({x},{y}) ch {c}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
     }
 
     #[test]

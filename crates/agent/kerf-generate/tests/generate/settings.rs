@@ -51,6 +51,37 @@ fn a_server_set_up_or_taken_away_leaves_the_rest_of_the_file_as_it_was() {
     assert_eq!(settings.text(), before);
 }
 
+/// A server's address changed in Settings ▸ Generation keeps what else the file says of it: a
+/// Posterior v2 server stays one. A program made a server is a server alone.
+#[test]
+fn a_server_given_a_new_address_keeps_what_else_it_says() {
+    use kerf_generate::settings::Protocol;
+    let mut settings = Settings::parse(
+        r#"{"providers": {
+            "live": {"url": "http://127.0.0.1:8391", "protocol": "posterior-v2", "note": "mine"},
+            "previs": {"run": ["vork", "{out}"]}
+        }}"#,
+    )
+    .unwrap();
+    settings
+        .set_endpoint("live", "https://render.example")
+        .unwrap();
+    settings
+        .set_endpoint("previs", "https://previs.example")
+        .unwrap();
+    let read = Settings::parse(&settings.text()).unwrap();
+    assert_eq!(read.protocol("live"), Protocol::PosteriorV2);
+    assert_eq!(
+        read.posterior_providers().collect::<Vec<_>>(),
+        [("live", "https://render.example")]
+    );
+    assert!(settings.text().contains("\"note\": \"mine\""));
+    assert!(matches!(
+        read.providers().find(|(name, _)| *name == "previs").unwrap().1,
+        ProviderSettings::Endpoint { url } if url == "https://previs.example"
+    ));
+}
+
 #[test]
 fn a_provider_that_is_neither_a_server_nor_a_program_is_refused_by_its_name() {
     for (written, why) in [

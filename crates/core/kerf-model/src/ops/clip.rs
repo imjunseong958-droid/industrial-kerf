@@ -45,6 +45,7 @@ impl Editor<'_> {
                     }
                     target.angle.clone_from(angle);
                 }
+                ClipChange::Role(role) => self.project.clip_at_mut(at).role = *role,
                 ClipChange::Caption(text) => match &mut self.project.clip_at_mut(at).content {
                     Content::Caption { text: current } => current.clone_from(text),
                     _ => return Err(fail("clip.domain", format!("`{clip}` is not a caption"))),

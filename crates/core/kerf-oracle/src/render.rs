@@ -1,8 +1,11 @@
-//! Generative rendering / neural guide synthesis oracle contract bridged to `kerf-generate-api`.
+//! Generative rendering / neural guide synthesis oracle contract bridged to `kerf-generate-api`,
+//! and the render model that makes frames as the engine draws them ([`PosteriorOracle`]).
 
 use crate::{OracleBackendKind, OracleContext, OracleDescriptor, OracleError, OracleResult};
+use kerf_generate_api::kpb2::{FrameRequest, FrameResponse};
+use kerf_generate_api::posterior::{Capabilities, SessionClosed, SessionOpen};
 use kerf_generate_api::{
-    Catalog, GenerateError, GenerateRequest, Generation, Generator, ModelList, NamedModel,
+    Catalog, GenerateError, GenerateRequest, Generation, Generator, ModelList, NamedModel, Sha256,
 };
 use kerf_sidecar::CancellationToken;
 use std::path::Path;
@@ -27,6 +30,63 @@ pub trait RenderOracle: Send + Sync {
         work_dir: &Path,
         ctx: &OracleContext,
     ) -> OracleResult<()>;
+}
+
+/// A render model that makes frames from what the engine draws, spoken to in Posterior v2
+/// ([`kerf_generate_api::posterior`]): whichever model it is, the engine hands it the same
+/// packets and reads back the same tensors, so another model plugs in with no change here.
+pub trait PosteriorOracle: Send + Sync {
+    fn descriptor(&self) -> OracleDescriptor;
+
+    /// The models it serves, their modes and chunk sizes, and the tensors each reads.
+    fn capabilities(&self, ctx: &OracleContext) -> OracleResult<Capabilities>;
+
+    /// Have the model's side hold `bytes` as a slab, sent only where it does not already.
+    fn put_slab(&self, bytes: &[u8], ctx: &OracleContext) -> OracleResult<SlabPut>;
+
+    /// A session of `open`'s model, at its size, its paired references sent as slabs first.
+    fn open_session(
+        &self,
+        open: &SessionOpen,
+        ctx: &OracleContext,
+    ) -> OracleResult<Box<dyn PosteriorSession + '_>>;
+
+    /// What the model makes of a `.kpb2` file, as a `.kpb2` file: by `model`, or the one it
+    /// serves where it serves one.
+    fn posterior(
+        &self,
+        kpb2: &[u8],
+        model: Option<&str>,
+        ctx: &OracleContext,
+    ) -> OracleResult<Vec<u8>>;
+}
+
+/// A slab the model's side holds, and whether its bytes were sent for it now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlabPut {
+    pub sha256: Sha256,
+    /// False where the model's side held it already, and no bytes were sent.
+    pub sent: bool,
+}
+
+/// An open session of a [`PosteriorOracle`]: frames in, frames out, in order.
+pub trait PosteriorSession: Send {
+    /// The session's id, as the model's side named it.
+    fn id(&self) -> &str;
+
+    /// The most frames one [`PosteriorSession::step`] may carry.
+    fn chunk_frames(&self) -> u32;
+
+    /// The model's frames for `frames`, one each, in order. A frame the model does not make
+    /// answers with its [`FrameResponse::manifest`]'s `error`, and the others are still made.
+    fn step(
+        &mut self,
+        frames: &[FrameRequest],
+        ctx: &OracleContext,
+    ) -> OracleResult<Vec<FrameResponse>>;
+
+    /// Close it.
+    fn close(self: Box<Self>, ctx: &OracleContext) -> OracleResult<SessionClosed>;
 }
 
 /// Adapts any [`kerf_generate_api::Generator`] (e.g. `kerf-generate`'s `Providers`) into a

@@ -8,13 +8,18 @@
 //!
 //! A model is named by its name alone where one provider has it, and as `<provider>/<model>`
 //! where two do (`model=pod/wan-vace`).
+//!
+//! A server that says `"protocol": "posterior-v2"` is a render model's, which makes frames as
+//! the engine draws them: it is spoken to in Posterior v2 ([`posterior`]), with the same keys,
+//! and lists no models here.
 
 pub mod command;
 pub mod endpoint;
+pub mod posterior;
 pub mod settings;
 
 use kerf_generate_api::{Catalog, CatalogModel, GenerateError, Generation, HostResult as Result};
-use settings::{ProviderSettings, Settings};
+use settings::{Protocol, ProviderSettings, Settings};
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
@@ -77,6 +82,9 @@ impl Generator {
                     spec: takes.as_deref().cloned(),
                     by: command::shown(run),
                 }),
+                // A render model's server lists no models of the generation API.
+                ProviderSettings::Endpoint { .. }
+                    if settings.protocol(provider) == Protocol::PosteriorV2 => {}
                 ProviderSettings::Endpoint { url } => {
                     let (listed, why) = endpoint::listed(provider, url);
                     if let Some(why) = why {

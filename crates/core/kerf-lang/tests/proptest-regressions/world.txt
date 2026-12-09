@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5eececa5fd7eff27a1ba0c0acc26843a0cbb8c5be6d040b2a65527b7e0165957 # shrinks to world = World { fps: None, seconds: None, base_camera: [], auto_lights: [AutoLight { id: Id("key"), said: None }], light_order: [], object_order: [], entities: [] }, roles = [Foreground, Foreground, Foreground]
+cc 4211420af8085190033733ba012e9a52e0dcd8c4b5dc39a27b2bfb2cfc50a34e # shrinks to world = World { fps: None, seconds: None, base_camera: [], auto_lights: [AutoLight { id: Id("key"), said: None }, AutoLight { id: Id("fill"), said: Some(LightSaid { kind: "", at: [0.0, 0.0, 0.0], color: "(", intensity: 0.0, shadow: 0.0, size: None, image: None, sh: None }) }], light_order: [], object_order: [], entities: [] }, roles = [Foreground, Foreground, Foreground]

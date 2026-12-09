@@ -69,6 +69,8 @@ pub enum ClipChange {
     Retime(crate::Retime),
     /// The one track of a nested sequence it shows; `None` for all of them.
     Angle(Option<Id>),
+    /// What it is to the 4D world it is in.
+    Role(crate::world::EntityRole),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -188,6 +190,12 @@ pub enum Op {
     },
     RemoveSequence {
         sequence: Id,
+    },
+    /// Have a sequence's world keep `world` beyond what its clips say, or nothing
+    /// ([`crate::world`]).
+    SetWorld {
+        sequence: Id,
+        world: Option<crate::world::World>,
     },
     AddBus {
         sequence: Id,
@@ -669,9 +677,18 @@ impl<'a> Steps<'a> {
         })?;
         editor.housekeep();
         if let Some(before) = before_ids {
+            let live: HashSet<&Id> = editor.project.ids().collect();
+            let gone: Vec<Id> = before
+                .iter()
+                .filter(|id| !live.contains(id))
+                .cloned()
+                .collect();
+            editor.forget_in_worlds(&gone);
             editor.project.retire_missing(&before);
             editor.ids = editor.project.id_gen();
         } else {
+            let gone = editor.step_removed_ids.clone();
+            editor.forget_in_worlds(&gone);
             editor.retire_step_ids();
         }
         self.done += 1;
@@ -1226,6 +1243,25 @@ impl Editor<'_> {
         }
     }
 
+    /// What the sequences' worlds keep of clips that no longer exist goes with them.
+    fn forget_in_worlds(&mut self, gone: &[Id]) {
+        if gone.is_empty() || self.project.sequences.iter().all(|s| s.world.is_none()) {
+            return;
+        }
+        let live: HashSet<Id> = self.project.ids().cloned().collect();
+        let gone: Vec<&Id> = gone.iter().filter(|id| !live.contains(*id)).collect();
+        for world in self
+            .project
+            .sequences
+            .iter_mut()
+            .filter_map(|sequence| sequence.world.as_mut())
+        {
+            for id in &gone {
+                world.forget(id);
+            }
+        }
+    }
+
     fn retire_step_ids(&mut self) {
         for id in self.step_removed_ids.drain(..) {
             self.ids.retire(&id);
@@ -1245,6 +1281,7 @@ impl Editor<'_> {
             Op::AddSequence(sequence) => self.add_sequence(sequence),
             Op::SetSequence { sequence, change } => self.set_sequence(sequence, change),
             Op::RemoveSequence { sequence } => self.remove_sequence(sequence),
+            Op::SetWorld { sequence, world } => self.set_world(sequence, world.as_ref()),
             Op::AddTrack {
                 sequence,
                 id,

@@ -22,13 +22,16 @@
 
 use crate::dual::Dual;
 use crate::egraph::EGraphLimits;
-use crate::fusion::{FUSED_HELPERS, MAX_FUSED_VEC4S};
 pub use crate::ir::CpuScratch;
 use crate::ir::{CpuPixelInput, CpuPlan, Graph, GraphStats, Sym};
 use crate::Num;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::OnceLock;
+
+/// Maximum `vec4<f32>` slots packed into one fused uniform buffer (2048 bytes, well inside the
+/// 16 KB guaranteed uniform buffer limit).
+pub const MAX_FUSED_VEC4S: usize = 128;
 
 /// Maximum kernel source size in bytes (16 KiB).
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024;
@@ -3061,3 +3064,46 @@ fn hsv_to_rgb_sym([h, s, v]: [Sym; 3]) -> [Sym; 3] {
     };
     [chan(k_r), chan(k_g), chan(k_b)]
 }
+
+/// WGSL helpers every emitted kernel expects in scope: the sRGB transfer pair, a `pow` that
+/// is defined at zero, and the bit-exact lattice hash matching [`crate::Num::hash21`].
+pub(crate) const FUSED_HELPERS: &str = r#"fn lin_to_srgb(v: f32) -> f32 {
+    if v <= 0.0031308 {
+        return v * 12.92;
+    }
+    return 1.055 * pow(max(v, 0.0), 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_to_lin(v: f32) -> f32 {
+    if v <= 0.04045 {
+        return v / 12.92;
+    }
+    return pow((max(v, 0.0) + 0.055) / 1.055, 2.4);
+}
+
+fn kpow(x: f32, y: f32) -> f32 {
+    if x <= 0.0 {
+        if y == 0.0 {
+            return 1.0;
+        }
+        if y > 0.0 {
+            return 0.0;
+        }
+        return 3.0e38;
+    }
+    return pow(x, y);
+}
+
+fn khash21(x: f32, y: f32) -> f32 {
+    let x_ok = (x - x) == 0.0;
+    let y_ok = (y - y) == 0.0;
+    let xc = select(0.0, clamp(x, -2147483000.0, 2147483000.0), x_ok);
+    let yc = select(0.0, clamp(y, -2147483000.0, 2147483000.0), y_ok);
+    let xi = select(0u, bitcast<u32>(i32(floor(xc + 1e-4))), x_ok);
+    let yi = select(0u, bitcast<u32>(i32(floor(yc + 1e-4))), y_ok);
+    var h = xi * 374761393u + yi * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) * (1.0 / 16777216.0);
+}
+"#;

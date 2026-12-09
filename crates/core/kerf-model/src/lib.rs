@@ -20,6 +20,7 @@ pub mod time;
 pub mod time_map;
 pub mod validate;
 pub mod value;
+pub mod world;
 
 pub use catalog::{Area, Catalog, Domain, Engine, FxDef, FxKind, ParamDef, ParamType};
 pub use diag::{Diagnostic, Missing, MissingKind, Severity, Span};
@@ -42,6 +43,7 @@ pub use speed::{Ramp, RampKey, Speed};
 pub use time::{Rate, Ratio, Time, TimeError};
 pub use time_map::{PastEnd, TimeChain, TimeMap};
 pub use validate::validate;
+pub use world::{EntityRole, World};
 
 /// The effect that gives a `gen=shape` clip another outline. It draws no pass of its own: the shape
 /// reads it where it draws.

@@ -8,6 +8,9 @@ description = "Text form of Kerf projects: the canonical .kerf document and the 
 
 [dependencies]
 kerf-model = { path = "../kerf-model" }
+# A legacy world anchor is glTF JSON, read into the world a document says. Its numbers are
+# kept exactly, as the program that wrote them had them.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [lints]
 workspace = true

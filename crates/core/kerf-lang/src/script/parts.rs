@@ -11,6 +11,7 @@ use crate::doc::{
 use crate::lex::{Arg, Atom, Line};
 use crate::text::{parse_fx_ref, parse_param, Clock, Fields};
 use kerf_model::time::parse_timecode;
+use kerf_model::world::EntityRole;
 use kerf_model::{
     Clip, ClipChange, Content, Domain, Effect, Id, MarkerChange, Mask, Op, ParamDef, Params, Rate,
     SequenceChange, Time, TrackChange, TrackKind, TrackRoleChange,
@@ -460,7 +461,7 @@ impl Script<'_, '_> {
                     .flat_map(|g| g.params.iter().map(|p| p.name.as_str())),
             );
             names.extend([
-                "name", "enabled", "caption", "parent", "retime", "angle", "reset",
+                "name", "enabled", "caption", "parent", "retime", "angle", "role", "reset",
             ]);
             names.join(", ")
         };
@@ -494,6 +495,12 @@ impl Script<'_, '_> {
         if let Some(retime) = fields.take_with("retime", parse_retime)? {
             changes.push(ClipChange::Retime(retime));
         }
+        if let Some(role) = fields.take_with("role", |text| {
+            EntityRole::from_id(text)
+                .ok_or_else(|| format!("`{text}` is not foreground, shell, or plate"))
+        })? {
+            changes.push(ClipChange::Role(role));
+        }
         let known_names = || -> Vec<&str> {
             let mut names: Vec<&str> = domain
                 .map(|d| {
@@ -508,7 +515,7 @@ impl Script<'_, '_> {
                 names.extend(fx.params.iter().map(|d| d.name.as_str()));
             }
             names.extend([
-                "name", "enabled", "caption", "parent", "retime", "angle", "reset",
+                "name", "enabled", "caption", "parent", "retime", "angle", "role", "reset",
             ]);
             names
         };

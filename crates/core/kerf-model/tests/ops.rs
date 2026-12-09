@@ -121,6 +121,7 @@ fn scene() -> Project {
             ),
         ],
         markers: Vec::new(),
+        world: None,
     });
     assert_eq!(validate(&project, Catalog::builtin()), vec![]);
     project
@@ -2033,6 +2034,7 @@ fn incremental_indexes_handle_remove_sequence_ripple_followed_links_overlaps_and
         start: Time::ZERO,
         tracks: Vec::new(),
         markers: Vec::new(),
+        world: None,
     };
 
     // 1. RemoveSequence on empty s2 must not emit spurious refollow notes for live followers in s1.

@@ -3925,6 +3925,7 @@ dependencies = [
  "kerf-generate-api",
  "kerf-lang",
  "kerf-model",
+ "kerf-oracle",
  "kerf-paths",
  "kerf-secrets",
  "kerf-sidecar",
@@ -3940,12 +3941,14 @@ dependencies = [
 name = "kerf-generate-api"
 version = "0.1.8"
 dependencies = [
+ "hex",
  "kerf-model",
  "kerf-protocol",
  "kerf-sidecar",
  "proptest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
 
@@ -4011,6 +4014,7 @@ version = "0.1.8"
 dependencies = [
  "kerf-model",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]

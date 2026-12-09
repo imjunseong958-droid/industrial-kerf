@@ -53,6 +53,10 @@ impl Editor<'_> {
             self.retarget_transitions_from(s, *t, id, &tail_id);
             self.mark_clip_layout_changed(id);
             self.insert_clip_at(s, *t, c + 1, tail);
+            // The tail is the same thing of the world as the head, for the rest of its time.
+            if let Some(world) = self.project.sequences[s].world.as_mut() {
+                world.split(id, &tail_id);
+            }
             tails.push(tail_id);
         }
         // Once every one is cut, so that the tail of a follower cut with the clip it follows

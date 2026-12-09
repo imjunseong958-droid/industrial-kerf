@@ -117,7 +117,7 @@ pub(crate) struct BundleArgs {
     /// Comma-separated G-buffer passes to pack (default: `clay,depth,normals,ids,motion`).
     #[arg(long, value_name = "csv")]
     pub(crate) passes: Option<String>,
-    /// Pack a clean `"bg"` pass when 2D/media or `bg_shell` layers exist alongside 3D clips (default: true; pass `--include-bg=false` to disable).
+    /// Pack a clean `"bg"` pass when 2D/media layers or environment meshes (`role=shell|plate`) exist alongside 3D clips (default: true; pass `--include-bg=false` to disable).
     #[arg(
         long,
         num_args = 0..=1,
@@ -558,6 +558,91 @@ pub(crate) fn has_project_fonts(project: Option<&Path>, requested_dir: Option<&P
     folder.join("fonts").is_dir() || folder.join(".kerf").join("fonts").is_dir()
 }
 
+/// [`document_view`], with what each sequence's 4D world keeps beyond its clips (`world`, as
+/// [`kerf_lang::legacy::world_json`] gives it, or null), and each clip's role where it is not a
+/// thing in front (`role`). A world of before, kept in the anchor `.glb` its `world_meta` clip
+/// names from `folder`, is given as the world it says, and the clip as `legacyAnchor`
+/// (`clip`, `file`, and `read`: `lifted`, `missing`, or `unread` with `why`), for a program that
+/// writes the world as a document says it now to take the clip away.
+fn document_view_in(
+    project: &kerf_model::Project,
+    catalog: &Catalog,
+    text: &str,
+    pose_fps: Option<f64>,
+    folder: &Path,
+) -> Value {
+    use kerf_lang::legacy::{is_anchor_id, world_json, Lifted};
+    let mut view = document_view(project, catalog, text, pose_fps);
+    let has_anchor = project
+        .sequences
+        .iter()
+        .flat_map(|sequence| &sequence.tracks)
+        .flat_map(|track| &track.clips)
+        .any(|clip| is_anchor_id(clip.id.as_str()));
+    let mut lifted = None;
+    let mut did = Vec::new();
+    if has_anchor {
+        let mut project = project.clone();
+        did = kerf_engine::analysis::world_sheet::lift_world_anchors(&mut project, folder);
+        lifted = Some(project);
+    }
+    let worlds = lifted.as_ref().unwrap_or(project);
+    let Some(said) = view.get_mut("sequences").and_then(Value::as_array_mut) else {
+        return view;
+    };
+    for (index, said) in said.iter_mut().enumerate() {
+        let Some(sequence) = project.sequences.get(index) else {
+            continue;
+        };
+        said["world"] = worlds.sequences[index]
+            .world
+            .as_ref()
+            .map_or(Value::Null, world_json);
+        let anchor = match did.get(index) {
+            Some(Lifted::Lifted { clip, file }) => {
+                Some(json!({"clip": clip.as_str(), "file": file, "read": "lifted"}))
+            }
+            Some(Lifted::Missing { clip, file }) => {
+                Some(json!({"clip": clip.as_str(), "file": file, "read": "missing"}))
+            }
+            Some(Lifted::Unread { clip, file, why }) => {
+                Some(json!({"clip": clip.as_str(), "file": file, "read": "unread", "why": why}))
+            }
+            Some(Lifted::Nothing) | None => None,
+        };
+        if let Some(anchor) = anchor {
+            said["legacyAnchor"] = anchor;
+        }
+        let roles: std::collections::HashMap<&str, &str> = sequence
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter(|clip| clip.role != kerf_model::EntityRole::Foreground)
+            .map(|clip| (clip.id.as_str(), clip.role.id()))
+            .collect();
+        if roles.is_empty() {
+            continue;
+        }
+        for clip in said
+            .get_mut("tracks")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(|track| track.get_mut("clips")?.as_array_mut())
+            .flatten()
+        {
+            let role = clip
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| roles.get(id));
+            if let Some(role) = role {
+                clip["role"] = json!(role);
+            }
+        }
+    }
+    view
+}
+
 pub(crate) fn run_check(
     project: Option<&Path>,
     requested_dir: Option<&Path>,
@@ -660,7 +745,8 @@ pub(crate) fn run_check(
                     out["failed_fixes"] = json!(failed_fixes);
                 }
                 if view {
-                    out["view"] = document_view(&parsed.project, catalog, &current_text, view_fps);
+                    out["view"] =
+                        document_view_in(&parsed.project, catalog, &current_text, view_fps, folder);
                 }
                 crate::say!("{}", serde_json::to_string(&out)?);
                 bail!(
@@ -671,8 +757,9 @@ pub(crate) fn run_check(
             }
             let fixes = extract_suggested_scripts(&parsed.warnings);
             // As the document writes it: before its paths are made the folder's.
-            let read =
-                view.then(|| document_view(&parsed.project, catalog, &current_text, view_fps));
+            let read = view.then(|| {
+                document_view_in(&parsed.project, catalog, &current_text, view_fps, folder)
+            });
             parsed.project.resolve_paths(catalog, folder);
             let missing_media: Vec<Value> = parsed
                 .project
@@ -759,7 +846,7 @@ pub(crate) fn run_check(
                 && let Ok((project, _)) =
                     kerf_lang::parse_document_as_far_as_read(&current_text, catalog)
             {
-                out["view"] = document_view(&project, catalog, &current_text, view_fps);
+                out["view"] = document_view_in(&project, catalog, &current_text, view_fps, folder);
             }
             crate::say!("{}", serde_json::to_string(&out)?);
             bail!("{} validation error(s) in {}", errors.len(), path.display());
@@ -1106,7 +1193,13 @@ pub(crate) fn run_edit(
         payload["expanded"] = json!(expanded);
     }
     if args.view {
-        payload["view"] = document_view(&applied.project, catalog, &after_text, args.view_fps);
+        payload["view"] = document_view_in(
+            &applied.project,
+            catalog,
+            &after_text,
+            args.view_fps,
+            folder,
+        );
         payload["sets"] = json!(script_sets(&applied, &expanded));
     }
     crate::say!("{}", serde_json::to_string_pretty(&payload)?);

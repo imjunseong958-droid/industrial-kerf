@@ -8,6 +8,7 @@
 
 use super::math::*;
 use super::views::View;
+use kerf_geom::gauge::GaugeConnection;
 use rayon::prelude::*;
 
 /// A camera in the adjustment. Its focal length is in pixels.
@@ -33,8 +34,12 @@ pub struct Options {
     pub own_focals: bool,
     /// Whether the points stay, for a camera found from them.
     pub fixed_points: bool,
-    /// Which cameras stay, by index; one must for the world to hold still.
+    /// Which cameras stay, by index. With none, every step keeps the points' middle, turn and size
+    /// where they were; with one, their size about it.
     pub fixed: Vec<bool>,
+    /// A camera to stand back where it started once the solve is done, the whole turned and moved
+    /// with it, for a solve with no camera fixed. Where a camera or the points stay, it does nothing.
+    pub back_to: Option<usize>,
     /// Where the Huber loss turns from square to straight, in pixels.
     pub huber: f64,
     pub iterations: usize,
@@ -206,6 +211,207 @@ impl Layout {
     }
 }
 
+/// What no sighting can tell: turning, moving and scaling the whole together, `X ↦ X + a × X + b + σX`,
+/// with each camera following so that it sees every point the same (Triggs et al. 2000, §9). Of the
+/// seven, only those that leave the fixed cameras where they are move what the solve is free to move.
+///
+/// A step of the solve is taken apart into what changes the sightings and what only moves the whole
+/// along these, and only the first is kept: the step with no part along them in the points' metric,
+/// which holds the points' middle, turn and size where they were (the inner constraints of a free
+/// network, Meissl 1969). It is applied after the points are taken out of the system and the step
+/// found, so the reduced system keeps its shape and its cost.
+struct Gauge {
+    /// Where turns and scalings are about: the points' middle, or the fixed cameras' one centre.
+    about: Vector,
+    /// The pseudo-inverse of the points' inertia about `about`, `Σ |X|² I - X Xᵀ`, for turns; zero
+    /// when only scaling is free.
+    turns: Matrix,
+    /// `1 / P` for moves, zero when only scaling is free.
+    moves: f64,
+    /// `1 / Σ |X - about|²` for scalings.
+    scales: f64,
+    /// Over the cameras' unknowns alone: the reduced right-hand side, which leans on no direction
+    /// that changes no sighting.
+    reduced: GaugeConnection,
+}
+
+/// A similarity's generator `(a, b, σ)`, moving `X` by `a × (X - about) + b + σ (X - about)`.
+type Generator = (Vector, Vector, f64);
+
+/// What a generator moves camera `view` by, as `ξ = (ω, ρ)` of [`se3_left_update`]: `X_c = R X + t`
+/// stays `(1 + σ) X_c` with `ω = -R a` and `ρ = σ t - R b' + (R a) × t`, `b'` the move of the origin.
+fn camera_part(view: &View, (a, b, sigma): Generator, about: Vector) -> [f64; 6] {
+    let b = minus(b, add(cross(a, about), times(about, sigma)));
+    let turned = apply(&view.turn, a);
+    let shift = view.shift();
+    let rho = add(
+        minus(times(shift, sigma), apply(&view.turn, b)),
+        cross(turned, shift),
+    );
+    [-turned[0], -turned[1], -turned[2], rho[0], rho[1], rho[2]]
+}
+
+impl Gauge {
+    /// The freedom left with `cameras` and `points` where they are now, or none: all seven with no
+    /// camera fixed, the scaling about their centre with fixed cameras that share one, else none.
+    fn at(
+        cameras: &[Camera],
+        points: &[Vector],
+        layout: &Layout,
+        options: &Options,
+    ) -> Option<Self> {
+        if options.fixed_points || points.is_empty() {
+            return None;
+        }
+        let held: Vec<Vector> = cameras
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| layout.start[*index].is_none())
+            .map(|(_, camera)| camera.view.place)
+            .collect();
+        let count = points.len() as f64;
+        let (about, whole) = match held.first() {
+            None => {
+                let sum = points.iter().fold([0.0; 3], |sum, point| add(sum, *point));
+                (times(sum, 1.0 / count), true)
+            }
+            Some(centre) => {
+                let size = 1.0 + length(*centre);
+                if held
+                    .iter()
+                    .any(|c| length(minus(*c, *centre)) > 1e-12 * size)
+                {
+                    return None;
+                }
+                (*centre, false)
+            }
+        };
+        // About the points' middle, their Gram matrix of the seven generators falls apart into
+        // turns, moves and scaling: `Σ |X|² I - X Xᵀ`, `P I` and `Σ |X|²`.
+        let mut spread = 0.0;
+        let mut outer = [[0.0; 3]; 3];
+        for point in points {
+            let x = minus(*point, about);
+            spread += dot(x, x);
+            for r in 0..3 {
+                for c in 0..3 {
+                    outer[r][c] += x[r] * x[c];
+                }
+            }
+        }
+        if !(spread > 0.0 && spread.is_finite()) {
+            return None;
+        }
+        let mut turns = [[0.0; 3]; 3];
+        if whole {
+            let mut inertia = scaled(&outer, -1.0);
+            for k in 0..3 {
+                inertia[k][k] += spread;
+            }
+            let flat: Vec<f64> = inertia.iter().flatten().copied().collect();
+            let (values, vectors) = symmetric_eigen(&flat, 3);
+            for k in 0..3 {
+                // A turn about the line all the points lie on moves none of them.
+                if values[k] > 1e-12 * spread {
+                    for r in 0..3 {
+                        for c in 0..3 {
+                            turns[r][c] += vectors[r * 3 + k] * vectors[c * 3 + k] / values[k];
+                        }
+                    }
+                }
+            }
+        }
+        let unit = |k: usize| std::array::from_fn(|i| if i == k { 1.0 } else { 0.0 });
+        let generators: Vec<Generator> = if whole {
+            (0..3)
+                .map(|k| (unit(k), [0.0; 3], 0.0))
+                .chain((0..3).map(|k| ([0.0; 3], unit(k), 0.0)))
+                .chain(std::iter::once(([0.0; 3], [0.0; 3], 1.0)))
+                .collect()
+        } else {
+            vec![([0.0; 3], [0.0; 3], 1.0)]
+        };
+        let n = layout.size;
+        let reduced = GaugeConnection::euclidean(
+            n,
+            generators.iter().map(|generator| {
+                let mut column = vec![0.0; n];
+                for (index, camera) in cameras.iter().enumerate() {
+                    if let Some(start) = layout.start[index] {
+                        let xi = camera_part(&camera.view, *generator, about);
+                        column[start..start + 6].copy_from_slice(&xi);
+                    }
+                }
+                column
+            }),
+        );
+        Some(Self {
+            about,
+            turns,
+            moves: if whole { 1.0 / count } else { 0.0 },
+            scales: 1.0 / spread,
+            reduced,
+        })
+    }
+
+    /// Take from the whole step, the cameras' `step` and the points' `shifts`, its part along the
+    /// freedom, orthogonally in the points' metric: `δ ← δ - N (Nᵀ W N)⁺ Nᵀ W δ`, with `N` the
+    /// generators and `W` the identity on the points and nothing on the cameras. In `O(6C + 3P)`,
+    /// from the points' moments, with no generator written out.
+    fn project(
+        &self,
+        (step, shifts): (&mut [f64], &mut [Vector]),
+        cameras: &[Camera],
+        points: &[Vector],
+        layout: &Layout,
+    ) {
+        let (mut turned, mut moved, mut grown) = ([0.0; 3], [0.0; 3], 0.0);
+        for (point, shift) in points.iter().zip(shifts.iter()) {
+            let x = minus(*point, self.about);
+            turned = add(turned, cross(x, *shift));
+            moved = add(moved, *shift);
+            grown += dot(x, *shift);
+        }
+        let generator: Generator = (
+            apply(&self.turns, turned),
+            times(moved, self.moves),
+            grown * self.scales,
+        );
+        let (a, b, sigma) = generator;
+        for (point, shift) in points.iter().zip(shifts.iter_mut()) {
+            let x = minus(*point, self.about);
+            *shift = minus(*shift, add(add(cross(a, x), b), times(x, sigma)));
+        }
+        for (index, camera) in cameras.iter().enumerate() {
+            if let Some(start) = layout.start[index] {
+                let xi = camera_part(&camera.view, generator, self.about);
+                for (s, part) in step[start..start + 6].iter_mut().zip(xi) {
+                    *s -= part;
+                }
+            }
+        }
+    }
+}
+
+/// Turn and move `cameras` and `points` all together so that camera `index` is `to` again.
+fn moved_back(cameras: &mut [Camera], points: &mut [Vector], index: usize, to: View) {
+    let from = cameras[index].view;
+    // `X ↦ Q X + u` with `Q = Rᵀ_to R_from`, taking the camera's centre to where it was.
+    let q = product(&transposed(&to.turn), &from.turn);
+    let u = minus(to.place, apply(&q, from.place));
+    let q_back = transposed(&q);
+    for camera in cameras.iter_mut() {
+        camera.view = View {
+            turn: product(&camera.view.turn, &q_back),
+            place: add(apply(&q, camera.view.place), u),
+        };
+    }
+    cameras[index].view = to;
+    for point in points.iter_mut() {
+        *point = add(apply(&q, *point), u);
+    }
+}
+
 /// The normal equations' terms for point `index`, adding to the camera system `s` and `b`.
 fn point_system(
     index: usize,
@@ -341,8 +547,16 @@ pub fn adjust_with_loss(
     if n == 0 && options.fixed_points {
         return now;
     }
+    // Standing a camera back moves every camera and point with it, so it is done only where
+    // nothing is held: a held camera or held points would be moved off where they were told to stay.
+    let nothing_held = !options.fixed_points && layout.start.iter().all(Option::is_some);
+    let back_to = options
+        .back_to
+        .filter(|index| nothing_held && *index < cameras.len())
+        .map(|index| (index, cameras[index].view));
     let mut damping = 1e-4;
     for _ in 0..options.iterations {
+        let gauge = Gauge::at(cameras, points, &layout, options);
         let tied = (&*cameras, &*points, sightings, by_point.as_slice());
         // Build by chunks of points when a copy of the camera system for each is small enough.
         let (base_s, base_b, systems) = if n <= 700 && count >= 512 {
@@ -448,10 +662,36 @@ pub fn adjust_with_loss(
                     reduce(0..count, &mut s, &mut rhs);
                 }
             }
+            if let Some(gauge) = &gauge {
+                gauge.reduced.project_gradient(&mut rhs);
+            }
             let mut step = rhs;
             if n > 0 && !solve_positive(&mut s, n, &mut step) {
                 damping *= 10.0;
                 continue;
+            }
+            // Each point's step, from the cameras'.
+            let mut shifts: Vec<Vector> = vec![[0.0; 3]; count];
+            if !options.fixed_points {
+                let shift_of = |(j, shift): (usize, &mut Vector)| {
+                    let Some(vi) = &inverses[j] else {
+                        return;
+                    };
+                    let system = &systems[j];
+                    let mut b = system.b;
+                    for (i, w) in &system.w {
+                        b = minus(b, times(*w, step[*i]));
+                    }
+                    *shift = apply(vi, b);
+                };
+                if count >= 512 {
+                    shifts.par_iter_mut().enumerate().for_each(shift_of);
+                } else {
+                    shifts.iter_mut().enumerate().for_each(shift_of);
+                }
+            }
+            if let Some(gauge) = &gauge {
+                gauge.project((&mut step, &mut shifts), cameras, points, &layout);
             }
             let mut moved: Vec<Camera> = cameras.to_vec();
             for (index, camera) in moved.iter_mut().enumerate() {
@@ -470,25 +710,11 @@ pub fn adjust_with_loss(
                     camera.focal *= step[focal].clamp(-0.5, 0.5).exp();
                 }
             }
-            let mut placed: Vec<Vector> = points.to_vec();
-            if !options.fixed_points {
-                let update_pt = |(j, point): (usize, &mut Vector)| {
-                    let Some(vi) = &inverses[j] else {
-                        return;
-                    };
-                    let system = &systems[j];
-                    let mut b = system.b;
-                    for (i, w) in &system.w {
-                        b = minus(b, times(*w, step[*i]));
-                    }
-                    *point = add(*point, apply(vi, b));
-                };
-                if count >= 512 {
-                    placed.par_iter_mut().enumerate().for_each(update_pt);
-                } else {
-                    placed.iter_mut().enumerate().for_each(update_pt);
-                }
-            }
+            let placed: Vec<Vector> = points
+                .iter()
+                .zip(&shifts)
+                .map(|(point, shift)| add(*point, *shift))
+                .collect();
             let then = cost_with_loss(&moved, &placed, sightings, loss);
             if then.is_finite() && then < now {
                 cameras.copy_from_slice(&moved);
@@ -497,9 +723,6 @@ pub fn adjust_with_loss(
                 now = then;
                 damping = (damping / 3.0).max(1e-9);
                 improved = gain > 1e-6 * now.max(1e-12);
-                if !improved {
-                    return now;
-                }
                 break;
             }
             damping *= 4.0;
@@ -507,6 +730,11 @@ pub fn adjust_with_loss(
         if !improved {
             break;
         }
+    }
+    if let Some((index, view)) = back_to
+        && cameras[index].view != view
+    {
+        moved_back(cameras, points, index, view);
     }
     now
 }
@@ -570,6 +798,7 @@ mod tests {
                 own_focals: false,
                 fixed_points: false,
                 fixed: vec![true, true, false, false, false, false],
+                back_to: None,
                 huber: 2.0,
                 iterations: 50,
             },
@@ -608,6 +837,7 @@ mod tests {
             own_focals: false,
             fixed_points: false,
             fixed: vec![true],
+            back_to: None,
             huber: 0.5,
             iterations: 1,
         };
@@ -637,6 +867,326 @@ mod tests {
             costs
         });
         assert_eq!(costs.len(), 1, "{costs:?}");
+    }
+
+    /// Cameras along a line looking at a cloud of points, what they see with `noise` pixels of
+    /// wander, and a start some way off: every camera but the first turned and moved, every point
+    /// moved.
+    fn shaken(
+        seed: u64,
+        count: (usize, usize),
+        noise: f64,
+    ) -> (Vec<Camera>, Vec<Vector>, Vec<Sighting>) {
+        let mut part = parts(seed);
+        let truth: Vec<Vector> = (0..count.1)
+            .map(|_| [part() * 6.0, part() * 4.0, 7.0 + part() * 4.0])
+            .collect();
+        let cameras: Vec<Camera> = (0..count.0)
+            .map(|index| {
+                let i = 7.0 * index as f64 / (count.0 - 1) as f64;
+                Camera {
+                    view: View {
+                        turn: rotation([0.02 * i, -0.05 * i, 0.015 * i]),
+                        place: [0.35 * i, 0.06 * i, -0.05 * i],
+                    },
+                    focal: 850.0,
+                }
+            })
+            .collect();
+        let mut sightings = Vec::new();
+        for (c, camera) in cameras.iter().enumerate() {
+            for (p, point) in truth.iter().enumerate() {
+                let at = off(camera, *point, [0.0, 0.0]).unwrap();
+                let mut wander = || (0..12).map(|_| part()).sum::<f64>() * noise;
+                sightings.push(Sighting {
+                    camera: c as u32,
+                    point: p as u32,
+                    at: [at[0] + wander(), at[1] + wander()],
+                });
+            }
+        }
+        let mut start = cameras;
+        for (index, camera) in start.iter_mut().enumerate().skip(1) {
+            let i = index as f64;
+            camera.view = se3_left_update(
+                &camera.view,
+                [0.015 * (i * 0.3).sin(), -0.012, 0.01, 0.04, -0.03, 0.02],
+            );
+        }
+        let points = truth
+            .iter()
+            .map(|point| add(*point, [part() * 0.12, part() * 0.12, part() * 0.25]))
+            .collect();
+        (start, points, sightings)
+    }
+
+    fn free(cameras: usize, iterations: usize, back_to: Option<usize>) -> Options {
+        Options {
+            free_focal: false,
+            own_focals: false,
+            fixed_points: false,
+            fixed: vec![false; cameras],
+            back_to,
+            huber: 2.0,
+            iterations,
+        }
+    }
+
+    /// The middle of `points`, and how far they spread about it.
+    fn middle_and_spread(points: &[Vector]) -> (Vector, f64) {
+        let middle = times(
+            points.iter().fold([0.0; 3], |sum, point| add(sum, *point)),
+            1.0 / points.len() as f64,
+        );
+        let spread: f64 = points
+            .iter()
+            .map(|point| dot(minus(*point, middle), minus(*point, middle)))
+            .sum();
+        (middle, (spread / points.len() as f64).sqrt())
+    }
+
+    #[test]
+    fn a_step_has_no_part_that_only_turns_moves_or_scales_the_whole() {
+        for seed in [3, 17, 2026] {
+            for noise in [0.0, 0.5, 2.0] {
+                let (start_cameras, start_points, sightings) = shaken(seed, (8, 120), noise);
+                // With no camera fixed, none of the step is along a turn, a move or a scaling of
+                // everything; with the first fixed, none is along a scaling about it.
+                let mut pinned = free(8, 1, None);
+                pinned.fixed[0] = true;
+                for (options, centre) in [
+                    (free(8, 1, None), None),
+                    (pinned, Some(start_cameras[0].view.place)),
+                ] {
+                    let (mut cameras, mut points) = (start_cameras.clone(), start_points.clone());
+                    adjust(&mut cameras, &mut points, &sightings, &options);
+                    let from = centre.unwrap_or([0.0; 3]);
+                    let pairs: Vec<(Vector, Vector)> = start_points
+                        .iter()
+                        .zip(&points)
+                        .map(|(was, now)| (minus(*was, from), minus(*now, *was)))
+                        .collect();
+                    let size: f64 = pairs.iter().map(|(x, d)| length(*x) * length(*d)).sum();
+                    assert!(size > 1e-3, "the step moved nothing: {size}");
+                    let scaled: f64 = pairs.iter().map(|(x, d)| dot(*x, *d)).sum();
+                    let mut along = vec![scaled.abs()];
+                    if centre.is_none() {
+                        let moved = pairs.iter().fold([0.0; 3], |sum, (_, d)| add(sum, *d));
+                        let turned = pairs
+                            .iter()
+                            .fold([0.0; 3], |sum, (x, d)| add(sum, cross(*x, *d)));
+                        along.extend([length(moved), length(turned)]);
+                    }
+                    for part in along {
+                        assert!(part < 1e-10 * size, "{seed} {noise}: {part} of {size}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_freedom_changes_no_sighting_and_is_taken_out_as_the_shared_connection_would() {
+        let (cameras, points, sightings) = shaken(7, (6, 40), 0.5);
+        let mut part = parts(8);
+        let mut pinned = free(6, 1, None);
+        pinned.fixed[0] = true;
+        for options in [free(6, 1, None), pinned] {
+            let layout = Layout::of(cameras.len(), &options);
+            let gauge = Gauge::at(&cameras, &points, &layout, &options).expect("a freedom");
+            let about = gauge.about;
+            let generators: Vec<Generator> = if options.fixed[0] {
+                vec![([0.0; 3], [0.0; 3], 1.0)]
+            } else {
+                vec![
+                    ([1.0, 0.0, 0.0], [0.0; 3], 0.0),
+                    ([0.0, 1.0, 0.0], [0.0; 3], 0.0),
+                    ([0.0, 0.0, 1.0], [0.0; 3], 0.0),
+                    ([0.0; 3], [1.0, 0.0, 0.0], 0.0),
+                    ([0.0; 3], [0.0, 1.0, 0.0], 0.0),
+                    ([0.0; 3], [0.0, 0.0, 1.0], 0.0),
+                    ([0.0; 3], [0.0; 3], 1.0),
+                ]
+            };
+            let n = layout.size;
+            let columns: Vec<Vec<f64>> = generators
+                .iter()
+                .map(|generator| {
+                    let mut column = vec![0.0; n];
+                    for (index, camera) in cameras.iter().enumerate() {
+                        if let Some(start) = layout.start[index] {
+                            let xi = camera_part(&camera.view, *generator, about);
+                            column[start..start + 6].copy_from_slice(&xi);
+                        }
+                    }
+                    let (a, b, sigma) = *generator;
+                    for point in &points {
+                        let x = minus(*point, about);
+                        column.extend(add(add(cross(a, x), b), times(x, sigma)));
+                    }
+                    column
+                })
+                .collect();
+            // Along each generator no sighting moves, to first order.
+            let step = 1e-6;
+            for column in &columns {
+                let moved: Vec<Camera> = cameras
+                    .iter()
+                    .enumerate()
+                    .map(|(index, camera)| {
+                        let Some(start) = layout.start[index] else {
+                            return *camera;
+                        };
+                        let xi = std::array::from_fn(|k| step * column[start + k]);
+                        Camera {
+                            view: se3_left_update(&camera.view, xi),
+                            ..*camera
+                        }
+                    })
+                    .collect();
+                for sighting in &sightings {
+                    let (c, p) = (sighting.camera as usize, sighting.point as usize);
+                    let shifted = add(
+                        points[p],
+                        times(
+                            [
+                                column[n + 3 * p],
+                                column[n + 3 * p + 1],
+                                column[n + 3 * p + 2],
+                            ],
+                            step,
+                        ),
+                    );
+                    let before = off(&cameras[c], points[p], sighting.at).unwrap();
+                    let after = off(&moved[c], shifted, sighting.at).unwrap();
+                    let change = (after[0] - before[0]).hypot(after[1] - before[1]);
+                    assert!(change < 1e-6, "a sighting moved by {change} px");
+                }
+            }
+            // The step it keeps is the one `GaugeConnection` keeps, in the points' metric.
+            let mut weight = vec![0.0; n];
+            weight.extend(vec![1.0; 3 * points.len()]);
+            let connection = GaugeConnection::from_weighted(weight, columns);
+            let mut camera_step: Vec<f64> = (0..n).map(|_| part()).collect();
+            let mut shifts: Vec<Vector> = points.iter().map(|_| [part(), part(), part()]).collect();
+            let mut whole = camera_step.clone();
+            whole.extend(shifts.iter().flatten());
+            connection.project_step(&mut whole);
+            gauge.project((&mut camera_step, &mut shifts), &cameras, &points, &layout);
+            let ours: Vec<f64> = camera_step
+                .into_iter()
+                .chain(shifts.into_iter().flatten())
+                .collect();
+            for (a, b) in ours.iter().zip(&whole) {
+                assert!((a - b).abs() < 1e-12, "{a} against {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_solve_with_no_camera_fixed_fits_as_well_and_leaves_the_whole_where_it_was() {
+        for seed in [3, 17, 2026] {
+            let (start_cameras, start_points, sightings) = shaken(seed, (8, 120), 0.5);
+            let rms = |cost: f64| (cost / sightings.len() as f64).sqrt();
+            let mut held = (start_cameras.clone(), start_points.clone());
+            let mut pinned = free(8, 50, None);
+            pinned.fixed[0] = true;
+            let held_cost = adjust(&mut held.0, &mut held.1, &sightings, &pinned);
+            let (mut cameras, mut points) = (start_cameras.clone(), start_points.clone());
+            let cost = adjust(&mut cameras, &mut points, &sightings, &free(8, 50, None));
+            // The same fit: turning, moving or scaling the whole changes no sighting.
+            assert!(
+                (rms(cost) - rms(held_cost)).abs() <= 1e-6 * rms(held_cost),
+                "{} against {}",
+                rms(cost),
+                rms(held_cost)
+            );
+            // The points' middle stays where it was; their spread grows only by what the
+            // sightings move each point, to second order.
+            let (was, was_spread) = middle_and_spread(&start_points);
+            let (now, now_spread) = middle_and_spread(&points);
+            assert!(
+                length(minus(now, was)) < 1e-12 * (1.0 + length(was)),
+                "{now:?} {was:?}"
+            );
+            assert!(
+                (now_spread / was_spread - 1.0).abs() < 5e-3,
+                "{now_spread} {was_spread}"
+            );
+            // Brought back to its first camera, it is the solve that held that camera, but for
+            // the size of everything about it.
+            let (mut back_cameras, mut back_points) = (start_cameras.clone(), start_points);
+            adjust(
+                &mut back_cameras,
+                &mut back_points,
+                &sightings,
+                &free(8, 50, Some(0)),
+            );
+            assert_eq!(back_cameras[0].view, start_cameras[0].view);
+            let centre = start_cameras[0].view.place;
+            let rays: Vec<(Vector, Vector)> = back_points
+                .iter()
+                .zip(&held.1)
+                .map(|(a, b)| (minus(*a, centre), minus(*b, centre)))
+                .collect();
+            let scale = rays.iter().map(|(a, b)| dot(*a, *b)).sum::<f64>()
+                / rays.iter().map(|(a, _)| dot(*a, *a)).sum::<f64>();
+            for (a, b) in &rays {
+                let off = length(minus(times(*a, scale), *b));
+                assert!(off < 1e-4 * length(*b), "{off}: {a:?} {b:?}");
+            }
+            for camera in &back_cameras {
+                let rtr = product(&transposed(&camera.view.turn), &camera.view.turn);
+                for r in 0..3 {
+                    for c in 0..3 {
+                        let target = if r == c { 1.0 } else { 0.0 };
+                        assert!((rtr[r][c] - target).abs() < 1e-12, "{rtr:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_camera_that_stays_is_not_moved_by_standing_another_back() {
+        let (start_cameras, start_points, sightings) = shaken(17, (8, 120), 0.5);
+        let mut held = free(8, 20, None);
+        held.fixed[3] = true;
+        let mut plain = (start_cameras.clone(), start_points.clone());
+        adjust(&mut plain.0, &mut plain.1, &sightings, &held);
+        held.back_to = Some(0);
+        let (mut cameras, mut points) = (start_cameras.clone(), start_points);
+        adjust(&mut cameras, &mut points, &sightings, &held);
+        assert_eq!(cameras[3].view, start_cameras[3].view);
+        for (camera, was) in cameras.iter().zip(&plain.0) {
+            assert_eq!(camera.view, was.view);
+        }
+        assert_eq!(points, plain.1);
+    }
+
+    #[test]
+    fn a_solve_with_no_camera_fixed_comes_out_the_same_every_time() {
+        let (start_cameras, start_points, sightings) = shaken(41, (20, 600), 1.0);
+        let run = || {
+            let (mut cameras, mut points) = (start_cameras.clone(), start_points.clone());
+            let cost = adjust(
+                &mut cameras,
+                &mut points,
+                &sightings,
+                &free(20, 20, Some(0)),
+            );
+            let mut bits = vec![cost.to_bits()];
+            for camera in &cameras {
+                bits.extend(camera.view.turn.iter().flatten().map(|v| v.to_bits()));
+                bits.extend(camera.view.place.iter().map(|v| v.to_bits()));
+            }
+            bits.extend(points.iter().flatten().map(|v| v.to_bits()));
+            bits
+        };
+        let first = run();
+        for _ in 0..3 {
+            assert!(run() == first);
+        }
     }
 
     /// Dense full-Hessian `(6C + 3P) × (6C + 3P)` LM reference solver on `SE(3)` for verifying
@@ -805,6 +1355,7 @@ mod tests {
             own_focals: false,
             fixed_points: false,
             fixed: vec![true, true, false, false, false, false, false, false],
+            back_to: None,
             huber: 2.0,
             iterations: 25,
         };
