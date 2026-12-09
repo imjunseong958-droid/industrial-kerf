@@ -253,12 +253,18 @@ impl<T: Real, const K: usize> Sub for Jet<T, K> {
     }
 }
 
+/// `da b + a db`: the tangent of `a b`, as `Dual * Dual` rounds it.
+#[inline(always)]
+fn product_rule<T: Real>(da: T, b: T, a: T, db: T) -> T {
+    da * b + a * db
+}
+
 impl<T: Real, const K: usize> Mul for Jet<T, K> {
     type Output = Self;
     #[inline(always)]
     fn mul(self, rhs: Self) -> Self {
         self.map_lanes(self.value * rhs.value, |i, g| {
-            g * rhs.value + self.value * rhs.grad[i]
+            product_rule(g, rhs.value, self.value, rhs.grad[i])
         })
     }
 }
