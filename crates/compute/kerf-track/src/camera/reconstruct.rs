@@ -238,6 +238,7 @@ impl Reconstruction {
                 own_focals: focal == Focal::Own,
                 fixed_points: false,
                 fixed,
+                back_to: None,
                 huber: seen.noise,
                 iterations,
             },
@@ -347,6 +348,7 @@ impl Reconstruction {
             own_focals: false,
             fixed_points: true,
             fixed: vec![false],
+            back_to: None,
             huber,
             iterations: 40,
         };
