@@ -39,7 +39,7 @@ use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::time::Instant;
 
-use kerf_geom::lie::Quat;
+use kerf_geom::lie::{Motor, Quat};
 use kerf_geom::linalg::symmetric_eigen_sweeps;
 
 use super::adjoint_fit::{
@@ -247,7 +247,7 @@ fn bend(
     let mut slots = Vec::with_capacity(count);
     let mut moves = Vec::with_capacity(if with_moves { count } else { 0 });
     for (corner, &at) in mesh.points.iter().enumerate() {
-        let (mut sum_r, mut sum_d) = ([0.0f64; 4], [0.0f64; 4]);
+        let mut sum = Motor::ZERO;
         let mut pivot: Option<Q> = None;
         let mut all = 0.0;
         let mut signed = [0.0f64; 4];
@@ -269,36 +269,32 @@ fn bend(
                 }
             };
             all += weight;
-            for i in 0..4 {
-                sum_r[i] += motor.r[i] * weight * sign;
-                sum_d[i] += motor.d[i] * weight * sign;
-            }
+            // `r w s` with `s = ±1` is `r (w s)` to the bit: a sign flip rounds nothing.
+            sum.add_scaled(
+                &Motor {
+                    r: motor.r,
+                    d: motor.d,
+                },
+                weight * sign,
+            );
             signed[slot] = weight * sign;
             if joint < handles.len() {
                 slot_of[slot] = joint as u16;
             }
         }
-        let length_sq = dot4(sum_r, sum_r);
-        if all <= 1e-9 || length_sq <= 1e-12 {
-            points.push(at);
-            slots.push([NO_HANDLE; 4]);
-            if with_moves {
-                moves.push([[0.0; 3]; 24]);
-            }
-            continue;
-        }
         // The sum taken back to a motion: `x = vec((r v r* + 2 d r*)) / |r|²`.
-        let carried = {
-            let turned = qmul(sum_r, pure(at));
-            [0, 1, 2, 3].map(|i| turned[i] + 2.0 * sum_d[i])
+        let blend = match sum.blend_with_jacobian(at) {
+            Some(blend) if all > 1e-9 => blend,
+            _ => {
+                points.push(at);
+                slots.push([NO_HANDLE; 4]);
+                if with_moves {
+                    moves.push([[0.0; 3]; 24]);
+                }
+                continue;
+            }
         };
-        let placed = qmul(carried, conj(sum_r));
-        let x = [
-            placed[1] / length_sq,
-            placed[2] / length_sq,
-            placed[3] / length_sq,
-        ];
-        points.push(x);
+        points.push(blend.point);
         slots.push(slot_of);
         if !with_moves {
             continue;
@@ -312,13 +308,7 @@ fn bend(
             for number in 0..6 {
                 let dr = motor.dr[number].map(|v| v * signed[slot]);
                 let dd = motor.dd[number].map(|v| v * signed[slot]);
-                let turned = qmul(dr, pure(at));
-                let d_carried = [0, 1, 2, 3].map(|i| turned[i] + 2.0 * dd[i]);
-                let a = qmul(d_carried, conj(sum_r));
-                let b = qmul(carried, conj(dr));
-                let d_length = 2.0 * dot4(sum_r, dr);
-                moved[6 * slot + number] =
-                    [1, 2, 3].map(|i| (a[i] + b[i] - x[i - 1] * d_length) / length_sq);
+                moved[6 * slot + number] = blend.jvp(dr, dd);
             }
         }
         moves.push(moved);
