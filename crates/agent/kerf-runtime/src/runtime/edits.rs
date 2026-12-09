@@ -58,7 +58,7 @@ impl Runtime {
     /// Apply `edit`, which writes `files` besides the document, leaving `proposals`.
     /// `accepted` is the index of the proposal the edit accepts, whose receipt keeps the
     /// state it leaves.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the fields of one edit request")]
     pub(super) fn apply_edit_request(
         &mut self,
         actor: &str,

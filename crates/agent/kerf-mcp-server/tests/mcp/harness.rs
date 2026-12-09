@@ -302,11 +302,11 @@ fn lists_the_tools_and_the_reference() {
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-    assert_eq!(names, ["look", "edit", "render", "make", "run"]);
+    assert_eq!(names, ["observe", "solve", "tx", "produce", "script"]);
     let agent = router.agent_tools();
     assert_eq!(
         agent.keys().collect::<Vec<_>>(),
-        ["edit", "look", "make", "render", "run"]
+        ["observe", "produce", "script", "solve", "tx"]
     );
     let unknown = error(&router, "synth", json!({}));
     assert_eq!(unknown["code"], "UNKNOWN_TOOL");
@@ -335,36 +335,56 @@ fn turn0_uses_progressive_disclosure_and_serves_skills_and_manuals_on_demand() {
     let directory = TempDir::new().unwrap();
     let router = router_on(directory.path(), None);
 
-    // On-demand skill listing & lookup via `look`.
-    let listed_skills = ok(&router, "look", json!({"skill": ""}));
+    // On-demand skill listing & lookup via `observe` `catalog`.
+    let listed_skills = ok(&router, "observe", json!({"op": "catalog", "skill": ""}));
     let skill_entries = listed_skills["skills"].as_array().unwrap();
     assert!(skill_entries.len() >= 10);
-    let loaded_skill = ok(&router, "look", json!({"skill": "proxy-scene"}));
+    let loaded_skill = ok(
+        &router,
+        "observe",
+        json!({"op": "catalog", "skill": "proxy-scene"}),
+    );
     assert_eq!(loaded_skill["skill"], "proxy-scene");
     assert!(loaded_skill["body"].as_str().unwrap().len() > 1000);
-    let bad_skill = error(&router, "look", json!({"skill": "no-such-skill"}));
+    let bad_skill = error(
+        &router,
+        "observe",
+        json!({"op": "catalog", "skill": "no-such-skill"}),
+    );
     assert_eq!(bad_skill["code"], "INVALID_ARGUMENTS");
 
-    // On-demand help topic listing & lookup via `look`.
-    let listed_help = ok(&router, "look", json!({"help": ""}));
+    // On-demand help topic listing & lookup via `observe` `catalog`.
+    let listed_help = ok(&router, "observe", json!({"op": "catalog", "help": ""}));
     let topics = listed_help["topics"].as_array().unwrap();
     assert!(topics.iter().any(|t| t["topic"] == "cuts"));
     assert!(topics.iter().any(|t| t["topic"] == "python"));
     assert!(topics.iter().any(|t| t["topic"] == "kernel"));
     assert!(topics.iter().any(|t| t["topic"] == "reference"));
     assert!(topics.iter().all(|t| t["topic"] != "synth"));
-    let cuts_doc = ok(&router, "look", json!({"help": "cuts"}));
+    let cuts_doc = ok(&router, "observe", json!({"op": "catalog", "help": "cuts"}));
     assert!(cuts_doc["body"].as_str().unwrap().contains("fadesInSound"));
-    let kernel_doc = ok(&router, "look", json!({"help": "kernel"}));
+    let kernel_doc = ok(
+        &router,
+        "observe",
+        json!({"op": "catalog", "help": "kernel"}),
+    );
     let kernel_body = kernel_doc["body"].as_str().unwrap();
     assert!(kernel_body.contains("sample(color|a|b|aux|depth|normal|velocity|ids, uv)"));
     assert!(kernel_body.contains("for i in 0..8"));
-    let full_ref = ok(&router, "look", json!({"help": "reference"}));
+    let full_ref = ok(
+        &router,
+        "observe",
+        json!({"op": "catalog", "help": "reference"}),
+    );
     assert!(full_ref["body"]
         .as_str()
         .unwrap()
         .contains("`kernel.transition@1`"));
-    let bad_help = error(&router, "look", json!({"help": "no-such-topic"}));
+    let bad_help = error(
+        &router,
+        "observe",
+        json!({"op": "catalog", "help": "no-such-topic"}),
+    );
     assert_eq!(bad_help["code"], "INVALID_ARGUMENTS");
 
     // MCP initialize + tools/list Turn-0 payload stays well below 48 KiB (< 25% of 192 KiB).
@@ -1936,8 +1956,8 @@ fn a_stale_proposal_is_brought_forward_as_its_next_version() {
     let context = kerf_mcp::harness::context(router.runtime()).unwrap();
     assert!(
         context.contains(
-            "The project has changed since, so the user cannot accept it: bring it forward \
-             with `edit` and its id as `forward`, or `revise` it."
+            "The project has changed since, so the user cannot accept it: bring it \
+             forward with `tx` `mode: \"forward\"` and its id, or `revise` it."
         ),
         "{context}"
     );
@@ -3932,7 +3952,7 @@ fn what_would_refuse_a_making_is_said_before_anyone_is_asked_to_make_it() {
     let unmade = ok(&router, "look", json!({"media": "m9"}));
     assert_eq!(
         unmade["analysis"],
-        "unavailable: `shots/open.mp4` is not made yet; `make` makes it from its steps (`kerf make m9` where the person is asked)"
+        "unavailable: `shots/open.mp4` is not made yet; `produce` `make` makes it from its steps (`kerf make m9` where the person is asked)"
     );
     drop(directory);
 }
@@ -4645,7 +4665,7 @@ fn look_says_what_stands_on_what_and_its_line_sets_a_clip_down() {
     assert_eq!(notes.len(), 1, "{staged}");
     let note = notes[0].as_str().unwrap();
     assert!(
-        note.starts_with("in sequence `s1`, on its first, middle, and last frame, `crate` floats 0.009 over `road`, `post` is sunk 0.042 in `road`, `sign` goes through `wall`, in frame heights: `look` with `stands`"),
+        note.starts_with("in sequence `s1`, on its first, middle, and last frame, `crate` floats 0.009 over `road`, `post` is sunk 0.042 in `road`, `sign` goes through `wall`, in frame heights: `observe` `measure` with `stands`"),
         "{note}"
     );
     assert!(!note.contains("ball"), "{note}");
@@ -5648,14 +5668,18 @@ fn an_agent_adds_to_the_cast_and_asks_for_several_takes() {
     assert!(twice["message"]
         .as_str()
         .is_some_and(|message| message.contains("has a cast `Ada` already")));
-    // Alone, lines for ones it has not are written, with no proposal.
+    // Alone, lines for ones it has not are a proposal of their own, which writes the file
+    // when it is accepted.
     let alone = ok(
         &router,
         "edit",
         json!({"cast": ["cast lamp \"a lamp room\""]}),
     );
-    assert_eq!(alone["status"], "written", "{alone}");
+    assert_eq!(alone["status"], "accepted", "{alone}");
     assert_eq!(alone["cast"], json!(["cast lamp"]));
+    assert!(std::fs::read_to_string(dir.join("cast.kerfcast"))
+        .unwrap()
+        .contains("cast lamp \"a lamp room\""));
 
     // Several takes are asked of the person as one making of that many.
     let asked = ok(&router, "make", json!({"media": "m9", "rolls": 3}));
@@ -6643,8 +6667,8 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
     );
 
     /// Reactive multi-turn agent driver: parses actual MCP tool results from `request.messages`
-    /// and feeds real returned scripts (`autoBlock.script`, `cameraPath.script`, `refs.recipeArgs`)
-    /// into subsequent `edit` calls.
+    /// and feeds what `solve` returned (`autoBlock`'s patch and files, `cameraPath`'s patch,
+    /// `refs.recipeArgs`) into the `tx` calls that stage and accept it.
     struct ProxySceneAgent {
         turn: AtomicUsize,
     }
@@ -6686,21 +6710,21 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
                 "system prompt must advertise proxy-scene autoBlock workflow"
             );
             let step = self.turn.fetch_add(1, Ordering::SeqCst);
+            let use_tool = |id: &str, name: &str, input: Value| json!({"type": "tool_use", "id": id, "name": name, "input": input});
             let (stop_reason, content) = match step {
                 0 => (
                     "tool_use",
                     vec![
-                        json!({
-                            "type": "tool_use",
-                            "id": "call_media",
-                            "name": "look",
-                            "input": {"media": "m1"}
-                        }),
-                        json!({
-                            "type": "tool_use",
-                            "id": "call_autoblock",
-                            "name": "look",
-                            "input": {
+                        use_tool("call_state", "observe", json!({"op": "state"})),
+                        use_tool(
+                            "call_media",
+                            "observe",
+                            json!({"op": "measure", "media": "m1"}),
+                        ),
+                        use_tool(
+                            "call_autoblock",
+                            "solve",
+                            json!({
                                 "proxy": {
                                     "autoBlock": {
                                         "kind": "car",
@@ -6713,52 +6737,81 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
                                         "trustOut": "guides/trust.mp4"
                                     }
                                 }
-                            }
-                        }),
+                            }),
+                        ),
                     ],
                 ),
+                // What `solve` found is staged as one transaction, with the files it wrote.
                 1 => {
+                    let state = last_tool_json(request, "call_state").expect("state JSON");
                     let ab =
                         last_tool_json(request, "call_autoblock").expect("autoBlock JSON result");
-                    let block_script = ab["autoBlock"]["script"]
-                        .as_str()
-                        .expect("autoBlock returned script")
-                        .to_owned();
+                    assert!(
+                        ab["patch"][0]["script"].as_str().is_some(),
+                        "autoBlock returned a patch: {ab}"
+                    );
+                    let attachments: Vec<Value> = ab["cas_artifacts"]
+                        .as_array()
+                        .expect("autoBlock named the files it wrote")
+                        .iter()
+                        .map(|artifact| json!({"path": artifact["path"], "from": artifact["from"]}))
+                        .collect();
+                    (
+                        "tool_use",
+                        vec![use_tool(
+                            "call_stage_proxy",
+                            "tx",
+                            json!({
+                                "baseRevision": state["revision"],
+                                "attachments": attachments,
+                                "ops": ab["patch"],
+                            }),
+                        )],
+                    )
+                }
+                2 => {
+                    let staged = last_tool_json(request, "call_stage_proxy").expect("tx JSON");
                     (
                         "tool_use",
                         vec![
-                            json!({
-                                "type": "tool_use",
-                                "id": "call_edit_proxy",
-                                "name": "edit",
-                                "input": {"script": block_script}
-                            }),
-                            json!({
-                                "type": "tool_use",
-                                "id": "call_orbit",
-                                "name": "look",
-                                "input": {
+                            use_tool(
+                                "call_accept_proxy",
+                                "tx",
+                                json!({
+                                    "baseRevision": staged["revision"],
+                                    "mode": "accept",
+                                    "proposal": staged["proposal"],
+                                }),
+                            ),
+                            use_tool(
+                                "call_orbit",
+                                "solve",
+                                json!({
                                     "direct": {
                                         "cameraPath": "orbit",
                                         "degrees": 20.0,
                                         "focusDepth": 2.5
                                     }
-                                }
-                            }),
-                            json!({
-                                "type": "tool_use",
-                                "id": "call_refs",
-                                "name": "look",
-                                "input": {"proxy": {"refs": 3, "media": "footage.mp4"}}
-                            }),
+                                }),
+                            ),
+                            use_tool(
+                                "call_refs",
+                                "solve",
+                                json!({"proxy": {"refs": 3, "media": "footage.mp4"}}),
+                            ),
                         ],
                     )
                 }
-                2 => {
+                3 => {
+                    let accepted =
+                        last_tool_json(request, "call_accept_proxy").expect("accept JSON");
+                    assert_eq!(accepted["status"], "accepted", "{accepted}");
                     let orbit = last_tool_json(request, "call_orbit").expect("orbit JSON");
-                    let cam_script = orbit["script"].as_str().expect("cameraPath script");
+                    let cam_script = orbit["patch"][0]["script"]
+                        .as_str()
+                        .expect("cameraPath script");
                     let refs = last_tool_json(request, "call_refs").expect("refs JSON");
-                    let recipe_args = refs["refs"]["recipeArgs"]
+                    let recipe_args = refs["metrics"]["refs"]["recipeArgs"]
                         .as_str()
                         .expect("refs recipeArgs");
                     assert!(
@@ -6773,12 +6826,29 @@ fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render(
                     );
                     (
                         "tool_use",
-                        vec![json!({
-                            "type": "tool_use",
-                            "id": "call_edit_final",
-                            "name": "edit",
-                            "input": {"script": final_script}
-                        })],
+                        vec![use_tool(
+                            "call_stage_final",
+                            "tx",
+                            json!({
+                                "baseRevision": accepted["revision"],
+                                "ops": [{"op": "script", "script": final_script}],
+                            }),
+                        )],
+                    )
+                }
+                4 => {
+                    let staged = last_tool_json(request, "call_stage_final").expect("tx JSON");
+                    (
+                        "tool_use",
+                        vec![use_tool(
+                            "call_accept_final",
+                            "tx",
+                            json!({
+                                "baseRevision": staged["revision"],
+                                "mode": "accept",
+                                "proposal": staged["proposal"],
+                            }),
+                        )],
                     )
                 }
                 _ => (
@@ -8249,27 +8319,29 @@ fn tool_schemas_are_openai_compatible_and_advertise_3d_4d_features() {
         "legacy `synth` tool must not be exposed"
     );
 
-    let look = tools.iter().find(|t| t.name == "look").unwrap();
-    let look_props = &look.input_schema["properties"];
-    let pass_enum = look_props["pass"]["enum"]
+    let observe = tools.iter().find(|t| t.name == "observe").unwrap();
+    let observe_props = &observe.input_schema["properties"];
+    let pass_enum = observe_props["pass"]["enum"]
         .as_array()
-        .expect("look.pass enum");
+        .expect("observe.pass enum");
     for expected in [
         "picture", "clay", "depth", "relative", "normals", "motion", "ids",
     ] {
         assert!(
             pass_enum.iter().any(|v| v == expected),
-            "look.pass missing `{expected}`: {pass_enum:?}"
+            "observe.pass missing `{expected}`: {pass_enum:?}"
         );
     }
-    assert!(look_props["fit"]["properties"]["clip"].is_object());
-    assert!(look_props["trackCamera"]["properties"]["backgroundOnly"].is_object());
+    let solve = tools.iter().find(|t| t.name == "solve").unwrap();
+    let solve_props = &solve.input_schema["properties"];
+    assert!(solve_props["fit"]["properties"]["clip"].is_object());
+    assert!(solve_props["trackCamera"]["properties"]["backgroundOnly"].is_object());
 
-    let render = tools.iter().find(|t| t.name == "render").unwrap();
-    assert!(render.input_schema["properties"]["bundle"]["properties"]["cleanPlate"].is_object());
+    let produce = tools.iter().find(|t| t.name == "produce").unwrap();
+    let produce_props = &produce.input_schema["properties"];
+    assert!(produce_props["bundle"]["properties"]["cleanPlate"].is_object());
 
-    let make = tools.iter().find(|t| t.name == "make").unwrap();
-    let preview_props = &make.input_schema["properties"]["preview"]["properties"];
+    let preview_props = &produce_props["preview"]["properties"];
     assert!(preview_props["still"].is_object());
     assert!(preview_props["bgPreserve"].is_object());
     assert!(preview_props["cleanPlate"].is_object());
@@ -9296,14 +9368,17 @@ fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
 
     // Strict invariant: top-level MCP tool list stays locked to the 5 harness tools.
     let tool_names: Vec<String> = router.list_tools().into_iter().map(|t| t.name).collect();
-    assert_eq!(tool_names, vec!["look", "edit", "render", "make", "run"]);
-    let look_tool = router
+    assert_eq!(
+        tool_names,
+        vec!["observe", "solve", "tx", "produce", "script"]
+    );
+    let observe_tool = router
         .list_tools()
         .into_iter()
-        .find(|t| t.name == "look")
+        .find(|t| t.name == "observe")
         .unwrap();
     assert_eq!(
-        look_tool.input_schema["properties"]["world"]["type"],
+        observe_tool.input_schema["properties"]["world"]["type"],
         json!("boolean")
     );
 
@@ -9567,15 +9642,29 @@ fn run_keeps_a_python_script_and_runs_it_with_the_sdk_only_in_auto() {
     let call = json!({"script": script, "name": "prop", "args": ["crate"]});
     let prop = dir.path().join("assets/prop.glb");
 
-    // Asking first: the script is kept for the person, and nothing has run.
-    let asked = ok(&router, "run", call.clone());
+    // Asking first: nothing is written into the project and nothing has run, until the
+    // person's own `/run` keeps it in `scripts/` and runs it.
+    let asked = ok(&router, "script", call.clone());
     assert_eq!(asked["status"], "asked", "{asked}");
     assert_eq!(asked["script"], "scripts/prop.py");
+    assert!(
+        !dir.path().join("scripts").exists(),
+        "a script was written before the person's say"
+    );
+    assert!(!prop.exists(), "a script ran without the person's say");
+    let request = kerf_mcp::script::person_request(dir.path(), "scripts/prop.py")
+        .expect("what the person sends to run it");
+    let person = kerf_mcp::script::asked_by_person(&request).unwrap();
+    kerf_mcp::script::run_for_person(
+        dir.path(),
+        person,
+        &kerf_mcp::script::CancellationToken::new(),
+    )
+    .unwrap();
     assert_eq!(
         std::fs::read_to_string(dir.path().join("scripts/prop.py")).unwrap(),
         script
     );
-    assert!(!prop.exists(), "a script ran without the person's say");
 
     // On its own: it runs in the project folder with the SDK, and says what it made.
     router.set_permissions(Some(Permissions {
@@ -9690,47 +9779,38 @@ fn wave3b_agent_4d_sovereignty_world_pick_handles_stage_and_schema_docs() {
     );
     let (dir, router) = open_test_doc(doc);
 
-    // 1. Nested JSON Schema fields carry concise descriptions for every 4D solver & tool.
+    // 1. Nested JSON Schema fields carry concise descriptions for every 4D solver & tool;
+    //    `solve` offers no `stage`, since what it finds is staged with `tx`.
     let tools = router.list_tools();
-    let look_props = &tools
-        .iter()
-        .find(|t| t.name == "look")
-        .unwrap()
-        .input_schema["properties"];
+    let props_of = |name: &str| {
+        tools.iter().find(|t| t.name == name).unwrap().input_schema["properties"].clone()
+    };
+    let observe_props = props_of("observe");
     assert!(
-        look_props["pick"]["properties"]["x"]["description"]
+        observe_props["pick"]["properties"]["x"]["description"]
             .as_str()
             .is_some_and(|s| !s.is_empty()),
         "pick.x must have a description"
     );
+    let solve_props = props_of("solve");
+    for solver in ["fit", "trackCamera", "direct", "mesh"] {
+        assert!(
+            solve_props[solver]["properties"]["stage"].is_null(),
+            "solve.{solver} offers no stage"
+        );
+    }
     assert!(
-        look_props["fit"]["properties"]["stage"]["description"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty()),
-        "fit.stage must have a description"
-    );
-    assert!(
-        look_props["trackCamera"]["properties"]["stage"]["description"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty()),
-        "trackCamera.stage must have a description"
-    );
-    assert!(
-        look_props["mesh"]["properties"]["handles"]["description"]
+        solve_props["mesh"]["properties"]["handles"]["description"]
             .as_str()
             .is_some_and(|s| !s.is_empty()),
         "mesh.handles must have a description"
     );
-    let make_props = &tools
-        .iter()
-        .find(|t| t.name == "make")
-        .unwrap()
-        .input_schema["properties"];
+    let produce_props = props_of("produce");
     assert!(
-        make_props["preview"]["properties"]["media"]["description"]
+        produce_props["preview"]["properties"]["media"]["description"]
             .as_str()
             .is_some_and(|s| !s.is_empty()),
-        "make.preview.media must have a description"
+        "produce.preview.media must have a description"
     );
 
     // 2. `look(world=true)` supports `at`, `sequence`, and `proposal`.
@@ -10356,4 +10436,453 @@ fn proxy_vdtm_project_and_bundle_projected_trust_mcp_roundtrip() {
         }),
     );
     assert_eq!(bad_dims["code"], "INVALID_ARGUMENTS", "{bad_dims}");
+}
+
+/// Every file of the project folder `dir` and what it holds, but under `skipped` prefixes. The
+/// ids an undo retires (`retired=`) are left out of the document: an id once used is never
+/// used again, so a document undone to says them where the one before it did not.
+fn folder_files(dir: &Path, skipped: &[&str]) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(
+        root: &Path,
+        at: &Path,
+        skipped: &[&str],
+        found: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        for entry in std::fs::read_dir(at).unwrap().flatten() {
+            let path = entry.path();
+            let name = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if skipped.iter().any(|skip| name.starts_with(skip)) {
+                continue;
+            }
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                walk(root, &path, skipped, found);
+            } else if kind.is_file() {
+                let mut bytes = std::fs::read(&path).unwrap();
+                if name == "project.kerf" {
+                    let text = String::from_utf8(bytes).unwrap();
+                    bytes = text
+                        .split('\n')
+                        .map(|line| {
+                            line.split(' ')
+                                .filter(|word| !word.starts_with("retired="))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .into_bytes();
+                }
+                found.insert(name, bytes);
+            }
+        }
+    }
+    let mut found = std::collections::BTreeMap::new();
+    walk(dir, dir, skipped, &mut found);
+    found
+}
+
+/// What the project's journal records of document changes, each its `change`.
+fn changes_journaled(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join(".kerf-runtime.journal"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|record| !record["change"].is_null())
+        .map(|record| record["change"].clone())
+        .collect()
+}
+
+/// A 3D scene of generated clips: a floor, a back wall, a crate, a card.
+fn scene_document(crate_x: f64) -> String {
+    format!(
+        "kerf 1\nproject name=\"match\"\nsequence s1 rate=12 size=320x180\n  \
+         track V1 video\n    clip floor gen=shape@1 at=0f dur=12f\n      \
+         set width=8 height=16 fill=#4a6a3a three_d=true rotate_x=90 y=0.5 z=5\n  \
+         track V2 video\n    clip back gen=shape@1 at=0f dur=12f\n      \
+         set width=10 height=5 fill=#33557a three_d=true y=-1.5 z=9\n  \
+         track V3 video\n    clip crate gen=mesh@1 at=0f dur=12f\n      \
+         set kind=box width=0.4 height=0.4 length=0.4 color=#c84020 x={crate_x} y=0.3 z=2.5\n  \
+         track V4 video\n    clip card gen=shape@1 at=0f dur=12f\n      \
+         set width=0.8 height=0.8 fill=#e0d040 three_d=true x=-0.25 y=-0.3 z=1.5\n"
+    )
+}
+
+fn scene_router(dir: &Path) -> KerfMcpRouter {
+    std::fs::write(dir.join("project.kerf"), scene_document(0.0)).unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    router_on(dir, Some(&kerfd))
+}
+
+/// The folder as a person sees it: not kerfd's own files, its content store, or the cache.
+const KEPT_APART: &[&str] = &[".kerf-runtime", ".kerf/cas", ".kerf/cache"];
+
+/// `tx`: a timeline cut, a 3D pose, a light, a kernel, the cast, and an attached file, as one
+/// proposal, accepted as one journal record that writes the files too; undo takes all of it
+/// back, the files included, and redo puts it all again.
+#[test]
+fn a_transaction_is_one_proposal_one_record_and_one_undo() {
+    use kerf_mcp::permissions::{Mode, Permissions};
+    let dir = TempDir::new().unwrap();
+    let router = scene_router(dir.path());
+    let state = ok(&router, "observe", json!({"op": "state"}));
+    let revision = state["revision"].as_u64().unwrap();
+    let before = folder_files(dir.path(), KEPT_APART);
+    let note = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"a note\n");
+    let staged = ok(
+        &router,
+        "tx",
+        json!({
+            "baseRevision": revision,
+            "attachments": [{"path": "assets/note.txt", "base64": note}],
+            "ops": [
+                {"op": "split", "clip": "back", "at": 6, "tail": "back2"},
+                {"op": "set-pose", "clip": "crate", "position": [0.1, 0.3, 2.5],
+                 "keys": [{"at": "0f", "rotation": [0, 0, 0]}, {"at": "11f", "rotation": [0, 90, 0]}]},
+                {"op": "add-track", "kind": "video", "id": "L1"},
+                {"op": "upsert-light", "clip": "sun", "track": "L1", "at": "0f", "dur": "12f",
+                 "kind": "directional", "intensity": 1.5, "position": [0, -2, 1]},
+                {"op": "upsert-kernel", "clip": "back2", "params": {"stdlib": "grade.cdl"}},
+                {"op": "set-cast", "lines": ["cast Ada \"an old keeper\""]},
+            ],
+        }),
+    );
+    assert_eq!(staged["status"], "awaiting_review", "{staged}");
+    let proposal = staged["proposal"].as_str().unwrap().to_owned();
+    for clip in ["back", "back2", "crate", "sun"] {
+        assert!(
+            staged["targets"]["clips"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(clip)),
+            "{clip}: {staged}"
+        );
+    }
+    assert_eq!(
+        staged["detail"]["files"],
+        json!(["assets/note.txt", "cast.kerfcast"]),
+        "{staged}"
+    );
+    // Staged, it writes nothing, and the state says what it would.
+    assert_eq!(folder_files(dir.path(), KEPT_APART), before);
+    let seen = ok(&router, "observe", json!({"op": "state"}));
+    assert_eq!(seen["proposals"][0]["id"], proposal.as_str(), "{seen}");
+    assert_eq!(
+        seen["proposals"][0]["files"],
+        json!(["assets/note.txt", "cast.kerfcast"])
+    );
+    let seen = ok(
+        &router,
+        "observe",
+        json!({"op": "state", "proposal": proposal, "at": ["0f", "8f"], "clips": ["sun"]}),
+    );
+    assert_eq!(seen["frames"][1]["clips"][0], "sun", "{seen}");
+    assert!(
+        seen["clips"]["sun"]
+            .as_str()
+            .unwrap()
+            .contains("gen=light@1"),
+        "{seen}"
+    );
+
+    // What only the person may do waits for their leave.
+    let refused = error(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "mode": "accept", "proposal": proposal}),
+    );
+    assert_eq!(refused["code"], "PERMISSIONS", "{refused}");
+    router.set_permissions(Some(Permissions {
+        mode: Mode::AcceptEdits,
+        ..Permissions::default()
+    }));
+    let records = changes_journaled(dir.path()).len();
+    let accepted = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "mode": "accept", "proposal": proposal}),
+    );
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    let journaled = changes_journaled(dir.path());
+    assert_eq!(
+        journaled.len(),
+        records + 1,
+        "one record for the transaction"
+    );
+    let paths: Vec<&str> = journaled[records]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["assets/note.txt", "cast.kerfcast"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("cast.kerfcast")).unwrap(),
+        "kerf-cast 1\ncast Ada \"an old keeper\"\n"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("assets/note.txt")).unwrap(),
+        b"a note\n"
+    );
+    let after = folder_files(dir.path(), KEPT_APART);
+
+    // A transaction written on a revision since gone is refused, and changes nothing.
+    let stale = error(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["card"]}]}),
+    );
+    assert_eq!(stale["code"], "REVISION_CONFLICT", "{stale}");
+
+    let revision = accepted["revision"].as_u64().unwrap();
+    let undone = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "mode": "undo"}),
+    );
+    assert_eq!(undone["status"], "undone", "{undone}");
+    assert_eq!(folder_files(dir.path(), KEPT_APART), before);
+    let revision = undone["revision"].as_u64().unwrap();
+    let redone = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision, "mode": "redo"}),
+    );
+    assert_eq!(redone["status"], "redone", "{redone}");
+    assert_eq!(folder_files(dir.path(), KEPT_APART), after);
+}
+
+/// A transaction one op of which is refused stages nothing and writes nothing, and says which.
+#[test]
+fn a_transaction_with_one_refused_op_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let router = scene_router(dir.path());
+    let revision = ok(&router, "observe", json!({"op": "state"}))["revision"]
+        .as_u64()
+        .unwrap();
+    let before = folder_files(dir.path(), &[".kerf-runtime"]);
+    let refused = error(
+        &router,
+        "tx",
+        json!({
+            "baseRevision": revision,
+            "attachments": [{"path": "assets/x.txt", "base64": "eA=="}],
+            "ops": [
+                {"op": "split", "clip": "back", "at": 6},
+                {"op": "set-cast", "lines": ["cast Bo \"a boy\""]},
+                {"op": "set-pose", "clip": "nobody", "scale": 2},
+            ],
+        }),
+    );
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("ops[2] (`set-pose`)"),
+        "{refused}"
+    );
+    let state = ok(&router, "observe", json!({"op": "state"}));
+    assert_eq!(state["revision"], revision);
+    assert_eq!(state["proposals"], json!([]));
+    let mut after = folder_files(dir.path(), &[".kerf-runtime"]);
+    // Bytes kept in the content store for files that were to be written are no file of the
+    // project's, and nothing names them: the store forgets them with the next change.
+    after.retain(|name, _| !name.starts_with(".kerf/cas/"));
+    assert_eq!(after, before);
+    assert!(!dir.path().join("cast.kerfcast").exists());
+}
+
+/// `observe` and `solve` change nothing of the project folder but its cache: not the document,
+/// not a file, not the journal. What a solver would write elsewhere is written to the cache
+/// and named for a `tx` to attach, and what it finds is a patch a `tx` takes as it is.
+#[test]
+fn observing_and_solving_leave_the_project_folder_as_it_was() {
+    if !ffmpeg_available() {
+        eprintln!("skipping: ffmpeg is not installed");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let truth = kerf_lang::parse_document(&scene_document(0.2), kerf_model::Catalog::builtin())
+        .unwrap()
+        .project;
+    kerf_engine::render::still::write_guide_mp4(
+        &truth,
+        Some("s1"),
+        kerf_compose::Pass::Picture,
+        (320, 180),
+        12,
+        12,
+        &dir.path().join("ref.mp4"),
+    )
+    .unwrap();
+    let router = scene_router(dir.path());
+    let revision = ok(&router, "observe", json!({"op": "state"}))["revision"]
+        .as_u64()
+        .unwrap();
+    let before = folder_files(dir.path(), &[".kerf/cache/"]);
+    let reads = [
+        (
+            "observe",
+            json!({"op": "state", "include": ["document", "clips", "world", "cast", "toMake"], "at": ["0f", "6f"]}),
+        ),
+        (
+            "observe",
+            json!({"op": "frame", "at": ["6f"], "width": 160}),
+        ),
+        (
+            "observe",
+            json!({"op": "frame", "sheet": 2, "width": 160, "pass": "depth"}),
+        ),
+        (
+            "observe",
+            json!({"op": "measure", "scopes": true, "at": ["6f"]}),
+        ),
+        (
+            "observe",
+            json!({"op": "measure", "shows": true, "at": ["6f"]}),
+        ),
+        ("observe", json!({"op": "measure", "stands": true})),
+        (
+            "observe",
+            json!({"op": "measure", "world": true, "at": ["6f"]}),
+        ),
+        (
+            "observe",
+            json!({"op": "measure", "pick": {"x": 0.5, "y": 0.5, "at": "0f"}}),
+        ),
+        ("observe", json!({"op": "measure", "flicker": true})),
+        ("observe", json!({"op": "catalog", "help": "tx"})),
+        ("observe", json!({"op": "catalog", "effects": "glow"})),
+        ("observe", json!({"op": "catalog", "effect": "kernel.fx"})),
+        ("observe", json!({"op": "catalog", "skill": ""})),
+        ("observe", json!({"op": "catalog", "file": "."})),
+        ("observe", json!({"op": "catalog", "presets": true})),
+        ("solve", json!({"proxy": {"coverage": true}})),
+        ("solve", json!({"proxy": {"horizon": true}})),
+        (
+            "solve",
+            json!({"proxy": {"compare": {"reference": "ref.mp4", "at": ["0f", "6f"], "weigh": ["card"], "overlay": "overlay.png"}}}),
+        ),
+        (
+            "solve",
+            json!({"proxy": {"fitScene": {"reference": "ref.mp4", "at": ["0f", "6f", "11f"], "numbers": [{"clip": "crate", "params": ["x"]}], "overlay": "fit.png"}}}),
+        ),
+    ];
+    let mut fitted = Value::Null;
+    for (tool, arguments) in reads {
+        let read = ok(&router, tool, arguments.clone());
+        assert_eq!(
+            folder_files(dir.path(), &[".kerf/cache/"]),
+            before,
+            "{tool} {arguments} changed the project folder"
+        );
+        if arguments["proxy"]["fitScene"].is_object() {
+            fitted = read;
+        }
+    }
+    // A solver stages nothing.
+    let staged = error(
+        &router,
+        "solve",
+        json!({"proxy": {"stage": true, "fitScene": {"reference": "ref.mp4", "at": ["0f"], "numbers": [{"clip": "crate", "params": ["x"]}]}}}),
+    );
+    assert_eq!(staged["code"], "INVALID_ARGUMENTS", "{staged}");
+    // What it found is a patch, its picture is in the cache, and a `tx` takes both.
+    assert!(
+        fitted["patch"][0]["script"]
+            .as_str()
+            .is_some_and(|script| script.starts_with("set crate x=")),
+        "{fitted}"
+    );
+    let artifact = &fitted["cas_artifacts"][0];
+    assert_eq!(artifact["path"], "fit.png", "{fitted}");
+    assert!(dir
+        .path()
+        .join(artifact["from"].as_str().unwrap())
+        .is_file());
+    let staged = ok(
+        &router,
+        "tx",
+        json!({
+            "baseRevision": revision,
+            "ops": fitted["patch"],
+            "attachments": [{"path": "looks/fit.png", "from": artifact["from"]}],
+        }),
+    );
+    assert_eq!(staged["status"], "awaiting_review", "{staged}");
+    assert_eq!(staged["targets"]["clips"], json!(["crate"]), "{staged}");
+}
+
+/// `observe` `state` says the project in at most 4 KiB however much of it there is, and says
+/// what it left out.
+#[test]
+fn the_state_of_a_large_project_stays_within_four_kib() {
+    let dir = TempDir::new().unwrap();
+    let mut document = String::from(
+        "kerf 1\nproject name=\"many\"\nsequence s1 rate=24 size=320x180\n  track V1 video\n",
+    );
+    for index in 0..400 {
+        document.push_str(&format!(
+            "    clip c{index} gen=shape@1 at={}f dur=10f\n      set width=1 height=1 fill=#336699\n",
+            index * 10
+        ));
+    }
+    std::fs::write(dir.path().join("project.kerf"), document).unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    let at: Vec<String> = (0..8).map(|index| format!("{}f", index * 500)).collect();
+    let state = ok(
+        &router,
+        "observe",
+        json!({"op": "state", "include": ["clips"], "at": at}),
+    );
+    let bytes = serde_json::to_vec(&state).unwrap().len();
+    assert!(bytes <= 4096, "{bytes} bytes");
+    assert!(state["omitted"]["clips"].as_u64().unwrap() > 300, "{state}");
+    assert_eq!(state["frames"][1]["clips"], json!(["c50"]), "{state}");
+}
+
+/// `tools/list` describes a field two deep; deeper it says types alone, and the whole schema
+/// of any field is `observe` `catalog` `help: "<tool>.<field>"`.
+#[test]
+fn a_fields_whole_schema_is_read_on_demand() {
+    let directory = TempDir::new().unwrap();
+    let router = router_on(directory.path(), None);
+    let listed = router
+        .list_tools()
+        .into_iter()
+        .find(|tool| tool.name == "solve")
+        .unwrap();
+    let fit_scene = &listed.input_schema["properties"]["proxy"]["properties"]["fitScene"];
+    assert!(fit_scene["description"].is_string(), "{fit_scene}");
+    assert_eq!(fit_scene["properties"]["numbers"], json!({"type": "array"}));
+    let whole = ok(
+        &router,
+        "observe",
+        json!({"op": "catalog", "help": "solve.proxy.fitScene"}),
+    );
+    assert_eq!(whole["field"], "solve.proxy.fitScene");
+    let numbers = &whole["schema"]["properties"]["numbers"];
+    assert!(
+        numbers["items"]["properties"]["clip"].is_object(),
+        "{whole}"
+    );
+    // A transaction's op fields are reached through its `ops`.
+    let keys = ok(
+        &router,
+        "observe",
+        json!({"op": "catalog", "help": "tx.ops.keys"}),
+    );
+    assert!(
+        keys["schema"]["items"]["properties"]["at"].is_object(),
+        "{keys}"
+    );
+    for wrong in ["solve.nothing", "look.proxy"] {
+        let refused = error(&router, "observe", json!({"op": "catalog", "help": wrong}));
+        assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{wrong}: {refused}");
+    }
 }

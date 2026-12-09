@@ -8,8 +8,11 @@ use super::{diagnostics, not_pending, operation_key, parse};
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_lang::{apply_script, apply_script_with, print_document, PrintOptions};
 use kerf_model::{MissingKind, Project};
-use kerf_runtime::{Author, AuthorKind, CachedFacts, ErrorCode, ProposalEntry, StateSnapshot};
+use kerf_runtime::{
+    Author, AuthorKind, CachedFacts, ErrorCode, FileChange, ProposalEntry, StateSnapshot,
+};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 impl KerfMcpRouter {
     pub(crate) fn edit(&self, arguments: Value) -> Result<Value, McpError> {
@@ -38,7 +41,7 @@ impl KerfMcpRouter {
     }
 
     /// Run the edit `input` asks for; `alone` where it was given no other argument.
-    fn run_edit(&self, input: EditInput, alone: bool) -> Result<Value, McpError> {
+    pub(super) fn run_edit(&self, input: EditInput, alone: bool) -> Result<Value, McpError> {
         if let Some(id) = &input.forward {
             if !alone {
                 return Err(McpError::new(
@@ -95,27 +98,35 @@ impl KerfMcpRouter {
                 apply_script_with(&before, &catalog, &facts, &source_script).map_err(refused)?;
         }
         // Who and what the edit's steps show that the project has not said yet is added to its
-        // cast file, which asks for no shot again; one it has is the person's to change.
+        // cast file, which asks for no shot again; one it has is the person's to change. The
+        // file is written with the proposal, when it is accepted, and undo takes it back.
+        let mut files = input.files.clone();
         let cast_added = if input.cast.is_empty() {
             Vec::new()
         } else {
-            kerf_engine::recipe::cast::Cast::add(&self.dir, &input.cast)
-                .map_err(|error| McpError::new(McpCode::InvalidCast, error.to_string()))?
+            let (text, added) = kerf_engine::recipe::cast::Cast::with_added(&self.dir, &input.cast)
+                .map_err(|error| McpError::new(McpCode::InvalidCast, error.to_string()))?;
+            let sha256 = kerf_runtime::cas::put(&self.dir, text.as_bytes())
+                .map_err(|error| McpError::new(McpCode::HandlerFailed, error.message))?;
+            files.retain(|file| file.path != kerf_engine::recipe::cast::FILE);
+            files.push(FileChange {
+                path: kerf_engine::recipe::cast::FILE.into(),
+                sha256: Some(sha256),
+            });
+            added
         };
-        if print_document(&applied.project, &catalog, PrintOptions::default())
-            == print_document(&before, &catalog, PrintOptions::default())
+        if files.is_empty()
+            && print_document(&applied.project, &catalog, PrintOptions::default())
+                == print_document(&before, &catalog, PrintOptions::default())
         {
-            if !cast_added.is_empty() {
-                return Ok(json!({
-                    "proposal": null,
-                    "status": "written",
-                    "cast": cast_added,
-                }));
-            }
             return Err(McpError::new(
                 McpCode::NoChange,
                 "the script changes nothing",
             ));
+        }
+        // An extension writes the files of the proposal it extends too, but where it writes one again.
+        if let Some(id) = input.extend.as_deref() {
+            files = with_files_of(self.proposal_files(id)?, files);
         }
         // An extension runs the operations of the proposal it extends, which
         // read nothing that could have changed since, and then this script;
@@ -132,7 +143,14 @@ impl KerfMcpRouter {
         // A revised or extended proposal becomes its next version, which
         // keeps the versions before it for the user to see.
         let author = self.author();
-        let snapshot = self.stage_edit(revision, &script, written.as_deref(), &author, replaced)?;
+        let snapshot = self.stage_edit(
+            revision,
+            &script,
+            written.as_deref(),
+            &author,
+            replaced,
+            &files,
+        )?;
         // The runtime lists the proposal it staged first.
         let staged = first_pending(&snapshot)?;
         let proposal_id = staged.proposal_id.clone();
@@ -148,6 +166,9 @@ impl KerfMcpRouter {
         if !cast_added.is_empty() {
             result["cast"] = json!(cast_added);
         }
+        if !files.is_empty() {
+            result["files"] = json!(files.iter().map(|file| &file.path).collect::<Vec<_>>());
+        }
         // What scopes read of it, each beside what they read before: a grade and its numbers
         // in one call, where an edit and then a look took two.
         if !input.scopes.is_empty() {
@@ -158,7 +179,9 @@ impl KerfMcpRouter {
             result["ids"] = json!(ids);
         }
         // What the person lets an agent's edit be without their review.
-        self.accept_if_permitted(&proposal_id, &author, revision, &mut result);
+        if !input.stage_only {
+            self.accept_if_permitted(&proposal_id, &author, revision, &mut result);
+        }
         // What a person would be asked to make, with what would refuse it: a recipe the edit
         // names is mended here, not after someone has tried to run it. A making is asked of
         // the project, so while this waits for review it says that the proposal comes first.
@@ -283,15 +306,17 @@ impl KerfMcpRouter {
         written: Option<&str>,
         author: &Author,
         replaced: Option<&str>,
+        files: &[FileChange],
     ) -> Result<StateSnapshot, McpError> {
         self.runtime
-            .stage_script_proposal_by(
+            .stage_proposal_writing(
                 &operation_key("agent-edit"),
                 revision,
                 script,
                 written,
                 author,
                 replaced,
+                files,
             )
             .map_err(|error| match error.code {
                 ErrorCode::ProposalPending => McpError::new(
@@ -306,6 +331,17 @@ impl KerfMcpRouter {
                 }
                 _ => McpError::from(error),
             })
+    }
+
+    /// The files the open proposal `id` writes.
+    fn proposal_files(&self, id: &str) -> Result<Vec<FileChange>, McpError> {
+        let state = self.runtime.get_state()?;
+        Ok(state
+            .proposals
+            .iter()
+            .find(|entry| entry.proposal_id == id)
+            .map(|entry| entry.files.clone())
+            .unwrap_or_default())
     }
 
     /// What `edit` says in `carried` of each recipe it carried: its takes held to the steps it
@@ -479,7 +515,8 @@ fn one_kind_asked(input: &EditInput) -> Result<(), McpError> {
         input.script.is_some()
             || input.restore_take.is_some()
             || !input.carry.is_empty()
-            || !input.cast.is_empty(),
+            || !input.cast.is_empty()
+            || !input.files.is_empty(),
         input.preset.is_some(),
         input.save_preset.is_some(),
     ]
@@ -580,6 +617,16 @@ fn after(mut errors: Vec<kerf_model::Diagnostic>, lines: usize) -> Vec<kerf_mode
         }
     }
     errors
+}
+
+/// The files of `earlier` that `later` does not write again, then `later`'s.
+fn with_files_of(earlier: Vec<FileChange>, later: Vec<FileChange>) -> Vec<FileChange> {
+    let written: BTreeSet<String> = later.iter().map(|file| file.path.clone()).collect();
+    earlier
+        .into_iter()
+        .filter(|file| !written.contains(&file.path))
+        .chain(later)
+        .collect()
 }
 
 /// `text` ending with a line break, unless it is empty.

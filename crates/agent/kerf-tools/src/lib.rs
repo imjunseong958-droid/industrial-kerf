@@ -604,14 +604,14 @@ impl KerfMcpRouter {
             "make" => making::metadata(),
             "run" => script::metadata(),
             _ => harness::metadata(base_name).expect(
-                "callers pass only harness::TOOL_NAMES, and harness::tools::metadata has an arm \
-                 for each of them but make and run, which are answered above",
+                "callers pass only harness::TOOL_NAMES, and harness::metadata has an arm for \
+                 each of them",
             ),
         };
         ToolDefinition {
             name,
             description: description.into(),
-            input_schema,
+            input_schema: harness::disclosed(input_schema),
             annotations,
         }
     }
@@ -626,7 +626,11 @@ impl KerfMcpRouter {
             "edit" => self.edit(arguments),
             "render" => self.render(arguments),
             "make" => self.make(arguments),
-            "run" => self.run(arguments),
+            "run" | "script" => self.run(arguments),
+            "tx" => self.tx(arguments),
+            "observe" => self.observe(arguments),
+            "solve" => self.solve(arguments),
+            "produce" => self.produce(arguments),
             _ => Err(McpError::new(
                 McpCode::UnknownTool,
                 format!("unknown tool: {name}"),

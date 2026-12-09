@@ -54,8 +54,8 @@ impl McpServer {
             name: "kerf-mcp".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             instructions: format!(
-                "{}\n\nRead the current document with `look` and no arguments, or the \
-                 resource {DOCUMENT_URI}.",
+                "{}\n\nRead the project with `observe` `op: \"state\"` (`include: [\"document\"]` for the \
+                 annotated document), or the resource {DOCUMENT_URI}.",
                 router.agent_system_prompt()
             ),
             router,

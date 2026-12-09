@@ -1,4 +1,4 @@
-//! On-demand topic manuals for `look(help="<topic>")` and MCP resources (`kerf://manual/<topic>`).
+//! On-demand topic manuals for `observe(op="catalog", help="<topic>")` and MCP resources (`kerf://manual/<topic>`).
 //!
 //! Moving observation-space glossaries and deep workflow guides out of the Turn-0
 //! tool input schemas keeps the cached Turn-0 prefix compact while preserving every
@@ -15,14 +15,14 @@ pub struct Topic {
     pub(crate) body: &'static str,
 }
 
-/// Every static topic available via `look(help="<name>")` or `kerf://manual/<name>`.
+/// Every static topic available via `observe(op="catalog", help="<name>")` or `kerf://manual/<name>`.
 /// (`"reference"` is also served dynamically from `kerf_lang::reference`.)
 pub const TOPICS: &[Topic] = &[
     Topic {
         name: "cuts",
         summary: "Sound cuts, speech joins, pauses, repeats, restarts, and `snap=pause` report fields.",
         body: "\
-# `look(cuts=true | {\"pauses\": <seconds>})`
+# `observe(op=\"measure\", cuts=true | {\"pauses\": <seconds>})`
 
 Measures how every audio cut sits in each media's own sound levels (0.01 s windows) and transcripts:
 - `summary`: counts of `quiet` (in a pause), `low` (breath/decay), `sound` (speech-level sound), `inWords` (cut inside a transcribed word), `tight` (quiet but within 0.05 s of clip sound), `faded` (under a transition), `fadesInSound` (transition plays past a quiet cut into speech-level sound; listed with `fade.seconds` and `fade.level`), `notMeasured`, `tookMore`, and `air` (`least` and `median` quiet in seconds).
@@ -36,7 +36,7 @@ Measures how every audio cut sits in each media's own sound levels (0.01 s windo
         name: "eye",
         summary: "Eye-trace across video cuts between shots with guides (`guide`, `take`, `jump`, `reversed`).",
         body: "\
-# `look(eye=true | {\"subjects\": {\"<media>\": \"<clip>\"}})`
+# `observe(op=\"measure\", eye=true | {\"subjects\": {\"<media>\": \"<clip>\"}})`
 
 Reads where the subject sits either side of every video cut between shots that have guide render steps (`render <sequence> …`):
 - `summary`: `cuts`, `read`, `held` (subject jumps < 0.1 frame height), `jumps`, `reversed`, `takes`, `notMeasured`.
@@ -49,7 +49,7 @@ Reads where the subject sits either side of every video cut between shots that h
         name: "scopes",
         summary: "Luma/RGB/zones/histogram/vectorscope/HDR numeric color readings and `before` comparisons.",
         body: "\
-# `look(scopes=true, at=[...])` (or `edit(scopes=[...])`)
+# `observe(op=\"measure\", scopes=true, at=[...])` (or `tx(verify.scopes=[...])`)
 
 Numeric video scope readings at program positions (8-bit SDR or PQ/HLG BT.2020 HDR):
 - `luma`, `red`, `green`, `blue`: `min`, `mean`, `max` in percent.
@@ -65,7 +65,7 @@ Numeric video scope readings at program positions (8-bit SDR or PQ/HLG BT.2020 H
         name: "shows",
         summary: "Frame visibility, bounding boxes, occlusion (`hidden`/`by`), and edge clipping (`shows`).",
         body: "\
-# `look(shows=true, at=[...])`
+# `observe(op=\"measure\", shows=true, at=[...])`
 
 Reads what actually appears on rendered frames from the `ids` pass (lowest track up):
 - Per clip: `box` `[left, top, right, bottom]` in frame shares (absent if off-frame), `area` (unoccluded frame share), `shows` (visible frame share), `hidden` (occluded share), `by` (occluders, largest first), `edges` (frame edges touched), `opacity` (when < 1).
@@ -77,13 +77,13 @@ Reads what actually appears on rendered frames from the `ids` pass (lowest track
         name: "stands",
         summary: "3D floor contact, floating/sunk/interpenetrating checks, and auto-grounding `script`.",
         body: "\
-# `look(stands=true[, at=[...]])`
+# `observe(op=\"measure\", stands=true[, at=[...]])`
 
 Measures 3D clip contacts directly in scene geometry (units: frame heights, +Y down) with nothing rendered:
 - `ground`: largest lowest clip with nothing underneath.
 - `clips` (lowest track up): `on` (supporting clip). Resting clips list `slope` (deg) and `gap`.
 - Non-resting runs (`frames: [first, last]`): `floats` (distance above floor), `sunk` (depth below surface + `share` of feet), or `air: true` (`over`/`up`), plus `worst` frame.
-- `script`: ready-to-run `set <clip> y=…` grounding line (`cannot` if unsolvable). Run with `edit` and re-check because stacked objects do not move automatically.
+- `script`: ready-to-run `set <clip> y=…` grounding line (`cannot` if unsolvable). Run with `tx` and re-check because stacked objects do not move automatically.
 - `through`: edge interpenetrations with other clips (`deep`, `share`, `frames`).
 - `notMeasured`: mesh-into-mesh detail, round silhouettes inside boxes, alpha/masked/2D clips, cameras/lights/nulls/signals.",
     },
@@ -91,20 +91,20 @@ Measures 3D clip contacts directly in scene geometry (units: frame heights, +Y d
         name: "track",
         summary: "Zero-model point tracking, planar corner pinning, object rotoscoping, 3D camera solve, and GRIC `trackCamera`.",
         body: "\
-# `look(track={...}, from=..., to=...)` & `look(trackCamera={...})`
+# `solve(track={...}, from=..., to=...)` & `solve(trackCamera={...})`
 
 Five zero-model visual trackers:
 1. **Point**: `track: {\"x\": 0.5, \"y\": 0.4, \"clip\": \"n1\"}` — follows a textured corner; with `clip`, returns a `set` script for x/y keyframes (`lostAt` if lost). Parent overlays to a `gen=null@1`.
 2. **Planar surface**: `track: {\"corners\": [[ul],[ur],[lr],[ll]], \"clip\": \"c2\"}` — tracks a flat screen/sign; returns animated corners, `outline` mask keyframes, and with `clip` a 3D surface placement script.
 3. **Deforming object roto**: `track: {\"inside\": [[x,y],...], \"outside\": [...], \"box\": [l,t,r,b], \"clip\": \"c1\"}` — returns animated mask `outline` (3rd value per corner = edge softness) or `script` (`mask c add object points=...`). For crowded scenes, prefer a segmentation model step (`generate model=<matte>`).
 4. **3D camera solve**: `track: {\"camera\": true, \"fov\": 40, \"clip\": \"cam1\"}` — solves moving camera through a static scene (hide moving overlays first); returns `gen=camera@1` `script`, reprojection `fit` (`error`, `worst`, `agreeing`; <1 px holds, >2 px slides), `fov`, `points`, `solved`/`reason`/`lensKnown`.
-5. **GRIC SO(3)/SE(3) moving-camera tracker**: `look(trackCamera={...})` (`from`, `to`, `maxFrames`, `fov`, `excludeBox`, `track`, `clip`, `workWidth`, `backgroundOnly`, `splitCuts`) — strips existing 3D overlays by default on real footage, auto-splits cuts into per-shot `gen=camera@1` keyframes, and reports `regime`/`fovDeg`/`meanReprojPx`/`gricHomography`/`gricEssential`/`cutsDetected`/`cutTimesSecs`/`shots`.",
+5. **GRIC SO(3)/SE(3) moving-camera tracker**: `solve(trackCamera={...})` (`from`, `to`, `maxFrames`, `fov`, `excludeBox`, `track`, `clip`, `workWidth`, `backgroundOnly`, `splitCuts`) — strips existing 3D overlays by default on real footage, auto-splits cuts into per-shot `gen=camera@1` keyframes, and reports `regime`/`fovDeg`/`meanReprojPx`/`gricHomography`/`gricEssential`/`cutsDetected`/`cutTimesSecs`/`shots`.",
     },
     Topic {
         name: "mesh",
         summary: "glTF inspection, embedded/external camera extraction, multi-mesh alignment, and scale fitting.",
         body: "\
-# `look(mesh={\"clip\": \"<id>\", ...})`
+# `solve(mesh={\"clip\": \"<id>\", ...})`
 
 Inspects a `gen=mesh@1` clip's glTF file, reads the cameras it holds or a camera path file, and places meshes made in one space together:
 - Basic: returns `triangles`, `size` (at `height=1`), `animations` (`name`, `number`, `seconds`, `playing`), and `cameras` (`name`, `number`, `fov`).
@@ -117,7 +117,7 @@ Inspects a `gen=mesh@1` clip's glTF file, reads the cameras it holds or a camera
         name: "sync",
         summary: "Audio multicam alignment, clock drift/jump detection, and `media sync` / multicam script.",
         body: "\
-# `look(sync=[\"ma\", \"mb\", ...])`
+# `solve(sync=[\"ma\", \"mb\", ...])`
 
 Aligns recordings of the same event by audio against the first media:
 - `recordings`: per media `offset` (seconds into first), `confidence`, and minute-by-minute `course`:
@@ -133,17 +133,17 @@ Aligns recordings of the same event by audio against the first media:
         body: "\
 # Shot Graphs & Take Evaluation (`graph`, `takes`, `follows`, `placed`, `held`)
 
-- `look(graph=\"<media>\")`: returns the shot's step DAG (`text`, `nodes`, `edges`, `cannot`, `notes`, `takes` with `use` lines, and `change` hints). Read before modifying a generated shot.
-- `look(takes=\"<media>\")`: scores every kept take of a shot against its guide (`moves=` subjects) with no model call, returning per-take `overlap` (0..1), per-clip `off`/`size`/`frames` of `shown`, and `best`.
-- `look(follows=\"<depth_media>\")`: compares a take's estimated depth map against the guide's depth pass (`off`, `farther`, `worst`, `order` rank correlation, per-clip breakdown).
-- `look(placed={\"take\": ..., \"clip\": ...})`: tracks one guide subject inside the take picture (`overlap`, `off`, `across`, `down`, `size`, `worst`, `read`).
-- `look(held={\"take\": ..., \"depth\": ..., \"clips\": [...]})`: combines `follows` + `placed` into a single 0..1 `held` score per subject and overall.",
+- `observe(op=\"measure\", graph=\"<media>\")`: returns the shot's step DAG (`text`, `nodes`, `edges`, `cannot`, `notes`, `takes` with `use` lines, and `change` hints). Read before modifying a generated shot.
+- `observe(op=\"measure\", takes=\"<media>\")`: scores every kept take of a shot against its guide (`moves=` subjects) with no model call, returning per-take `overlap` (0..1), per-clip `off`/`size`/`frames` of `shown`, and `best`.
+- `observe(op=\"measure\", follows=\"<depth_media>\")`: compares a take's estimated depth map against the guide's depth pass (`off`, `farther`, `worst`, `order` rank correlation, per-clip breakdown).
+- `observe(op=\"measure\", placed={\"take\": ..., \"clip\": ...})`: tracks one guide subject inside the take picture (`overlap`, `off`, `across`, `down`, `size`, `worst`, `read`).
+- `observe(op=\"measure\", held={\"take\": ..., \"depth\": ..., \"clips\": [...]})`: combines `follows` + `placed` into a single 0..1 `held` score per subject and overall.",
     },
     Topic {
         name: "proxy",
         summary: "Fitting an authored 3D proxy to a reference video: compare/fitScene with no matte, autoBlock, horizon, matte IoU/Chamfer, lift, fit/fitTrack, adjoint `fit`, coverage, refs, trustOut, camera projection (`project`/`vdtm`), and `.kpb` `bundle`.",
         body: "\
-# `look(proxy={...})`, `look(fit={...})`, & `render(bundle={...})`
+# `solve(proxy={...})`, `solve(fit={...})`, & `produce(op=\"export_kpb\", bundle={...})`
 
 Fit an authored 3D proxy to measurements of the reference video, and check it. A measurement (horizon, matte, tracked contacts) is a target to fit, never the result: the passes of the authored scene guide a model, which makes the pixels (`make`). All zero-model:
 - `proxy.autoBlock`: places a built-in `kind` proxy and fits it to the reference in one call (`kind`: `car|human|box|room`, `inside`/`outside`/`box`, `from`/`to`, `groundY`, `smooth`, `knots`, `refine`, `addRoom`, `matteOut`, `trustOut`) — measures the horizon, tracks the subject's silhouette, lifts its ground contacts into a path, fits the proxy to the silhouette, and returns the `script`.
@@ -156,20 +156,20 @@ Fit an authored 3D proxy to measurements of the reference video, and check it. A
 - `proxy.coverage: true` (optional `at`, `focusDepth`, default 2): how much of the frame the 3D set covers from orbit ±45°, orbit +90°, and crane views about `focusDepth` (`minCovered`, `worstView`); flat backdrops out of depth do not count.
 - `proxy.lift`: projects tracked 2D foot/wheel contacts `(frame, u, v, heightShare)` onto `groundY` via projective Gauss-Newton smoothing → returns 3D `set` script.
 - `proxy.fit` (static clip id) / `proxy.fitTrack` (multi-knot spline, `knots: 2..6`) + `matte`: optimizes 3D pose against a matte video.
-- `look(fit={...})`: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit (`clip`, `matte` or `box`+`inside`/`outside`, `at` or `from`/`to`/`keyframes:1..16`, `allowTiltRoll`, `iterations:5..160`, `cage:true` to fit a skinned clip's `handles` too).
+- `solve(fit={...})`: Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit (`clip`, `matte` or `box`+`inside`/`outside`, `at` or `from`/`to`/`keyframes:1..16`, `allowTiltRoll`, `iterations:5..160`, `cage:true` to fit a skinned clip's `handles` too).
 - `proxy.refs` (`1..16`, optional `media`, `clips`): submodular K-frame selection anchored at Frame 0 maximizing 3D surface coverage; with `media`, `recipeArgs` names it (`first=`, `ref=`).
 - `proxy.trustOut` + `matte`: writes epistemic conditioning trust video (`guide_trust`).
 - `proxy.project` (`spec` or `specPath`): multi-frame calibrated camera projection onto an authored mesh's UV atlas (`op: \"project\"`), writing observed RGB, continuous epistemic trust, residual, and optional specular/SH/shadow-albedo/displacement diagnostics inside the project folder.
 - `proxy.vdtm` (`spec` or `specPath`): UV-free render-time novel-view camera projection (`op: \"vdtm\"`) via BVH + Unstructured Lumigraph Rendering + depth-gated EWA, writing projected novel-view RGB (`out`) and epistemic trust (`trustOut`) maps inside the project folder.
-- `render(bundle={...})`: single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `width`, `height`, `fps`, `frames`/`at`, `includeBg`, `cleanPlate`, `projected`, `trust`) — zero FFmpeg, 16-bit depth, plus optional `\"projected\"` (RGB8) and `\"trust\"` (L8) passes for epistemic appearance gating.",
+- `produce(op=\"export_kpb\", bundle={...})`: single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `width`, `height`, `fps`, `frames`/`at`, `includeBg`, `cleanPlate`, `projected`, `trust`) — zero FFmpeg, 16-bit depth, plus optional `\"projected\"` (RGB8) and `\"trust\"` (L8) passes for epistemic appearance gating.",
     },
     Topic {
         name: "direct",
         summary: "Inverse XPBD launch physics, SE(3) follow cameras, cameraPath, and CBF actor avoidance.",
         body: "\
-# `look(direct={...})`
+# `solve(direct={...})`
 
-Physics & cinematography solvers returning ready-to-run `edit` scripts:
+Physics & cinematography solvers returning ready-to-run `tx` scripts:
 - **Inverse physics launch**: `clip` + `target: [x, y, z]` (`x` in frame widths, `y`/`z` in frame heights) + `at` → exact XPBD launch velocity.
 - **SE(3) tracking camera**: `follow: \"<clip>\"` (+ optional `camera`, `offset: [x,y,z]`, `smoothing`, `fov`, `every`).
 - **Frame-0-anchored camera move**: `cameraPath: \"orbit\"|\"crane\"|\"whip\"` (+ optional `degrees`, `rise`, `focusDepth`, `camera`, `fov`, `every`).
@@ -177,15 +177,15 @@ Physics & cinematography solvers returning ready-to-run `edit` scripts:
     },
     Topic {
         name: "edit",
-        summary: "Proposals, `extend`/`revise`/`forward`, previews, check findings, `restoreTake`, `carry`, `cast`.",
+        summary: "Edit scripts through `tx`: proposals, versions, previews, check findings, steps, takes, cast.",
         body: "\
-# `edit` Tool Manual
+# Edit scripts and proposals (`tx`)
 
-- Every `edit` stages a proposal for user review (unless user permissions auto-accept → `status: accepted`), returning the document diff, check findings, `snapped` adjustments (edge moves / `said=` / `pause=` cuts), and before/after preview contact sheets (up to 8 frames per sheet: generators first, then earliest cut/change frames; before sheet first).
-- **Versioning**: `extend: \"<newest_id>\"` runs more lines on top of a pending proposal; `revise: \"<id>\"` replaces it on the base project; `forward: \"<id>\"` (alone) rebases a stale proposal onto the current revision (refused if referenced clips moved/cut/removed — then `revise`).
-- **Steps & takes**: write `media add` + `step <media> add` lines directly in a script; tweak with `step <media> set <n> key=val`; revert to a previous take's steps with `restoreTake: {media, take}`; migrate legacy `recipe=` files with `carry: [\"<media>\"]`.
-- **Cast/styles**: `cast: [\"cast hero \\\"...\\\" ref=...\"]` appends new cast/style entries immediately (existing ones are user-owned).
-- **One-shot grading**: pass `scopes: [\"1s\", ...]` to get post-edit + `before` scope readings in the same call.
+- Every staging `tx` makes one proposal for user review, returning the document diff, check findings, `snapped` adjustments (edge moves / `said=` / `pause=` cuts), and before/after preview contact sheets (up to 8 frames per sheet: generators first, then earliest cut/change frames; before sheet first). Lines of the edit language go in a `script` op; typed ops beside them run in order (`help: \"tx\"`).
+- **Versioning**: `mode: \"extend\"` with `proposal: \"<newest_id>\"` runs more ops on top of a pending proposal; `mode: \"revise\"` replaces it on the base project; `mode: \"forward\"` rebases a stale proposal onto the current revision (refused if referenced clips moved/cut/removed — then `revise`).
+- **Steps & takes**: write `media add` + `step <media> add` lines directly in a script (or `media-add`/`step-add` ops); tweak with `step <media> set <n> key=val`; revert to a previous take's steps with the `restore-take` op.
+- **Cast/styles**: the `set-cast` op adds new cast/style entries to the cast file with the proposal, when it is accepted (existing ones are user-owned).
+- **One-shot grading**: `verify: {\"scopes\": [\"1s\", ...]}` gives post-edit + `before` scope readings in the same call.
 - **Check findings**: black frames, edge gaps, flash frames, 1–2 frame stray shots at cuts/overlays, audio cuts inside words, titles/captions outside 90% title safe or overlapping, captions >17 chars/s, <5/6 s, or <2 frames apart.",
     },
     Topic {
@@ -194,10 +194,10 @@ Physics & cinematography solvers returning ready-to-run `edit` scripts:
         body: "\
 # Portable `.kerfpreset` Workflow
 
-1. List presets: `look(presets=true)` (shared `presets/`, `.kerf/presets`, project root).
-2. Inspect before binding: `look(preset=\"file.kerfpreset\")` → shows pattern, text slots, media slots with compatible imported `fits` (including `latestFrame`), and `made` step-generated media (no binding needed).
-3. Save current sequence: `edit(savePreset=\"file.kerfpreset\"[, sequence=..., name=...])` (never overwrites existing files).
-4. Apply preset: `edit(preset=\"file.kerfpreset\", bindings={\"slot\": {\"media\": \"m1\", \"from\": \"0f\"}}, texts={\"t1\": \"New title\"})`. Every slot must be bound (min duration includes transition handles). Answer's `ids` maps template ids to new project ids; run `make` for any `made` media.",
+1. List presets: `observe(op=\"catalog\", presets=true)` (shared `presets/`, `.kerf/presets`, project root).
+2. Inspect before binding: `observe(op=\"catalog\", preset=\"file.kerfpreset\")` → shows pattern, text slots, media slots with compatible imported `fits` (including `latestFrame`), and `made` step-generated media (no binding needed).
+3. Save current sequence: `produce(op=\"save_preset\", savePreset=\"file.kerfpreset\"[, sequence=..., name=...])` (never overwrites existing files).
+4. Apply preset: a `tx` op `{\"op\": \"apply-preset\", \"preset\": \"file.kerfpreset\", \"bindings\": {\"slot\": {\"media\": \"m1\", \"from\": \"0f\"}}, \"texts\": {\"t1\": \"New title\"}}`. Every slot must be bound (min duration includes transition handles). Answer's `ids` maps template ids to new project ids; run `make` for any `made` media.",
     },
     Topic {
         name: "steps",
@@ -205,17 +205,17 @@ Physics & cinematography solvers returning ready-to-run `edit` scripts:
         body: "\
 # Generative Steps, `make`, & Neural `preview` Workflow
 
-- `look()` with no arguments reports `unplaced` files, `toMake` media (steps unrun or stale inputs, with `cannot` blockers and `notes`), `cast`, `styles`, `brand` (colors/fonts/tone/words), and `models` (`size`, `rate`, max `seconds`, `reads`, `more`, `guide`).
-- Write steps directly under a media with `edit`: `media add` (at model's size & rate) + `step <media> add …`.
+- `observe` `state` with `include: [\"toMake\", \"cast\", \"models\"]` reports `toMake` media (steps unrun or stale inputs, with `cannot` blockers and `notes`), `cast`, `styles`, `brand` (colors/fonts/tone/words), and `models` (`size`, `rate`, max `seconds`, `reads`, `more`, `guide`).
+- Write steps directly under a media with `tx`: `media add` (at model's size & rate) + `step <media> add …`.
 - For shots longer than a model's `seconds`: split into parts with `render <seq> {d2.mp4} from=<s> seconds=<s>`, continue with `generate … guide={d2.mp4} first={a.mp4} from=<s> out={b.mp4}`, and join with `join {a.mp4} {b.mp4} {out} lap=1`.
-- Call `make(media=\"<id>\"[, why=\"...\", rolls=1..8, wait=true])` once the edit is accepted (fix any `toMake.cannot` first). In `ask` mode it presents a Make card (`asked`); in `auto` mode it runs (`making`) as a `job` to poll/wait/cancel. Remove scratch trial media with `media remove <id>` once inspected.
-- **Fast neural lookdev preview** (`auto` permissions): `make(preview={...}[, sequence=..., proposal=...])` runs synchronous `POST /v1/preview` (`prompt`, `model`, `still`, `at`, `seconds`, `decode:\"vae\"|\"surrogate\"`, `bgPreserve`, `cleanPlate`, `first`, `refs`, `seed`, `editLambda`, `regionLambdas`, `checkpointSteps`, `forkBranch`, `reentryStep`, `codeOnly`, `memoryBank`, `memoryWrite`, `memoryStrength`, `out`). It draws each other pass the model `reads` as `guide_<pass>` (`depth`, `relative`, `normals`, `motion` for clips, `ids`, `clay`, `picture`), inside one `.kpb` where it reads `guide_bundle`, and sets preview speed (`steps`, `warm_start`, `decode`, …) only where the model takes it; the result's `session` names the server's warm session and checkpoint branch.",
+- Call `produce(op=\"make\", media=\"<id>\"[, why=\"...\", rolls=1..8, wait=true])` once the edit is accepted (fix any `toMake.cannot` first). In `ask` mode it presents a Make card (`asked`); in `auto` mode it runs (`making`) as a `job` to poll/wait/cancel. Remove scratch trial media with `media remove <id>` once inspected.
+- **Fast neural lookdev preview** (`auto` permissions): `produce(op=\"preview\", preview={...}[, sequence=..., proposal=...])` runs synchronous `POST /v1/preview` (`prompt`, `model`, `still`, `at`, `seconds`, `decode:\"vae\"|\"surrogate\"`, `bgPreserve`, `cleanPlate`, `first`, `refs`, `seed`, `editLambda`, `regionLambdas`, `checkpointSteps`, `forkBranch`, `reentryStep`, `codeOnly`, `memoryBank`, `memoryWrite`, `memoryStrength`, `out`). It draws each other pass the model `reads` as `guide_<pass>` (`depth`, `relative`, `normals`, `motion` for clips, `ids`, `clay`, `picture`), inside one `.kpb` where it reads `guide_bundle`, and sets preview speed (`steps`, `warm_start`, `decode`, …) only where the model takes it; the result's `session` names the server's warm session and checkpoint branch.",
     },
     Topic {
         name: "handoff",
-        summary: "Exporting `.otio` and `.fcpxml` timelines via `render(handoff=...)` and `notCarried`.",
+        summary: "Exporting `.otio` and `.fcpxml` timelines via `produce(op=\"handoff\", handoff=...)` and `notCarried`.",
         body: "\
-# Timeline Handoff (`render(handoff=\"otio\"|\"fcpxml\")`)
+# Timeline Handoff (`produce(op=\"handoff\", handoff=\"otio\"|\"fcpxml\")`)
 
 - Writes the whole sequence into `deliveries/` with no Python or FFmpeg: `otio` (OpenTimelineIO JSON for DaVinci Resolve & Premiere Pro) or `fcpxml` (FCPXML 1.9 for Final Cut Pro & DaVinci Resolve).
 - Always tell the user what `notCarried` and `check` report:
@@ -224,12 +224,12 @@ Physics & cinematography solvers returning ready-to-run `edit` scripts:
     },
     Topic {
         name: "python",
-        summary: "Python authoring with the `kerf` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`) through the `run` tool & `stage_proposal()`.",
+        summary: "Python authoring with the `kerf` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`) through the `script` tool & `stage_proposal()`.",
         body: "\
 # Python authoring with the `kerf` SDK
 
-Use `look`, `edit`, `render`, `make` for timeline edits, deterministic inspection, Rust fitting/tracking, `.kpb` bundles, neural preview, and quick changes.
-Use the **`run` tool** with the `kerf` SDK for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, and authored 4D scenes (`World`). Pass the source as `run(script=..., name=...)`: it is kept as `scripts/<name>.py` and run in the project folder (relative paths are the project's), and the result carries `stdout`/`stderr`, `exit`, and the files it `wrote`. Reuse `name` to revise a script; `run(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, the script is saved, and the user starts it themself by sending `/run scripts/<name>.py` in the chat (the editor offers it as a button, and you are then told what it did), by switching the chat to Auto, or with `kerf run scripts/<name>.py` in a terminal.
+Use `observe`, `solve`, `tx`, `produce` for timeline edits, deterministic inspection, Rust fitting/tracking, `.kpb` bundles, neural preview, and quick changes.
+Use the **`script` tool** with the `kerf` SDK for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, and authored 4D scenes (`World`). Pass the source as `script(script=..., name=...)`: it is kept as `scripts/<name>.py` and run in the project folder (relative paths are the project's), and the result carries `stdout`/`stderr`, `exit`, and the files it `wrote`. Reuse `name` to revise a script; `script(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, nothing is written into the project, and the user starts it themself by sending `/run scripts/<name>.py` in the chat (the editor offers it as a button; it is then kept in `scripts/` and run, and you are told what it did), or by switching the chat to Auto.
 
 ```python
 import numpy as np
@@ -257,15 +257,15 @@ script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
 ```
 
 - **Dual-layer compute rule**: compute geometry, physics, curves, matrices, beat keyframes, and procedural Kernel DSL expressions in Python (`NumPy` + `Scene3D`, `World`, `Kernel`, `Transition`); execute every pixel on Rust/WGSL via `kernel.fx@1` and `kernel.transition@1`. `proj.check()` and `compile_check(...)` compile-check all inline DSL `code` against the real Rust compiler.
-- **Rust solver bridge (`kerf.look`)**: call `from kerf import look` inside a Python script to pull structured dicts directly from any built-in Rust analyzer or solver (`look(matchGrade=...)`, `look(matchSensor=...)`, `look(direct=...)`, `look(fit=...)`, `look(trackCamera=...)`, `look(at=[\"24f\"], scopes=True)`, `look(at=[\"24f\"], shows=True)`, `look(from_=\"0f\", to=\"48f\", flicker=True)`), then blend/transform those numbers with NumPy before emitting `Kernel` / `Transition` / keyframes.
-- `Project.stage_proposal()` / `World.stage_proposal()` compiles into canonical `.kerf` edit operations so untouched user tracks stay intact and the change appears as a reviewable proposal, exactly as one from `edit` does; `print()` the receipt to read it in the result.
+- **Rust solver bridge (`kerf.look`)**: call `from kerf import look` inside a Python script to pull structured dicts directly from any built-in Rust analyzer or solver (`solve(matchGrade=...)`, `solve(matchSensor=...)`, `solve(direct=...)`, `solve(fit=...)`, `solve(trackCamera=...)`, `observe(op=\"frame\", at=[\"24f\"], scopes=True)`, `observe(op=\"frame\", at=[\"24f\"], shows=True)`, `look(from_=\"0f\", to=\"48f\", flicker=True)`), then blend/transform those numbers with NumPy before emitting `Kernel` / `Transition` / keyframes.
+- `Project.stage_proposal()` / `World.stage_proposal()` compiles into canonical `.kerf` edit operations so untouched user tracks stay intact and the change appears as a reviewable proposal, exactly as one from `tx` does; `print()` the receipt to read it in the result.
 - Two spaces meet here. A `.glb` is glTF's: `+Y` up, `+Z` toward the viewer, any unit. The timeline is Kerf's: `+X` right, `+Y` down, `+Z` away, in frame heights. A mesh clip does not place a file's coordinates in the world: it centres the file's box and scales it to the clip's `height`, then puts that at the clip's `x`/`y`/`z`. So build a model about its own middle at any size, and place and size it with the clip.
 - The package runs the `kerf` program for what only the engine knows, and first asks it what it speaks (`kerf contract`): a `kerf` of another version of the commands is refused as `kerf.ContractMismatch`, which names both. `kerf.__version__` is the package's, and `kerf.engine_contract(path)` what a `kerf` says. A command of the engine's that fails raises `kerf.KerfError`, whose `code` says which failure it is (`RUNTIME_UNAVAILABLE`, `REVISION_CONFLICT`, ..., or `FAILED`) and whose `engine_unreachable` whether kerfd was out of reach: decide by those, not by the words.
-- A shot that follows a reference video is authored, not taken from it. Measure the reference: `look(trackCamera={...})` for the camera (`WorldCamera.from_track_camera(report)` reads it), `kerf.world.segment_video(path)` for what moves apart from the background, `look(proxy={\"horizon\": True})`, `look(matchGrade=...)`. Build the scene from `Scene3D` models, lights and that camera (`World.add_scene3d`, `World.add_light`), render its passes, compare them with the measurements (`look(proxy={\"matte\": ...})`, `look(fit=...)`), refine, and let a model make the pixels with a `generate` step. A measurement is a target to fit, never the result.
+- A shot that follows a reference video is authored, not taken from it. Measure the reference: `solve(trackCamera={...})` for the camera (`WorldCamera.from_track_camera(report)` reads it), `kerf.world.segment_video(path)` for what moves apart from the background, `solve(proxy={\"horizon\": True})`, `solve(matchGrade=...)`. Build the scene from `Scene3D` models, lights and that camera (`World.add_scene3d`, `World.add_light`), render its passes, compare them with the measurements (`solve(proxy={\"matte\": ...})`, `solve(fit=...)`), refine, and let a model make the pixels with a `generate` step. A measurement is a target to fit, never the result.
 - Give `trackCamera` an `fov` when the lens is known: without it a camera moving past a flat scene cannot be told from one that turns, and is solved as a turn.
 - `Scene3D` makes `box`, `beveled_box`, `plane`, `quad`, `sphere`, `cylinder`, `cone`, `torus`, `lathe`, `tube`, `strut`, `truss_span`, `mesh` and `skinned_mesh`, under a `group` if wanted, most with `pos`, `rot` (degrees) and `scale` (`tube`, `strut`, `truss_span` and `skinned_mesh` are placed by their own points), and all with `mat=Material(color, roughness, metallic, emissive, texture=tex_checker()/tex_wood()/..., unlit, alpha)`; `animate_node` keys a node, and `add_texture` and `set_node_extras` carry the rest. Sizes are each maker's own first arguments (`box((w, h, d))`, `plane(width, depth)`, `sphere(radius)`): print `help(Scene3D.plane)` in a script rather than guess one. `Project.save()` warns of what the engine would refuse in the document it wrote.
 - Read before you compute: `kerf.read_project()` is the project's document as the engine reads it (sequences, tracks, clips in whole frames, parameters with keyframes), and `read_glb(path).meshes()` gives each mesh of a `.glb` as NumPy `positions` `(N, 3)` and `triangles` `(T, 3)` (with `normals`, `uvs`, `colors`). `Scene3D.mesh(positions, triangles)` takes the same arrays back, so a mesh can be read, changed with NumPy (`.copy()` an array first: what is read is a read-only view of the file) and written again.
-- `World.save()` writes the world into `project.kerf` (its clips and the `.glb` files they name), which `look(world=true)` reads.
+- `World.save()` writes the world into `project.kerf` (its clips and the `.glb` files they name), which `observe(op=\"measure\", world=true)` reads.
 - `Project.save()` writes a standalone `project.kerf` from scratch (for batch/headless creation when no daemon is active).",
     },
     Topic {
@@ -274,7 +274,7 @@ script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
         body: "\
 # Kerf Kernel DSL (`kernel.fx@1` & `kernel.transition@1`)
 
-Every video filter and transition runs through `kernel.fx@1` (7-operator basis: `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface`) and `kernel.transition@1`. All 35 `stdlib` ids (`look(effects=\"...\")`) are pure Kernel DSL expressions compiled through the same E-Graph SSA pipeline to CPU bytecode VM, GPU WGSL/OpenCL compute shaders, and forward-mode AD.
+Every video filter and transition runs through `kernel.fx@1` (7-operator basis: `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface`) and `kernel.transition@1`. All 35 `stdlib` ids (`observe(op=\"catalog\", effects=\"...\")`) are pure Kernel DSL expressions compiled through the same E-Graph SSA pipeline to CPU bytecode VM, GPU WGSL/OpenCL compute shaders, and forward-mode AD.
 
 ## Language & return value
 - Pure functional expression returning `vec4` or `vec3` (for `op=map` / `kernel.transition`: premultiplied linear RGBA; for `op=surface`: straight linear RGB albedo/emission — `.w` chains across `op=surface` stages and is discarded after the final stage).
@@ -282,7 +282,7 @@ Every video filter and transition runs through `kernel.fx@1` (7-operator basis: 
 - Types & constructors: `float(x)`, `vec2(...)`, `vec3(...)`, `vec4(...)`; swizzles `.x/.y/.z/.w` and `.r/.g/.b/.a` (1–4 lanes).
 - Branching: `if (lhs < rhs) { then_expr } else { else_expr }` (`<`, `<=`, `>`, `>=`, IEEE-754 NaN-safe).
 - Bounded loops: `for i in 0..8 (acc = init_expr) { next_acc_expr }` (`start..end` signed integer literals with `end > start`, max 64 iters/loop, 256 total; `i` is bound as a float).
-- Limits: 16 KiB source, AST depth 64, 8192 IR nodes. Both `edit` (`check.findings` code `kernel.compile`) and `kerf check` / Python `proj.check()` compile-check every inline `code` immediately.
+- Limits: 16 KiB source, AST depth 64, 8192 IR nodes. Both `tx` (`check.findings` code `kernel.compile`) and `kerf check` / Python `proj.check()` compile-check every inline `code` immediately.
 
 ## Built-in variables & constants
 - Coordinates: `uv` (`vec2` in `[0,1]`), plus `px` (`vec2` pixel coords) and `size` (`vec2` frame width, height) in 2D `op=map` / `kernel.transition` only.
@@ -294,7 +294,7 @@ Every video filter and transition runs through `kernel.fx@1` (7-operator basis: 
 - Constants: `pi`/`PI`, `tau`/`TAU`, `e`/`E`.
 
 ## Texture & 3D Camera AOV samplers (on `gen=camera@1`)
-Only a camera's effects are given `depth`, `normal`, `velocity` and `ids`. On any other clip, footage included, and in every `kernel.transition`, they read an empty scene (depth `0`, as far as can be; a normal facing the camera; no motion; no ids), so the effect applies uniformly as if the whole frame were background (a depth fog washes the whole clip); `kerf check` warns and `edit` reports `check.findings` code `kernel.no_scene`.
+Only a camera's effects are given `depth`, `normal`, `velocity` and `ids`. On any other clip, footage included, and in every `kernel.transition`, they read an empty scene (depth `0`, as far as can be; a normal facing the camera; no motion; no ids), so the effect applies uniformly as if the whole frame were background (a depth fog washes the whole clip); `kerf check` warns and `tx` reports `check.findings` code `kernel.no_scene`.
 - `sample(color|a|b|aux|depth|normal|velocity|ids, uv)` → `vec4` (bilinear except `ids`, which is exact nearest-neighbor).
 - `depth(uv)` → `float` (`0` far .. `1` near, decoded & coverage-unpremultiplied).
 - `normal(uv)` → `vec3` (decoded view-space normal in `[-1,1]`).
@@ -317,13 +317,13 @@ fx cam add kernel.fx@1 code=\"let z = depth(uv); let n = normalize(normal(uv)); 
 # Custom radial swirl transition mixing a, b, and u
 transition add from=c1 to=c2 fx=kernel.transition@1 dur=18f code=\"let d = uv - vec2(0.5, 0.5); let ang = (1.0 - smoothstep(0.0, 0.7, length(d))) * sin(u * pi) * p0; let cs = cos(ang); let sn = sin(ang); let ruv = vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs) + vec2(0.5, 0.5); mix(sample(a, ruv), sample(b, ruv), smoothstep(0.0, 1.0, u))\" p0=2.2
 ```
-- **Python workflow**: for complex math (3×3 color matrices, polynomial tone curves, FIR/Gaussian stencils, multi-clip parameterized VFX/transitions), compute in Python with `kerf.Kernel` / `kerf.Transition` (`look(help=\"python\")`) and execute at full speed on Rust/WGSL.",
+- **Python workflow**: for complex math (3×3 color matrices, polynomial tone curves, FIR/Gaussian stencils, multi-clip parameterized VFX/transitions), compute in Python with `kerf.Kernel` / `kerf.Transition` (`observe(op=\"catalog\", help=\"python\")`) and execute at full speed on Rust/WGSL.",
     },
     Topic {
         name: "stability",
         summary: "Temporal stability (`flicker`: Watson TCSF, Lagrangian global/local shimmer, cuts) and L5 sensor matching (`matchSensor`).",
         body: "\
-# `look(flicker=true | {...})` & `look(matchSensor={...})`
+# `observe(op=\"measure\", flicker=true | {...})` & `solve(matchSensor={...})`
 
 Two physics-grounded verification and L5 finishing tools:
 
@@ -340,10 +340,49 @@ Measures temporal instability over `from`–`to` (default full sequence, up to `
   - `verdict`: `stable`, `global_flicker`, `local_shimmer`, `mixed_instability`, or `isolated_glitches`.
 
 ## 2. L5 camera sensor & optical matching (`matchSensor`)
-`look(matchSensor={\"clip\": \"<id>\", \"at\"?, \"targetAt\"?, \"targetMedia\"?, \"stage\"?})`:
+`solve(matchSensor={\"clip\": \"<id>\", \"at\"?, \"targetAt\"?, \"targetMedia\"?, \"stage\"?})`:
 - Automatically selects non-clipped flat blocks (zero manual boxes) and coherent slanted edges on both source and target at native resolution.
 - Measures high-frequency/midband luma & R−B chroma noise, Gaussian-ACF grain correlation length, heteroscedastic Poisson–Gaussian NLF (`readSigmaU8`, `shotGainU8`, `zoneSigmaU8`), and 10–90% edge PSF sigma + halo overshoot.
 - Solves closed-form `kernel.fx@1` (`op=blur` Gaussian semigroup, `op=unsharp`, and `stdlib=\"grade.film_grain\"` strength/size/monochrome) and returns a ready-to-apply `script` (pair with `matchGrade` for complete L3–L5 CG-to-footage matching).",
+    },
+    Topic {
+        name: "tx",
+        summary: "`tx` transactions: modes, every op and its fields, attachments, and the envelope it answers with.",
+        body: "\
+# `tx({baseRevision, mode?, proposal?, ops?, attachments?, verify?})`
+
+The one way to change the project. `baseRevision` is the revision `observe` `state` said; a transaction on another is refused (`REVISION_CONFLICT`): read again and write it there.
+
+## Modes
+- `stage` (default): `ops` and `attachments` become one proposal for review. The ops run in order, each on what the ones before it made; one refused (`ops[i]` names it), nothing is staged or written.
+- `revise` / `extend` (`proposal`): its next version, `ops` written on the project (`revise`) or after what it does (`extend`, which keeps the files it writes).
+- `forward` (`proposal`): a stale proposal brought onto the project as it is now.
+- `accept` / `undo` / `redo`: where the person lets an agent's edits be accepted (else `PERMISSIONS`). One accepted transaction is one journal record and one undo, its files included.
+- `reject` (`proposal`).
+
+## Answer
+`{proposal, status, revision, targets: {clips, tracks, times}, detail}`; `detail` has the `script` it is kept as, `diff`, `check`, `preview`, `files`, and `lowered` (the model operations, by op).
+
+## Ops
+Positions and amounts in timeline ops are frames from the sequence start (`at`) or the clip (`frames`); `*?` is optional.
+- `script`: `script` (lines of the edit language, for what has no typed op, or `snap=`/`said=`/`captions`).
+- `set-pose`: `clip`, `position?` `[x,y,z]` (x in frame widths, y/z in frame heights), `rotation?` `[rotate_x,rotate_y,rotation]` degrees, `scale?`, `keys?` `[{at, position?, rotation?, scale?, interp?}]` (sequence positions), `geodesic?`.
+- `set-camera`: `clip` (`gen=camera@1`), `position?`, `pan?`, `tilt?`, `roll?`, `fov?`, `focus?`, `aperture?`, `lookAt?`, `geodesic?`.
+- `set-handles`: `clip` (`gen=mesh@1`), `handles` (`id:dx,dy,dz[,rx,ry,rz] …`).
+- `set-soft-surface`: `clip`, `stretch?`, `bending?`, `pin?`, `mass?`, `windX?`, `windZ?` (DEC cloth).
+- `upsert-light`: `clip`; to place a new one `track`, `at`, `dur`; `kind?`, `position?`, `color?`, `intensity?`, `shadow?`, `size?`, `shCoeffs?`, `image?`.
+- `upsert-kernel`: `clip` (`index?` sets that effect, else adds `kernel.fx@1`) or `transition`; `params` (`op`, `stdlib`, `code`, `p0`..`p7`, `c0`, `c1`, `mix`).
+- `bind-field`: `clip`, `param`, `path` (a project file, or one this transaction attaches).
+- `set-cast`: `lines` (`cast <name> \"…\"`, `style <name> \"…\"`), written to the cast file with the transaction.
+- `media-add` / `media-replace`: `id`, `path`, `rate`, `dur`, `tc?`, `video?`, `alpha?`, `audio?`, `reel?`; `media-relink`: `id`, `path`; `media-remove`: `id`; `media-sync`: `id`, `with?` (`m1@1.5s`, empty for none).
+- `step-add`: `media`, `step`, `index?`; `step-set`: `media`, `index`, `step`; `step-remove`: `media`, `index`.
+- Timeline: `trim` clip edge(`in`|`out`) frames ripple?; `roll` clip frames alone?; `slip` clip frames; `slide` clip frames; `move` clip frames? track?; `split` clip at tail?; `blade` at tracks? sequence?; `delete`/`ripple-delete`/`extract` clips; `lift` from to tracks? sequence?; `set` clip props? name? enabled? parent? retime? angle? caption?; `speed` clip speed? ramp?; `insert`/`overwrite` media?|generator? sourceIn? frames at tracks ids? sequence? mode?; `add-marker` at frames? id? name? color? note? sequence?; `set-marker` marker at? frames? name? note? color?; `remove-marker` id; `link`/`unlink`/`detach` clips; `attach` clips to.
+- Effects, masks, transitions, buses: `fx-add` clip fx params? index?; `fx-set` clip index enabled? params?; `fx-remove` clip index; `fx-move` clip index to; `mask-add` clip name? outline mode? inverted? params? index?; `mask-set` clip name outline mode? inverted? params?; `mask-remove` clip name; `transition-add` id? from to fx frames align? params?; `transition-set` id frames? align? params?; `transition-remove` id; `bus-add` id name? to? sequence?; `bus-set` bus sequence? name? to? params?; `bus-remove` bus sequence?; `bus-fx-add` bus fx params? index? sequence?; `bus-fx-set` bus index enabled? params? sequence?; `bus-fx-remove` bus index sequence?.
+- Tracks and sequences: `add-track` kind id? name? sequence?; `set-track` track sequence? name? bus? enabled? locked? muted? role? syncLocked?; `remove-track` track sequence?; `add-sequence` id? name width height rate sampleRate? color? start?; `set-sequence` width? height? name? rate? sampleRate? color? start? sequence?; `remove-sequence` sequence.
+- A parameter in `props`/`params` is a value, or keys `[{at, value, interp?}]` (`at` in frames from the clip start).
+
+## Attachments
+`[{path, sha256 | from | base64}]`: a file written into the project folder when the transaction is accepted, and taken back by its undo. `from` takes a file of the project (a `solve` result's `cas_artifacts` `from`, in `.kerf/cache/`); `sha256` a blob of the content store.",
     },
 ];
 
@@ -359,7 +398,7 @@ pub(crate) fn list_topics() -> Value {
     }));
     json!({
         "topics": topics,
-        "hint": "Call `look` with `help: \"<topic>\"` (or read MCP resource `kerf://manual/<topic>`).",
+        "hint": "Call `observe` with `help: \"<topic>\"` (or read MCP resource `kerf://manual/<topic>`).",
     })
 }
 

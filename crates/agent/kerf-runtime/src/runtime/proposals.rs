@@ -56,7 +56,10 @@ impl Runtime {
     /// Stage `script` as a proposal by `author`, beside any already open, that writes
     /// `files` besides the document when it is accepted. With `revises`, it replaces that
     /// open proposal as its next version, which keeps the versions before it.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of one staging request"
+    )]
     pub fn stage_script_proposal_by(
         &mut self,
         request_key: &str,
@@ -159,7 +162,10 @@ impl Runtime {
     /// Keep `edited`, an edit of the project as it is that writes `files` besides the
     /// document, as an open proposal by `author`: the next version of the open proposal at
     /// `revised`, or a new one.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of one staging request"
+    )]
     fn stage_edited(
         &mut self,
         request_key: &str,

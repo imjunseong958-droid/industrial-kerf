@@ -307,6 +307,17 @@ impl Cast {
     /// a line for one it has is refused, since what a shot was made from is not changed by
     /// adding to it, and is by saying one again.
     pub fn add(directory: &Path, lines: &[String]) -> Result<Vec<String>> {
+        let (text, added) = Self::with_added(directory, lines)?;
+        forget();
+        std::fs::write(directory.join(FILE), text)
+            .map_err(|error| EngineError::msg(format!("cannot write `{FILE}`: {error}")))?;
+        Ok(added)
+    }
+
+    /// What [`Cast::add`] would write as the cast file of the project in `directory`, and the
+    /// names it adds, without writing it: for an edit that writes the file when it is
+    /// accepted, and puts it back when it is undone.
+    pub fn with_added(directory: &Path, lines: &[String]) -> Result<(String, Vec<String>)> {
         let has = Self::read(directory)?;
         let adds = Self::parse(&format!("{HEADER}\n{}\n", lines.join("\n")))?;
         for (kind, name, _) in &adds.entries {
@@ -330,14 +341,12 @@ impl Cast {
             text.push_str(&line(*kind, name, entry));
             text.push('\n');
         }
-        forget();
-        std::fs::write(&file, text)
-            .map_err(|error| EngineError::msg(format!("cannot write `{FILE}`: {error}")))?;
-        Ok(adds
+        let added = adds
             .entries
             .iter()
             .map(|(kind, name, _)| format!("{} {name}", kind.word()))
-            .collect())
+            .collect();
+        Ok((text, added))
     }
 
     /// Every one, with its kind and name, in the order the file says them.

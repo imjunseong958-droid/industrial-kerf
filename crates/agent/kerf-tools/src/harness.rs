@@ -1,4 +1,4 @@
-//! The agent harness on the kernel: `look`, `edit`, `render`, `make`, and `run`.
+//! The agent harness on the kernel: `observe`, `solve`, `tx`, `produce`, and `script`.
 //!
 //! An agent works from two pieces of context: the annotated `.kerf` document
 //! and the language reference. It looks at media and frames, changes the
@@ -24,12 +24,20 @@ mod readings;
 mod render;
 mod shots;
 mod stability;
+mod surface;
 mod tools;
 mod track;
+mod tx;
 
 pub use project::{models_listed, ListedModel};
+pub(crate) use surface::disclosed;
 pub use tools::system_prompt;
-pub(crate) use tools::{input, input_schema, metadata, PreviewInput};
+pub(crate) use tools::{input, input_schema, PreviewInput};
+
+/// The description, input schema and hints of the tool `name`, but `make` and `run`.
+pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, crate::ToolAnnotations)> {
+    tools::metadata(name).or_else(|| surface::metadata(name))
+}
 
 use super::{KerfMcpRouter, McpCode, McpError};
 use base64::Engine;
@@ -54,7 +62,7 @@ pub use kerf_protocol::TOOL_NAMES;
 
 /// As many frames as one tool result carries to a model.
 const MAX_LOOK_FRAMES: usize = kerf_providers::MAX_TOOL_RESULT_IMAGES;
-/// The largest document carried as context; `look` returns all of it.
+/// The largest document carried as context; `observe` `state` returns all of it.
 const MAX_CONTEXT_DOCUMENT_BYTES: usize = 96 * 1024;
 const MAX_CONTEXT_DIFF_BYTES: usize = 8 * 1024;
 const MAX_SHEET_FRAMES: usize = 16;
@@ -72,7 +80,7 @@ pub fn context(runtime: &RuntimeClient) -> Result<String, String> {
         bounded_lines(
             &document,
             MAX_CONTEXT_DOCUMENT_BYTES,
-            "# … the document continues; `look` returns all of it"
+            "# … the document continues; `observe` `state` with `include: [\"document\"]` returns all of it"
         )
     );
     if let Some(status) = proposals_status(&state) {
@@ -84,7 +92,7 @@ pub fn context(runtime: &RuntimeClient) -> Result<String, String> {
 
 /// What is said of a proposal the project has changed under.
 const STALE: &str = " The project has changed since, so the user cannot accept it: bring it \
-                     forward with `edit` and its id as `forward`, or `revise` it.";
+                     forward with `tx` `mode: \"forward\"` and its id, or `revise` it.";
 
 /// The proposals waiting for review, each with who made it, its version,
 /// and its diff; with none waiting, what became of the last one.
@@ -297,7 +305,7 @@ impl KerfMcpRouter {
                 McpCode::ProposalStale,
                 format!(
                     "proposal {id} was made at revision {base_revision} and the project is \
-                     at revision {revision}; bring it forward (`edit` with it as `forward`) \
+                     at revision {revision}; bring it forward (`tx` `mode: \"forward\"`) \
                      or revise it"
                 ),
             ));
@@ -544,8 +552,30 @@ sequence s1 rate=24 size=1920x1080
         }
     }
 
+    /// Every `op` a schema names, in `taken`: the ops of a tool, and those of a transaction.
+    fn ops_in(value: &Value, taken: &mut Vec<String>) {
+        match value {
+            Value::Object(fields) => {
+                if let Some(op) = fields.get("properties").and_then(|fields| fields.get("op")) {
+                    for word in op
+                        .get("enum")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        taken.extend(word.as_str().map(str::to_owned));
+                    }
+                    taken.extend(op.get("const").and_then(Value::as_str).map(str::to_owned));
+                }
+                fields.values().for_each(|value| ops_in(value, taken));
+            }
+            Value::Array(values) => values.iter().for_each(|value| ops_in(value, taken)),
+            _ => {}
+        }
+    }
+
     /// The playbooks for speech put what they name in backticks: a line of a script, a word of
-    /// one, an argument of `look` or `edit`, a field of an answer, a check's code. Each is one
+    /// one, an argument or `op` of a tool, a field of an answer, a check's code. Each is one
     /// the grammar, a tool's schema, a report, or a check has, so that a name changed there
     /// fails here, and not in an edit an agent wrote by a playbook.
     #[test]
@@ -553,9 +583,10 @@ sequence s1 rate=24 size=1920x1080
         let grammar = kerf_lang::reference(Catalog::builtin());
         let mut said = system_prompt(&[]);
         let mut taken = Vec::new();
-        for tool in ["look", "edit"] {
+        for tool in TOOL_NAMES {
             let (about, schema, _) = metadata(tool).unwrap();
             said.push_str(about);
+            ops_in(&schema, &mut taken);
             for (name, property) in schema["properties"].as_object().unwrap() {
                 taken.push(name.clone());
                 said.push_str(property["description"].as_str().unwrap_or_default());
@@ -628,7 +659,7 @@ sequence s1 rate=24 size=1920x1080
                 let first = parts.next().unwrap();
                 let there = if span.starts_with('{') {
                     let asked: Value = serde_json::from_str(span).unwrap();
-                    let cuts_prop = &metadata("look").unwrap().1["properties"]["cuts"];
+                    let cuts_prop = &metadata("observe").unwrap().1["properties"]["cuts"];
                     asked["pauses"].as_f64() >= Some(cuts::LEAST_PAUSE_SECONDS)
                         && cuts_prop["description"]
                             .as_str()

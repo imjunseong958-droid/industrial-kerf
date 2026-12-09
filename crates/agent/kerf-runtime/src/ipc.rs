@@ -478,7 +478,10 @@ impl RuntimeClient {
     /// [`stage_script_proposal_by`](Self::stage_script_proposal_by), for a proposal that also
     /// writes `files` besides the document when it is accepted, each blob already in the
     /// project's content store ([`crate::cas`]).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of one staging request"
+    )]
     pub fn stage_proposal_writing(
         &self,
         request_key: &str,
