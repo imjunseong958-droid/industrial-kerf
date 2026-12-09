@@ -280,6 +280,12 @@ impl PosteriorClient {
                 self.url
             )
         })?;
+        if chunk_frames == 0 {
+            return Err(format!(
+                "{} opened a session that takes no frames at once",
+                self.url
+            ));
+        }
         Ok(Session {
             client: self,
             id: session_id,
@@ -291,12 +297,11 @@ impl PosteriorClient {
     /// What `model` (or the server's one) makes of the `.kpb2` file `file`, as a `.kpb2` file,
     /// checked to read.
     pub fn posterior(&self, file: &[u8], model: Option<&str>) -> Result<Vec<u8>, String> {
-        let at = match model {
-            Some(model) => format!("{}?model={model}", path::POSTERIOR),
-            None => path::POSTERIOR.to_owned(),
-        };
-        let mut answer = self
-            .post(&at)
+        let mut request = self.post(path::POSTERIOR);
+        if let Some(model) = model {
+            request = request.query("model", model);
+        }
+        let mut answer = request
             .header("Content-Type", KPB2_CONTENT_TYPE)
             .send(file)
             .map_err(|error| self.unreached(error))?;
@@ -527,7 +532,7 @@ fn probe_frame(
     min_precision: f64,
 ) -> FrameRequest {
     let [width, height] = size;
-    let pixels = (width * height) as usize;
+    let pixels = width as usize * height as usize;
     let shape = |channels| [1, height, width, channels];
     let mut radiance = Vec::with_capacity(pixels * 3);
     let mut precision = Vec::with_capacity(pixels);
@@ -617,7 +622,7 @@ pub fn probe(client: &PosteriorClient, options: &ProbeOptions) -> Result<ProbeRe
             .ok_or_else(|| format!("{} serves no model that does `forward`", client.url()))?,
     };
     let [width, height] = options.size;
-    let pixels = (width * height) as usize;
+    let pixels = width as usize * height as usize;
     let footage: Vec<f32> = (0..pixels * 3).map(|at| (at % 7) as f32 / 4.0).collect();
     let footage_bytes: Vec<u8> = footage
         .iter()
@@ -653,7 +658,7 @@ pub fn probe(client: &PosteriorClient, options: &ProbeOptions) -> Result<ProbeRe
         .collect();
     let precision: Vec<f32> = (0..pixels)
         .map(|pixel| {
-            if (pixel as u32 % width) < width / 4 {
+            if pixel % (width as usize) < (width / 4) as usize {
                 8.0
             } else {
                 0.5
