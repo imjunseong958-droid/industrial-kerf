@@ -1,6 +1,7 @@
 //! Temporal checkpoint caches ([`WorldTimeline`], [`SurfaceTimeline`]) enabling bit-identical
 //! random-access scrubbing and causal edit invalidation over stateful physics simulations.
 
+use crate::obstacle::{project_obstacles, SurfaceObstacle};
 use crate::solver::{interpolate_state, step_world};
 use crate::surface::{solve_surface_step_pcg, SurfaceMeshSpec, SurfaceState};
 use crate::world::{WorldSpec, WorldState};
@@ -200,6 +201,12 @@ pub struct SurfaceTimeline {
     drive: Vec<SurfaceStepDrive>,
     /// Whether any entry of `drive` places the pinned vertices.
     pins_move: bool,
+    /// Entry `k` holds the obstacles at the end of the tick from step `k` to step `k + 1`.
+    /// Empty for none.
+    obstacles: Vec<Vec<SurfaceObstacle>>,
+    /// Whether `obstacles` is given tick by tick as it is needed ([`Self::push_obstacles`]), in
+    /// place of its last entry holding for every later tick.
+    obstacles_streamed: bool,
 }
 
 impl SurfaceTimeline {
@@ -261,7 +268,78 @@ impl SurfaceTimeline {
             replay_steps: 0,
             drive: Vec::new(),
             pins_move: false,
+            obstacles: Vec::new(),
+            obstacles_streamed: false,
         })
+    }
+
+    /// Keep the free vertices out of rigid shapes: entry `k` holds the obstacles, in the
+    /// surface's space, at the end of the tick from step `k` to step `k + 1`, and the last entry
+    /// holds for every later tick. Each tick projects the vertices out of them after its solve
+    /// (see [`SurfaceObstacle`]); the surface does not push them back. The table must be set
+    /// before the first seek. An empty table leaves the surface unobstructed, bit for bit.
+    pub fn with_obstacles(mut self, obstacles: Vec<Vec<SurfaceObstacle>>) -> OracleResult<Self> {
+        if !obstacles.iter().flatten().all(SurfaceObstacle::is_valid) {
+            return Err(OracleError::InvalidInput(
+                "a surface obstacle is not finite or has a negative coefficient".to_owned(),
+            ));
+        }
+        self.obstacles = obstacles;
+        self.obstacles_streamed = false;
+        self.checkpoints.clear();
+        self.order.clear();
+        self.checkpoints.insert(0, self.initial_state.clone());
+        Ok(self)
+    }
+
+    /// Take the obstacles tick by tick ([`Self::push_obstacles`]) in place of a whole table. A
+    /// tick whose obstacles have not been given yet is not stepped, so every state is still a
+    /// function of the spec, the initial state and the entries alone.
+    pub fn with_streamed_obstacles(mut self) -> Self {
+        self.obstacles.clear();
+        self.obstacles_streamed = true;
+        self.checkpoints.clear();
+        self.order.clear();
+        self.checkpoints.insert(0, self.initial_state.clone());
+        self
+    }
+
+    /// How many ticks have their obstacles.
+    pub fn obstacle_ticks(&self) -> usize {
+        self.obstacles.len()
+    }
+
+    /// The obstacles at the end of the tick from step `step`, where it has any.
+    pub fn obstacles_at(&self, step: u64) -> &[SurfaceObstacle] {
+        self.obstacles_of(step).map_or(&[], |(now, _)| now)
+    }
+
+    /// Give the obstacles at the end of the next tick that has none yet, which is tick
+    /// [`Self::obstacle_ticks`]. Only after [`Self::with_streamed_obstacles`].
+    pub fn push_obstacles(&mut self, obstacles: Vec<SurfaceObstacle>) -> OracleResult<()> {
+        if !self.obstacles_streamed {
+            return Err(OracleError::InvalidInput(
+                "the surface timeline does not take its obstacles tick by tick".to_owned(),
+            ));
+        }
+        if !obstacles.iter().all(SurfaceObstacle::is_valid) {
+            return Err(OracleError::InvalidInput(
+                "a surface obstacle is not finite or has a negative coefficient".to_owned(),
+            ));
+        }
+        self.obstacles.push(obstacles);
+        Ok(())
+    }
+
+    /// The obstacles at the end of the tick from step `step`, and one tick earlier.
+    fn obstacles_of(&self, step: u64) -> Option<(&[SurfaceObstacle], &[SurfaceObstacle])> {
+        let last = self.obstacles.len().checked_sub(1)?;
+        let at = usize::try_from(step).ok()?;
+        if self.obstacles_streamed && at > last {
+            return None;
+        }
+        let at = at.min(last);
+        Some((&self.obstacles[at], &self.obstacles[at.saturating_sub(1)]))
     }
 
     /// Drive each tick by its own [`SurfaceStepDrive`]: entry `k` holds what the tick from step
@@ -308,7 +386,19 @@ impl SurfaceTimeline {
                 }
             }
         }
-        solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol).is_ok()
+        if self.obstacles.is_empty() && !self.obstacles_streamed {
+            return solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol)
+                .is_ok();
+        }
+        let Some((now, before)) = self.obstacles_of(state.step) else {
+            return false;
+        };
+        let old = state.positions.clone();
+        if solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol).is_err() {
+            return false;
+        }
+        project_obstacles(&self.spec, &old, state, now, before);
+        true
     }
 
     /// Override the per-tick PCG iteration cap and gradient tolerance.
