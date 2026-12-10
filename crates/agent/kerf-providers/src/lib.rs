@@ -1653,6 +1653,27 @@ mod tests {
         assert_eq!(summary.proposal.as_deref(), Some("p-7"));
         assert_eq!(summary.status.as_deref(), Some("awaiting_review"));
         assert_eq!(summary.revision, Some(4));
+        // And so is what it says under keys that sort after a long list, at any depth: the
+        // list is held to its share of the walk.
+        let clips: Vec<Value> = (0..400)
+            .map(|index| json!({"id": format!("c{index}"), "detail": {"metrics": [1, 2, 3]}}))
+            .collect();
+        let summary = summarize_tool_result(&json!({
+            "result": {
+                "clips": clips,
+                "made": {"media": "plate", "output": "/project/out.mp4", "script": "grade.py"},
+                "render": {"deliverable": true},
+                "targets": {"tracks": ["V9"]},
+                "zz": {"error": "the last thing said"},
+            },
+        }));
+        assert_eq!(summary.media.as_deref(), Some("plate"));
+        assert_eq!(summary.script.as_deref(), Some("grade.py"));
+        assert_eq!(summary.artifact_paths, vec!["/project/out.mp4"]);
+        assert!(summary.deliverable);
+        assert_eq!(summary.targets.tracks, vec!["V9"]);
+        assert_eq!(summary.error.as_deref(), Some("the last thing said"));
+        assert!(summary.truncated);
 
         let summary = summarize_tool_result(&json!({
             "revision": 9,

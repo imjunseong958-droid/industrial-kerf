@@ -69,8 +69,7 @@ enum TargetKind {
 
 pub fn summarize_targets(value: &Value) -> AgentTargetSummary {
     let mut summary = AgentTargetSummary::default();
-    let mut nodes = 0;
-    collect_targets(value, None, &mut summary, &mut nodes);
+    collect_targets(value, None, &mut summary, MAX_AGENT_SUMMARY_NODES);
     collect_times(value, &mut summary);
     summary
 }
@@ -106,20 +105,21 @@ fn collect_targets(
     value: &Value,
     context: Option<TargetKind>,
     summary: &mut AgentTargetSummary,
-    nodes: &mut usize,
-) {
-    if *nodes >= MAX_AGENT_SUMMARY_NODES {
-        return;
+    nodes: usize,
+) -> usize {
+    if nodes == 0 {
+        return 0;
     }
-    *nodes += 1;
+    let mut left = nodes - 1;
     match value {
         Value::Array(values) => {
-            for value in values {
-                collect_targets(value, context, summary, nodes);
+            for (index, value) in values.iter().enumerate() {
+                let share = share_of(left, values.len() - index);
+                left -= collect_targets(value, context, summary, share);
             }
         }
         Value::Object(object) => {
-            for (key, value) in object {
+            for (index, (key, value)) in object.iter().enumerate() {
                 let nested_context = target_kind(key).or(context);
                 match key.as_str() {
                     "sourceId" => add_target(
@@ -160,7 +160,8 @@ fn collect_targets(
                 // A string is a target where its key says of what: `"clip": "c1"`, as an id
                 // under `"clips": ["c1"]` is.
                 if !value.is_string() || target_kind(key).is_some() {
-                    collect_targets(value, nested_context, summary, nodes);
+                    let share = share_of(left, object.len() - index);
+                    left -= collect_targets(value, nested_context, summary, share);
                 }
             }
         }
@@ -181,6 +182,15 @@ fn collect_targets(
         },
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
+    nodes - left
+}
+
+/// How much of what is left of a walk's bound one value may spend, where `siblings` values
+/// (itself among them) are still to be walked beside it. A long list read early is so held
+/// to its share, and the keys after it are still reached; what one leaves unspent passes on
+/// to the next.
+fn share_of(left: usize, siblings: usize) -> usize {
+    left.div_ceil(siblings.max(1))
 }
 
 fn target_kind(key: &str) -> Option<TargetKind> {
@@ -227,25 +237,26 @@ pub fn summarize_tool_result(value: &Value) -> ToolResultSummary {
             summary.revision = top.get("revision").and_then(Value::as_u64);
         }
     }
-    let mut nodes = 0;
-    collect_result_fields(value, &mut summary, &mut nodes);
+    collect_result_fields(value, &mut summary, MAX_AGENT_SUMMARY_NODES);
     summary
 }
 
-fn collect_result_fields(value: &Value, summary: &mut ToolResultSummary, nodes: &mut usize) {
-    if *nodes >= MAX_AGENT_SUMMARY_NODES {
+/// Reads what a result says of itself, and answers how much of `nodes` the walk spent.
+fn collect_result_fields(value: &Value, summary: &mut ToolResultSummary, nodes: usize) -> usize {
+    if nodes == 0 {
         summary.truncated = true;
-        return;
+        return 0;
     }
-    *nodes += 1;
+    let mut left = nodes - 1;
     match value {
         Value::Array(values) => {
-            for value in values {
-                collect_result_fields(value, summary, nodes);
+            for (index, value) in values.iter().enumerate() {
+                let share = share_of(left, values.len() - index);
+                left -= collect_result_fields(value, summary, share);
             }
         }
         Value::Object(object) => {
-            for (key, value) in object {
+            for (index, (key, value)) in object.iter().enumerate() {
                 match key.as_str() {
                     "revision" if summary.revision.is_none() => summary.revision = value.as_u64(),
                     "proposal" if summary.proposal.is_none() => {
@@ -307,12 +318,14 @@ fn collect_result_fields(value: &Value, summary: &mut ToolResultSummary, nodes: 
                     _ => {}
                 }
                 if !value.is_string() {
-                    collect_result_fields(value, summary, nodes);
+                    let share = share_of(left, object.len() - index);
+                    left -= collect_result_fields(value, summary, share);
                 }
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
     }
+    nodes - left
 }
 
 fn add_artifact_path(paths: &mut Vec<String>, path: &str) -> bool {
