@@ -6,9 +6,13 @@
 use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use kerf_engine::compose::Accel;
-use kerf_engine::render::kpb2::{pack, Anchors, HoldoutOptions, PackOptions, PacketOptions};
+use kerf_engine::render::kpb2::{
+    pack, Anchors, HoldoutOptions, PackOptions, PacketOptions, Packets,
+};
 use kerf_generate::api::kpb2::{self, Container, Kind, Kpb2Manifest, TensorView};
 use kerf_generate::api::posterior::{tensor_spec, Mode, PosteriorPolicy};
+use kerf_generate::api::session::Outcome;
+use kerf_generate::live::{self, Ask, LiveOptions, Made, OracleContext};
 use kerf_generate::posterior::{client, probe, ProbeOptions};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -85,6 +89,47 @@ pub enum PosteriorAction {
         #[arg(short = 'o', long = "out")]
         out: PathBuf,
     },
+    /// Stream frames of a document live through a Posterior v2 provider's render model, as a
+    /// playhead asks for them: each drawn as `pack` packs it, sent in a session a chunk at a
+    /// time, bytes that repeat sent once as a slab, a seek or cut sent as one. Writes the frames
+    /// the model made as a `.kpb2` file, in the order asked, and prints each frame's fate.
+    Stream {
+        /// The `.kerf` document, or its project's folder.
+        project: PathBuf,
+        /// The sequence, by its id; the first when absent.
+        #[arg(long = "seq")]
+        sequence: Option<String>,
+        /// The frames the playhead asks for, in order: `a..b` (from frame a up to, not with,
+        /// b) or `a..=b`, several joined by commas, as `0..8,24..32` (a seek between them);
+        /// all the sequence's when absent.
+        #[arg(long)]
+        frames: Option<String>,
+        /// How many frames one request carries: one the model takes; the most it takes up to
+        /// 8 when absent.
+        #[arg(long)]
+        chunk: Option<u32>,
+        /// The provider, by its name in `generation.json`; the only one there when absent.
+        #[arg(long)]
+        provider: Option<String>,
+        /// The model; the first that does `forward` when absent.
+        #[arg(long)]
+        model: Option<String>,
+        /// The share of the sequence's size the frames are drawn at, from 1/16 to 1.
+        #[arg(long, default_value_t = 1.0)]
+        scale: f64,
+        /// What every frame asks of the model: a mode, or a whole policy as JSON.
+        #[arg(long)]
+        policy: Option<String>,
+        /// How many metres a frame height is.
+        #[arg(long, default_value_t = 1.0)]
+        metres_per_frame_height: f64,
+        /// Measure the surfaces on the CPU, even where there is a GPU.
+        #[arg(long)]
+        cpu: bool,
+        /// The `.kpb2` file the frames made are written to.
+        #[arg(short = 'o', long = "out")]
+        out: PathBuf,
+    },
     /// Read a `.kpb2` file: its frames, its tensors, each checked against its SHA-256, and,
     /// where it is training data, that no target frame is its own observation.
     Inspect {
@@ -110,6 +155,103 @@ fn frames(said: &str) -> Result<std::ops::Range<i64>> {
     let first: i64 = first.trim().parse().map_err(|_| wrong())?;
     let last: i64 = last.trim().parse().map_err(|_| wrong())?;
     Ok(first..last + past)
+}
+
+/// `a..b` ranges joined by commas, as the frames of `whole` a playhead asks for in turn.
+fn asks(said: &str, whole: &std::ops::Range<i64>) -> Result<Vec<i64>> {
+    let mut asked = Vec::new();
+    for part in said
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        let range = frames(part)?;
+        if !range.is_empty() && (range.start < whole.start || range.end > whole.end) {
+            bail!(
+                "frames {part} are not all of the sequence: its frames are {}..{}",
+                whole.start,
+                whole.end
+            );
+        }
+        asked.extend(range);
+    }
+    if asked.is_empty() {
+        bail!("`--frames {said}` asks for no frame");
+    }
+    Ok(asked)
+}
+
+/// Where `path` is, however it is spelled: the part of it that exists resolved (links, `..`),
+/// and the rest, which cannot be a link, put after it as written.
+fn resolved(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    if let Ok(found) = kerf_paths::canonicalize(path) {
+        return Some(found);
+    }
+    let parts: Vec<Component<'_>> = path.components().collect();
+    let (there, mut at) = (0..parts.len()).rev().find_map(|k| {
+        let prefix: std::path::PathBuf = parts[..k].iter().collect();
+        let prefix = match prefix.as_os_str().is_empty() {
+            true => std::path::PathBuf::from("."),
+            false => prefix,
+        };
+        kerf_paths::canonicalize(&prefix)
+            .ok()
+            .map(|found| (k, found))
+    })?;
+    for part in &parts[there..] {
+        match part {
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::Normal(name) => at.push(name),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    Some(at)
+}
+
+/// Whether `a` and `b` are one file, where both are: the same device and inode.
+#[cfg(unix)]
+fn one_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn one_file(_: &std::path::Path, _: &std::path::Path) -> bool {
+    false
+}
+
+/// Refused where `out` is the document or a file it names, however either is spelled: a `.kpb2`
+/// file is written elsewhere.
+fn refuse_clash(
+    document: &std::path::Path,
+    project: &kerf_model::Project,
+    out: &std::path::Path,
+) -> Result<()> {
+    let beside = document.parent().unwrap_or(std::path::Path::new("."));
+    let mut named = std::iter::once(document.to_path_buf())
+        .chain(project.media.iter().map(|media| beside.join(&media.path)));
+    let target =
+        resolved(out).with_context(|| format!("cannot tell where {} is", out.display()))?;
+    if let Some(clash) =
+        named.find(|path| resolved(path).as_ref() == Some(&target) || one_file(out, path))
+    {
+        bail!(
+            "{} is {}, which the document is or names: write the .kpb2 file elsewhere",
+            out.display(),
+            clash.display()
+        );
+    }
+    if let Some(parent) = out.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot make {}", parent.display()))?;
+    }
+    Ok(())
 }
 
 /// A mode by its name, or a whole policy as JSON.
@@ -244,6 +386,125 @@ fn consistency(read: &Container<'_>, manifest: &Kpb2Manifest) -> Result<Value> {
     }))
 }
 
+/// `kerf posterior stream`: the frames `said_frames` of the document `project`, streamed
+/// through the provider's model, those made written to `out`.
+fn stream(
+    project: &std::path::Path,
+    packet_options: &PacketOptions,
+    said_frames: Option<&str>,
+    provider: Option<&str>,
+    options: &LiveOptions,
+    out: &std::path::Path,
+) -> Result<()> {
+    let document = crate::direct::resolve_document(Some(project), None)?;
+    let (project, catalog, _) =
+        kerf_engine::render::still::load_project_document_with_catalog(&document)?;
+    refuse_clash(&document, &project, out)?;
+    let name = out
+        .file_name()
+        .with_context(|| format!("{} names no file", out.display()))?;
+    if let Ok(there) = std::fs::metadata(out) {
+        let mut magic = [0u8; 4];
+        let is_kpb2 = there.is_file()
+            && std::fs::File::open(out)
+                .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut magic))
+                .is_ok()
+            && magic == Kind::File.magic();
+        if !(is_kpb2 || (there.is_file() && there.len() == 0)) {
+            bail!(
+                "{} is there and is not a .kpb2 file: the frames are written over a .kpb2 file alone",
+                out.display()
+            );
+        }
+    }
+    let mut packets =
+        Packets::new(&project, &catalog, packet_options).map_err(anyhow::Error::msg)?;
+    let whole = packets.frames();
+    let asked = match said_frames {
+        Some(said) => asks(said, &whole)?,
+        None => whole.clone().collect(),
+    };
+    let sequence = match packet_options.sequence.as_deref() {
+        Some(id) => project.sequence(id),
+        None => project.sequences.first(),
+    }
+    .map(|sequence| sequence.id.clone())
+    .context("the project has no such sequence")?;
+    let client = client(provider).map_err(anyhow::Error::msg)?;
+    let size = packets.size();
+    let asks: Vec<Ask> = asked.iter().copied().map(Ask::play).collect();
+    let mut made = Vec::new();
+    let report = live::drive(
+        &client,
+        &project,
+        &sequence,
+        size,
+        &asks,
+        &mut |frame| packets.request(frame),
+        options,
+        &OracleContext::default(),
+        &mut |delivery, stream_c| {
+            if let Outcome::Made(response) = &delivery.outcome {
+                made.push(Made {
+                    frame: delivery.sent.tag,
+                    stream_c: stream_c.clone(),
+                    response: response.clone(),
+                });
+            }
+        },
+    )
+    .map_err(anyhow::Error::msg)?;
+    let dropped: Vec<Value> = report
+        .frames
+        .iter()
+        .filter_map(|frame| {
+            let why = frame.dropped.as_ref()?;
+            Some(json!({"frame": frame.frame, "why": why}))
+        })
+        .collect();
+    let mut said = serde_json::to_value(&report)?;
+    said["made"] = json!(made.len());
+    said["dropped"] = json!(dropped.len());
+    if made.is_empty() {
+        crate::say!("{}", serde_json::to_string_pretty(&said)?);
+        let why = dropped
+            .first()
+            .and_then(|first| first["why"].as_str())
+            .unwrap_or("none was asked for");
+        bail!("the model made no frame: {why}");
+    }
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "kerf_stream".to_owned(),
+        json!({
+            "model": report.model,
+            "frames": made.iter().map(|frame| frame.frame).collect::<Vec<_>>(),
+            "dropped": dropped,
+        }),
+    );
+    // Written beside `out` and named as it when whole: a failed write leaves what was there.
+    let partial = out.with_file_name(format!(
+        ".{}.{}.partial",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let written = std::fs::File::create(&partial)
+        .map_err(|error| error.to_string())
+        .and_then(|file| {
+            let mut file = std::io::BufWriter::new(file);
+            live::write_made(&mut file, size, &made, extra)?;
+            std::io::Write::flush(&mut file).map_err(|error| error.to_string())
+        })
+        .and_then(|()| std::fs::rename(&partial, out).map_err(|error| error.to_string()));
+    if let Err(why) = written {
+        let _ = std::fs::remove_file(&partial);
+        bail!("cannot write {}: {why}", out.display());
+    }
+    said["out"] = json!(out);
+    crate::say!("{}", serde_json::to_string_pretty(&said)?);
+    Ok(())
+}
+
 fn size(said: &str) -> Result<[u32; 2]> {
     let (width, height) = said
         .split_once('x')
@@ -317,32 +578,7 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
             let (project, catalog, _) =
                 kerf_engine::render::still::load_project_document_with_catalog(&document)?;
             // A file the document is, or names, is never written over.
-            let place = |path: &std::path::Path| {
-                let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-                let folder = parent.unwrap_or(std::path::Path::new("."));
-                kerf_paths::canonicalize(folder)
-                    .ok()
-                    .zip(path.file_name())
-                    .map(|(folder, name)| folder.join(name))
-            };
-            let beside = document.parent().unwrap_or(std::path::Path::new("."));
-            let named = std::iter::once(document.clone())
-                .chain(project.media.iter().map(|media| beside.join(&media.path)));
-            let target = place(out);
-            if let Some(clash) = named
-                .into_iter()
-                .find(|path| target.is_some() && place(path) == target)
-            {
-                bail!(
-                    "{} is {}, which the document is or names: write the .kpb2 file elsewhere",
-                    out.display(),
-                    clash.display()
-                );
-            }
-            if let Some(parent) = out.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("cannot make {}", parent.display()))?;
-            }
+            refuse_clash(&document, &project, out)?;
             let options = PackOptions {
                 packets: PacketOptions {
                     sequence: sequence.clone(),
@@ -363,6 +599,40 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
             said["out"] = json!(out);
             crate::say!("{}", serde_json::to_string_pretty(&said)?);
         }
+        PosteriorAction::Stream {
+            project,
+            sequence,
+            frames: said_frames,
+            chunk,
+            provider,
+            model,
+            scale,
+            policy: said_policy,
+            metres_per_frame_height,
+            cpu,
+            out,
+        } => stream(
+            project,
+            &PacketOptions {
+                sequence: sequence.clone(),
+                scale: *scale,
+                policy: said_policy
+                    .as_deref()
+                    .map(policy)
+                    .transpose()?
+                    .unwrap_or_default(),
+                metres_per_frame_height: *metres_per_frame_height,
+                accel: if *cpu { Accel::Never } else { Accel::Settled },
+            },
+            said_frames.as_deref(),
+            provider.as_deref(),
+            &LiveOptions {
+                model: model.clone(),
+                chunk: *chunk,
+                ..LiveOptions::default()
+            },
+            out,
+        )?,
         PosteriorAction::Inspect { file, verify } => {
             let bytes =
                 std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;

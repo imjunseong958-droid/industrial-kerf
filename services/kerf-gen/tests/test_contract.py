@@ -2,6 +2,7 @@
 `contract` test writes from its types): this server reads what Kerf sends and answers as Kerf
 reads it. A change to either side alone fails one test or the other."""
 import functools
+import hashlib
 import json
 import math
 import os
@@ -194,6 +195,45 @@ class PosteriorV2ContractTest(unittest.TestCase):
         response.verify_hashes()
         self.assertEqual(response.seq_id, 1)
         self.assertEqual(response.values("confidence"), [i / 8 for i in range(8)])
+
+    def test_a_session_kerf_drives_is_answered_frame_by_frame(self):
+        script = CONTRACT_V2["session_stream"]
+        service = posterior_v2.Service(tempfile.mkdtemp())
+        width, height = script["size"]
+        opened = service.open({"model": "kerf-reference", "size": [width, height],
+                               "chunk_frames": script["chunk_frames"]})
+        expected = iter(script["frames"])
+        sent_slabs = set()
+        for chunk, body in enumerate(script["chunks"]):
+            for slab in script["slabs"]:
+                if slab["before_chunk"] == chunk:
+                    data = bytes.fromhex(slab["bytes"])
+                    self.assertEqual(hashlib.sha256(data).hexdigest(), slab["sha256"])
+                    self.assertNotIn(slab["sha256"], sent_slabs, "a slab is sent once")
+                    sent_slabs.add(slab["sha256"])
+                    with open(service.slab(slab["sha256"]), "wb") as file:
+                        file.write(data)
+            session, frames = service.stream(opened["session_id"], bytes.fromhex(body))
+            answered = [kpb2.parse(frame, "response")
+                        for frame in service.answers(opened["session_id"], session, frames)]
+            for frame, made in zip(frames, answered):
+                said = next(expected)
+                self.assertEqual((frame.seq_id, frame.continuity), (said["seq_id"], said["continuity"]))
+                for entry in frame.entries:
+                    placed = said["tensors"][entry["name"]]
+                    if placed == "inline":
+                        self.assertNotIn("slab", entry)
+                    else:
+                        # Named only once it was sent.
+                        self.assertEqual(entry["slab"], placed["slab"])
+                        self.assertIn(entry["slab"], sent_slabs)
+                self.assertEqual(made.seq_id, frame.seq_id)
+                self.assertNotIn("error", made.manifest)
+                # The model forgets what it kept exactly where a frame is a cut or a seek.
+                self.assertEqual(made.manifest["extra"]["reference"]["flushed"],
+                                 said["continuity"] in ("cut", "seek"))
+        self.assertIsNone(next(expected, None))
+        self.assertEqual(service.close(opened["session_id"])["frames"], len(script["frames"]))
 
     def test_what_the_server_answers_is_what_kerf_reads(self):
         said = posterior_v2.capabilities(posterior_v2.MODELS)

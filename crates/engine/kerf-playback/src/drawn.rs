@@ -10,8 +10,11 @@
 //! half of it.
 
 use crate::PlaybackError;
+use crate::PlaybackTimeline;
 use kerf_compose::{ComposeOptions, Compositor, Frame};
-use kerf_model::{Catalog, Project, Rate};
+use kerf_model::Rate;
+#[cfg(test)]
+use kerf_model::{Catalog, Project};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -226,36 +229,39 @@ impl Drawn {
         epoch: Arc<AtomicU64>,
         drawers: &Drawers,
     ) -> Result<Self, PlaybackError> {
-        Self::open_with_catalog(
-            project,
-            Catalog::bundled(),
-            sequence,
-            frame_size,
-            pass,
-            epoch,
-            drawers,
-        )
+        let timeline = PlaybackTimeline::compiled(project, Catalog::bundled_arc(), sequence)?;
+        Self::open_for(&timeline, sequence, frame_size, pass, epoch, drawers)
     }
 
-    /// [`Self::open`] using an explicit project-scoped `catalog`.
-    pub fn open_with_catalog(
-        project: &Project,
-        catalog: &Catalog,
+    /// [`Self::open`] of the program `timeline` plays, drawn from the plan it plays it by: the
+    /// sequence named, which is the one it plays, or its first when `None`.
+    pub fn open_for(
+        timeline: &PlaybackTimeline,
         sequence: Option<&str>,
         frame_size: Option<(u32, u32)>,
         pass: kerf_model::Pass,
         epoch: Arc<AtomicU64>,
         drawers: &Drawers,
     ) -> Result<Self, PlaybackError> {
+        let Some(plan) = timeline.plan() else {
+            return Err(PlaybackError::InvalidProject(
+                "the project has no sequence".to_owned(),
+            ));
+        };
+        // A sequence named that is not there is not drawn, though the first one plays.
+        if let Some(id) = sequence
+            && plan.project().sequence(id).is_none()
+        {
+            return Err(PlaybackError::InvalidProject(format!("no sequence `{id}`")));
+        }
         let options = ComposeOptions {
-            sequence: sequence.map(str::to_owned),
             pass,
             hard_edges: pass == kerf_model::Pass::Ids,
             keep_frames: true,
             frame_folder: kerf_compose::default_frame_folder(),
             ..ComposeOptions::default()
         };
-        let compositor = Compositor::new(project, catalog, &options)
+        let compositor = Compositor::from_worldsheet(plan, &options)
             .map_err(|error| PlaybackError::InvalidProject(error.to_string()))?;
         let (width, height) = compositor.size();
         let (width, height) = (f64::from(width.max(1)), f64::from(height.max(1)));
@@ -336,8 +342,7 @@ impl Drawn {
 
     /// The frame showing at `seconds`.
     pub fn index_at(&self, seconds: f64) -> i64 {
-        let frames = seconds * f64::from(self.rate.num()) / f64::from(self.rate.den());
-        ((frames + 1e-6).floor() as i64).clamp(0, self.last)
+        crate::timeline::frame_at(self.rate, seconds).clamp(0, self.last)
     }
 
     pub fn last(&self) -> i64 {

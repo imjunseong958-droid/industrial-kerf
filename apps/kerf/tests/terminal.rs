@@ -848,6 +848,120 @@ fn a_render_model_is_spoken_to_in_posterior_v2() {
     assert!(said.contains("cut short"), "{said}");
 }
 
+/// `kerf posterior stream` streams a playhead's frames of a document live through a render
+/// model: every frame asked for comes back and is written, in the order asked; a cut and a seek
+/// reach the model as such, and it starts afresh at each; bytes that do not change are sent once
+/// as a slab however often they are asked for again; and a key the server does not take is
+/// refused with where to set one, never printed, and nothing written.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the program it checks, and waits on it"
+)]
+fn a_document_is_streamed_live_through_a_render_model() {
+    let folder = tempfile::tempdir().unwrap();
+    let directory = folder.path();
+    let Some(server) = GenerationServer::start(&directory.join("server")) else {
+        return;
+    };
+    std::fs::write(
+        directory.join("generation.json"),
+        format!(
+            r#"{{"providers": {{"live": {{"url": "{}", "protocol": "posterior-v2"}}}}}}"#,
+            server.url
+        ),
+    )
+    .unwrap();
+    // Nothing moves, and the camera changes at frame 4: two shots, each the same every frame.
+    let document = directory.join("shot.kerf");
+    let text = concat!(
+        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=8f role=shell\n",
+        "      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
+        "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=8f\n",
+        "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733\n",
+        "  track V3 video\n    clip key gen=light@1 at=0f dur=8f\n",
+        "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
+        "  track V4 video\n    clip cam1 gen=camera@1 at=0f dur=4f\n      set fov=50\n",
+        "    clip cam2 gen=camera@1 at=4f dur=4f\n      set x=0.05 pan=8 tilt=-4 fov=50\n",
+    );
+    std::fs::write(&document, text).unwrap();
+    let out = directory.join("made.kpb2");
+    let stream = |key: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+            .env("KERF_GENERATION", directory.join("generation.json"))
+            .env("KERF_GENERATION_KEY", key)
+            .env("KERF_GENERATION_CACHE", directory.join("cache"))
+            .env("KERF_GPU", "0")
+            .env("KERF_SECRETS", "off")
+            .args(["posterior", "stream", document.to_str().unwrap(), "--cpu"])
+            .args(["--frames", "0..6,2..8", "--chunk", "4", "-o"])
+            .arg(&out)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("kerf runs");
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            output.status.success(),
+        )
+    };
+
+    let wrong = "kg_not-the-servers-key";
+    let (shown, said, ok) = stream(wrong);
+    assert!(!ok);
+    assert!(
+        said.contains("did not take the key: set it in Settings ▸ Generation"),
+        "{said}"
+    );
+    assert!(
+        !shown.contains(wrong) && !said.contains(wrong),
+        "{shown}{said}"
+    );
+    assert!(!out.exists());
+
+    let (shown, said, ok) = stream(&server.key);
+    assert!(ok, "{shown}\n{said}");
+    assert!(!shown.contains(&server.key) && !said.contains(&server.key));
+    let streamed: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    let frames = streamed["frames"].as_array().unwrap();
+    let asked: Vec<i64> = frames
+        .iter()
+        .map(|f| f["frame"].as_i64().unwrap())
+        .collect();
+    assert_eq!(asked, [0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7]);
+    assert!(frames.iter().all(|frame| frame["made"] == true), "{shown}");
+    let sent: Vec<&str> = frames.iter().map(|f| f["sent"].as_str().unwrap()).collect();
+    let fresh: Vec<bool> = frames
+        .iter()
+        .map(|f| f["model_says"]["reference"]["flushed"].as_bool().unwrap())
+        .collect();
+    for (k, continuity) in sent.iter().enumerate() {
+        let starts = ["seek", "cut"].contains(continuity);
+        assert_eq!(starts, [0, 4, 6, 8].contains(&k), "frame {k}: {shown}");
+        assert_eq!(fresh[k], starts, "frame {k}: {shown}");
+    }
+    assert_eq!(sent[6], "seek");
+    // Each tensor of each shot sent once in its first frame, once as a slab, and named after.
+    let slabs = &streamed["slabs"];
+    let tensors = slabs["inline"].as_u64().unwrap() / 2;
+    assert!(tensors > 0, "{shown}");
+    assert_eq!(slabs["sent"].as_u64(), Some(2 * tensors), "{shown}");
+    assert_eq!(slabs["held_already"], 0, "{shown}");
+    assert_eq!(slabs["named"].as_u64(), Some(12 * tensors - 4 * tensors));
+    assert_eq!(streamed["closed_frames"], 12);
+
+    let inspected = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .args(["posterior", "inspect"])
+        .arg(&out)
+        .output()
+        .expect("kerf runs");
+    assert!(inspected.status.success(), "{inspected:?}");
+    let inspected: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+    assert_eq!(inspected["frames"], 12);
+    assert_eq!(inspected["hashes"], "verified");
+}
+
 /// `kerf posterior pack` packs a document's frames with no key and no server, refuses frames
 /// past its sequence's end and a policy of a mode it does not know, and never writes over the
 /// document; `inspect --verify` reads what it packed.
@@ -917,6 +1031,66 @@ fn a_document_is_packed_as_posterior_v2_from_a_terminal() {
     let inspected: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(inspected["hashes"], "verified");
     assert_eq!(inspected["frames"], 4);
+}
+
+/// A `.kpb2` file is never written over a file the document names, however `-o` spells it:
+/// through a folder that is not there and `..`, or through a link.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the program it checks, and waits on it"
+)]
+fn a_kpb2_file_is_never_written_over_a_file_the_document_names() {
+    let folder = tempfile::tempdir().unwrap();
+    let directory = folder.path();
+    let document = directory.join("project.kerf");
+    let text = concat!(
+        "kerf 1\nproject name=\"t\"\n",
+        "media m1 path=\"plate.bin\" rate=24 dur=00:00:01:00 audio=2ch@48000\n",
+        "sequence s1 rate=24 size=32x18 audio=48000\n",
+        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
+        "      set kind=room width=4 length=4 height=2.5 z=1.0\n",
+    );
+    std::fs::write(&document, text).unwrap();
+    // Empty, as a file a pack would otherwise write over.
+    let plate = directory.join("plate.bin");
+    std::fs::write(&plate, b"").unwrap();
+    let through_a_folder = directory.join("missing").join("..").join("plate.bin");
+    #[cfg(unix)]
+    let spellings = {
+        let link = directory.join("link.kpb2");
+        std::os::unix::fs::symlink(&plate, &link).unwrap();
+        vec![through_a_folder, link]
+    };
+    #[cfg(not(unix))]
+    let spellings = vec![through_a_folder];
+    for out in &spellings {
+        for action in ["pack", "stream"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+                .env("KERF_GPU", "0")
+                .env("KERF_SECRETS", "off")
+                .env("KERF_GENERATION", directory.join("none.json"))
+                .args([
+                    "posterior",
+                    action,
+                    document.to_str().unwrap(),
+                    "--cpu",
+                    "-o",
+                ])
+                .arg(out)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("kerf runs");
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{action} -o {}", out.display());
+            assert!(
+                said.contains("which the document is or names"),
+                "{action} -o {}: {said}",
+                out.display()
+            );
+            assert_eq!(std::fs::read(&plate).unwrap(), b"");
+        }
+    }
 }
 
 /// `kerf --terminal <media>` with no API key imports the file and ends well, saying no agent
