@@ -255,6 +255,21 @@ with `kpb2.live` it streams, as `stream` does, at most 33 frames, only in `auto`
 and counted against its `previews`. A script sends one transaction with
 `Project.submit()` and reads with `Project.observe()` (`kerf tx`, `kerf observe`).
 
+A document says the same of a media it makes: a `render` step into a file named
+`.kpb2` packs the sequence's frames as `pack` does, and `policy=` (with
+`preserve=`, the least precision a model is held to what is observed from) says
+what each packet asks of a render model. A later `generate` step can hand the
+file on (`guide={packets.kpb2}`):
+
+```
+media take path="shots/take.mp4" rate=24 dur=48f video=1920x1080
+  render s1 {packets.kpb2} policy=complete preserve=0.5 size=960x540
+  generate model=renderer prompt="wet asphalt at dusk" guide={packets.kpb2}
+```
+
+The steps do not stream through a Posterior v2 provider themselves; that is
+`kerf posterior stream` and `produce` `kpb2.live`.
+
 ### Reference server (`services/kerf-gen`)
 
 `services/kerf-gen` is Kerf's Python reference server (Python 3.10+, serving

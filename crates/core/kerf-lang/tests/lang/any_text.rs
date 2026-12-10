@@ -104,6 +104,7 @@ blade at=01:00:03:00 tracks=V1
 step m3 add render s1 {guide.mp4} size=832x480 rate=16
 step m3 add generate model=shot prompt="a boat leaves the harbour" guide={guide.mp4} seed=7
 step m3 set 2 seed=8
+step m3 add 1 render s1 {packets.kpb2} policy=complete preserve=0.5 size=960x540
 "##;
 
 /// What tidying the rich document takes away.
@@ -696,6 +697,82 @@ fn a_frame_height_of_no_real_size_is_refused() {
         refused[0].message,
         "`none` is not a number of metres above 0"
     );
+}
+
+/// A `render` step into a `.kpb2` file says what its Posterior v2 packets ask of a render
+/// model: every mode, with and without a precision it is held from, is printed as it was
+/// written and read again as the same step, in a document and from a `step` line; and what a
+/// packet file cannot take, or a picture cannot, is refused with why.
+#[test]
+fn a_render_step_says_the_policy_of_the_packets_it_packs() {
+    let catalog = Catalog::builtin();
+    let document = |step: &str| {
+        format!(
+            "kerf 1\nproject name=\"\"\n\n\
+             media m1 path=\"shots/take.mp4\" rate=24 dur=00:00:01:00 video=1920x1080\n  \
+             {step}\n\n\
+             sequence s1 name=\"\" rate=24 size=1920x1080 audio=48000 start=00:00:00:00\n"
+        )
+    };
+    let bare = document("render s1 {guide.mp4}");
+    let unsaid = parse_document(&bare, catalog).unwrap().project;
+    let options = PrintOptions { annotate: false };
+    assert_eq!(print_document(&unsaid, catalog, options), bare);
+    let mut steps = vec!["render s1 {packets.kpb2}".to_owned()];
+    for mode in kerf_model::making::PolicyMode::ALL {
+        for more in ["", " preserve=0.5", " preserve=5e-324 only=filmed from=0.5"] {
+            steps.push(format!(
+                "render s1 {{packets.kpb2}} policy={}{more}",
+                mode.name()
+            ));
+        }
+    }
+    for step in steps {
+        let text = document(&step);
+        let read = parse_document(&text, catalog).unwrap().project;
+        assert_eq!(print_document(&read, catalog, options), text);
+        let scripted = apply_script(
+            &unsaid,
+            catalog,
+            &format!("step m1 remove 1\nstep m1 add {step}"),
+        )
+        .unwrap()
+        .project;
+        assert_eq!(scripted.media, read.media, "{step}");
+    }
+    for (step, why) in [
+        (
+            "render s1 {packets.kpb2} policy=paint",
+            "`policy=paint` is not what Posterior v2 packets ask of a render model",
+        ),
+        (
+            "render s1 {packets.kpb2} policy=complete preserve=0",
+            "`preserve=0` is not a precision above 0",
+        ),
+        (
+            "render s1 {packets.kpb2} policy=complete preserve=nan",
+            "`preserve=nan` is not a precision above 0",
+        ),
+        (
+            "render s1 {packets.kpb2} preserve=0.5",
+            "`preserve=` is of a policy, which `policy=` names",
+        ),
+        (
+            "render s1 {guide.mp4} policy=complete",
+            "`{guide.mp4}` is not packets: name the file `.kpb2`",
+        ),
+        (
+            "render s1 {packets.kpb2} pass=depth",
+            "`pass=` is not of Posterior v2 packets",
+        ),
+        (
+            "render s1 {packets.kpb2} rate=16",
+            "`rate=` is not of Posterior v2 packets",
+        ),
+    ] {
+        let refused = parse_document(&document(step), catalog).unwrap_err();
+        assert!(refused[0].message.contains(why), "{refused:#?}");
+    }
 }
 
 /// What the properties found, each once a panic: more frames than a time holds, the least

@@ -737,7 +737,9 @@ pub fn plan_rolled(
                 only_filmed,
                 from,
                 seconds,
+                policy,
             } => {
+                let packets = kerf_model::making::names_packets(to);
                 let what = match (pass, matte) {
                     (_, Some(clip)) => format!("the matte of `{clip}` in "),
                     (Pass::Picture, None) => String::new(),
@@ -763,15 +765,31 @@ pub fn plan_rolled(
                     ),
                     (Some(from), None) => format!(", from {} s on", plain(*from)),
                 };
-                format!(
-                    "Kerf renders {what}sequence {sequence}{part}{} to {}",
-                    if at.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" at {}", at.join(", "))
-                    },
-                    place.file_for(take, to).display()
-                )
+                let at = if at.is_empty() {
+                    String::new()
+                } else {
+                    format!(" at {}", at.join(", "))
+                };
+                let file = place.file_for(take, to);
+                if packets {
+                    let policy = policy.unwrap_or_default();
+                    format!(
+                        "Kerf packs {what}sequence {sequence}{part}{at} as Posterior v2 packets that ask a render model to {}{} to {}",
+                        policy.mode.name(),
+                        match policy.preserve {
+                            Some(preserve) => format!(
+                                ", held to every pixel known to a precision of {preserve} or better"
+                            ),
+                            None => String::new(),
+                        },
+                        file.display()
+                    )
+                } else {
+                    format!(
+                        "Kerf renders {what}sequence {sequence}{part}{at} to {}",
+                        file.display()
+                    )
+                }
             }
             Step::Generate(ask) => {
                 let reached = catalog
@@ -1278,11 +1296,39 @@ impl Making<'_> {
                     only_filmed,
                     from,
                     seconds,
+                    policy,
                     ..
                 } => {
                     let catalog = kerf_model::Catalog::builtin_arc();
                     let target_path = self.file_for(to);
-                    if is_kpb_path(&target_path) {
+                    if kerf_model::making::names_packets(to) {
+                        if self.cancellation.is_cancelled() {
+                            return Err(EngineError::Cancelled);
+                        }
+                        drawn[index] = true;
+                        let mut resolved = self.project.clone();
+                        resolved.resolve_paths(&catalog, self.directory);
+                        let range = part_of(&resolved, sequence, *from, *seconds)?;
+                        if *only_filmed
+                            && let Some(seq_mut) = resolved
+                                .sequences
+                                .iter_mut()
+                                .find(|s| s.id == sequence.as_str())
+                        {
+                            *seq_mut = seq_mut.only_filmed();
+                        }
+                        let options = packets_of(&resolved, sequence, *size, range, *policy)?;
+                        on_line(&format!("packing {sequence}: 0%"));
+                        let report =
+                            kerf_render::kpb2::pack(&resolved, &catalog, &options, &target_path)
+                                .map_err(EngineError::msg)?;
+                        on_line(&format!(
+                            "packing {sequence}: 100% ({} frames, {} tensors, {} bytes)",
+                            report.frames,
+                            report.tensors.len(),
+                            report.bytes
+                        ));
+                    } else if is_kpb_path(&target_path) {
                         if self.cancellation.is_cancelled() {
                             return Err(EngineError::Cancelled);
                         }
@@ -1365,7 +1411,7 @@ impl Making<'_> {
                                     unreachable!("only render steps are drawn together");
                                 };
                                 let path = self.file_for(to);
-                                if is_kpb_path(&path) {
+                                if is_kpb_path(&path) || kerf_model::making::names_packets(to) {
                                     return None;
                                 }
                                 drawn[*at] = true;
@@ -1554,6 +1600,78 @@ fn request_file(working: &Path, steps: &[Step], index: usize) -> PathBuf {
     } else {
         working.join(model::REQUEST_FILE)
     }
+}
+
+/// What a `render` step into a `.kpb2` file packs: the frames of `range` of `sequence` (all
+/// of them when none) as Posterior v2 packets that ask `policy` of a render model, at the
+/// share of the sequence's size that `size` is. A size that is no one share of it, from 1/16
+/// to 1, is refused: packets are the sequence's own frames, never stretched.
+fn packets_of(
+    project: &kerf_model::Project,
+    sequence: &str,
+    size: Option<(u32, u32)>,
+    range: Option<(kerf_model::Time, kerf_model::Time)>,
+    policy: Option<kerf_model::making::Policy>,
+) -> Result<kerf_render::kpb2::PackOptions> {
+    let drawn = project
+        .sequence(sequence)
+        .ok_or_else(|| EngineError::msg(format!("no sequence `{sequence}`")))?;
+    let scale = match size {
+        None => 1.0,
+        Some((width, height)) => {
+            let scale = f64::from(height) / f64::from(drawn.height);
+            let side = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+            if !(1.0 / 16.0..=1.0).contains(&scale)
+                || (side(drawn.width), side(drawn.height)) != (width, height)
+            {
+                return Err(EngineError::msg(format!(
+                    "`render {sequence} … size={width}x{height}` is not sequence `{sequence}`'s {}x{} at one scale from 1/16 to 1, which Posterior v2 packets are drawn at: half of it is `size={}x{}`",
+                    drawn.width,
+                    drawn.height,
+                    drawn.width.div_ceil(2),
+                    drawn.height.div_ceil(2)
+                )));
+            }
+            scale
+        }
+    };
+    let policy = policy.unwrap_or_default();
+    Ok(kerf_render::kpb2::PackOptions {
+        packets: kerf_render::kpb2::PacketOptions {
+            sequence: Some(sequence.to_owned()),
+            scale,
+            policy: kerf_generate_api::posterior::PosteriorPolicy {
+                mode: match policy.mode {
+                    kerf_model::making::PolicyMode::Forward => {
+                        kerf_generate_api::posterior::Mode::Forward
+                    }
+                    kerf_model::making::PolicyMode::Inverse => {
+                        kerf_generate_api::posterior::Mode::Inverse
+                    }
+                    kerf_model::making::PolicyMode::Relight => {
+                        kerf_generate_api::posterior::Mode::Relight
+                    }
+                    kerf_model::making::PolicyMode::Harmonize => {
+                        kerf_generate_api::posterior::Mode::Harmonize
+                    }
+                    kerf_model::making::PolicyMode::Complete => {
+                        kerf_generate_api::posterior::Mode::Complete
+                    }
+                    kerf_model::making::PolicyMode::Compose4d => {
+                        kerf_generate_api::posterior::Mode::Compose4d
+                    }
+                },
+                preserve_observed_min_precision: policy.preserve,
+                ..kerf_generate_api::posterior::PosteriorPolicy::default()
+            },
+            ..kerf_render::kpb2::PacketOptions::default()
+        },
+        frames: range.map(|(start, end)| {
+            let first = drawn.rate.frames_floor(start);
+            first..drawn.rate.frames_floor(end).max(first + 1)
+        }),
+        holdout: None,
+    })
 }
 
 /// Whether `file` is named as a lossless Kerf Pass Bundle (`.kpb`, case-insensitive).
@@ -1946,6 +2064,74 @@ mod kpb_tests {
                 sub_bundle.fps
             ),
             (128, 64, 4, 16)
+        );
+    }
+
+    /// A `render` step into a `.kpb2` file packs the part of the sequence it names as Posterior
+    /// v2 packets, at the scale its size is of the sequence's, each asking the policy the step
+    /// says; and a size that is no scale of the sequence's is refused.
+    #[test]
+    fn render_step_into_kpb2_packs_posterior_packets_that_ask_its_policy() {
+        use kerf_generate_api::kpb2::{Container, Kind, Kpb2Manifest};
+        use kerf_generate_api::posterior::Mode;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let directory = dir.path();
+        let doc = |size: &str| {
+            format!(
+                concat!(
+                    "kerf 1\n",
+                    "project name=\"kpb2_recipe\"\n",
+                    "media m1 path=\"shots/packets.bin\" rate=16 dur=8f video=160x96\n",
+                    "  render s1 {{packets.kpb2}} policy=complete preserve=0.5 size={size} from=0.25 seconds=0.25\n",
+                    "  generate model=stub prompt=\"test\" guide={{packets.kpb2}}\n",
+                    "sequence s1 rate=16 size=320x192 audio=48000\n",
+                    "  track V1 video\n",
+                    "    clip fg_0 gen=mesh@1 at=0f dur=8f\n",
+                    "      set kind=box height=0.6 x={{0f:-0.15 7f:0.15}} y=0 z=2.0 rotate_y=25\n",
+                ),
+                size = size
+            )
+        };
+        let read = |size: &str| {
+            kerf_lang::parse_document(&doc(size), kerf_model::Catalog::builtin())
+                .expect("valid recipe doc")
+                .project
+        };
+        let generator = CopyGuideGenerator::new();
+        let token = CancellationToken::new();
+        let project = read("160x96");
+        let p = plan(&project, directory, "m1", &generator).expect("plan succeeds");
+        assert!(
+            p.steps[0].contains(
+                "as Posterior v2 packets that ask a render model to complete, held to every pixel known to a precision of 0.5 or better"
+            ),
+            "{:?}",
+            p.steps
+        );
+        let made =
+            make(&project, directory, &p, &generator, &token, |_| {}).expect("make succeeds");
+        // The stub model hands back its guide: the media's file is the packets.
+        let bytes = std::fs::read(directory.join(&made.stored)).expect("read the packets");
+        let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+        file.verify_hashes().expect("whole tensors");
+        let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
+        assert_eq!((manifest.frames, manifest.size), (4, [160, 96]));
+        assert_eq!(manifest.stream_c.len(), 4);
+        for frame in &manifest.stream_c {
+            assert_eq!(frame.policy.mode, Mode::Complete);
+            assert_eq!(frame.policy.preserve_observed_min_precision, Some(0.5));
+        }
+
+        let stretched = read("160x120");
+        let p = plan(&stretched, directory, "m1", &generator).expect("plan succeeds");
+        let refused = make(&stretched, directory, &p, &generator, &token, |_| {})
+            .expect_err("a size that is no scale of the sequence's");
+        assert!(
+            refused
+                .to_string()
+                .contains("is not sequence `s1`'s 320x192 at one scale from 1/16 to 1"),
+            "{refused}"
         );
     }
 }

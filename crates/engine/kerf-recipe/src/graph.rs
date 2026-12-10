@@ -274,6 +274,12 @@ pub struct RenderNode {
     pub matte: Option<String>,
     pub from: Option<String>,
     pub seconds: Option<String>,
+    /// Of Posterior v2 packets (a `.kpb2`), the mode they ask of a render model, and the
+    /// precision from which it is held to what is observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub made: Option<Made>,
 }
@@ -923,6 +929,7 @@ pub fn graph(
                 only_filmed,
                 from: starts,
                 seconds,
+                policy,
             } => {
                 let from = building.sequence(sequence);
                 let id = building.ids.of(format!("made:{to}"));
@@ -946,8 +953,23 @@ pub fn graph(
                     matte: matte.clone(),
                     from: starts.map(super::plain),
                     seconds: seconds.map(super::plain),
+                    policy: policy.map(|policy| policy.mode.name().to_owned()),
+                    preserve: policy
+                        .and_then(|policy| policy.preserve)
+                        .map(|preserve| preserve.to_string()),
                     made: None,
                 };
+                let packets = kerf_model::making::names_packets(to);
+                if packets {
+                    let policy = policy.unwrap_or_default();
+                    at.push(match policy.preserve {
+                        Some(preserve) => format!(
+                            "asks a render model to {}, held to what is known to {preserve} or better",
+                            policy.mode.name()
+                        ),
+                        None => format!("asks a render model to {}", policy.mode.name()),
+                    });
+                }
                 // The part of the sequence it draws, where it is not the whole.
                 match (starts, seconds) {
                     (None, None) => {}
@@ -963,7 +985,11 @@ pub fn graph(
                 }
                 building.nodes.push(Node {
                     id: id.clone(),
-                    title: render_title(*pass, matte.as_deref()),
+                    title: if packets {
+                        "Posterior v2 packets".to_owned()
+                    } else {
+                        render_title(*pass, matte.as_deref())
+                    },
                     detail: if at.is_empty() {
                         "at the sequence's size and rate".to_owned()
                     } else {
