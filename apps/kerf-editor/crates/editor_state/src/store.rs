@@ -455,13 +455,16 @@ impl Notice {
     }
 }
 
-/// A rendered preview's state (`preview` events).
+/// A preview's state (`preview` events): a rendered one's, or a proposal's previewed live.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Preview {
     pub status: String,
     pub progress: Option<f64>,
     pub message: Option<String>,
     pub proposal: Option<String>,
+    /// Of a proposal previewed live: which of its sides the viewer shows, the program as it
+    /// is or what the proposal makes of it. None for a rendered preview.
+    pub side: Option<kerf_bridge::event::PreviewSide>,
 }
 
 /// Interactive zero-model drag-box 4D fit state (`fit_3d` events).
@@ -1294,6 +1297,7 @@ impl EditorState {
                     progress: preview.progress,
                     message: preview.message.clone(),
                     proposal: preview.proposal_id.clone(),
+                    side: preview.side,
                 };
                 // Play waits from the moment a render is needed or runs
                 // until the picture plays again.

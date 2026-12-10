@@ -617,7 +617,7 @@ impl ChatView {
                             if preview_shown {
                                 session.send(Command::PreviewExit);
                             } else {
-                                session.preview(Some(&preview));
+                                session.show_proposal(&preview);
                             }
                         });
                         if !preview_shown {
@@ -748,7 +748,7 @@ impl ChatView {
                             }
                             let chosen = chosen.clone();
                             this.session
-                                .update(cx, |session, _| session.preview(Some(&chosen)));
+                                .update(cx, |session, _| session.show_proposal(&chosen));
                             cx.notify();
                         });
                         window.dispatch_action(Box::new(RevealPicture), cx);

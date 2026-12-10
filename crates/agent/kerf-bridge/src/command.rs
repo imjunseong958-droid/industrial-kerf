@@ -106,7 +106,8 @@ pub enum Command {
     /// where the compositor cannot draw it yet); leaving it is `preview {status: exited,
     /// proposalId}`, and so is its end once it is accepted, rejected or made out of date. Only
     /// a version made on the revision the project is at is previewed; another is refused with
-    /// `error {command: preview_live}`.
+    /// `error {command: preview_live}`. Rendered previews sent before it stop, as they do for
+    /// `preview_stop`.
     PreviewLive {
         #[serde(
             rename = "proposalId",

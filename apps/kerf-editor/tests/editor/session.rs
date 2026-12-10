@@ -4,7 +4,7 @@ use crate::support::{
     apply, clip, command, event, preview, snapshot, snapshot_timeline, source, texts,
     timeline_value, EXISTS,
 };
-use kerf_bridge::event::PresetInspection;
+use kerf_bridge::event::{PresetInspection, PreviewSide};
 use kerf_bridge::CommandName;
 use kerf_editor::changes::clip_changes;
 use kerf_editor::chat::try_asking;
@@ -15,9 +15,10 @@ use kerf_editor::model::{
 use kerf_editor::names;
 use kerf_editor::names::{source_names, without_content_hash};
 use kerf_editor::session::{
-    activity_of, activity_of_command, cutting_status, nearer_frame, newest_change, preview_request,
-    preview_span, scrubs_from, sent_unconnected, shot_of, source_range, stands_in, ActivityLog,
-    LoopSpan, ACTIVITY_KEPT, LOOP_SLACK, REEL_MOST_RENDERED, SCRUB_AHEAD, SCRUB_SETTLE,
+    activity_of, activity_of_command, cutting_status, live_previewable, nearer_frame,
+    newest_change, preview_request, preview_span, scrubs_from, sent_unconnected, shot_of,
+    source_range, stands_in, ActivityLog, LoopSpan, ACTIVITY_KEPT, LOOP_SLACK, REEL_MOST_RENDERED,
+    SCRUB_AHEAD, SCRUB_SETTLE,
 };
 use kerf_editor::store::{
     making_status, next_steps, Badge, Change, Connection, EditorState, Making, MediaActivity,
@@ -888,6 +889,53 @@ fn a_card_s_preview_renders_only_what_the_proposal_changes() {
         preview_request(&snapshot, Some("unknown")),
         command(json!({"type": "preview", "proposalId": "unknown"}))
     );
+}
+
+/// A card previews live the versions accepting would make as they are, those of an open
+/// proposal made on the revision the project is at, and renders the rest.
+#[test]
+fn only_a_version_made_on_the_revision_the_project_is_at_previews_live() {
+    let mut value = snapshot();
+    value["proposals"][0]["baseRevision"] = json!(7);
+    value["proposals"][0]["versions"][0]["baseRevision"] = json!(7);
+    value["proposals"][1]["baseRevision"] = json!(7);
+    value["proposals"][1]["versions"][0]["baseRevision"] = json!(6);
+    value["proposals"][1]["versions"][1]["baseRevision"] = json!(7);
+    value["proposals"][2]["baseRevision"] = json!(7);
+    let snapshot = Snapshot::from_value(&value);
+    let live: Vec<&str> = ["p-far", "p-near-1", "p-near-2", "p-done", "unknown"]
+        .into_iter()
+        .filter(|id| live_previewable(&snapshot, id))
+        .collect();
+    assert_eq!(live, ["p-far", "p-near-2"]);
+    // The project moved on, none can be accepted as it is.
+    let mut moved = value.clone();
+    moved["revision"] = json!(8);
+    assert!(!live_previewable(&Snapshot::from_value(&moved), "p-far"));
+}
+
+/// A proposal previewed live says which side the viewer shows, until the preview is left.
+#[test]
+fn a_live_preview_s_side_is_kept_until_it_ends() {
+    let mut state = EditorState::default();
+    state.apply(&event(
+        json!({"type": "preview", "status": "live", "proposalId": "p1", "side": "committed"}),
+    ));
+    assert_eq!(state.preview.side, Some(PreviewSide::Committed));
+    assert_eq!(state.preview.proposal.as_deref(), Some("p1"));
+    state.apply(&event(
+        json!({"type": "preview", "status": "ready", "proposalId": "p1", "side": "proposed"}),
+    ));
+    assert_eq!(state.preview.side, Some(PreviewSide::Proposed));
+    state.apply(&event(
+        json!({"type": "preview", "status": "exited", "proposalId": "p1"}),
+    ));
+    assert_eq!(state.preview.side, None);
+    // A rendered preview has no side.
+    state.apply(&event(
+        json!({"type": "preview", "status": "ready", "proposalId": "p1"}),
+    ));
+    assert_eq!(state.preview.side, None);
 }
 
 #[test]

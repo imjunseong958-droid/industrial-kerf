@@ -167,8 +167,7 @@ fn what_a_proposal_is_previewed_as_is_what_accepting_it_makes() {
             .unwrap_or_else(|error| panic!("{script}: {error:?}"));
         let id = staged_id(&staged);
         let previewed =
-            crate::proposal_applied(&runtime.state.project, script, &catalog, &project.0)
-                .unwrap();
+            crate::proposal_applied(&runtime.state.project, script, &catalog, &project.0).unwrap();
         let accepted = runtime
             .accept_proposal(&id, "ui", &format!("accept-{at}"), revision)
             .unwrap();

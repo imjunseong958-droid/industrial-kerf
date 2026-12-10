@@ -2,7 +2,8 @@
 //! the picture's top right (what renders, how far it has got, and Stop,
 //! which Esc is too while the card shows), and at the transport's end what
 //! the preview needs or plays (Render preview and why, or "Previewing
-//! proposal v2" with Exit preview).
+//! proposal v2" with Exit preview, and Before|After for a proposal
+//! previewed live).
 
 use super::hud::{self, render_card_shows, RenderCard};
 use super::picture::TITLE_SAFE;
@@ -12,6 +13,7 @@ use editor_ui::icons::Icon;
 use editor_ui::theme::{self, layout, text};
 use editor_ui::ui;
 use gpui::{div, prelude::*, px, AnyElement, App, Bounds, ClickEvent, Context, Pixels, Window};
+use kerf_bridge::event::PreviewSide;
 use kerf_bridge::Command;
 
 /// The preview render's card: its widest and its height.
@@ -122,7 +124,8 @@ impl StageView {
 
     /// At the transport's end, what the preview needs or plays: why the
     /// picture must be rendered first and Render preview; the version
-    /// previewing and Exit preview; or why no preview can be made.
+    /// previewing, Before|After while it is previewed live, and Exit
+    /// preview; or why no preview can be made.
     pub(super) fn preview_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let session = self.session.read(cx);
         let preview = session.state.preview.clone();
@@ -162,21 +165,49 @@ impl StageView {
                                 .icon(Icon::Sparkle)
                                 .tooltip(reason)
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    // A proposal previewed live that the live picture cannot
+                                    // show renders as the proposal; else the program.
                                     this.session.update(cx, |session, _| {
-                                        session.preview(None);
+                                        let live = session
+                                            .state
+                                            .preview
+                                            .side
+                                            .and(session.state.preview.proposal.clone());
+                                        session.preview(live.as_deref());
                                     })
                                 })),
                         )
                         .into_any_element(),
                 )
             }
-            // While it renders, its card over the picture says so, with Stop.
+            // While it renders, its card over the picture says so, with Stop. Previewed live,
+            // Before|After shows the program as it is or what the proposal makes, at once.
             "ready" | "live" if preview.proposal.is_some() && !chip_quiet => Some(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(theme::space::S6))
                     .child(ui::chip(previewing.unwrap_or_default(), theme::pos()))
+                    .when_some(preview.side, |row, side| {
+                        let session = self.session.clone();
+                        row.child(
+                            ui::segmented(
+                                "preview-sides",
+                                &[
+                                    (PreviewSide::Committed, "Before"),
+                                    (PreviewSide::Proposed, "After"),
+                                ],
+                                side,
+                                move |side, _, cx| {
+                                    session.update(cx, |session, cx| {
+                                        session.preview_side(side);
+                                        cx.notify();
+                                    })
+                                },
+                            )
+                            .tips(&["The program as it is", "What the proposal makes"]),
+                        )
+                    })
                     .child(
                         ui::button("exit-preview", "Exit preview")
                             .small()

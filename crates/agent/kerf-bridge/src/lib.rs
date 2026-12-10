@@ -671,6 +671,12 @@ impl Bridge {
                 stop_preview(&self.shared, &self.events_tx);
                 Ok(())
             }
+            // A proposal previewed live takes the viewer from the rendered previews sent
+            // before it, wherever they have got to: each answers that it stopped.
+            Command::PreviewLive { .. } => {
+                self.shared.preview.turns.stop();
+                room(self.commands.try_send(command))
+            }
             // A swap of what the viewer plays, here rather than behind the runtime worker's
             // queue: nothing it does waits on kerfd.
             Command::PreviewSide { side } => {
@@ -696,6 +702,11 @@ impl Bridge {
                 playhead,
                 bg_preserve,
             } => {
+                // The neural preview is of the program as it is: a proposal previewed live
+                // gives the viewer back first, and says so.
+                if enabled {
+                    viewer::live::end(&self.shared, &self.events_tx);
+                }
                 viewer::neural::set(
                     &self.shared,
                     &self.events_tx,

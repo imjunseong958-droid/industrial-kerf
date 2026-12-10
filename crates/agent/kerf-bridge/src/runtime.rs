@@ -1151,6 +1151,8 @@ impl Worker {
     /// `preview_live`: the state as kerfd has it now is published, then the version `proposal`
     /// is previewed live on it (`viewer::live`), or with none the one previewed is left.
     fn preview_live(&mut self, proposal: Option<String>, active_client: &RuntimeClient) {
+        // The rendered previews sent before it were asked to stop as it was sent.
+        preview::cancel_preview(&self.shared);
         match state_for_active(active_client, &self.shared) {
             Ok(state) => publish(state, &self.shared, &self.tx, &mut self.published),
             Err(error) if error.is_transport() => return self.disconnect(&error.message),
