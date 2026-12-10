@@ -369,7 +369,7 @@ fn raster_effects_play_live_inside_the_letterbox() {
         .project;
     assert_eq!(
         kerf_playback::preview_plan(&project).mode,
-        kerf_core::preview::PreviewMode::Composited
+        kerf_playback::PreviewMode::Composited
     );
     let session = crate::Composited::open(
         project,
@@ -474,7 +474,7 @@ fn composited_programs_play_and_seek_frame_exactly() {
         .project;
     assert_eq!(
         kerf_playback::preview_plan(&project).mode,
-        kerf_core::preview::PreviewMode::Composited
+        kerf_playback::PreviewMode::Composited
     );
     let session = crate::Composited::open(
         project,
@@ -653,14 +653,14 @@ fn masked_clips_play_live_as_the_compositor_draws_them() {
              \x20     mask k2 points=\"0.1,0.1 0.9,0.2 0.6,0.9\" mode=subtract opacity=0.7\n\
              \x20     mask k3 rect=0.2,0.1,0.95,0.8 mode=intersect inverted=true feather=4\n",
             "",
-            kerf_core::preview::PreviewMode::NativeExact,
+            kerf_playback::PreviewMode::NativeExact,
         ),
         (
             "\x20     mask k1 rect=0.15,0.2,0.8,0.85 mode=subtract expansion=-2 feather=6\n\
              \x20     mask k2 ellipse=0.5,0.5,0.2,0.3 opacity=0.6\n\
              \x20     mask k3 points=\"0.5,0 1,1 0,1\" mode=none\n",
             "\x20     fx kernel.fx@1 code=\"let a = color.w; let rgb = color.xyz / max(a, 1e-5); vec4(min(rgb * 3.33, vec3(1.0)) * a, a)\"\n",
-            kerf_core::preview::PreviewMode::Composited,
+            kerf_playback::PreviewMode::Composited,
         ),
     ] {
         let masked = project(masks, effects);
@@ -680,7 +680,7 @@ fn masked_clips_play_live_as_the_compositor_draws_them() {
         // Playback clears the same part, edges and feathers included,
         // at full size and at the half a smaller viewer plays.
         for (width, height, scale) in [(96, 54, 1.0), (48, 27, 0.5)] {
-            let live = if expected_mode == kerf_core::preview::PreviewMode::Composited {
+            let live = if expected_mode == kerf_playback::PreviewMode::Composited {
                 let session = crate::Composited::open(
                     masked.clone(),
                     PlaybackConfig::default()
@@ -804,7 +804,7 @@ fn native_playback_shows_the_frame_of_the_media_a_render_shows() {
             .project;
         assert_eq!(
             kerf_playback::preview_plan(&project).mode,
-            kerf_core::preview::PreviewMode::NativeExact,
+            kerf_playback::PreviewMode::NativeExact,
             "{what}"
         );
         let session = PlaybackSession::open(
@@ -941,7 +941,7 @@ fn a_gap_shows_the_empty_canvas() {
         .project;
     assert_eq!(
         kerf_playback::preview_plan(&project).mode,
-        kerf_core::preview::PreviewMode::NativeExact
+        kerf_playback::PreviewMode::NativeExact
     );
     let session = PlaybackSession::open(
         project,
@@ -1121,8 +1121,33 @@ fn a_moving_eq_on_a_sound_plays_exactly() {
     let plan = kerf_playback::preview_plan(&project);
     assert_eq!(
         plan.mode,
-        kerf_core::preview::PreviewMode::NativeExact,
+        kerf_playback::PreviewMode::NativeExact,
         "{:#?}",
         plan.reasons
     );
+}
+
+/// A nested sequence's sound at another speed plays as a render mixes it: playback and a render
+/// pull it from the same mixer, so the plan has nothing to say of it. The plan reads no media.
+#[test]
+fn a_nested_sequence_sound_at_another_speed_plays_exactly() {
+    let text = "kerf 1\nproject name=\"Nested speed\"\n\
+         media m path=\"/nowhere/tone.wav\" rate=24 dur=4s audio=2ch@48000\n\
+         sequence s1 rate=24 size=64x36 audio=48000\n\
+         \x20 track A1 audio\n\
+         \x20   clip n1 seq=inner src=0s at=0s dur=2s speed=1.5\n\
+         sequence inner rate=24 size=64x36 audio=48000\n\
+         \x20 track B1 audio\n\
+         \x20   clip i1 media=m src=0s at=0s dur=3s\n";
+    let project = kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project;
+    let plan = kerf_playback::preview_plan(&project);
+    assert_eq!(
+        plan.mode,
+        kerf_playback::PreviewMode::NativeExact,
+        "{:#?}",
+        plan.reasons
+    );
+    assert!(plan.reasons.is_empty(), "{:#?}", plan.reasons);
 }

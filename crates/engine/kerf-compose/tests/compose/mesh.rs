@@ -263,13 +263,19 @@ fn a_track_that_draws_nothing_between_two_in_depth_does_not_part_them() {
             assert!(same(pixel(&frame, 205, 90), wall), "{middle} {wall_under}");
         }
     }
-    // A track that does draw still parts them: what is over a flat picture is laid over it,
-    // and over what is under it.
+    // Nor does a track that does draw: what is over a flat picture is laid over it, and is
+    // behind what is under it still where that is the nearer.
     let flat = "  track V2 video\n    clip card gen=solid@1 at=0f dur=24f\n      set color=#00ff00 scale=0.1 y=-0.4\n";
-    let (frame, wall, _) = drawn(&format!("{}{flat}{}", box_on(1), wall_on(3)));
-    assert!(same(pixel(&frame, 115, 90), wall));
-    let (frame, _, thing) = drawn(&format!("{}{flat}{}", wall_on(1), box_on(3)));
-    assert!(same(pixel(&frame, 205, 90), thing));
+    for wall_under in [true, false] {
+        let body = if wall_under {
+            format!("{}{flat}{}", wall_on(1), box_on(3))
+        } else {
+            format!("{}{flat}{}", box_on(1), wall_on(3))
+        };
+        let (frame, wall, thing) = drawn(&body);
+        assert!(same(pixel(&frame, 115, 90), thing), "{wall_under}");
+        assert!(same(pixel(&frame, 205, 90), wall), "{wall_under}");
+    }
 }
 
 #[test]

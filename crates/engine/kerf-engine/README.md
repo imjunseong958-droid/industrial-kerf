@@ -33,9 +33,7 @@ folder, or `off` encodes every render whole; `KERF_SECTION_CACHE_GB` is how much
 told. `cargo run --release --example export_bench` says where a render's time goes.
 
 A render's sound, and the loudness and peaks QC measures, are mixed by `kerf-audio`, the mixer playback
-plays. `KERF_SOUND=ffmpeg` mixes them with FFmpeg running the graph the program compiles instead, as
-renders did before; it cannot animate an effect's parameters, and it seeks into AAC media up to a
-frame (about 20 ms) off where a clip starts past the file's start.
+plays. There is no other mixer: `KERF_SOUND`, which once chose FFmpeg's filter graph, is not read.
 
 ffmpeg/ffprobe paths, encoder listings, and hwaccel flags are resolved once per
 process. Multi-frame `probe frames` seeks in bounded parallel. Exact frame

@@ -4,7 +4,7 @@
 
 use super::{required, Parsed, Script};
 use crate::doc::{
-    media_fields, parse_align, parse_marker_color, parse_mask_mode, parse_retime,
+    media_fields, parse_align, parse_marker_color, parse_mask_mode, parse_metres, parse_retime,
     parse_sample_rate, parse_sequence_color, parse_size, pinned, sequence_fields, take_mask_shape,
     take_role, take_sync,
 };
@@ -190,6 +190,13 @@ impl Script<'_, '_> {
                         color: fields.take_with("color", parse_sequence_color)?,
                         start: fields.take_with("start", |t| {
                             parse_timecode(t, start_rate).map_err(|e| e.to_string())
+                        })?,
+                        metres: fields.take_with("metres", |t| {
+                            if t == "none" {
+                                Ok(None)
+                            } else {
+                                parse_metres(t).map(Some)
+                            }
                         })?,
                     },
                 }

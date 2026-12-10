@@ -30,7 +30,7 @@ pub struct Alone<'a> {
     pub rate: Rate,
     /// How long the clip is.
     pub duration: Time,
-    /// The clip's seed (`kerf_core::raster::seed`).
+    /// The clip's seed (`kerf_model::program::seed`).
     pub seed: u32,
     /// The clip's masks, which effects read as paths.
     pub masks: &'a [Mask],

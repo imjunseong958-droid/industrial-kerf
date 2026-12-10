@@ -250,14 +250,6 @@ pub enum Command {
     /// Write the editor's project over a `project.kerf` changed outside Kerf: the `state`,
     /// or an `error`.
     ProjectionRepair,
-    /// Sync every `interval` seconds (default 10), and a few seconds after each edit, while
-    /// enabled: `collab`, and `collab_sync` for each sync that does something.
-    CollabLive {
-        enabled: bool,
-        /// Seconds between syncs.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        interval: Option<f64>,
-    },
     /// Republish the state with the viewer's media reopened: files changed on disk under
     /// an unchanged document. Sent by the bridge's own workers only, and never read from
     /// or written as JSON.
@@ -319,7 +311,6 @@ impl Command {
             Self::Models => &CommandName::Models,
             Self::ProjectionImport => &CommandName::ProjectionImport,
             Self::ProjectionRepair => &CommandName::ProjectionRepair,
-            Self::CollabLive { .. } => &CommandName::CollabLive,
             Self::Reload => &CommandName::Reload,
             Self::Changed => &CommandName::Changed,
             Self::EffectPreviews(_) => &CommandName::EffectPreviews,
@@ -391,7 +382,6 @@ kerf_runtime::named! {
         Models = "models",
         ProjectionImport = "projection_import",
         ProjectionRepair = "projection_repair",
-        CollabLive = "collab_live",
         Reload = "reload",
         Changed = "changed",
         EffectPreviews = "effect_previews",

@@ -5,10 +5,10 @@
 //! samples a processor makes do not depend on where blocks start. One whose parameters do not
 //! change is set once.
 //!
-//! The linear effects follow FFmpeg's lowering exactly (the same biquads, the same echoes);
-//! the dynamics follow FFmpeg's detectors where its formulas are known
+//! The linear effects are the filters FFmpeg has by those names (the same biquads, the same
+//! echoes); the dynamics follow FFmpeg's detectors where its formulas are known
 //! (`acompressor`, `agate`), and are Kerf's own where they are not
-//! (the limiter, the de-esser, the denoiser), with the parameters they are lowered with.
+//! (the limiter, the de-esser, the denoiser).
 
 mod biquad;
 mod denoise;
@@ -285,38 +285,4 @@ pub(crate) fn flushed(value: f64) -> f64 {
     } else {
         value
     }
-}
-
-/// The value of a number as FFmpeg reads one Kerf writes with six decimals.
-/// Written into a buffer on the stack, so that an effect whose parameters move allocates
-/// nothing as it plays.
-pub(crate) fn printed(value: f64) -> f64 {
-    use std::fmt::Write;
-    /// Room for any `f64` with six decimals: 309 digits before the point at most.
-    struct Line {
-        bytes: [u8; 330],
-        len: usize,
-    }
-    impl Write for Line {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            let end = self.len + text.len();
-            self.bytes
-                .get_mut(self.len..end)
-                .ok_or(std::fmt::Error)?
-                .copy_from_slice(text.as_bytes());
-            self.len = end;
-            Ok(())
-        }
-    }
-    let mut line = Line {
-        bytes: [0; 330],
-        len: 0,
-    };
-    if write!(line, "{value:.6}").is_err() {
-        return value;
-    }
-    std::str::from_utf8(&line.bytes[..line.len])
-        .ok()
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(value)
 }

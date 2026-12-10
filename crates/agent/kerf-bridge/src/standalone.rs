@@ -1,6 +1,6 @@
 //! What the editor calls without a bridge, all synchronous: about and updates, the FFmpeg
 //! kerfd runs, Kerf's tools served over MCP, termination signals, crash reports, the system
-//! keychain, the project launcher, the command registry and the catalog.
+//! keychain, the project launcher and the command registry.
 
 use crate::registry;
 use crate::tasks::{PresetCheck, ProjectInfo};
@@ -235,7 +235,7 @@ pub fn commands_states_typed(
     registry::states_typed(context)
 }
 
-/// The bridge command an engine command resolves to, in `context`, or why it does not run.
+/// Resolve an engine command directly into a typed [`Command`] without a JSON round-trip.
 pub fn commands_resolve_typed(
     id: &str,
     context: &CommandContext,

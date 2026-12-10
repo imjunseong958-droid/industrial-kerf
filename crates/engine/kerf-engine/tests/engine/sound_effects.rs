@@ -1,7 +1,8 @@
 //! Sound effects and buses, heard: what each does to the sound a render mixes.
 
 use kerf_engine::process::ffmpeg::resolve_ffmpeg_bin;
-use kerf_engine::program::{compile_program, ProgramOptions};
+use kerf_engine::render::{mix_sound, CacheFolder};
+use kerf_engine::CancellationToken;
 use kerf_lang::parse_document;
 use kerf_model::Catalog;
 use std::path::Path;
@@ -56,20 +57,16 @@ fn mixed(dir: &Path, media: &[(&str, &str)], body: &str) -> Vec<f32> {
     )
     .unwrap_or_else(|errors| panic!("{errors:?}"))
     .project;
-    let compiled = compile_program(
+    let (out, _) = mix_sound(
         &project,
         Catalog::builtin(),
-        &ProgramOptions {
-            ..ProgramOptions::default()
-        },
+        None,
+        None,
+        &CacheFolder::At(dir.join("sections")),
+        &CancellationToken::new(),
     )
-    .expect("compiles");
-    let out = dir.join("mix.f32");
-    let mut args: Vec<&str> = compiled.argv[1..].iter().map(String::as_str).collect();
-    let out_path = out.to_str().expect("UTF-8 path");
-    args.extend(["-c:a", "pcm_f32le", "-f", "f32le", out_path]);
-    ffmpeg(&args);
-    std::fs::read(&out)
+    .expect("mixes");
+    std::fs::read(out.path())
         .expect("the mix")
         .as_chunks::<8>()
         .0

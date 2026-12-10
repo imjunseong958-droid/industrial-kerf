@@ -5,8 +5,8 @@
 use super::*;
 use kerf_geom::lie::{Quat, Se3, Twist};
 use kerf_sim::{
-    Constraint, RigidBody, SurfaceMeshSpec, SurfaceTimeline, WorldSpec, WorldTimeline,
-    DEFAULT_STEP_FLICKS,
+    Constraint, RigidBody, SurfaceElasticModel, SurfaceMeshSpec, SurfaceStepDrive, SurfaceTimeline,
+    WorldSpec, WorldTimeline, DEFAULT_STEP_FLICKS,
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -14,6 +14,23 @@ use std::hash::{Hash, Hasher};
 /// Maximum welded vertex count simulated per `physics=cloth` clip (guards against accidentally
 /// tagging giant external `.glb` meshes as cloth).
 const MAX_CLOTH_VERTICES: usize = 16_384;
+
+/// Ticks a cloth with moving parameters reads them for, about nine minutes. Later ticks hold the
+/// last values read.
+const MAX_CLOTH_DRIVE_TICKS: i64 = 1 << 16;
+
+/// The cloth parameters a tick reads at its own time.
+const CLOTH_FORCE_NAMES: [&str; 6] = [
+    "world_gravity",
+    "wind_x",
+    "wind_z",
+    "stretch",
+    "bending",
+    "linear_drag",
+];
+
+/// The parameters that place a clip in depth, which carry a cloth's pinned vertices.
+const CLOTH_POSE_NAMES: [&str; 3] = ["z", "rotate_x", "rotate_y"];
 
 /// Physics participation mode declared on a video clip via `physics=none|dynamic|static|cloth`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +116,33 @@ impl SequenceWorldSpec {
     }
 }
 
+/// A cloth whose clip moves: the cloth is simulated in the space the clip had when it spawned,
+/// and the clip carries the pinned vertices through that space.
+struct MovingClothFrame {
+    clip: Clip,
+    size: (u32, u32),
+    fit: bool,
+    canvas: (f64, f64),
+    /// The clip's placement when the cloth spawned.
+    spawn_pose: Se3,
+    spawn_flicks: i64,
+}
+
+impl MovingClothFrame {
+    /// Where the clip's own space is at the clip's time `local`, seen from the space it had
+    /// when the cloth spawned: `(rotation rows, translation)`.
+    fn frame_at(&self, local: Time) -> ([[f64; 3]; 3], [f64; 3]) {
+        let (pose, _) = pose_and_extents_at(&self.clip, self.size, self.fit, self.canvas, local);
+        let from = self.spawn_pose.rot.to_basis();
+        let to = pose.rot.to_basis();
+        let moved = minus(pose.trans, self.spawn_pose.trans);
+        (
+            [0, 1, 2].map(|row| [0, 1, 2].map(|col| dot(from[row], to[col]))),
+            [0, 1, 2].map(|row| dot(from[row], moved)),
+        )
+    }
+}
+
 struct SurfaceClipRuntime {
     timeline: SurfaceTimeline,
     orig_to_welded: Vec<usize>,
@@ -106,11 +150,33 @@ struct SurfaceClipRuntime {
     welded_rest_normals: Vec<Vector>,
     inv_scale: [f64; 3],
     normal_sign: f64,
+    /// Set when the clip's placement moves and carries the pinned vertices.
+    moving: Option<MovingClothFrame>,
 }
 
 impl SurfaceClipRuntime {
     fn sample(&mut self, at: Time) -> Arc<DeformedSurface> {
-        let state = self.timeline.state_at(at);
+        let mut state = self.timeline.state_at(at);
+        if let Some(moving) = self
+            .moving
+            .as_ref()
+            .filter(|m| at.flicks() > m.spawn_flicks)
+        {
+            // Bring the cloth back into the clip's own space as it is now, where the picture
+            // places it. A pinned vertex is at rest there, whatever the tick it is between.
+            let (rot, trans) = moving.frame_at(moving.clip.time_at(at));
+            let spec = self.timeline.spec();
+            let rest = spec.rest_positions();
+            for (i, p) in state.positions.iter_mut().enumerate() {
+                if spec.pinned[i] {
+                    *p = rest[i];
+                } else {
+                    let d = minus(*p, trans);
+                    *p = [0, 1, 2]
+                        .map(|col| rot[0][col] * d[0] + rot[1][col] * d[1] + rot[2][col] * d[2]);
+                }
+            }
+        }
         let nw = state.positions.len();
         let [isx, isy, isz] = self.inv_scale;
         let mut local_welded = Vec::with_capacity(nw);
@@ -186,11 +252,22 @@ fn initial_pose_and_extents(
     fit: bool,
     canvas: (f64, f64),
 ) -> (Se3, [f64; 2]) {
+    pose_and_extents_at(clip, size, fit, canvas, Time::ZERO)
+}
+
+/// [`initial_pose_and_extents`] at the clip's own time `local`.
+fn pose_and_extents_at(
+    clip: &Clip,
+    size: (u32, u32),
+    fit: bool,
+    canvas: (f64, f64),
+    local: Time,
+) -> (Se3, [f64; 2]) {
     let height = canvas.1.max(1.0);
     let center = (canvas.0 / 2.0, canvas.1 / 2.0);
-    let numbers = geometry_numbers(clip, None, Time::ZERO);
+    let numbers = geometry_numbers(clip, None, local);
     let (to_output, _) = numbers.placed(pixels(size), fit, false, canvas);
-    let read = |name: &str| number(&param(clip, name).value_at(Time::ZERO));
+    let read = |name: &str| number(&param(clip, name).value_at(local));
     let depth_nums = [read("z") * height, read("rotate_x"), read("rotate_y")];
     let (place, middle) = lifted(&to_output, pixels(size), center, depth_nums, None);
     let across_len = dot(place.x, place.x).sqrt().max(1e-9);
@@ -710,7 +787,11 @@ pub(in crate::draw) fn build_sequence_physics(
                 continue;
             };
             let read = |name: &str| number(&param(clip, name).value_at(Time::ZERO));
-            let (pose, _) = initial_pose_and_extents(clip, plan.size, plan.fit, canvas_f);
+            let spawn_flicks = clip.start.flicks().max(0);
+            // The clip's own time when the cloth spawns: its first frame, or the sequence's
+            // when the clip starts before it.
+            let spawn_local = clip.time_at(Time::from_flicks(spawn_flicks));
+            let (pose, _) = pose_and_extents_at(clip, plan.size, plan.fit, canvas_f, spawn_local);
             let scale = read("scale").abs().max(1e-3);
             let sx = scale * read("scale_x").abs().max(1e-3);
             let sy = scale * read("scale_y").abs().max(1e-3);
@@ -748,7 +829,6 @@ pub(in crate::draw) fn build_sequence_physics(
             let bending = read("bending").max(0.0);
             let linear_drag = read("linear_drag").max(0.0);
             let vel_world = [read("vel_x"), read("vel_y"), read("vel_z")];
-            let spawn_flicks = clip.start.flicks().max(0);
 
             // Rotate world acceleration & initial velocity into the mesh's local orthonormal frame
             // so tilted or rotated cloths still drape downward in world space.
@@ -757,12 +837,70 @@ pub(in crate::draw) fn build_sequence_physics(
             let acc_local = [dot(acc_world, rx), dot(acc_world, ry), dot(acc_world, rz)];
             let vel_local = [dot(vel_world, rx), dot(vel_world, ry), dot(vel_world, rz)];
 
+            // A parameter that moves is read at each tick's own time, and a placement that moves
+            // carries the pinned vertices. The table below is all the simulation reads of them,
+            // and all of it goes into the digest, so no frame key outlives a change to either.
+            let forces_vary = CLOTH_FORCE_NAMES
+                .iter()
+                .any(|name| param(clip, name).varies());
+            let pose_varies = Geometry::NAMES
+                .iter()
+                .chain(&CLOTH_POSE_NAMES)
+                .any(|name| param(clip, name).varies());
+            let moving = pose_varies.then(|| MovingClothFrame {
+                clip: clip.clone(),
+                size: plan.size,
+                fit: plan.fit,
+                canvas: canvas_f,
+                spawn_pose: pose,
+                spawn_flicks,
+            });
+            let mut drive = Vec::new();
+            if forces_vary || pose_varies {
+                let ticks = ((clip.end().flicks() - spawn_flicks).max(0) / DEFAULT_STEP_FLICKS + 2)
+                    .min(MAX_CLOTH_DRIVE_TICKS);
+                for tick in 1..=ticks {
+                    let local =
+                        clip.time_at(Time::from_flicks(spawn_flicks + tick * DEFAULT_STEP_FLICKS));
+                    let read = |name: &str| number(&param(clip, name).value_at(local));
+                    let acc_world = [read("wind_x"), read("world_gravity"), read("wind_z")];
+                    drive.push(SurfaceStepDrive {
+                        gravity: [dot(acc_world, rx), dot(acc_world, ry), dot(acc_world, rz)],
+                        stretch_stiffness: read("stretch").max(0.0),
+                        bending_stiffness: read("bending").max(0.0),
+                        linear_damping: read("linear_drag").max(0.0),
+                        pin_frame: moving.as_ref().map(|m| m.frame_at(local)),
+                    });
+                }
+            }
+            // A placement that only resizes the clip turns and shifts nothing.
+            let still = |entry: &SurfaceStepDrive| {
+                entry.pin_frame.is_none_or(|(rot, trans)| {
+                    let turned = (0..3).any(|row| {
+                        (0..3).any(|col| {
+                            (rot[row][col] - f64::from(u8::from(row == col))).abs() > 1e-12
+                        })
+                    });
+                    !turned && trans.iter().all(|t| t.abs() <= 1e-12)
+                })
+            };
+            let moving = if drive.iter().all(still) {
+                drive.iter_mut().for_each(|entry| entry.pin_frame = None);
+                None
+            } else {
+                moving
+            };
+            if !forces_vary && moving.is_none() {
+                drive.clear();
+            }
+
             spec.area_density = (mass / total_area).clamp(1e-6, 1e8);
             spec.gravity = acc_local;
             spec.stretch_stiffness = stretch;
             spec.bending_stiffness = bending;
             spec.linear_damping = linear_drag;
             spec.pinned = pinned;
+            spec.elastic = SurfaceElasticModel::COROTATIONAL;
 
             let mut init = spec.initial_state();
             let v_mass = spec.operator().mass();
@@ -771,7 +909,32 @@ pub(in crate::draw) fn build_sequence_physics(
                     init.velocities[i] = vel_local;
                 }
             }
-            let Ok(timeline) = SurfaceTimeline::try_new(spec, init, spawn_flicks, 6, 64) else {
+            let drive_digest = {
+                let mut hasher = DefaultHasher::new();
+                drive.len().hash(&mut hasher);
+                for entry in &drive {
+                    let (rot, trans) = entry
+                        .pin_frame
+                        .unwrap_or(([[f64::NAN; 3]; 3], [f64::NAN; 3]));
+                    for v in entry
+                        .gravity
+                        .iter()
+                        .chain(&[
+                            entry.stretch_stiffness,
+                            entry.bending_stiffness,
+                            entry.linear_damping,
+                        ])
+                        .chain(rot.iter().flatten())
+                        .chain(&trans)
+                    {
+                        v.to_bits().hash(&mut hasher);
+                    }
+                }
+                hasher.finish()
+            };
+            let Ok(timeline) = SurfaceTimeline::try_new(spec, init, spawn_flicks, 6, 64)
+                .and_then(|timeline| timeline.with_drive(drive))
+            else {
                 continue;
             };
 
@@ -809,6 +972,10 @@ pub(in crate::draw) fn build_sequence_physics(
             ] {
                 v.to_bits().hash(&mut hasher);
             }
+            // The elastic model, so frames kept from the linearized one are not taken for these.
+            "corotational".hash(&mut hasher);
+            kerf_sim::DEFAULT_COROTATIONAL_ITERATIONS.hash(&mut hasher);
+            drive_digest.hash(&mut hasher);
 
             surfaces.insert(
                 clip.id.clone(),
@@ -819,6 +986,7 @@ pub(in crate::draw) fn build_sequence_physics(
                     welded_rest_normals,
                     inv_scale: [1.0 / sx, 1.0 / sy, 1.0 / sz],
                     normal_sign,
+                    moving,
                 },
             );
         }

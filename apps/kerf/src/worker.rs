@@ -1,12 +1,13 @@
 //! `kerf worker`: the commands a script asks for one after another, answered by one process.
 //!
 //! Starting `kerf` costs more than most of what the Python SDK asks of it, so the SDK starts
-//! one worker and writes it a line for each command: `{"args": [...], "cwd": "..."}`. The
+//! one worker and writes it a line for each command: `{"args": [...], "cwd": "..."}`, with
+//! `"stdin": "..."` where the command reads its input (`check -`, `edit --script -`). The
 //! worker answers each with a line: `{"code": 0, "stdout": "..."}` as the command run by
 //! itself would have printed, `{"code": 1, "stderr": "..."}` with the failure as `--errors
 //! json` writes it, or `{"unsupported": true}` for a command it does not run (one that reads
-//! its input, talks to kerfd or takes over the terminal), which the SDK then starts by
-//! itself as before.
+//! an input the request does not give, talks to kerfd or takes over the terminal), which the
+//! SDK then starts by itself as before.
 //!
 //! The worker ends when its input does: a script that ends, however it ends, closes it.
 //! A command it is in the middle of then is ended as SIGTERM ends it, and one it has read
@@ -26,6 +27,20 @@ use crate::{direct, error_json, requested_project, Args, Command};
 thread_local! {
     /// What the command being answered has said, while a worker answers one.
     static SAID: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+thread_local! {
+    /// What the command being answered is to read as its input, where its request gives one.
+    static INPUT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The whole of a command's input: what the request a worker is answering gives as `stdin`,
+/// or else what is written to this process.
+pub(crate) fn input() -> std::io::Result<String> {
+    match INPUT.with(|input| input.borrow_mut().take()) {
+        Some(given) => Ok(given),
+        None => std::io::read_to_string(std::io::stdin()),
+    }
 }
 
 /// Say a line of a command's output: to the terminal, or to the worker's answer.
@@ -92,6 +107,7 @@ pub(crate) fn run() -> Result<()> {
         let answered = std::panic::catch_unwind(|| answer(&line));
         BUSY.store(false, Ordering::SeqCst);
         SAID.with(|said| said.borrow_mut().take());
+        INPUT.with(|input| input.borrow_mut().take());
         let Ok(answer) = answered else {
             // What a panic left behind is not to be built on: the script starts another.
             writeln!(
@@ -122,6 +138,7 @@ fn answer(line: &str) -> serde_json::Value {
         .iter()
         .map(|word| word.as_str().unwrap_or_default().to_owned());
     let cwd = request["cwd"].as_str().map(PathBuf::from);
+    let given = request["stdin"].as_str();
     let words = std::iter::once("kerf".to_owned()).chain(asked);
     let args = match Args::try_parse_from(words) {
         Ok(args) => args,
@@ -146,11 +163,15 @@ fn answer(line: &str) -> serde_json::Value {
             | Command::Catalog(_)
             | Command::Inspect(_),
         ) => true,
-        // Direct file-based `edit` (not `--propose` and not stdin `-`) needs neither stdin nor kerfd.
-        Some(Command::Edit(edit)) => !edit.propose && edit.script.as_os_str() != "-",
-        // File-based `check` (not stdin `-`) runs in-process when the project has no custom font dirs.
+        // A direct `edit` (not `--propose`) needs no kerfd, and a script it reads from its
+        // input is the one the request gives.
+        Some(Command::Edit(edit)) => {
+            !edit.propose && (edit.script.as_os_str() != "-" || given.is_some())
+        }
+        // `check` runs in-process when the project has no custom font dirs; a document it
+        // reads from its input is the one the request gives.
         Some(Command::Check { project, .. }) => {
-            project.as_deref() != Some(std::path::Path::new("-"))
+            project.as_deref() != Some(std::path::Path::new("-")) || given.is_some()
         }
         _ => false,
     };
@@ -184,6 +205,7 @@ fn answer(line: &str) -> serde_json::Value {
         return serde_json::json!({ "unsupported": true });
     }
     SAID.with(|said| *said.borrow_mut() = Some(String::new()));
+    INPUT.with(|input| *input.borrow_mut() = given.map(str::to_owned));
     let ran = match &args.command {
         Some(Command::Scene { spec }) => direct::run_scene(spec, requested.as_deref()),
         Some(Command::Picture { spec }) => direct::run_picture(spec, requested.as_deref()),

@@ -804,7 +804,7 @@ pub fn eye_with_catalog(
     subjects: &BTreeMap<String, String>,
     takes: &mut Takes,
 ) -> Result<Eye> {
-    let target = kerf_core::program::program_sequence(project, sequence)?;
+    let target = kerf_model::program::program_sequence(project, sequence)?;
     let program = Compositor::new(
         project,
         catalog,

@@ -841,18 +841,8 @@ pub fn open(project: Option<PathBuf>, kerfd: Option<PathBuf>, cx: &mut App) {
 /// `window.window_bounds()` gave them): another project opened from a
 /// window opens where that window was, at its size, maximized if it was,
 /// so the window stays where the person had it. A project open already is
-/// raised where it is.
-pub fn open_in_place(
-    project: PathBuf,
-    kerfd: Option<PathBuf>,
-    place: Option<WindowBounds>,
-    cx: &mut App,
-) {
-    open_at(Some(project), kerfd, None, place, false, cx);
-}
-
-/// [`open_in_place`], importing the folder's media on first snapshot when
-/// `starts` is true (a folder that was no project yet).
+/// raised where it is. The folder's media is imported on first snapshot
+/// when `starts` is true (a folder that was no project yet).
 pub fn open_in_place_starting(
     project: PathBuf,
     starts: bool,

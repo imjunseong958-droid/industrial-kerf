@@ -144,27 +144,19 @@ fn sequence_view(sequence: &Sequence) -> ViewSequence {
         drop_frame: sequence.drop_frame,
         duration: sequence.duration().seconds(),
         color: sequence.color.id().to_owned(),
+        metres: sequence.metres,
     }
 }
 
 /// The properties a clip has by its track's type, `video` and `audio`, as a timeline's
 /// `properties` carries them.
-pub fn clip_properties() -> BTreeMap<String, Vec<ViewParamDef>> {
+fn clip_properties() -> BTreeMap<String, Vec<ViewParamDef>> {
     [Domain::Video, Domain::Audio]
         .into_iter()
         .map(|domain| {
             let defs = Catalog::builtin().props(domain).iter();
             (domain.name().to_owned(), defs.map(param_def_view).collect())
         })
-        .collect()
-}
-
-/// The built-in mask properties as `Catalog::mask_props()` defines them.
-pub fn mask_properties() -> Vec<ViewParamDef> {
-    Catalog::builtin()
-        .mask_props()
-        .iter()
-        .map(param_def_view)
         .collect()
 }
 

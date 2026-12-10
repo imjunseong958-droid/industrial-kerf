@@ -562,7 +562,12 @@ pub(crate) fn run_bundle(args: &BundleArgs, requested_dir: Option<&Path>) -> Res
 /// (`fonts/` or `.kerf/fonts/`), which `run_check` and `run_inspect` register into the
 /// process-global font table.
 pub(crate) fn has_project_fonts(project: Option<&Path>, requested_dir: Option<&Path>) -> bool {
-    let Ok(path) = resolve_document(project, requested_dir) else {
+    // A document read from the input is as the `project.kerf` of the folder asked for.
+    let path = if project == Some(Path::new("-")) {
+        requested_dir.unwrap_or(Path::new(".")).join("project.kerf")
+    } else if let Ok(path) = resolve_document(project, requested_dir) {
+        path
+    } else {
         return false;
     };
     let folder = project_folder(&path);
@@ -674,7 +679,7 @@ pub(crate) fn run_check(
         resolve_document(project, requested_dir)?
     };
     let text = if piped {
-        std::io::read_to_string(std::io::stdin())
+        crate::worker::input()
             .map_err(|error| anyhow!("reading the document from stdin: {error}"))?
     } else {
         std::fs::read_to_string(&path)
@@ -1062,10 +1067,7 @@ pub(crate) fn run_edit(
     }
     let path = resolve_document(args.project.as_deref(), requested_dir)?;
     let script_raw = if args.script.as_os_str() == "-" {
-        use std::io::Read;
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf)?;
-        buf
+        crate::worker::input()?
     } else {
         std::fs::read_to_string(&args.script)
             .map_err(|error| anyhow!("reading {}: {error}", args.script.display()))?

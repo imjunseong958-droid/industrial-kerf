@@ -18,7 +18,6 @@ native-audio = ["dep:cpal", "dep:windows-sys"]
 cpal = { version = "0.18", optional = true }
 kerf-audio = { path = "../../compute/kerf-audio" }
 kerf-compose = { path = "../kerf-compose" }
-kerf-core = { path = "../../core/kerf-core" }
 kerf-draw = { path = "../../compute/kerf-draw" }
 kerf-model = { path = "../../core/kerf-model" }
 ffmpeg-next = { workspace = true, features = [
@@ -29,6 +28,7 @@ ffmpeg-next = { workspace = true, features = [
     "software-scaling",
 ] }
 log.workspace = true
+serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]

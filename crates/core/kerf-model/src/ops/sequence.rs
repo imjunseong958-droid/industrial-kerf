@@ -77,6 +77,7 @@ impl Editor<'_> {
             target.start = start;
             target.drop_frame = drop_frame;
         }
+        target.metres = change.metres.unwrap_or(target.metres);
         Ok(())
     }
 

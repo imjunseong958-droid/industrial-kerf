@@ -316,7 +316,7 @@ pub const CATALOG: &[TensorSpec] = &[
         StreamKind::Geometric,
         Dtype::F32,
         1,
-        "inverse variance of the observed radiance, 1 / radiance^2; 0 where unobserved",
+        "inverse variance of the observed radiance, 1 / radiance^2, finite; 0 where unobserved",
         false,
         "how well each pixel's colour is known from observation",
     ),
@@ -334,9 +334,9 @@ pub const CATALOG: &[TensorSpec] = &[
         StreamKind::Geometric,
         Dtype::F16,
         3,
-        "metric tensor G of the pullback, (g11, g12, g22) in pixels^2",
+        "metric tensor G of the pullback, the sum over a pixel's observations of w J^T J as (g11, g12, g22): J in observing pixels per pixel of this frame, x then y, and w the observation's share of precision; 0 where unobserved",
         false,
-        "how stretched each pixel's footprint is on its surface",
+        "how finely, and along which way, each pixel's surface was sampled by what observed it",
     ),
     spec(
         "obs_count",
@@ -392,7 +392,7 @@ pub const CATALOG: &[TensorSpec] = &[
         1,
         "a frame index of the file; -1 where no observation",
         false,
-        "which frame each pixel's observed colour was taken from",
+        "which frame weighs most in each pixel's observed colour",
     ),
     spec(
         "exposure_mask",
@@ -694,8 +694,11 @@ pub struct PairedRef {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PosteriorPolicy {
     pub mode: Mode,
-    /// Pixels whose `precision` is this or more are observed: the model hands them back as
-    /// `footage_rgb` has them.
+    /// Pixels whose `precision` is this or more are held to: the model hands them back as
+    /// `footage_rgb` has them. A threshold on the precision as the tensor has it, a finite
+    /// inverse variance that is above 0 wherever a pixel is observed at all:
+    /// [`crate::kpb2::EVERY_OBSERVED_PIXEL`] holds a model to every observed pixel, and a
+    /// greater one only to those known that well. None holds it to nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve_observed_min_precision: Option<f64>,
     /// Whether detail finer than a surface's sampling (its `anisotropy`) is left to the model.

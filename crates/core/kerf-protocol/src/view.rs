@@ -7,9 +7,9 @@
 //! back as typed operations ([`EditOp`](crate::EditOp)), never by patching this.
 //!
 //! Every type reads leniently: a key that is absent reads as its default.
-//! A parameter's definition is a [`ViewParamDef`]; a
-//! timeline's definitions that do not read as one (a newer kerfd's) are
-//! left out, and the rest of it still reads. A parameter's value is a
+//! A parameter's definition is a [`ViewParamDef`]; a timeline's
+//! definitions that do not read as one (a newer kerfd's) are left out, and
+//! the rest of it still reads. A parameter's value is a
 //! [`ViewParam`]: a static value, or [`ViewKey`]s when animated. Each key has
 //! its clip-relative `at` in seconds, the same offset as a whole `frame` on
 //! the sequence rate (what an [`EditKey`](crate::EditKey)'s `at` takes back),
@@ -214,6 +214,9 @@ pub struct ViewSequence {
     pub duration: f64,
     /// What it is finished in: `rec709`, or an HDR signal.
     pub color: String,
+    /// How many metres a frame height of its world is, where it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metres: Option<f64>,
 }
 
 /// What a track holds.

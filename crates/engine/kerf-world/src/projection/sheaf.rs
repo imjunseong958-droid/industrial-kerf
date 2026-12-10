@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use super::math::{luma709, weighted_median_sorted, PIVOT_FLOOR};
+use kerf_geom::gauge::GaugeConnection;
 use kerf_geom::linalg::solve_gepp_dense;
 
 /// How reference-frame exposure / white-balance drift is harmonized across overlaps before fusion.
@@ -518,12 +519,14 @@ fn solve_channel_laplacian(
         // Overlaps fix only gain ratios inside a component; the anchor fixes the level of its
         // own. A component without it has no datum, and pinning whichever of its frames happens
         // to be listed first would make its gains depend on the order the frames came in. Its
-        // log-gains are centred on zero instead, the level closest to unit gain on every frame.
+        // log-gains are centred on zero instead, the level closest to unit gain on every frame:
+        // the step [`GaugeConnection`] keeps once the component's common level is taken out.
         if !has_pref {
-            let mean = nodes.iter().map(|&u| log_g[u]).sum::<f64>() / nodes.len() as f64;
+            let mut level = vec![0.0f64; n];
             for &u in &nodes {
-                log_g[u] -= mean;
+                level[u] = 1.0;
             }
+            GaugeConnection::euclidean(n, [level]).project_step(&mut log_g);
         }
 
         for &u in &free_nodes {

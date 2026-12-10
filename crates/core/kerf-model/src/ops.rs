@@ -82,6 +82,8 @@ pub struct SequenceChange {
     pub color: Option<crate::ColorSpace>,
     /// Start timecode and whether it is drop-frame.
     pub start: Option<(Time, bool)>,
+    /// How many metres a frame height is; `Some(None)` leaves it unsaid.
+    pub metres: Option<Option<f64>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

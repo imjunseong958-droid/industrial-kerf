@@ -313,7 +313,7 @@ pub fn silhouette_iou(
     matte_path: &Path,
     rate: u32,
 ) -> Result<SilhouetteReport> {
-    let target_seq = kerf_core::program::program_sequence(project, sequence)?;
+    let target_seq = kerf_model::program::program_sequence(project, sequence)?;
     let compositor = Compositor::new(
         project,
         Catalog::builtin(),
@@ -736,7 +736,7 @@ pub fn novel_coverage(
     at: Time,
     focus_depth: f64,
 ) -> Result<CoverageReport> {
-    let target_seq = kerf_core::program::program_sequence(project, sequence)?;
+    let target_seq = kerf_model::program::program_sequence(project, sequence)?;
     let seq_id = target_seq.id.as_str();
     let focus_z = focus_depth.clamp(0.3, 50.0);
     let scale = (144.0 / f64::from(target_seq.height.max(1))).min(1.0);
@@ -855,7 +855,7 @@ pub fn fit_proxy_masks(
         ));
     }
     let started = Instant::now();
-    let target_seq = kerf_core::program::program_sequence(project, sequence)?;
+    let target_seq = kerf_model::program::program_sequence(project, sequence)?;
     let seq_id = target_seq.id.as_str();
     let clip = target_seq
         .tracks
@@ -1146,7 +1146,7 @@ pub fn fit_proxy_video(
     rate: u32,
     sample_frames: usize,
 ) -> Result<FitProxyResult> {
-    let target_seq = kerf_core::program::program_sequence(project, sequence)?;
+    let target_seq = kerf_model::program::program_sequence(project, sequence)?;
     let scale = (FIT_HEIGHT / f64::from(target_seq.height.max(1))).min(1.0);
     let comp = Compositor::new(
         project,
@@ -1242,7 +1242,7 @@ pub fn select_refs(
     k: usize,
     media_path: Option<&str>,
 ) -> Result<RefSelection> {
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let total_frames = seq.rate.frames_round(seq.duration()).max(1);
     let k = k.clamp(1, total_frames as usize);
     let sample_count = (total_frames as usize).min(24).max(k);
@@ -1461,7 +1461,7 @@ pub fn write_epistemic_trust_from_masks(
             "write_epistemic_trust_from_masks requires at least one frame",
         ));
     }
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let fps = sequence_fps(seq.rate);
     let comp = Compositor::new(
         project,
@@ -1597,7 +1597,7 @@ pub fn write_epistemic_trust_video(
     matte_path: &Path,
     out_path: &Path,
 ) -> Result<TrustReport> {
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let fps = sequence_fps(seq.rate);
     let size = (seq.width.max(2) & !1, seq.height.max(2) & !1);
     let ends = seq.duration();
@@ -1790,7 +1790,7 @@ pub fn lift_ground_track(
             "lift_ground_track requires at least one observation",
         ));
     }
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
 
     // Sort observations by frame strictly ascending and deduplicate by frame.
@@ -2296,7 +2296,7 @@ pub fn fit_proxy_track_masks(
         ));
     }
     let started = Instant::now();
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let seq_id = seq.id.as_str();
     let clip = seq
         .tracks
@@ -2678,7 +2678,7 @@ pub fn fit_proxy_track_video(
     num_knots: usize,
     sample_frames: usize,
 ) -> Result<FitTrackResult> {
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let scale = (FIT_HEIGHT / f64::from(seq.height.max(1))).min(1.0);
     let comp = Compositor::new(
         project,
@@ -2976,7 +2976,7 @@ pub fn estimate_sequence_horizon(
     sequence: Option<&str>,
     at: Time,
 ) -> Result<HorizonEstimate> {
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let scale = (320.0 / f64::from(seq.width.max(1))).min(1.0);
     let comp = Compositor::new(
         project,
@@ -3589,7 +3589,7 @@ pub fn auto_block_proxy(
     spec: &AutoBlockSpec<'_>,
 ) -> Result<AutoBlockReport> {
     let started = Instant::now();
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let seq_id = seq.id.as_str();
     let rate = seq.rate;
     let duration = seq.duration();

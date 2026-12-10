@@ -590,6 +590,7 @@ pub fn from_timeline(
         sample_rate: 48_000,
         color: Default::default(),
         start: rate.time_of(timeline.start),
+        metres: None,
         tracks: Vec::new(),
         markers: Vec::new(),
         world: None,

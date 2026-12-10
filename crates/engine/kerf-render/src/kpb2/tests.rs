@@ -1,6 +1,6 @@
 use super::*;
 use kerf_generate_api::kpb2::{split, verify_cross_time_holdout, Container, FrameEncoder};
-use kerf_generate_api::posterior::f16_from_f32;
+use kerf_generate_api::posterior::{f16_from_f32, f32_from_f16};
 use kerf_model::Rate;
 
 /// A room around a box and a ball that moves, lit, seen by a camera that moves and then by
@@ -11,9 +11,14 @@ fn scene(more: &str) -> Project {
 
 /// [`scene`], with the tracks of `first` before all of its own.
 fn scene_after(first: &str, more: &str) -> Project {
+    scene_saying("", first, more)
+}
+
+/// [`scene_after`], with `keys` more on its sequence's line.
+fn scene_saying(keys: &str, first: &str, more: &str) -> Project {
     let text = format!(
         concat!(
-            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000{}\n",
             "{}",
             "  track V1 video\n    clip room gen=mesh@1 at=0f dur=6f role=shell\n",
             "      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
@@ -29,7 +34,7 @@ fn scene_after(first: &str, more: &str) -> Project {
             "      set x={{3f:0.02 5f:0.06}} pan={{3f:2 5f:6}} tilt=-4 fov=50\n",
             "{}"
         ),
-        first, more
+        keys, first, more
     );
     kerf_lang::parse_document(&text, Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
@@ -180,6 +185,52 @@ fn a_packed_frame_holds_the_numbers_the_engine_computed() {
 }
 
 /// The entities of a packed file: each clip's `inst_id`.
+#[test]
+fn a_length_is_in_the_metres_the_document_says_unless_another_is_asked() {
+    let one_frame = |metres: Option<f64>| PackOptions {
+        packets: PacketOptions {
+            accel: Accel::Never,
+            metres_per_frame_height: metres,
+            ..PacketOptions::default()
+        },
+        frames: Some(0..1),
+        holdout: None,
+    };
+    // The camera's place, the depth of each pixel, and what the file says a frame height is.
+    let lengths = |project: &Project, metres: Option<f64>| {
+        let (bytes, _) = packed(project, &one_frame(metres));
+        let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+        let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
+        (
+            manifest.stream_c[0].camera.world_from_camera.translation_m,
+            slice(&file, "depth", 0).to_vec(),
+            manifest.extra["kerf"]["metres_per_frame_height"].clone(),
+        )
+    };
+    let unsaid = scene("");
+    let said = scene_saying(" metres=2", "", "");
+    let (eye, depth, metres) = lengths(&unsaid, None);
+    assert_eq!(metres, 1.0);
+    assert!(eye.iter().any(|place| *place != 0.0));
+
+    // Twice a length is the same bits with one more in the exponent, so the document's 2 is
+    // told apart from an asked 2 by nothing.
+    let (said_eye, said_depth, said_metres) = lengths(&said, None);
+    assert_eq!(said_metres, 2.0);
+    assert_eq!(said_eye, eye.map(|place| place * 2.0));
+    assert_ne!(said_depth, depth);
+    assert_eq!(
+        (said_eye, said_depth, said_metres),
+        lengths(&unsaid, Some(2.0))
+    );
+
+    // What is asked is what is told, whatever the document says.
+    assert_eq!(lengths(&said, Some(1.0)), (eye, depth, metres));
+    let (asked_eye, _, asked_metres) = lengths(&said, Some(4.0));
+    assert_eq!(asked_metres, 4.0);
+    assert_eq!(asked_eye, eye.map(|place| place * 4.0));
+}
+
 fn inst_ids_of(file: &[u8]) -> Vec<(String, u64)> {
     let file = Container::parse(file, Kind::File).expect("a .kpb2 file");
     let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
@@ -411,6 +462,53 @@ fn a_held_out_frame_observes_nothing_of_itself() {
     assert_eq!(held.targets, 6);
     assert!(held.observed > 2000, "{held:?}");
     assert_eq!(Some(held.observed), report.observed);
+    // A pixel is observed exactly where its precision is above 0, and it is finite there; where
+    // it is not, hidden or seen by no anchor, it carries nothing of an observation.
+    let float = |name: &str, at: usize| file.tensor(name).expect(name).float(at).expect(name);
+    let integer = |name: &str, at: usize| file.tensor(name).expect(name).integer(at).expect(name);
+    let (mut observed, mut unobserved, mut several) = (0, 0, 0);
+    for at in 0..6 * 64 * 36 {
+        let precision = float("precision", at);
+        let metric: Vec<f32> = (0..3).map(|c| float("anisotropy", at * 3 + c)).collect();
+        if integer("obs_source_frame", at) >= 0 {
+            observed += 1;
+            assert!(precision > 0.0 && precision.is_finite(), "{precision}");
+            assert!(integer("obs_count", at) >= 1);
+            assert!(metric[0] >= 0.0 && metric[2] >= 0.0 && metric[0] + metric[2] > 0.0);
+            // Positive semi-definite, to a half's rounding.
+            assert!(
+                metric[1] * metric[1] <= metric[0] * metric[2] * 1.01 + 1e-6,
+                "{metric:?}"
+            );
+            several += usize::from(integer("obs_count", at) > 1);
+            continue;
+        }
+        unobserved += 1;
+        assert_eq!(precision, 0.0);
+        assert_eq!(integer("obs_source_frame", at), -1);
+        assert_eq!(integer("obs_count", at), 0);
+        assert_eq!(float("footage_alpha", at), 0.0);
+        assert_eq!(float("residual", at), 0.0);
+        assert_eq!(metric, [0.0; 3]);
+        for channel in 0..3 {
+            assert_eq!(float("footage_rgb", at * 3 + channel), 0.0);
+        }
+    }
+    assert_eq!(
+        (observed, unobserved),
+        (held.observed, held.unobserved),
+        "every frame is a target"
+    );
+    assert!(several > 1000, "{several}");
+    let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
+    assert_eq!(
+        manifest
+            .cross_time_holdout
+            .expect("a holdout")
+            .observation_version,
+        kerf_generate_api::kpb2::HOLDOUT_OBSERVATION_VERSION
+    );
+    assert_eq!(report.tensors[7..], HELD_OUT);
     // The same file again, to the byte: the hidden patches are the seed's.
     assert_eq!(packed(&scene(""), &options).0, bytes);
     // Frame 2 drawn otherwise, and no other: a picture over half of all of it, and a light on
@@ -428,6 +526,7 @@ fn a_held_out_frame_observes_nothing_of_itself() {
         "footage_rgb",
         "footage_alpha",
         "precision",
+        "anisotropy",
         "residual",
         "obs_count",
         "obs_source_frame",
@@ -657,7 +756,14 @@ fn an_anchor_frame_is_observed_where_a_mesh_covers_it_whole() {
                 whole += 1;
                 assert_eq!(integer("obs_source_frame", at), k as i64);
                 assert_eq!(integer("obs_count", at), 1);
-                assert_eq!(float("precision", at), f32::INFINITY);
+                // One sight of itself, through its own camera: a pixel of it covers one pixel
+                // of it, so its metric is its weight along each axis and nothing across them.
+                let weight = float("precision", at);
+                assert!(weight > 0.0 && weight.is_finite(), "{weight}");
+                let half = f32_from_f16(f16_from_f32(weight));
+                let metric: Vec<f32> = (0..3).map(|c| float("anisotropy", at * 3 + c)).collect();
+                assert_eq!(metric, [half, 0.0, half]);
+                assert_eq!(float("residual", at), 0.0);
                 assert_eq!(float("footage_alpha", at), 1.0);
                 continue;
             }
@@ -668,6 +774,9 @@ fn an_anchor_frame_is_observed_where_a_mesh_covers_it_whole() {
             assert_eq!(integer("obs_source_frame", at), -1, "{pixel} of {k}");
             assert_eq!(integer("obs_count", at), 0);
             assert_eq!(float("precision", at), 0.0);
+            for channel in 0..3 {
+                assert_eq!(float("anisotropy", at * 3 + channel), 0.0);
+            }
             assert_eq!(float("footage_alpha", at), 0.0);
             assert_eq!(rgb, [0.0; 3]);
         }
@@ -676,6 +785,125 @@ fn an_anchor_frame_is_observed_where_a_mesh_covers_it_whole() {
         nothing > 0 && part > 0 && whole > 0,
         "{nothing} {part} {whole}"
     );
+}
+
+/// A wide box whose front faces the camera of frames 0 and 1 head on, lit, and a camera at
+/// frame 2 that has moved far to the right and turned back to it: frame 2 sees the same front
+/// at a grazing angle, foreshortened along `x`, and from further off.
+fn a_front_seen_twice() -> Project {
+    let text = concat!(
+        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
+        "  track V1 video\n    clip cg gen=mesh@1 at=0f dur=3f\n",
+        "      set kind=box width=0.9 height=0.6 length=0.2 z=0.5 color=#cc7733\n",
+        "  track V2 video\n    clip key gen=light@1 at=0f dur=3f\n",
+        "      set kind=directional x=0.3 y=-0.4 z=1 intensity=1.5\n",
+        "  track V3 video\n    clip fill gen=light@1 at=0f dur=3f\n      set kind=ambient intensity=0.3\n",
+        "  track V4 video\n    clip ahead gen=camera@1 at=0f dur=2f\n      set fov=40\n",
+        "    clip aside gen=camera@1 at=2f dur=1f\n      set fov=40 x=1.1 pan=-50\n",
+    );
+    kerf_lang::parse_document(text, Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project
+}
+
+/// Frames 0..3 of [`a_front_seen_twice`], frame 1 (and every other frame not of `anchors`)
+/// observed from `anchors`.
+fn front_observed_from(anchors: &[u32]) -> Vec<u8> {
+    let holdout = HoldoutOptions {
+        anchors: Anchors::Frames(anchors.to_vec()),
+        nearest: anchors.len() as u32,
+        ..HoldoutOptions::default()
+    };
+    let options = PackOptions {
+        frames: Some(0..3),
+        ..options(Some(holdout))
+    };
+    packed(&a_front_seen_twice(), &options).0
+}
+
+/// What frame 1 of a file of [`front_observed_from`] observes at each pixel: its precision, its
+/// metric, its colour and how many anchors saw it.
+fn observed_of_frame_1(bytes: &[u8]) -> Vec<(f32, [f32; 3], [f32; 3], i64)> {
+    let file = Container::parse(bytes, Kind::File).expect("a .kpb2 file");
+    verify_cross_time_holdout(&file).expect("it holds to its holdout");
+    let float = |name: &str, at: usize| file.tensor(name).expect(name).float(at).expect(name);
+    let pixels = 64 * 36;
+    (pixels..2 * pixels)
+        .map(|at| {
+            (
+                float("precision", at),
+                std::array::from_fn(|c| float("anisotropy", at * 3 + c)),
+                std::array::from_fn(|c| float("footage_rgb", at * 3 + c)),
+                file.tensor("obs_count")
+                    .expect("obs_count")
+                    .integer(at)
+                    .expect("a count"),
+            )
+        })
+        .collect()
+}
+
+/// What two sets of anchors know of a pixel adds: the precision of both together is the sum of
+/// each set's, the metric the sum of theirs, and the colour the mean of theirs by their
+/// precisions, as the natural parameters of a Gaussian add.
+#[test]
+fn what_two_anchors_know_of_a_pixel_adds() {
+    let (ahead, aside, both) = (
+        observed_of_frame_1(&front_observed_from(&[0])),
+        observed_of_frame_1(&front_observed_from(&[2])),
+        observed_of_frame_1(&front_observed_from(&[0, 2])),
+    );
+    // A half holds a number to within one part in 2048, and three of them are compared.
+    let near = |a: f32, b: f32| (a - b).abs() <= 2e-3 * a.abs().max(b.abs()) + 1e-6;
+    let (mut twice, mut once) = (0, 0);
+    for (((la, ga, ca, na), (lb, gb, cb, nb)), (l, g, c, n)) in ahead.iter().zip(&aside).zip(&both)
+    {
+        assert_eq!(*n, na + nb);
+        assert!((l - (la + lb)).abs() <= 1e-6 * l.abs(), "{l} {la} {lb}");
+        for k in 0..3 {
+            assert!(near(g[k], ga[k] + gb[k]), "{g:?} {ga:?} {gb:?}");
+        }
+        match n {
+            0 => {
+                assert_eq!((*l, *c), (0.0, [0.0; 3]));
+                continue;
+            }
+            1 => once += 1,
+            _ => twice += 1,
+        }
+        for k in 0..3 {
+            let mean = (la * ca[k] + lb * cb[k]) / (la + lb);
+            assert!(near(c[k], mean), "{c:?} {ca:?} {cb:?} by {la} {lb}");
+        }
+    }
+    assert!(twice > 200 && once > 20, "{twice} {once}");
+}
+
+/// A head-on sight of a surface knows it better than a grazing one from further off, and the
+/// metric says along which way the grazing one saw it foreshortened.
+#[test]
+fn a_head_on_anchor_knows_a_pixel_better_than_a_grazing_one() {
+    let (ahead, aside) = (
+        observed_of_frame_1(&front_observed_from(&[0])),
+        observed_of_frame_1(&front_observed_from(&[2])),
+    );
+    let mut seen = 0;
+    for ((la, ga, _, na), (lb, gb, _, nb)) in ahead.iter().zip(&aside) {
+        if (*na, *nb) != (1, 1) {
+            continue;
+        }
+        seen += 1;
+        // Head on, through the very camera of frame 1: a pixel covers one pixel there.
+        assert!((ga[0] / la - 1.0).abs() < 2e-3 && (ga[2] / la - 1.0).abs() < 2e-3);
+        assert!(ga[1].abs() / la < 2e-3, "{ga:?} {la}");
+        // From aside the front is 50 degrees off and further away: it weighs less than half,
+        assert!(*lb < 0.5 * la, "{lb} {la}");
+        // a pixel of frame 1 covers less than one of its pixels each way, and along `x`, the
+        // way it sees the front foreshortened, less than along `y`.
+        let (across, down) = (gb[0] / lb, gb[2] / lb);
+        assert!(down < 1.0 && across < 0.6 * down, "{gb:?} {lb}");
+    }
+    assert!(seen > 200, "{seen}");
 }
 
 /// A pack that panics part of the way leaves nothing of itself, and what was at its name.

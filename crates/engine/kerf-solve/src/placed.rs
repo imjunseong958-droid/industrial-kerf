@@ -161,7 +161,7 @@ impl Placing {
         sequence: Option<&str>,
         clip: &str,
     ) -> Result<Self> {
-        let target = kerf_core::program::program_sequence(project, sequence)?;
+        let target = kerf_model::program::program_sequence(project, sequence)?;
         let drawing = |pass: Pass| {
             Compositor::new(
                 project,
@@ -331,7 +331,7 @@ pub fn placed_with_catalog(
     rate: u32,
 ) -> Result<Placed> {
     let mut placing = Placing::new_with_catalog(project, catalog, sequence, clip)?;
-    let ends = kerf_core::program::program_sequence(project, sequence)?.duration();
+    let ends = kerf_model::program::program_sequence(project, sequence)?.duration();
     let size = placing.size();
     kerf_media::media::index::small_color_frames(take, rate.max(1), size, |seconds, rgba| {
         if let Some(at) = Time::from_seconds(seconds).filter(|at| *at < ends) {

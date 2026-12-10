@@ -289,7 +289,7 @@ pub const EDITOR_MAY_NAME: [&str; 2] = ["kerf-bridge", "kerf-generate"];
 
 /// Crates inside `crates/core/` that mutate documents, collaborate, or perform interchange;
 /// the editor reaches those through `kerf-bridge` alone.
-pub const EDITOR_FORBIDDEN_CORE: [&str; 3] = ["kerf-core", "kerf-collab", "kerf-interchange"];
+pub const EDITOR_FORBIDDEN_CORE: [&str; 2] = ["kerf-collab", "kerf-interchange"];
 
 /// Every crate under `crates` an editor manifest names that it may not ([`EDITOR_MAY_NAME`]),
 /// in words. `from` is the manifest's directory relative to the repository root (e.g.
@@ -936,7 +936,7 @@ mod tests {
             editor_ui = { path = "crates/editor_ui" }
             kerf-bridge = { path = "../../crates/agent/kerf-bridge" }
             kerf-model = { path = "../../crates/core/kerf-model" }
-            kerf-core = { path = "../../crates/core/kerf-core" }
+            kerf-collab = { path = "../../crates/core/kerf-collab" }
             kerf-compose = { path = "../../crates/engine/kerf-compose" }
 
             [dependencies]
@@ -953,8 +953,8 @@ mod tests {
         assert_eq!(
             found,
             [
+                "the editor may not depend on kerf-collab (core): it reaches the engine through kerf-bridge",
                 "the editor may not depend on kerf-compose (engine): it reaches the engine through kerf-bridge",
-                "the editor may not depend on kerf-core (core): it reaches the engine through kerf-bridge",
                 "the editor may not depend on kerf-engine (engine): it reaches the engine through kerf-bridge",
                 "the editor may not depend on kerf-mcp-server (agent): it reaches the engine through kerf-bridge",
                 "the editor may not depend on kerf-track (compute): it reaches the engine through kerf-bridge",
@@ -1085,16 +1085,16 @@ mod tests {
     #[test]
     fn core_edit_crates_stay_above_primitives_and_compute() {
         let crates = BTreeMap::from([
-            krate("kerf-core", "core", &[]),
+            krate("kerf-interchange", "core", &[]),
             krate("kerf-collab", "core", &[]),
-            krate("kerf-model", "core", &["../kerf-core"]),
+            krate("kerf-model", "core", &["../kerf-interchange"]),
             krate("kerf-draw", "compute", &["../../core/kerf-collab"]),
         ]);
         assert_eq!(
             violations(&crates),
             [
                 "kerf-draw (compute) may not depend on kerf-collab (core): edit/document-mutation crates sit above pure primitives and compute",
-                "kerf-model (core) may not depend on kerf-core (core): edit/document-mutation crates sit above pure primitives and compute",
+                "kerf-model (core) may not depend on kerf-interchange (core): edit/document-mutation crates sit above pure primitives and compute",
             ]
         );
     }

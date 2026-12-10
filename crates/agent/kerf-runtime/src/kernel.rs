@@ -511,6 +511,7 @@ pub(crate) fn empty_project() -> Project {
         sample_rate: 48_000,
         color: Default::default(),
         start: Time::ZERO,
+        metres: None,
         tracks: Vec::new(),
         markers: Vec::new(),
         world: None,
@@ -2086,6 +2087,7 @@ fn lower_add_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
         sample_rate,
         color,
         start,
+        metres,
     } = op
     else {
         return Err(invalid("expected AddSequence"));
@@ -2120,11 +2122,22 @@ fn lower_add_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
         sample_rate: sample_rate.unwrap_or(48_000),
         color,
         start: start_time,
+        metres: edit_metres(*metres)?,
         buses: Vec::new(),
         tracks: Vec::new(),
         markers: Vec::new(),
         world: None,
     }))
+}
+
+/// `metres`: how many metres a frame height is, a number above 0.
+fn edit_metres(metres: Option<f64>) -> Result<Option<f64>, RuntimeError> {
+    match metres {
+        Some(metres) if !(metres.is_finite() && metres > 0.0) => Err(invalid(format!(
+            "`{metres}` is not a number of metres above 0"
+        ))),
+        metres => Ok(metres),
+    }
 }
 
 /// Lower `EditOp::SetSequence` on `target`. Its frame rate changes only
@@ -2138,6 +2151,7 @@ fn lower_set_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
         sample_rate,
         color,
         start,
+        metres,
         sequence: id,
     } = op
     else {
@@ -2189,6 +2203,7 @@ fn lower_set_sequence(project: &Project, op: &EditOp) -> Result<Op, RuntimeError
             sample_rate: *sample_rate,
             color,
             start,
+            metres: edit_metres(*metres)?.map(Some),
         },
     })
 }
@@ -2251,10 +2266,9 @@ fn param_value(
     })
 }
 
-/// Refuse keyframes on sound that playback and renders cannot follow. The
-/// program (kerf-core) lowers keyframed clip gain to a volume expression;
-/// it refuses keyframed pan and keyframed sound-effect parameters, so an
-/// edit that makes them is refused here, with the reason, before it lands.
+/// Refuse keyframes on sound other than a clip's gain: an edit that makes
+/// them on pan or on a sound effect's parameters is refused here, with the
+/// reason, before it lands.
 fn sound_keyframes(
     fx: Option<&str>,
     name: &str,

@@ -65,12 +65,3 @@
 {"line":"generate model=video: step 12 of 20","media":"shot","take":3,"type":"media_making"}
 {"media":"shot","take":3,"type":"media_made"}
 {"media":"shot","type":"media_make_cancelled"}
-{"status":{"ahead":2,"behind":1,"branch":"editor/color","branches":["main","editor/color"],"busy":true,"changed":true,"conflicted":true,"enclosing":"/work","gh":true,"head":"8c41d07","lfs":true,"live":true,"remote":"git@example.com:studio/film.git","repository":true,"upstream":"origin/editor/color","user":{"email":"editor@example.com","name":"Editor"}},"type":"collab"}
-{"report":{"branch":"editor/color","committed":"8c41d07","conflicts":[{"kept":"theirs","path":"project.kerf","what":"clip `footage` trimmed on both sides"}],"downloaded":true,"fastForward":true,"incoming":[{"author":"Editor","commit":"3f9c2ab","subject":"Added marker bobs"}],"previous":"7d1e5b0c9a4f3e2d1c0b9a8f7e6d5c4b3a291807","projectChanged":true,"pushed":true,"remote":"origin","renamed":[["media/a.mp4","media/a-1f2e3d4c.mp4"]],"summary":["Added marker bobs"]},"stage":"done","type":"collab_sync"}
-{"stage":"committing","type":"collab_sync"}
-{"stage":"fetching","type":"collab_sync"}
-{"stage":"merging","type":"collab_sync"}
-{"stage":"pushing","type":"collab_sync"}
-{"stage":"downloading","type":"collab_sync"}
-{"message":"the remote has no branch `editor/color`","stage":"failed","type":"collab_sync"}
-{"report":{"committed":null,"conflicts":[{"kept":"ours","path":"s1/V1/footage","what":"clip `footage` moved on both sides"}],"fastForward":false,"incoming":[],"pushed":false,"renamed":[],"summary":[]},"stage":"done","type":"collab_sync"}

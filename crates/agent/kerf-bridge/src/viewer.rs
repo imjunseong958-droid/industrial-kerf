@@ -104,6 +104,7 @@ pub(crate) fn media_worker(rx: Receiver<Command>, tx: Outbox, shared: Arc<Shared
     let mut player = Player {
         stats: PlaybackStats::new(),
         session: None,
+        opened: None,
         position: 0.0,
         playing: false,
         volume: 1.0,
@@ -160,11 +161,23 @@ pub(crate) fn media_worker(rx: Receiver<Command>, tx: Outbox, shared: Arc<Shared
 struct Player {
     stats: PlaybackStats,
     session: Option<PlaybackSession>,
+    /// What the session playing was opened as, where it plays a program and no preview file:
+    /// a program shown as the same is opened in it, in place of the one it plays.
+    opened: Option<Opened>,
     position: f64,
     playing: bool,
     volume: f32,
     /// What plays is the program itself, not a rendered preview of it.
     native: bool,
+}
+
+/// What a session of a program was opened as. A session takes another program in place of
+/// its own; none of these can it change.
+#[derive(Clone, PartialEq)]
+struct Opened {
+    size: (u32, u32),
+    composited: bool,
+    sequence: Option<String>,
 }
 
 /// What the viewer shows of a project: whether it is a rendered preview, and the proposal it
@@ -259,8 +272,12 @@ impl Player {
             side: shows.side,
             ..Preview::default()
         };
-        // Close the old session before the preview it played goes.
-        drop(self.session.take());
+        // Close the old session before the preview it played goes. One that plays a program
+        // is kept for the program shown next, which may be opened in it.
+        if rendered || self.opened.is_none() {
+            self.opened = None;
+            drop(self.session.take());
+        }
         if let Some(old) = old {
             discard_preview(shared, old);
         }
@@ -291,6 +308,7 @@ impl Player {
         let composited = !rendered && plan.composited();
         if !rendered && !plan.native_exact() && !composited {
             self.session = None;
+            self.opened = None;
             self.playing = false;
             emit(tx, Event::Playback { playing: false });
             emit(
@@ -322,31 +340,57 @@ impl Player {
                 live(PreviewStatus::Ready, None)
             }),
         );
-        self.open(project, composited, tx, shared);
+        self.open(project, composited, !plan.unavailable(), tx, shared);
         true
     }
 
     /// Open a playback session of `project` where the last one was, at its volume, and
     /// playing if it played.
-    fn open(&mut self, project: Project, composited: bool, tx: &Outbox, shared: &Shared) {
+    fn open(
+        &mut self,
+        project: Project,
+        composited: bool,
+        playable: bool,
+        tx: &Outbox,
+        shared: &Shared,
+    ) {
         let active_seq = if self.native {
             shared.active_sequence()
         } else {
             None
         };
         let size = preview_frame_size(&project, active_seq.as_deref());
-        // A new worker prevents old-project frames from resurfacing after an edit.
-        self.session = match PlaybackSession::open(
-            project,
-            PlaybackConfig::default()
-                .with_frame_size(size.0, size.1)
-                .with_composited(composited)
-                .with_sequence(active_seq)
-                .with_drawers(shared.drawers.clone())
-                .with_catalog(shared.catalog()),
-        ) {
+        let opened = self.native.then(|| Opened {
+            size,
+            composited,
+            sequence: active_seq.clone(),
+        });
+        // A session that plays a program shown the same way takes this one in its place: its
+        // worker, its sound and what draws for it stay, and nothing it showed of the program
+        // before is shown after (`PlaybackHandle::open`). Anything else is a new session, and
+        // so is a program that may not play: a new session says so as it is opened.
+        let kept = self
+            .session
+            .take()
+            .filter(|_| playable && opened.is_some() && self.opened == opened);
+        let session = match kept {
+            Some(session) => session
+                .handle()
+                .open_with_catalog(project, shared.catalog())
+                .map(|()| session),
+            None => PlaybackSession::open(
+                project,
+                PlaybackConfig::default()
+                    .with_frame_size(size.0, size.1)
+                    .with_composited(composited)
+                    .with_sequence(active_seq)
+                    .with_drawers(shared.drawers.clone())
+                    .with_catalog(shared.catalog()),
+            ),
+        };
+        self.session = match session {
             Ok(session) => {
-                // The new session goes on as the last one was; where it cannot, it plays as it
+                // The session goes on as the last one was; where it cannot, it plays as it
                 // opened, and why is logged.
                 let carried = |what: &str, result: Result<(), kerf_playback::PlaybackError>| {
                     if let Err(error) = result {
@@ -358,9 +402,11 @@ impl Player {
                 if self.playing {
                     carried("playing", session.handle().play());
                 }
+                self.opened = opened;
                 Some(session)
             }
             Err(err) => {
+                self.opened = None;
                 error(tx, err);
                 None
             }

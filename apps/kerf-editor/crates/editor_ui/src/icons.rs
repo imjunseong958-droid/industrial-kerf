@@ -43,10 +43,6 @@ pub enum Icon {
     Clock,
     /// Playback goes round: the transport's Loop.
     Loop,
-    /// The mask tools: a rectangle, an ellipse, a pen's nib.
-    MaskRectangle,
-    MaskEllipse,
-    Pen,
     /// The Media band's two ways of showing its media: rows, or tiles.
     List,
     Grid,
@@ -99,9 +95,6 @@ impl Icon {
             Icon::Mute => "mute",
             Icon::Clock => "clock",
             Icon::Loop => "loop",
-            Icon::MaskRectangle => "mask-rectangle",
-            Icon::MaskEllipse => "mask-ellipse",
-            Icon::Pen => "pen",
             Icon::List => "list",
             Icon::Grid => "grid",
             Icon::Audio => "audio",
@@ -211,11 +204,6 @@ impl Icon {
             Icon::Loop => {
                 r#"<path d="M11 2.5l2 2-2 2"/><path d="M13 4.5H5.5a3 3 0 0 0-3 3"/><path d="M5 13.5l-2-2 2-2"/><path d="M3 11.5h7.5a3 3 0 0 0 3-3"/>"#
             }
-            Icon::MaskRectangle => r#"<rect x="2.5" y="3.5" width="11" height="9"/>"#,
-            Icon::MaskEllipse => r#"<ellipse cx="8" cy="8" rx="6" ry="5"/>"#,
-            Icon::Pen => {
-                r#"<path d="M5.6 10.4l7-7"/><path d="M3 13l1.3-3.6 2.3 2.3z" fill="black"/>"#
-            }
             Icon::List => {
                 r#"<path d="M5.5 4h8M5.5 8h8M5.5 12h8"/><circle cx="2.75" cy="4" r=".85" fill="black" stroke="none"/><circle cx="2.75" cy="8" r=".85" fill="black" stroke="none"/><circle cx="2.75" cy="12" r=".85" fill="black" stroke="none"/>"#
             }
@@ -245,7 +233,7 @@ impl Icon {
         )
     }
 
-    pub const ALL: [Icon; 45] = [
+    pub const ALL: [Icon; 42] = [
         Icon::Sidebar,
         Icon::Panel,
         Icon::Play,
@@ -281,9 +269,6 @@ impl Icon {
         Icon::Mute,
         Icon::Clock,
         Icon::Loop,
-        Icon::MaskRectangle,
-        Icon::MaskEllipse,
-        Icon::Pen,
         Icon::List,
         Icon::Grid,
         Icon::Audio,

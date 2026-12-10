@@ -48,11 +48,11 @@ pub(crate) struct Compressor {
 impl Processor for Compressor {
     fn set(&mut self, values: &[f64]) {
         let level = |db: f64| 10f64.powf(db / 20.0);
-        self.threshold = level(super::printed(values[0].clamp(-60.0, 0.0)));
-        self.ratio = super::printed(values[1].clamp(1.0, 20.0));
-        self.attack = coefficient(super::printed(values[2].clamp(0.5, 500.0)));
-        self.release = coefficient(super::printed(values[3].clamp(10.0, 2000.0)));
-        self.makeup = level(super::printed(values[4].clamp(0.0, 24.0)));
+        self.threshold = level(values[0].clamp(-60.0, 0.0));
+        self.ratio = values[1].clamp(1.0, 20.0);
+        self.attack = coefficient(values[2].clamp(0.5, 500.0));
+        self.release = coefficient(values[3].clamp(10.0, 2000.0));
+        self.makeup = level(values[4].clamp(0.0, 24.0));
     }
 
     fn run(&mut self, frames: &mut [f32]) {
@@ -111,10 +111,10 @@ const RANGE: f64 = 0.061_25;
 
 impl Processor for Gate {
     fn set(&mut self, values: &[f64]) {
-        self.threshold = 10f64.powf(super::printed(values[0].clamp(-80.0, 0.0)) / 20.0);
-        self.ratio = super::printed(values[1].clamp(1.0, 20.0));
-        self.attack = coefficient(super::printed(values[2].clamp(0.5, 500.0)));
-        self.release = coefficient(super::printed(values[3].clamp(10.0, 2000.0)));
+        self.threshold = 10f64.powf(values[0].clamp(-80.0, 0.0) / 20.0);
+        self.ratio = values[1].clamp(1.0, 20.0);
+        self.attack = coefficient(values[2].clamp(0.5, 500.0));
+        self.release = coefficient(values[3].clamp(10.0, 2000.0));
     }
 
     fn run(&mut self, frames: &mut [f32]) {
@@ -212,8 +212,8 @@ impl Limiter {
 
 impl Processor for Limiter {
     fn set(&mut self, values: &[f64]) {
-        self.limit = super::printed(10f64.powf(values[0].clamp(-24.0, 0.0) / 20.0));
-        self.release = super::printed(values[1].clamp(1.0, 8000.0)) / 1000.0;
+        self.limit = 10f64.powf(values[0].clamp(-24.0, 0.0) / 20.0);
+        self.release = values[1].clamp(1.0, 8000.0) / 1000.0;
     }
 
     fn latency(&self) -> usize {

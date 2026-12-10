@@ -6,7 +6,10 @@
 struct Layer {
     opacity: f32,
     blend: u32,
-    unused: vec2<u32>,
+    // It is not drawn, and what is behind it at a pixel is drawn by as much less of the pixel as
+    // it covers.
+    hides: u32,
+    unused: u32,
 };
 
 @group(0) @binding(4) var depths: texture_2d<f32>;
@@ -103,17 +106,51 @@ fn by_depth(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var out = textureLoad(src, vec2(x, y), 0);
     var top_d = 1e30;
+    // The one drawn before, which is the one the next shares a pixel with.
+    var before = MOST_LAYERS;
     for (var place = 0u; place < held; place++) {
         let index = here[place];
+        if layers[index].hides != 0u {
+            continue;
+        }
         var shared_by = 1.0;
-        if place > 0u {
-            shared_by = cover(here[place - 1u], index, x, y, size, cols);
+        if before < MOST_LAYERS {
+            shared_by = cover(before, index, x, y, size, cols);
+        }
+        before = index;
+        // How much of the pixel is seen of it past those that hide: each takes as much of it as
+        // it covers of the pixel in front of it. Hard, none of it is seen past one that is
+        // nearer, and all of it past one that is farther.
+        var seen = 1.0;
+        for (var other = 0u; other < held; other++) {
+            let hider = here[other];
+            if layers[hider].hides == 0u {
+                continue;
+            }
+            let nearer = other > place;
+            if u.a.x != 0u {
+                if nearer {
+                    seen = 0.0;
+                }
+                continue;
+            }
+            var front = 0.0;
+            if nearer {
+                front = cover(index, hider, x, y, size, cols);
+            } else {
+                front = 1.0 - cover(hider, index, x, y, size, cols);
+            }
+            let ho = tile_origin(hider, size, cols);
+            let alpha = textureLoad(aux, vec2(x + ho.x, y + ho.y), 0).a;
+            seen *= 1.0 - clamp(alpha * layers[hider].opacity, 0.0, 1.0) * front;
         }
         if u.a.x != 0u {
-            if shared_by < 0.5 {
+            if shared_by < 0.5 || seen <= 0.0 {
                 continue;
             }
             shared_by = 1.0;
+        } else {
+            shared_by *= seen;
         }
         let o = tile_origin(index, size, cols);
         let color = textureLoad(aux, vec2(x + o.x, y + o.y), 0);

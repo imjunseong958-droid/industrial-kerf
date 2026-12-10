@@ -49,7 +49,7 @@ pub fn write_guide_mp4_with_catalog(
     frame_count: usize,
     out_path: &Path,
 ) -> Result<()> {
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let count = frame_count.max(1);
     let target_w = size.0.max(16) & !1;
     let target_h = size.1.max(16) & !1;
@@ -413,7 +413,7 @@ pub fn render_frame_png_with_catalog(
                 .collect::<Result<Vec<_>>>()?
         } else {
             let count = options.sheet.unwrap_or(1).max(1);
-            let seq = kerf_core::program::program_sequence(project, options.sequence.as_deref())?;
+            let seq = kerf_model::program::program_sequence(project, options.sequence.as_deref())?;
             let total_frames = rate.frames_floor(seq.duration()).max(1);
             (0..count)
                 .map(|i| {
@@ -1212,7 +1212,7 @@ pub fn write_multipass_bundle_from_with_catalog(
         }
     }
     let started = Instant::now();
-    let seq = kerf_core::program::program_sequence(project, spec.sequence)?;
+    let seq = kerf_model::program::program_sequence(project, spec.sequence)?;
     let seq_id = seq.id.as_str();
     let target_w = spec.size.0.max(16) & !1;
     let target_h = spec.size.1.max(16) & !1;

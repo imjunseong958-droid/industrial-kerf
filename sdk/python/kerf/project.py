@@ -281,14 +281,20 @@ class _Workers:
             self._all.discard(worker)
         worker.close()
 
-    def ran(self, kerf: str, args: list[str]) -> subprocess.CompletedProcess[str] | None:
-        """`kerf args` as a worker ran it, or None where the command is to be started by
-        itself: the worker does not run it, or there is none to ask."""
+    def ran(
+        self, kerf: str, args: list[str], input_text: str | None = None
+    ) -> subprocess.CompletedProcess[str] | None:
+        """`kerf args` as a worker ran it, reading `input_text` as its input where one is
+        given, or None where the command is to be started by itself: the worker does not
+        run it, or there is none to ask."""
         key = self._key(kerf)
         try:
-            # What a worker is written is UTF-8: a folder or a word that is not goes to
-            # a `kerf` of its own, as the system's own bytes.
-            request = json.dumps({"args": [str(a) for a in args], "cwd": os.getcwd()}, ensure_ascii=False)
+            # What a worker is written is UTF-8: a folder, a word or an input that is not
+            # goes to a `kerf` of its own, as the system's own bytes.
+            asked: dict[str, Any] = {"args": [str(a) for a in args], "cwd": os.getcwd()}
+            if input_text is not None:
+                asked["stdin"] = input_text
+            request = json.dumps(asked, ensure_ascii=False)
             request = request.encode("utf-8") + b"\n"
         except (UnicodeError, OSError):
             return None
@@ -387,12 +393,13 @@ def _kerf_ran(kerf: str, args: list[str], *, input_text: str | None = None) -> s
     """`kerf args`, run: what it printed, or `KerfError` with the engine's code where it
     failed. A failure is asked for as JSON, whose code says which failure it is.
 
-    A command with no input is asked of a worker (`_Worker`), and started by itself where
-    the worker does not run it or is gone. `KERF_WORKER=0` starts every command by itself.
+    A command is asked of a worker (`_Worker`), which is given its input with it, and started
+    by itself where the worker does not run it or is gone. `KERF_WORKER=0` starts every
+    command by itself.
     """
     proc = None
-    if input_text is None and os.environ.get("KERF_WORKER", "1") != "0":
-        proc = _workers.ran(kerf, args)
+    if os.environ.get("KERF_WORKER", "1") != "0":
+        proc = _workers.ran(kerf, args, input_text)
     if proc is None:
         proc = subprocess.run(
             [kerf, "--errors", "json", *args], input=input_text, capture_output=True, text=True
@@ -464,17 +471,30 @@ def _read_document_lenient(
     pose keys of a sequence at another rate (`poseKeys`). Kept for the last few texts: a save asks about the same
     document more than once.
     """
+    kerf = _find_kerf_bin()
     with tempfile.TemporaryDirectory(prefix="kerf-read-") as empty:
-        proc = subprocess.run(
-            [_find_kerf_bin(), "check", "-", "--view", "--dir", folder or empty]
-            + ([] if fps is None else ["--view-fps", repr(float(fps))]),
-            # Bytes, not text: text mode would turn each newline about on Windows.
-            input=doc_text.encode("utf-8"),
-            capture_output=True,
-        )
+        args = ["check", "-", "--view", "--dir", folder or empty]
+        args += [] if fps is None else ["--view-fps", repr(float(fps))]
+        # A worker that is already running reads it, where there is one: a save reads a
+        # document several times over, and starting `kerf` costs more than the reading.
+        ran = None
+        if os.environ.get("KERF_WORKER", "1") != "0":
+            ran = _workers.ran(kerf, args, doc_text)
+        if ran is not None and ran.stdout:
+            error = _contract.error_of(ran.stderr)
+            stdout, stderr = ran.stdout, str(error.get("message", "")) if error is not None else ran.stderr
+            proc = ran
+        else:
+            proc = subprocess.run(
+                [kerf, *args],
+                # Bytes, not text: text mode would turn each newline about on Windows.
+                input=doc_text.encode("utf-8"),
+                capture_output=True,
+            )
+            stdout = proc.stdout.decode("utf-8", "replace")
+            stderr = proc.stderr.decode("utf-8", "replace")
     # A newline alone ends the answer: a title may hold any other line break.
-    first = proc.stdout.decode("utf-8", "replace").split("\n", 1)[0]
-    stderr = proc.stderr.decode("utf-8", "replace")
+    first = stdout.split("\n", 1)[0]
     try:
         said = json.loads(first)
         if not isinstance(said, dict):
@@ -1171,33 +1191,7 @@ class Sequence:
         tracks: tuple[str, str, str] = ("L1", "L2", "L3"),
     ) -> list[ClipRef]:
         """Place a clean 3-point PBR light rig (`studio`, `dramatic`, `sunset`, `neon`, `daylight`)."""
-        presets: dict[str, list[tuple[str, str, str, float, float, float, float, float, float | None]]] = {
-            "studio": [
-                ("key", "point", "#fff6eb", 1.35, -0.75, -0.65, -0.60, shadow, 0.14),
-                ("fill", "ambient", "#d6e6ff", 0.38, 0.0, 0.0, 0.0, 0.0, None),
-                ("rim", "point", "#d8ecff", 0.90, 0.55, -0.55, 1.15, 0.0, None),
-            ],
-            "daylight": [
-                ("sun", "directional", "#fff5e4", 1.55, -0.45, 0.65, 0.55, shadow, 3.0),
-                ("sky", "ambient", "#bcd8ff", 0.52, 0.0, 0.0, 0.0, 0.0, None),
-                ("bounce", "point", "#ffe8c8", 0.35, 0.60, 0.30, -0.80, 0.0, None),
-            ],
-            "dramatic": [
-                ("key", "point", "#ffe2bd", 1.65, -0.85, -0.60, -0.45, max(shadow, 0.6), 0.10),
-                ("fill", "ambient", "#263656", 0.28, 0.0, 0.0, 0.0, 0.0, None),
-                ("rim", "point", "#7cc4ff", 1.25, 0.70, -0.50, 1.20, 0.0, None),
-            ],
-            "sunset": [
-                ("key", "directional", "#ff9a52", 1.50, -0.75, 0.30, 0.45, shadow, 4.0),
-                ("fill", "ambient", "#6a5aa0", 0.42, 0.0, 0.0, 0.0, 0.0, None),
-                ("rim", "point", "#ffd488", 0.95, 0.40, -0.45, 1.15, 0.0, None),
-            ],
-            "neon": [
-                ("key", "point", "#30f0ff", 1.35, -0.70, -0.35, -0.55, shadow, 0.12),
-                ("fill", "point", "#ff30b8", 1.00, 0.75, -0.25, -0.45, 0.0, None),
-                ("amb", "ambient", "#3a2860", 0.35, 0.0, 0.0, 0.0, 0.0, None),
-            ],
-        }
+        presets = _light_rigs(shadow)
         key = preset.lower()
         if key not in presets:
             raise ValueError(f"unknown light_rig preset `{preset}` (expected {sorted(presets)})")
@@ -1323,6 +1317,41 @@ class Sequence:
                     )
                 lines.append(tl)
         return lines
+
+
+def _light_rigs(
+    shadow: float,
+) -> dict[str, list[tuple[str, str, str, float, float, float, float, float, float | None]]]:
+    """The light rigs by name, each light as its id's ending, kind, color, intensity, place
+    as a light clip writes it (`x` in widths of the frame), shadow and size. The one table
+    `Sequence.light_rig` and `World.relight` both place, so that a rig is one rig in each."""
+    return {
+        "studio": [
+            ("key", "point", "#fff6eb", 1.35, -0.75, -0.65, -0.60, shadow, 0.14),
+            ("fill", "ambient", "#d6e6ff", 0.38, 0.0, 0.0, 0.0, 0.0, None),
+            ("rim", "point", "#d8ecff", 0.90, 0.55, -0.55, 1.15, 0.0, None),
+        ],
+        "daylight": [
+            ("sun", "directional", "#fff5e4", 1.55, -0.45, 0.65, 0.55, shadow, 3.0),
+            ("sky", "ambient", "#bcd8ff", 0.52, 0.0, 0.0, 0.0, 0.0, None),
+            ("bounce", "point", "#ffe8c8", 0.35, 0.60, 0.30, -0.80, 0.0, None),
+        ],
+        "dramatic": [
+            ("key", "point", "#ffe2bd", 1.65, -0.85, -0.60, -0.45, max(shadow, 0.6), 0.10),
+            ("fill", "ambient", "#263656", 0.28, 0.0, 0.0, 0.0, 0.0, None),
+            ("rim", "point", "#7cc4ff", 1.25, 0.70, -0.50, 1.20, 0.0, None),
+        ],
+        "sunset": [
+            ("key", "directional", "#ff9a52", 1.50, -0.75, 0.30, 0.45, shadow, 4.0),
+            ("fill", "ambient", "#6a5aa0", 0.42, 0.0, 0.0, 0.0, 0.0, None),
+            ("rim", "point", "#ffd488", 0.95, 0.40, -0.45, 1.15, 0.0, None),
+        ],
+        "neon": [
+            ("key", "point", "#30f0ff", 1.35, -0.70, -0.35, -0.55, shadow, 0.12),
+            ("fill", "point", "#ff30b8", 1.00, 0.75, -0.25, -0.45, 0.0, None),
+            ("amb", "ambient", "#3a2860", 0.35, 0.0, 0.0, 0.0, 0.0, None),
+        ],
+    }
 
 
 def _frames_on_clock(

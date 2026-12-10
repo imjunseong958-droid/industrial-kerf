@@ -439,18 +439,18 @@ fn a_first_cut_renders_again_once_a_reel_over_it_ends() {
     let settle = CUT_SETTLE.as_millis() as u64;
     let mut cut = CutRender::default();
     // Kerf stages a first cut; once its edits are quiet it renders.
-    cut.follow(Some("p1"), true, false, at(0));
+    cut.follow(Some("p1"), false, at(0));
     assert_eq!(cut.take_due(Some("p1"), false, at(settle - 1)), None);
     assert_eq!(
         cut.take_due(Some("p1"), false, at(settle)),
         Some("p1".to_owned())
     );
     cut.set_rendering(true);
-    cut.rendered(Some("p1"), false, true, at(settle + 100));
+    cut.rendered(Some("p1"), false, at(settle + 100));
     assert!(!cut.rendering());
     assert_eq!(cut.due(), None);
     // The same cut again: it was rendered, nothing is due.
-    cut.follow(Some("p1"), true, false, at(settle + 200));
+    cut.follow(Some("p1"), false, at(settle + 200));
     assert_eq!(cut.due(), None);
     // Watch what changed, then Exit: the program came back under the
     // reel's picture, so the cut renders again once settled.
@@ -470,22 +470,20 @@ fn a_first_cut_renders_again_once_a_reel_over_it_ends() {
 
 #[derive(Clone, Debug)]
 enum CutStep {
-    Follow(Option<u8>, bool, bool),
+    Follow(Option<u8>, bool),
     TakeDue(Option<u8>, bool),
     Asked(bool),
-    Rendered(Option<u8>, bool, bool),
+    Rendered(Option<u8>, bool),
     ReelEnded(Option<u8>),
 }
 
 fn cut_step() -> impl Strategy<Value = CutStep> {
     let id = proptest::option::of(0u8..3);
     prop_oneof![
-        (id.clone(), any::<bool>(), any::<bool>())
-            .prop_map(|(id, follow, reel)| CutStep::Follow(id, follow, reel)),
+        (id.clone(), any::<bool>()).prop_map(|(id, reel)| CutStep::Follow(id, reel)),
         (id.clone(), any::<bool>()).prop_map(|(id, reel)| CutStep::TakeDue(id, reel)),
         any::<bool>().prop_map(CutStep::Asked),
-        (id.clone(), any::<bool>(), any::<bool>())
-            .prop_map(|(id, still, follow)| CutStep::Rendered(id, still, follow)),
+        (id.clone(), any::<bool>()).prop_map(|(id, still)| CutStep::Rendered(id, still)),
         id.prop_map(CutStep::ReelEnded),
     ]
 }
@@ -510,9 +508,9 @@ proptest! {
             let due_before = cut.due();
             let rendering_before = cut.rendering();
             match step {
-                CutStep::Follow(id, follow, reel) => {
+                CutStep::Follow(id, reel) => {
                     let id = name(id);
-                    cut.follow(id.as_deref(), follow, reel, now);
+                    cut.follow(id.as_deref(), reel, now);
                     if id.is_none() {
                         prop_assert_eq!(cut.due(), None);
                         prop_assert_eq!(cut.previewed(), None);
@@ -530,9 +528,9 @@ proptest! {
                     }
                 }
                 CutStep::Asked(taken) => cut.set_rendering(taken),
-                CutStep::Rendered(id, still, follow) => {
+                CutStep::Rendered(id, still) => {
                     let id = name(id);
-                    cut.rendered(id.as_deref(), still, follow, now);
+                    cut.rendered(id.as_deref(), still, now);
                     if still {
                         prop_assert_eq!(cut.rendering(), rendering_before);
                     }
@@ -1205,7 +1203,6 @@ fn while_kerfd_is_away_edits_and_playback_wait_and_reconnect_goes() {
         CommandName::Conversations,
         CommandName::Agent,
         CommandName::PreviewStop,
-        CommandName::CollabLive,
         CommandName::CloudRefresh,
     ] {
         assert!(sent_unconnected(&goes), "{goes} should go");

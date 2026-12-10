@@ -30,9 +30,9 @@ own model setup without configuring a provider key in Kerf.
   reels, and stage previews to accept or reject in place.
 - **Native rendering & audio**: Kerf renders in linear light on GPU, OpenCL
   compute cards (`KERF_GPU=opencl`), or CPU (`KERF_GPU=0`), and
-  mixes audio in Rust across renders, live playback, and audio-reactive visuals
-  (`KERF_SOUND=ffmpeg` falls back to FFmpeg's audio filter graph). FFmpeg and
-  ffprobe remain controlled native sidecars for decode, encode, and probing.
+  mixes audio in Rust across renders, live playback, and audio-reactive visuals.
+  FFmpeg and ffprobe remain controlled native sidecars for decode, encode, and
+  probing.
 - **Bring your own models**: Kerf ships no AI models. Chat providers and
   external render/generation servers are configured separately (see
   [Model providers](#model-providers) and [Generation](#generation)).

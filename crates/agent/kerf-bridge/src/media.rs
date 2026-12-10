@@ -22,8 +22,7 @@ use std::sync::{Arc, Mutex};
 /// thread, then hand the runtime worker `then(copy)`, which names the copy
 /// by its project-relative path. A file `probe` refuses is reported and
 /// never copied, so what is not media never lands in `media/`, where the
-/// next sync would share it; so is a copy that fails. Live sync waits while
-/// copies run.
+/// next sync would share it; so is a copy that fails.
 pub(crate) fn copy_then(
     shared: &Arc<Shared>,
     path: &str,
@@ -58,7 +57,7 @@ pub(crate) fn copy_then(
 }
 
 /// The project's media files, as the bridge last saw them: the status last emitted, and
-/// the copies into `media/` still running, which live sync waits for.
+/// the copies into `media/` still running.
 #[derive(Default)]
 pub(crate) struct Files {
     pub(crate) status: Mutex<MediaStatus>,

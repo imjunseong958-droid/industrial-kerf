@@ -32,7 +32,6 @@
 {"type":"models"}
 {"type":"projection_import"}
 {"type":"projection_repair"}
-{"enabled":true,"interval":30.0,"type":"collab_live"}
 {"at":1.5,"clip":"footage","effects":["kernel.fx",{"fx":"kernel.fx","key":"blur-12","params":{"op":"blur","p0":12.0}}],"key":"browser","type":"effect_previews","width":320}
 {"action":"archive","archived":false,"id":"c-2026-11-24-064904","type":"conversations"}
 {"action":"list","type":"conversations"}

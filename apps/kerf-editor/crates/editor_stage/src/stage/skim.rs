@@ -1,31 +1,13 @@
-//! Skimming: the pointer across the picture (or the timeline's lanes)
-//! shows the program at its time without moving the playhead, which the
-//! picture keeps ([`Kept`]) while kerfd may still answer the skim's seeks;
+//! Skimming: the pointer across the picture shows the program at its time
+//! without moving the playhead, which the picture keeps ([`Kept`]) while kerfd may still answer the skim's seeks;
 //! off the picture, on a press or on Play, the playhead's frame is back.
 
 use super::picture::{to_point, to_pt, Pt};
 use super::StageView;
-use editor_session::session::Session;
-use gpui::{App, Bounds, Context, Entity, EntityId, Global, Pixels};
-use std::collections::HashMap;
+use gpui::{Bounds, Context, Pixels};
 
 /// The least move across the picture, as a share of it, that skims again.
 const SKIM_STEP: f64 = 0.0005;
-
-/// What each window's picture is skimmed to, by its session.
-#[derive(Default)]
-struct Skims(HashMap<EntityId, f64>);
-
-impl Global for Skims {}
-
-/// The time the pointer shows across `session`'s picture, while it skims
-/// it: the timeline's skimmer. The playhead stays where it was.
-pub fn skim(session: &Entity<Session>, cx: &App) -> Option<f64> {
-    cx.try_global::<Skims>()?
-        .0
-        .get(&session.entity_id())
-        .copied()
-}
 
 /// Seconds within which a clock's time is the one that was sent.
 const SAME_TIME: f64 = 1e-4;
@@ -108,13 +90,6 @@ impl Kept {
     }
 }
 
-/// `session`'s picture skims no more: the timeline's skimmer goes.
-pub(super) fn forget_skim(session: EntityId, cx: &mut App) {
-    if cx.has_global::<Skims>() {
-        cx.global_mut::<Skims>().0.remove(&session);
-    }
-}
-
 impl StageView {
     /// Shows the program at the time `at` gives across the picture, without
     /// moving the playhead; off the picture, the playhead's frame again.
@@ -149,50 +124,7 @@ impl StageView {
         self.kept
             .get_or_insert_with(|| Kept::new(position))
             .show(time);
-        cx.default_global::<Skims>()
-            .0
-            .insert(self.session.entity_id(), time);
         // Rough while the pointer moves, exact once it rests.
-        self.session.update(cx, |session, _| session.skim(time));
-        cx.notify();
-    }
-
-    /// The timeline's skim (`TimelineEvent::Skim`, which the window passes
-    /// on): the picture shows the program at `time` without moving the
-    /// playhead, as skimming the picture itself does; None shows the
-    /// playhead's frame again.
-    pub fn skim_at(&mut self, time: Option<f64>, cx: &mut Context<Self>) {
-        self.follow_playhead(cx);
-        let Some(time) = time else {
-            self.end_skim(cx);
-            return;
-        };
-        let (playing, length, held, position, connected) = {
-            let session = self.session.read(cx);
-            let state = &session.state;
-            (
-                state.playing,
-                state.program_length(),
-                state.preview_required,
-                state.position,
-                session.connected(),
-            )
-        };
-        if playing || length <= 0.0 || held || !connected || !time.is_finite() {
-            self.end_skim(cx);
-            return;
-        }
-        let time = time.clamp(0.0, length);
-        if self.skim.is_some_and(|known| (known - time).abs() < 1e-6) {
-            return;
-        }
-        self.skim = Some(time);
-        self.kept
-            .get_or_insert_with(|| Kept::new(position))
-            .show(time);
-        cx.default_global::<Skims>()
-            .0
-            .insert(self.session.entity_id(), time);
         self.session.update(cx, |session, _| session.skim(time));
         cx.notify();
     }
@@ -204,7 +136,6 @@ impl StageView {
         if self.skim.take().is_none() {
             return;
         }
-        forget_skim(self.session.entity_id(), cx);
         if let Some(playhead) = self.kept.as_ref().map(Kept::playhead) {
             self.session.update(cx, |session, cx| {
                 session.seek(playhead, false);
@@ -225,9 +156,7 @@ impl StageView {
             return;
         }
         kept.moved_to(position);
-        if self.skim.take().is_some() {
-            forget_skim(self.session.entity_id(), cx);
-        }
+        self.skim = None;
         cx.notify();
     }
 

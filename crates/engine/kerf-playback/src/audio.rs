@@ -2,7 +2,7 @@ use crate::loudness::{peak_and_rms, LoudnessMeter, LEVEL_FLOOR_DB};
 use crate::mix::{Mixer, Resampler, CHANNELS};
 use crate::timeline::PlaybackTimeline;
 use crate::{ClockSource, Levels, PlaybackError};
-use kerf_core::program::SAMPLE_RATE;
+use kerf_audio::RATE as SAMPLE_RATE;
 use kerf_model::Id;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -173,10 +173,6 @@ impl AudioRuntime {
 
     pub fn set_volume(&self, volume: f32) {
         self.send(AudioCommand::SetVolume(volume));
-    }
-
-    pub fn set_muted(&self, muted: bool) {
-        self.send(AudioCommand::SetMuted(muted));
     }
 
     pub fn shutdown(&self) {
@@ -625,7 +621,6 @@ enum AudioCommand {
     Pause,
     Seek(f64),
     SetVolume(f32),
-    SetMuted(bool),
     SetSolo(Vec<Id>),
     Shutdown,
 }
@@ -637,7 +632,6 @@ trait AudioOutput {
     fn queued_frames(&self) -> usize;
     fn clear(&self);
     fn set_volume(&self, volume: f32);
-    fn set_muted(&self, muted: bool);
     /// False once the device went away and the output plays no more.
     fn is_alive(&self) -> bool {
         true
@@ -661,7 +655,6 @@ struct AudioWorker {
     playing: bool,
     position: f64,
     volume: f32,
-    muted: bool,
     enabled: bool,
     /// The audio tracks soloed, and the sound they mix (all of it when
     /// none is).
@@ -702,7 +695,6 @@ impl AudioWorker {
             playing: false,
             position: 0.0,
             volume: 1.0,
-            muted: false,
             enabled,
             solo: Vec::new(),
             sounds,
@@ -791,7 +783,6 @@ impl AudioWorker {
         self.stop_decoder();
         device.clear();
         device.set_volume(self.volume);
-        device.set_muted(self.muted);
         self.output = device;
         #[cfg(feature = "native-audio")]
         self.clock.set_device_clock(self.output.sample_rate());
@@ -881,7 +872,6 @@ impl AudioWorker {
         self.stop_decoder();
         self.output = make_audio_output(self.clock.clone(), self.enabled);
         self.output.set_volume(self.volume);
-        self.output.set_muted(self.muted);
         stats!(self.number, "carrying on with {}", self.output.describe());
     }
 
@@ -892,7 +882,7 @@ impl AudioWorker {
             AudioCommand::Pause => stats!(self.number, "pause at {:.4}", self.clock.now()),
             AudioCommand::Seek(position) => stats!(self.number, "seek to {position:.4}"),
             AudioCommand::SetSolo(tracks) => stats!(self.number, "solo {}", tracks.len()),
-            AudioCommand::SetVolume(_) | AudioCommand::SetMuted(_) | AudioCommand::Shutdown => {}
+            AudioCommand::SetVolume(_) | AudioCommand::Shutdown => {}
         }
         match command {
             AudioCommand::Open(timeline) => {
@@ -911,7 +901,6 @@ impl AudioWorker {
                 self.playing = true;
                 self.output.clear();
                 self.output.set_volume(self.volume);
-                self.output.set_muted(self.muted);
                 self.clock.play_at(position);
             }
             AudioCommand::Pause => {
@@ -930,10 +919,6 @@ impl AudioWorker {
             AudioCommand::SetVolume(volume) => {
                 self.volume = volume;
                 self.output.set_volume(volume);
-            }
-            AudioCommand::SetMuted(muted) => {
-                self.muted = muted;
-                self.output.set_muted(muted);
             }
             AudioCommand::SetSolo(tracks) => {
                 self.solo = tracks;
@@ -1009,7 +994,6 @@ struct AudioBuffer {
     samples: Mutex<VecDeque<f32>>,
     max_samples: usize,
     volume: AtomicU32,
-    muted: AtomicBool,
 }
 
 #[cfg(feature = "native-audio")]
@@ -1021,7 +1005,6 @@ impl AudioBuffer {
                 as usize)
                 .saturating_mul(channels.max(1)),
             volume: AtomicU32::new(1.0_f32.to_bits()),
-            muted: AtomicBool::new(false),
         }
     }
 
@@ -1151,8 +1134,6 @@ impl AudioOutput for NullAudioOutput {
 
     fn set_volume(&self, _volume: f32) {}
 
-    fn set_muted(&self, _muted: bool) {}
-
     fn describe(&self) -> String {
         format!("no device ({})", self.why)
     }
@@ -1196,10 +1177,6 @@ impl AudioOutput for CpalAudioOutput {
         self.buffer
             .volume
             .store(volume.to_bits(), Ordering::Release);
-    }
-
-    fn set_muted(&self, muted: bool) {
-        self.buffer.muted.store(muted, Ordering::Release);
     }
 
     fn is_alive(&self) -> bool {
@@ -1351,7 +1328,6 @@ where
         }
         return;
     }
-    let muted = buffer.muted.load(Ordering::Acquire);
     let volume = buffer.volume();
     {
         let mut queue = buffer
@@ -1360,7 +1336,7 @@ where
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for sample in data.iter_mut() {
             let value = queue.pop_front().unwrap_or(0.0);
-            *sample = T::from_sample(if muted { 0.0 } else { value * volume });
+            *sample = T::from_sample(value * volume);
         }
     }
     clock.record_frames((data.len() / channels.max(1)) as u64);
@@ -1396,8 +1372,6 @@ mod tests {
         fn clear(&self) {}
 
         fn set_volume(&self, _volume: f32) {}
-
-        fn set_muted(&self, _muted: bool) {}
 
         fn is_alive(&self) -> bool {
             false
@@ -1479,8 +1453,6 @@ mod tests {
         fn clear(&self) {}
 
         fn set_volume(&self, _volume: f32) {}
-
-        fn set_muted(&self, _muted: bool) {}
 
         fn is_device(&self) -> bool {
             true

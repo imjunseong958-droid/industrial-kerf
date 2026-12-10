@@ -338,12 +338,7 @@ pub enum MediaActivity {
     Offline,
 }
 
-impl MediaActivity {
-    /// With no file to show: a hole in its lane, a dashed tile.
-    pub fn absent(&self) -> bool {
-        matches!(self, MediaActivity::NotMade | MediaActivity::Offline)
-    }
-}
+impl MediaActivity {}
 
 /// How full Kerf's context is, as a turn last said it (`agent_context`):
 /// of which conversation (None while the turn's conversation has no id
@@ -620,8 +615,6 @@ pub struct EditorState {
     pub meter: Option<[f64; 2]>,
     /// Conversations that finished while you looked elsewhere.
     pub settled: Vec<String>,
-    /// The project's Git standing, as the last `collab` event said it.
-    pub collab: Option<event::CollabStatus>,
     /// The last `media_status`.
     pub media_status: MediaStatus,
     /// Whether the picture waits on a rendered preview: from the moment
@@ -983,10 +976,6 @@ impl EditorState {
                 Change::Other
             }
             Event::ViewerReset => Change::ViewerReset,
-            Event::Collab { status } => {
-                self.collab = Some(status.clone());
-                Change::Other
-            }
             Event::Preview(preview) => {
                 self.preview = Preview {
                     status: preview.status.as_str().to_owned(),

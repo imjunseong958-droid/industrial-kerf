@@ -61,9 +61,9 @@ pub use vdtm::{render_vdtm_view, VdtmConfig, VdtmMeshRef, VdtmResult};
 use hole_fill::{fill_holes_anisotropic, fill_holes_isotropic};
 use kerf_raster::ewa::{sample_ewa_taps, PullbackMetric};
 use math::{
-    camera_pullback_jacobian, clamp_metric_f32, compute_trust_u8, cross3, dot3, edge2d,
-    fuse_multiview_huber, linear_to_srgb_u8, luma709, metric_from_jacobian, norm3, sub3,
-    triangle_uv_tangents, unit3, SRGB_TO_LINEAR_LUT,
+    accumulate_metric, border_weight, camera_pullback_jacobian, clamp_metric_f32, compute_trust_u8,
+    cross3, dot3, edge2d, footprint_weight, fuse_multiview_huber, linear_to_srgb_u8, luma709,
+    metric_from_jacobian, norm3, sub3, triangle_uv_tangents, unit3, SRGB_TO_LINEAR_LUT,
 };
 use sheaf::{solve_sheaf_exposure, OverlapSample};
 use specular::{fit_global_specular_lobe, fit_texel_rank2_nnls, multi_view_angular_spread_deg};
@@ -1207,10 +1207,8 @@ pub(crate) fn sample_prepared_observation(
         return None;
     }
 
-    let border_u = u.min(1.0 - u).clamp(0.0, 0.05) / 0.05;
-    let border_v = v.min(1.0 - v).clamp(0.0, 0.05) / 0.05;
-    let border_w = 0.25 + 0.75 * border_u.min(border_v);
-    let weight = (facing * facing * border_w) / (ahead * ahead + 0.05);
+    let border_w = border_weight(u, v);
+    let weight = footprint_weight(facing, border_w, ahead);
     if !(weight > 0.0 && weight.is_finite()) {
         return None;
     }
@@ -1824,12 +1822,7 @@ pub fn project_multiframe_uv(
                     pairs.push((s.rgb, s.weight));
                 }
                 let fused = fuse_multiview_huber(pairs, eff_w);
-                let mut g_acc = [0.0f64; 3];
-                for (s, &ew) in samples.iter().zip(eff_w.iter()) {
-                    g_acc[0] += ew * s.metric[0];
-                    g_acc[1] += ew * s.metric[1];
-                    g_acc[2] += ew * s.metric[2];
-                }
+                let g_acc = accumulate_metric(samples.iter().map(|s| s.metric), eff_w);
 
                 let mut pos_excess_max = 0.0f64;
                 let mut refl_vec = [0.0f64; 3];

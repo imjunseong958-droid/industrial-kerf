@@ -2,7 +2,7 @@
 
 use kerf_bridge::UpdateCheck;
 use kerf_editor::prefs::{
-    default_provider, merge, migrate, project_key, ApiMode, Keymap, MasterOutput, Prefs, Provider,
+    default_provider, merge, migrate, project_key, ApiMode, Keymap, Prefs, Provider,
     UPDATE_EVERY_MS, VERSION,
 };
 use kerf_editor::theme::Face;
@@ -83,23 +83,6 @@ fn a_key_kept_in_the_file_keeps_its_provider_until_one_is_chosen() {
     assert_eq!(none.provider, Provider::Cloud);
     let chosen = Prefs::from_fields(json!({"provider": "anthropic"}).as_object().unwrap());
     assert_eq!(chosen.provider, Provider::Anthropic);
-}
-
-#[test]
-fn a_master_output_is_kept_by_the_projects_absolute_path() {
-    let mut prefs = Prefs::default();
-    let output = MasterOutput {
-        name: Some("Final".into()),
-        ..MasterOutput::default()
-    };
-    prefs.master_outputs.insert(
-        kerf_editor::prefs::project_key(Path::new("/films/two/../atlas/")),
-        output.clone(),
-    );
-    assert_eq!(
-        prefs.master_output(Path::new("/films/atlas")),
-        Some(&output)
-    );
 }
 
 fn fields(value: Value) -> Map<String, Value> {

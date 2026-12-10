@@ -13,20 +13,27 @@
 //!    under mesh refinement (with no $O(1/N)$ collapse) and is strictly invariant ($\propto \alpha^0$)
 //!    under full geometric similarity scaling $(X_0, x) \mapsto (\alpha X_0, \alpha x)$.
 //!
-//! **Modeling scope:** Both elastic terms are small-displacement linearized potentials in
-//! $\Delta x = x - X_0$. They vanish identically on rigid translations ($x = X_0 + t$), but are
-//! **not** $SO(3)$-rotation-invariant (large rigid rotations require a co-rotational or nonlinear
-//! shell frame). Because the resulting [`SurfaceVariationalEnergy`] is strictly convex SPD
-//! quadratic on all free vertices, [`solve_surface_step_pcg`] solves every tick directly via
-//! Jacobi-preconditioned Conjugate Gradient (avoiding line-search stalls on stiff or tiny-scale
-//! meshes), while [`step_surface_variational`] bridges the exact same energy into any pluggable
+//! **Modeling scope:** Under [`SurfaceElasticModel::Linearized`], the default, both elastic terms
+//! are small-displacement linearized potentials in $\Delta x = x - X_0$. They vanish identically
+//! on rigid translations ($x = X_0 + t$), but are **not** $SO(3)$-rotation-invariant. Because the
+//! resulting [`SurfaceVariationalEnergy`] is strictly convex SPD quadratic on all free vertices,
+//! [`solve_surface_step_pcg`] solves every tick directly via Jacobi-preconditioned Conjugate
+//! Gradient (avoiding line-search stalls on stiff or tiny-scale meshes), while
+//! [`step_surface_variational`] bridges the exact same energy into any pluggable
 //! [`kerf_oracle::PhysicsOptimizer`].
+//!
+//! [`SurfaceElasticModel::Corotational`] makes both terms invariant under every rigid motion. It
+//! alternates a local step, which fits one rotation to each triangle and one rest-length
+//! Laplacian vector to each vertex, with a global step that solves the same constant SPD matrix
+//! by the same PCG (Projective Dynamics, Bouaziz et al. 2014). [`step_surface_variational`] always
+//! uses the linearized energy.
 //!
 //! [`smooth_surface_heat`] additionally runs unconditionally stable implicit backward-Euler heat
 //! diffusion $(M + \Delta t L_+) u^{(c)} = M x^{(c)}$, which at CG convergence conserves
 //! total-mass center of mass, obeys the coordinate-wise discrete maximum principle, and
 //! monotonically reduces Dirichlet energy.
 
+use crate::corot::CorotRest;
 use kerf_geom::dec::{CotangentConfig, CotangentOperator, DecError};
 use kerf_model::Time;
 use kerf_oracle::{
@@ -50,6 +57,29 @@ pub struct SurfacePin {
     pub compliance: f64,
 }
 
+/// Local/global iterations a [`SurfaceElasticModel::Corotational`] step runs unless told otherwise.
+pub const DEFAULT_COROTATIONAL_ITERATIONS: u32 = 2;
+
+/// How [`solve_surface_step_pcg`] measures stretch and bending against the rest shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SurfaceElasticModel {
+    /// Quadratic in the displacement from the rest pose. Exact for small motion, and it resists
+    /// rigid rotation as if it were strain.
+    #[default]
+    Linearized,
+    /// Each triangle is compared with its rest shape rotated to fit it, and each vertex's
+    /// Laplacian vector with its rest length, so a rigid motion of the whole surface stores no
+    /// energy. `iterations` local/global rounds run per tick, and `0` counts as `1`.
+    Corotational { iterations: u32 },
+}
+
+impl SurfaceElasticModel {
+    /// The co-rotational model with [`DEFAULT_COROTATIONAL_ITERATIONS`].
+    pub const COROTATIONAL: Self = Self::Corotational {
+        iterations: DEFAULT_COROTATIONAL_ITERATIONS,
+    };
+}
+
 /// Specification of a DEC variational soft-surface mesh.
 ///
 /// Rest geometry (`rest_positions`, `triangles`) and its precomputed [`CotangentOperator`] are
@@ -60,6 +90,9 @@ pub struct SurfaceMeshSpec {
     rest_positions: Vec<[f64; 3]>,
     triangles: Vec<[u32; 3]>,
     operator: CotangentOperator,
+    corot: CorotRest,
+    /// Elastic model [`solve_surface_step_pcg`] steps with.
+    pub elastic: SurfaceElasticModel,
     /// Areal mass density $\rho > 0$ (`m_i = area_density * M_i`).
     pub area_density: f64,
     /// Membrane stretch stiffness $k_s \ge 0$ weighting $\frac{1}{2} \Delta x^\top L_+ \Delta x$.
@@ -117,11 +150,14 @@ impl SurfaceMeshSpec {
             });
         }
         let operator = CotangentOperator::try_build(&rest_positions, &triangles, config)?;
+        let corot = CorotRest::build(&rest_positions, &triangles, &operator)?;
         let n = rest_positions.len();
         Ok(Self {
             rest_positions,
             triangles,
             operator,
+            corot,
+            elastic: SurfaceElasticModel::Linearized,
             area_density: 1.0,
             stretch_stiffness: 1.0,
             bending_stiffness: 0.05,
@@ -720,12 +756,225 @@ fn scaled_l2_norm(v: &[f64]) -> f64 {
     scale * sum_sq.sqrt()
 }
 
+/// The incremental potential of [`SurfaceElasticModel::Corotational`] at `q` and its gradient:
+/// the inertial and soft-pin terms of [`SurfaceVariationalEnergy`] with the co-rotational stretch
+/// and bending in place of the linearized ones. Fixed vertices have zero gradient.
+fn corot_evaluate(
+    corot: &CorotRest,
+    energy: &SurfaceVariationalEnergy,
+    q: &[f64],
+) -> EnergyEvaluation {
+    let n = energy.rest_positions.len();
+    let d = n * 3;
+    let reject = || EnergyEvaluation {
+        energy: f64::INFINITY,
+        residual_grad: vec![0.0; d],
+    };
+    if q.len() != d || !q.iter().all(|v| v.is_finite()) {
+        return reject();
+    }
+    let Ok(elastic) = corot.elastic(
+        &energy.operator,
+        energy.stretch_stiffness,
+        energy.bending_stiffness,
+        q,
+    ) else {
+        return reject();
+    };
+    let mut total = elastic.energy;
+    let mut grad = elastic.grad;
+    for i in 0..n {
+        let base = i * 3;
+        if !energy.free[i] {
+            grad[base..base + 3].fill(0.0);
+            continue;
+        }
+        let coeff = energy.mass[i] * energy.inv_h2;
+        for axis in 0..3 {
+            let diff = q[base + axis] - energy.q_tilde[base + axis];
+            total += 0.5 * coeff * diff * diff;
+            grad[base + axis] += coeff * diff;
+        }
+    }
+    for pin in &energy.pins {
+        if pin.vertex >= n || !energy.free[pin.vertex] {
+            continue;
+        }
+        let k = 1.0 / pin.compliance.max(MIN_SURFACE_COMPLIANCE);
+        let base = pin.vertex * 3;
+        for axis in 0..3 {
+            let diff = q[base + axis] - pin.target[axis];
+            total += 0.5 * k * diff * diff;
+            grad[base + axis] += k * diff;
+        }
+    }
+    if !total.is_finite() || !grad.iter().all(|g| g.is_finite()) {
+        return reject();
+    }
+    EnergyEvaluation {
+        energy: total,
+        residual_grad: grad,
+    }
+}
+
+/// Work vectors of [`pcg_axis`], one entry per vertex.
+struct PcgScratch {
+    /// The step found, zero on fixed vertices.
+    dq: Vec<f64>,
+    /// The right-hand side on entry and the residual on return.
+    r: Vec<f64>,
+    z: Vec<f64>,
+    p: Vec<f64>,
+    ap: Vec<f64>,
+    l_d: Vec<f64>,
+    m_inv_ld: Vec<f64>,
+    q_d: Vec<f64>,
+}
+
+impl PcgScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            dq: vec![0.0; n],
+            r: vec![0.0; n],
+            z: vec![0.0; n],
+            p: vec![0.0; n],
+            ap: vec![0.0; n],
+            l_d: vec![0.0; n],
+            m_inv_ld: vec![0.0; n],
+            q_d: vec![0.0; n],
+        }
+    }
+}
+
+/// Jacobi-preconditioned Conjugate Gradient on one axis of $H \delta q = r$, from
+/// $\delta q = 0$ with `w.dq` zeroed and `w.r` loaded by the caller. Returns the iterations run,
+/// or `None` when `w.dq` must not be used.
+fn pcg_axis(
+    energy: &SurfaceVariationalEnergy,
+    pin_stiff: &[f64],
+    inv_diag: &[f64],
+    axis_tol: f64,
+    max_iters: usize,
+    w: &mut PcgScratch,
+) -> OracleResult<Option<usize>> {
+    let n = energy.rest_positions.len();
+    let mut iters = 0usize;
+    let mut rz = 0.0f64;
+    let mut init_ok = true;
+    for i in 0..n {
+        if energy.free[i] {
+            let zi = inv_diag[i] * w.r[i];
+            if !zi.is_finite() {
+                init_ok = false;
+                break;
+            }
+            w.z[i] = zi;
+            w.p[i] = zi;
+            rz += w.r[i] * zi;
+        } else {
+            w.z[i] = 0.0;
+            w.p[i] = 0.0;
+        }
+    }
+    if !init_ok || !(rz.is_finite() && rz > 0.0) {
+        return Ok(None);
+    }
+    let mut axis_valid = true;
+    for it in 0..max_iters {
+        energy
+            .apply_hessian_axis(
+                &w.p,
+                pin_stiff,
+                &mut w.l_d,
+                &mut w.m_inv_ld,
+                &mut w.q_d,
+                &mut w.ap,
+            )
+            .map_err(|e| OracleError::Backend(e.to_string()))?;
+        let mut p_ap = 0.0f64;
+        for i in 0..n {
+            if energy.free[i] {
+                p_ap += w.p[i] * w.ap[i];
+            }
+        }
+        if !(p_ap.is_finite() && p_ap > 0.0) {
+            break;
+        }
+        let alpha = rz / p_ap;
+        if !(alpha.is_finite() && alpha > 0.0) {
+            break;
+        }
+        let mut step_finite = true;
+        for i in 0..n {
+            if energy.free[i] {
+                let next_dq = w.dq[i] + alpha * w.p[i];
+                let next_r = w.r[i] - alpha * w.ap[i];
+                if !(next_dq.is_finite() && next_r.is_finite()) {
+                    step_finite = false;
+                    break;
+                }
+                w.dq[i] = next_dq;
+                w.r[i] = next_r;
+            }
+        }
+        if !step_finite {
+            axis_valid = false;
+            break;
+        }
+        iters = iters.max(it + 1);
+        if scaled_l2_norm(&w.r) <= axis_tol {
+            break;
+        }
+        let mut rz_new = 0.0f64;
+        let mut z_ok = true;
+        for i in 0..n {
+            if energy.free[i] {
+                let zi = inv_diag[i] * w.r[i];
+                if !zi.is_finite() {
+                    z_ok = false;
+                    break;
+                }
+                w.z[i] = zi;
+                rz_new += w.r[i] * zi;
+            }
+        }
+        if !z_ok || !(rz_new.is_finite() && rz_new > 0.0) {
+            break;
+        }
+        let beta = rz_new / rz;
+        if !beta.is_finite() {
+            break;
+        }
+        let mut p_ok = true;
+        for i in 0..n {
+            if energy.free[i] {
+                let next_p = w.z[i] + beta * w.p[i];
+                if !next_p.is_finite() {
+                    p_ok = false;
+                    break;
+                }
+                w.p[i] = next_p;
+            }
+        }
+        if !p_ok {
+            break;
+        }
+        rz = rz_new;
+    }
+    Ok(axis_valid.then_some(iters))
+}
+
 /// Advance a DEC soft surface by one fixed tick (`spec.step_flicks`) using exact Jacobi-preconditioned
 /// Conjugate Gradient on the decoupled per-axis SPD quadratic Hessian $H \delta q = -\nabla E(\tilde{q})$.
 ///
 /// Unlike generic first-order backtracking, this solver uses [`SurfaceVariationalEnergy::diagonal_hessian`]
 /// with exact quadratic step lengths so stiff meshes, centimeter-scale fabrics, and `compliance = 0`
 /// soft pins converge cleanly without line-search stalls.
+///
+/// Under [`SurfaceElasticModel::Corotational`] the same matrix is solved once per local/global
+/// round against the gradient of the co-rotational energy, `max_iters` caps each of those solves,
+/// and the reported energies are co-rotational ones. A round that would raise the energy is
+/// dropped, so a tick never ends above the energy it started from.
 pub fn solve_surface_step_pcg(
     spec: &SurfaceMeshSpec,
     state: &mut SurfaceState,
@@ -741,18 +990,34 @@ pub fn solve_surface_step_pcg(
     let (var_state, energy) = build_surface_variational_problem(spec, state, dt)?;
     let n = spec.rest_positions.len();
 
-    let eval0 = energy.evaluate(&var_state.q);
+    let rounds = match spec.elastic {
+        SurfaceElasticModel::Linearized => None,
+        SurfaceElasticModel::Corotational { iterations } => Some(iterations.max(1)),
+    };
+    let eval0 = match rounds {
+        None => energy.evaluate(&var_state.q),
+        Some(_) => corot_evaluate(&spec.corot, &energy, &var_state.q),
+    };
     if !eval0.energy.is_finite() {
         return Err(OracleError::InvalidInput(
             "initial surface variational energy is non-finite".to_owned(),
         ));
     }
-    let source = OracleDescriptor {
-        id: "kerf.zero_model.dec_surface_pcg".to_owned(),
-        name: "DEC Surface Jacobi-PCG Variational Solver".to_owned(),
-        kind: OracleBackendKind::ZeroModel,
-        deterministic: true,
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+    let source = match rounds {
+        None => OracleDescriptor {
+            id: "kerf.zero_model.dec_surface_pcg".to_owned(),
+            name: "DEC Surface Jacobi-PCG Variational Solver".to_owned(),
+            kind: OracleBackendKind::ZeroModel,
+            deterministic: true,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
+        Some(_) => OracleDescriptor {
+            id: "kerf.zero_model.dec_surface_corot_pd".to_owned(),
+            name: "DEC Surface Co-rotational Projective Dynamics Solver".to_owned(),
+            kind: OracleBackendKind::ZeroModel,
+            deterministic: true,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        },
     };
 
     let diag_h = energy.diagonal_hessian();
@@ -794,128 +1059,86 @@ pub fn solve_surface_step_pcg(
     let mut q_sol = var_state.q.clone();
     let mut total_iters = 0usize;
     let axis_tol = grad_tol / 3.0_f64.sqrt();
+    let mut w = PcgScratch::new(n);
 
-    let mut dq = vec![0.0f64; n];
-    let mut r = vec![0.0f64; n];
-    let mut z = vec![0.0f64; n];
-    let mut p = vec![0.0f64; n];
-    let mut ap = vec![0.0f64; n];
-    let mut l_d = vec![0.0f64; n];
-    let mut m_inv_ld = vec![0.0f64; n];
-    let mut q_d = vec![0.0f64; n];
+    if let Some(rounds) = rounds {
+        // Each round fixes the projections at the current iterate, which makes the energy a
+        // quadratic with Hessian `H` that touches the true energy there and lies above it
+        // everywhere else, then lowers that quadratic by PCG.
+        let mut q_cur = var_state.q;
+        let mut eval_cur = eval0.clone();
+        for _ in 0..rounds {
+            let grad_norm = scaled_l2_norm(&eval_cur.residual_grad);
+            if grad_norm.is_finite() && grad_norm <= grad_tol {
+                break;
+            }
+            q_sol.clone_from(&q_cur);
+            for axis in 0..3 {
+                w.dq.fill(0.0);
+                for i in 0..n {
+                    w.r[i] = if energy.free[i] {
+                        -eval_cur.residual_grad[i * 3 + axis]
+                    } else {
+                        0.0
+                    };
+                }
+                if scaled_l2_norm(&w.r) <= axis_tol || max_iters == 0 {
+                    continue;
+                }
+                let Some(iters) =
+                    pcg_axis(&energy, &pin_stiff, &inv_diag, axis_tol, max_iters, &mut w)?
+                else {
+                    continue;
+                };
+                total_iters = total_iters.max(iters);
+                for i in 0..n {
+                    if energy.free[i] {
+                        q_sol[i * 3 + axis] = q_cur[i * 3 + axis] + w.dq[i];
+                    }
+                }
+            }
+            let eval_next = corot_evaluate(&spec.corot, &energy, &q_sol);
+            if !(eval_next.energy.is_finite() && eval_next.energy <= eval_cur.energy) {
+                break;
+            }
+            std::mem::swap(&mut q_cur, &mut q_sol);
+            eval_cur = eval_next;
+        }
+        let grad_norm = scaled_l2_norm(&eval_cur.residual_grad);
+        let converged = grad_norm.is_finite() && grad_norm <= grad_tol;
+        commit_surface_step(spec, state, &energy.free, &q_cur, dt)?;
+        return Ok(OptimizeOutcome {
+            q: q_cur,
+            initial_energy: eval0.energy,
+            final_energy: eval_cur.energy,
+            grad_norm,
+            iterations: total_iters,
+            converged,
+            fallback_used: false,
+            source,
+        });
+    }
 
     for axis in 0..3 {
-        dq.fill(0.0);
+        w.dq.fill(0.0);
         for i in 0..n {
-            r[i] = if energy.free[i] {
+            w.r[i] = if energy.free[i] {
                 -eval0.residual_grad[i * 3 + axis]
             } else {
                 0.0
             };
         }
-        if scaled_l2_norm(&r) <= axis_tol || max_iters == 0 {
+        if scaled_l2_norm(&w.r) <= axis_tol || max_iters == 0 {
             continue;
         }
-        let mut rz = 0.0f64;
-        let mut init_ok = true;
+        let Some(iters) = pcg_axis(&energy, &pin_stiff, &inv_diag, axis_tol, max_iters, &mut w)?
+        else {
+            continue;
+        };
+        total_iters = total_iters.max(iters);
         for i in 0..n {
             if energy.free[i] {
-                let zi = inv_diag[i] * r[i];
-                if !zi.is_finite() {
-                    init_ok = false;
-                    break;
-                }
-                z[i] = zi;
-                p[i] = zi;
-                rz += r[i] * zi;
-            } else {
-                z[i] = 0.0;
-                p[i] = 0.0;
-            }
-        }
-        if !init_ok || !(rz.is_finite() && rz > 0.0) {
-            continue;
-        }
-        let mut axis_valid = true;
-        for it in 0..max_iters {
-            energy
-                .apply_hessian_axis(&p, &pin_stiff, &mut l_d, &mut m_inv_ld, &mut q_d, &mut ap)
-                .map_err(|e| OracleError::Backend(e.to_string()))?;
-            let mut p_ap = 0.0f64;
-            for i in 0..n {
-                if energy.free[i] {
-                    p_ap += p[i] * ap[i];
-                }
-            }
-            if !(p_ap.is_finite() && p_ap > 0.0) {
-                break;
-            }
-            let alpha = rz / p_ap;
-            if !(alpha.is_finite() && alpha > 0.0) {
-                break;
-            }
-            let mut step_finite = true;
-            for i in 0..n {
-                if energy.free[i] {
-                    let next_dq = dq[i] + alpha * p[i];
-                    let next_r = r[i] - alpha * ap[i];
-                    if !(next_dq.is_finite() && next_r.is_finite()) {
-                        step_finite = false;
-                        break;
-                    }
-                    dq[i] = next_dq;
-                    r[i] = next_r;
-                }
-            }
-            if !step_finite {
-                axis_valid = false;
-                break;
-            }
-            total_iters = total_iters.max(it + 1);
-            if scaled_l2_norm(&r) <= axis_tol {
-                break;
-            }
-            let mut rz_new = 0.0f64;
-            let mut z_ok = true;
-            for i in 0..n {
-                if energy.free[i] {
-                    let zi = inv_diag[i] * r[i];
-                    if !zi.is_finite() {
-                        z_ok = false;
-                        break;
-                    }
-                    z[i] = zi;
-                    rz_new += r[i] * zi;
-                }
-            }
-            if !z_ok || !(rz_new.is_finite() && rz_new > 0.0) {
-                break;
-            }
-            let beta = rz_new / rz;
-            if !beta.is_finite() {
-                break;
-            }
-            let mut p_ok = true;
-            for i in 0..n {
-                if energy.free[i] {
-                    let next_p = z[i] + beta * p[i];
-                    if !next_p.is_finite() {
-                        p_ok = false;
-                        break;
-                    }
-                    p[i] = next_p;
-                }
-            }
-            if !p_ok {
-                break;
-            }
-            rz = rz_new;
-        }
-        if axis_valid {
-            for i in 0..n {
-                if energy.free[i] {
-                    q_sol[i * 3 + axis] = var_state.q[i * 3 + axis] + dq[i];
-                }
+                q_sol[i * 3 + axis] = var_state.q[i * 3 + axis] + w.dq[i];
             }
         }
     }
@@ -1282,6 +1505,264 @@ mod tests {
             let bs = es.elastic_energy(&ps_def).unwrap();
             let rel = (b1 - bs).abs() / b1.abs().max(1e-12);
             prop_assert!(rel < 1e-9, "similarity bending energy must be alpha^0 invariant: b1={b1}, bs={bs} (alpha={alpha})");
+        }
+    }
+
+    /// A curved sheet, so interior vertices have a non-zero rest Laplacian.
+    fn curved_mesh(nx: usize, ny: usize) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+        let (mut pos, tris) = grid_mesh(nx, ny, 1.0);
+        for p in &mut pos {
+            p[1] = 0.12 * (3.0 * p[0]).sin() * (2.0 * p[2]).cos();
+        }
+        (pos, tris)
+    }
+
+    /// Rotation by `angle` about `axis`, by Rodrigues' formula.
+    fn rotate(axis: [f64; 3], angle: f64, p: [f64; 3]) -> [f64; 3] {
+        let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let k = [axis[0] / len, axis[1] / len, axis[2] / len];
+        let (s, c) = angle.sin_cos();
+        let kxp = [
+            k[1] * p[2] - k[2] * p[1],
+            k[2] * p[0] - k[0] * p[2],
+            k[0] * p[1] - k[1] * p[0],
+        ];
+        let kp = k[0] * p[0] + k[1] * p[1] + k[2] * p[2];
+        [
+            p[0] * c + kxp[0] * s + k[0] * kp * (1.0 - c),
+            p[1] * c + kxp[1] * s + k[1] * kp * (1.0 - c),
+            p[2] * c + kxp[2] * s + k[2] * kp * (1.0 - c),
+        ]
+    }
+
+    fn max_distance(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
+        a.iter()
+            .zip(b)
+            .flat_map(|(p, q)| (0..3).map(move |k| (p[k] - q[k]).abs()))
+            .fold(0.0, f64::max)
+    }
+
+    /// The largest change of any triangle edge's length from its rest length.
+    fn max_edge_strain(spec: &SurfaceMeshSpec, pos: &[[f64; 3]]) -> f64 {
+        let len = |p: &[[f64; 3]], a: usize, b: usize| {
+            ((p[a][0] - p[b][0]).powi(2)
+                + (p[a][1] - p[b][1]).powi(2)
+                + (p[a][2] - p[b][2]).powi(2))
+            .sqrt()
+        };
+        let mut worst = 0.0f64;
+        for tri in spec.triangles() {
+            for k in 0..3 {
+                let (a, b) = (tri[k] as usize, tri[(k + 1) % 3] as usize);
+                worst = worst.max((len(pos, a, b) - len(spec.rest_positions(), a, b)).abs());
+            }
+        }
+        worst
+    }
+
+    fn corot_elastic_energy(spec: &SurfaceMeshSpec, pos: &[[f64; 3]]) -> f64 {
+        let q: Vec<f64> = pos.iter().flatten().copied().collect();
+        spec.corot
+            .elastic(
+                spec.operator(),
+                spec.stretch_stiffness,
+                spec.bending_stiffness,
+                &q,
+            )
+            .unwrap()
+            .energy
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        /// A rest shape moved rigidly and left alone stays where it is under the co-rotational
+        /// model, and is pulled out of shape under the linearized one.
+        #[test]
+        fn corotational_step_leaves_a_rigidly_moved_rest_shape_alone(
+            ax in -1.0f64..1.0,
+            ay in -1.0f64..1.0,
+            angle in 1.0f64..3.1,
+            tx in -3.0f64..3.0,
+            ty in -3.0f64..3.0,
+            tz in -3.0f64..3.0,
+            rounds in 1u32..4,
+        ) {
+            let (pos, tris) = curved_mesh(6, 5);
+            let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+            spec.stretch_stiffness = 40.0;
+            spec.bending_stiffness = 0.05;
+            spec.gravity = [0.0; 3];
+            let axis = [ax, ay, 0.6];
+            let moved: Vec<[f64; 3]> = spec
+                .rest_positions()
+                .iter()
+                .map(|&p| {
+                    let r = rotate(axis, angle, p);
+                    [r[0] + tx, r[1] + ty, r[2] + tz]
+                })
+                .collect();
+            let mut start = spec.initial_state();
+            start.positions.clone_from(&moved);
+
+            spec.elastic = SurfaceElasticModel::Corotational { iterations: rounds };
+            prop_assert!(corot_elastic_energy(&spec, &moved) < 1e-20);
+            let mut state = start.clone();
+            for _ in 0..8 {
+                solve_surface_step_pcg(&spec, &mut state, 200, 1e-12).unwrap();
+            }
+            let drift = max_distance(&state.positions, &moved);
+            let strain = max_edge_strain(&spec, &state.positions);
+            prop_assert!(drift < 1e-9, "co-rotational drift {drift}");
+            prop_assert!(strain < 1e-9, "co-rotational edge strain {strain}");
+
+            spec.elastic = SurfaceElasticModel::Linearized;
+            let mut linear = start;
+            solve_surface_step_pcg(&spec, &mut linear, 200, 1e-12).unwrap();
+            let linear_drift = max_distance(&linear.positions, &moved);
+            let linear_strain = max_edge_strain(&spec, &linear.positions);
+            prop_assert!(linear_drift > 1e-3, "linearized drift {linear_drift}");
+            prop_assert!(linear_strain > 1e-4, "linearized edge strain {linear_strain}");
+        }
+
+        /// The co-rotational energy never exceeds the linearized one. A deformation that turns no
+        /// triangle, a dilation about a point, takes the same first step under both, and for any
+        /// small deformation the two steps differ by no more than the deformation itself.
+        #[test]
+        fn corotational_step_matches_linearized_for_small_displacements(
+            seed in 0.0f64..6.0,
+            dilation in -1.0f64..1.0,
+            tx in -1.0f64..1.0,
+            ty in -1.0f64..1.0,
+        ) {
+            let (pos, tris) = curved_mesh(6, 5);
+            let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+            spec.stretch_stiffness = 40.0;
+            spec.bending_stiffness = 0.05;
+            spec.gravity = [0.0; 3];
+            spec.pinned[0] = true;
+            let step = |spec: &mut SurfaceMeshSpec, model, positions: &[[f64; 3]]| {
+                spec.elastic = model;
+                let mut state = spec.initial_state();
+                state.positions = positions.to_vec();
+                solve_surface_step_pcg(spec, &mut state, 400, 1e-13).unwrap();
+                state.positions
+            };
+            let one_round = SurfaceElasticModel::Corotational { iterations: 1 };
+
+            let eps = 1e-4 * dilation;
+            let dilated: Vec<[f64; 3]> = spec
+                .rest_positions()
+                .iter()
+                .map(|p| [p[0] * (1.0 + eps) + tx, p[1] * (1.0 + eps) + ty, p[2] * (1.0 + eps)])
+                .collect();
+            let lin = step(&mut spec, SurfaceElasticModel::Linearized, &dilated);
+            let cor = step(&mut spec, one_round, &dilated);
+            let gap = max_distance(&lin, &cor);
+            prop_assert!(gap < 1e-11, "dilation: steps differ by {gap}");
+
+            let mut previous = f64::INFINITY;
+            for size in [1e-3, 1e-5, 1e-7] {
+                let bent: Vec<[f64; 3]> = spec
+                    .rest_positions()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let f = i as f64 + seed;
+                        [
+                            p[0] + size * (1.3 * f).sin(),
+                            p[1] + size * (0.7 * f).cos(),
+                            p[2] + size * (2.1 * f).sin(),
+                        ]
+                    })
+                    .collect();
+                let (_, energy) =
+                    build_surface_variational_problem(&spec, &spec.initial_state(), spec.dt_seconds())
+                        .unwrap();
+                let e_lin = energy.elastic_energy(&bent).unwrap();
+                let e_cor = corot_elastic_energy(&spec, &bent);
+                prop_assert!(e_cor <= e_lin * (1.0 + 1e-9), "energy {e_cor} above linearized {e_lin}");
+
+                let lin = step(&mut spec, SurfaceElasticModel::Linearized, &bent);
+                let cor = step(&mut spec, one_round, &bent);
+                let gap = max_distance(&lin, &cor);
+                prop_assert!(gap <= size, "size {size}: steps differ by {gap}");
+                prop_assert!(gap < previous, "the gap must shrink with the deformation");
+                previous = gap;
+            }
+        }
+
+        /// Collapsed, flipped and zero-area triangles give finite positions, and no tick ends
+        /// above the energy it started from, for one round as for several.
+        #[test]
+        fn corotational_step_survives_degenerate_and_flipped_triangles(
+            rounds in 1u32..6,
+            stretch in 1.0f64..2000.0,
+            case in 0usize..4,
+        ) {
+            let (mut pos, mut tris) = grid_mesh(4, 4, 1.0);
+            // A rest triangle of zero area: three points on one line.
+            let base = pos.len() as u32;
+            pos.extend([[2.0, 0.0, 0.0], [2.5, 0.0, 0.0], [3.0, 0.0, 0.0]]);
+            tris.push([base, base + 1, base + 2]);
+            let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+            spec.stretch_stiffness = stretch;
+            spec.bending_stiffness = 0.02;
+            spec.gravity = [0.3, 4.0, -0.2];
+            spec.pinned[0] = true;
+            spec.pinned[3] = true;
+            spec.elastic = SurfaceElasticModel::Corotational { iterations: rounds };
+
+            let mut state = spec.initial_state();
+            match case {
+                // Every vertex on one point.
+                0 => state.positions.iter_mut().for_each(|p| *p = [0.1, 0.2, 0.3]),
+                // The sheet squashed onto a line.
+                1 => state.positions.iter_mut().for_each(|p| *p = [p[0], 0.0, 0.0]),
+                // One vertex pushed through its neighbours, which flips the triangles around it.
+                2 => state.positions[5] = [0.9, 0.0, 0.9],
+                // The sheet mirrored, which no rotation undoes in the plane.
+                _ => state.positions.iter_mut().for_each(|p| p[0] = -p[0]),
+            }
+            for tick in 0..40 {
+                let out = solve_surface_step_pcg(&spec, &mut state, 64, 1e-9).unwrap();
+                prop_assert!(out.initial_energy.is_finite() && out.final_energy.is_finite());
+                prop_assert!(
+                    out.final_energy <= out.initial_energy,
+                    "tick {tick}: energy rose from {} to {}",
+                    out.initial_energy,
+                    out.final_energy
+                );
+                for (p, v) in state.positions.iter().zip(&state.velocities) {
+                    prop_assert!(p.iter().all(|c| c.abs() < 10.0), "tick {tick}: position {p:?}");
+                    prop_assert!(v.iter().all(|c| c.is_finite()), "tick {tick}: velocity {v:?}");
+                }
+            }
+        }
+
+        /// The same inputs give the same bits.
+        #[test]
+        fn corotational_step_is_bit_identical_across_runs(
+            rounds in 1u32..5,
+            gx in -3.0f64..3.0,
+            gy in -3.0f64..3.0,
+        ) {
+            let run = || {
+                let (pos, tris) = curved_mesh(5, 5);
+                let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+                spec.stretch_stiffness = 25.0;
+                spec.gravity = [gx, gy, 1.0];
+                spec.pinned[0] = true;
+                spec.pinned[4] = true;
+                spec.elastic = SurfaceElasticModel::Corotational { iterations: rounds };
+                let mut state = spec.initial_state();
+                for _ in 0..12 {
+                    solve_surface_step_pcg(&spec, &mut state, 64, 1e-8).unwrap();
+                }
+                state
+            };
+            let (a, b) = (run(), run());
+            prop_assert_eq!(a, b);
         }
     }
 }

@@ -348,21 +348,7 @@ fn ray_plane_differential(
     let e1s = [e1_w[0] / se, e1_w[1] / se, e1_w[2] / se];
     let e2s = [e2_w[0] / se, e2_w[1] / se, e2_w[2] / se];
     let n_hat = try_unit3(cross3(e1s, e2s))?;
-    let ray_len = norm3(ray);
-    let denom = dot3(ray, n_hat);
-    if !(denom.is_finite() && ray_len > 0.0 && denom.abs() > 1e-12 * ray_len) {
-        return None;
-    }
-    let inv_d = 1.0 / denom;
-    let kx = dot3(dr_dx, n_hat) * inv_d;
-    let ky = dot3(dr_dy, n_hat) * inv_d;
-    let dp_dx = [0, 1, 2].map(|a| t * (dr_dx[a] - kx * ray[a]));
-    let dp_dy = [0, 1, 2].map(|a| t * (dr_dy[a] - ky * ray[a]));
-    if dp_dx.iter().all(|v| v.is_finite()) && dp_dy.iter().all(|v| v.is_finite()) {
-        Some((dp_dx, dp_dy))
-    } else {
-        None
-    }
+    kerf_geom::epistemic::ray_plane_differential(t, ray, dr_dx, dr_dy, n_hat)
 }
 
 /// Prescaled exact 2×2 `f64` smallest singular value `sigma_min(J)` without squaring `J` or

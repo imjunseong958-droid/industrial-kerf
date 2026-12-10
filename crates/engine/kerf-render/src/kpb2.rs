@@ -12,9 +12,10 @@
 //! tensor is the engine's `f32` bit for bit and an `f16`
 //! one its nearest half, as the catalog's dtype has it; nothing is clamped, encoded for a
 //! display or rescaled. The engine's world is in frame heights (`x` right, `y` down, `z` away);
-//! the catalog's is in metres, so each length is multiplied by
-//! [`PacketOptions::metres_per_frame_height`], 1 unless asked: a document says nothing of how
-//! large a frame height is. Where there is no surface, `depth` is `+inf` and every other float
+//! the catalog's is in metres, so each length is multiplied by how many metres a frame height
+//! is ([`Packets::metres_per_frame_height`]): what is asked
+//! ([`PacketOptions::metres_per_frame_height`]), else what the document's sequence says
+//! (`metres=` on its line), else 1. Where there is no surface, `depth` is `+inf` and every other float
 //! of the surface (its places, normal and motion) is NaN; a place at rest a mesh has none of is
 //! NaN too. `entity_id` is 0 there.
 //!
@@ -24,6 +25,16 @@
 //! through `s`'s camera, and kept where `s` sees that same point there (the same mesh, as near
 //! as its depth, and the same place at rest), with `s`'s colour. What `t` itself looks like is
 //! read for `target_rgb` alone, never for an observation.
+//!
+//! What the anchors saw of a point is fused as the texture projection of `kerf-world` fuses
+//! what its cameras saw of a texel, by the one definition both read
+//! ([`kerf_geom::epistemic`]). Each anchor's sight weighs `w = facing² · border / (ahead² +
+//! 0.05)`, `ahead` in frame heights, and an outlier among three or more is weighed down. Then
+//! `precision` is `Λ = Σ w`, `footage_rgb` the mean `Σ w c / Λ`, `residual` the weighted root
+//! mean square distance of the colours from that mean, and `anisotropy` the metric `G = Σ w
+//! JᵀJ`, where `J` is how many pixels of the anchor a pixel of `t` covers there, along `x` and
+//! along `y`. An anchor frame is one sight of itself, through its own camera: `J` is the
+//! identity there.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
@@ -42,6 +53,10 @@ use kerf_generate_api::posterior::{
     tensor_spec, Camera, Clock, Continuity, Dtype, Intrinsics, Light, LightKind, Lighting, Pose,
     PosteriorPolicy, StreamC, VisibleEntity, CATALOG,
 };
+use kerf_geom::epistemic::{
+    accumulate_metric, border_weight, camera_pullback_jacobian, clamp_metric_f32, footprint_weight,
+    fuse_multiview_huber, metric_from_jacobian, ray_plane_differential,
+};
 use kerf_geom::lie::{Quat, Sim3};
 use kerf_model::{Catalog, Clip, Content, Project, Sequence, Time};
 use serde_json::{json, Map, Value};
@@ -56,8 +71,9 @@ pub struct PacketOptions {
     pub scale: f64,
     /// What every frame asks of the model.
     pub policy: PosteriorPolicy,
-    /// How many metres a frame height is, for every length the catalog says in metres.
-    pub metres_per_frame_height: f64,
+    /// How many metres a frame height is, for every length the catalog says in metres; what
+    /// the sequence says when none, and 1 where it says nothing.
+    pub metres_per_frame_height: Option<f64>,
     /// Where the surfaces are measured: on the GPU where there is one ([`Accel::Settled`]), or
     /// on the CPU ([`Accel::Never`]). The picture is the CPU's either way.
     pub accel: Accel,
@@ -69,7 +85,7 @@ impl Default for PacketOptions {
             sequence: None,
             scale: 1.0,
             policy: PosteriorPolicy::default(),
-            metres_per_frame_height: 1.0,
+            metres_per_frame_height: None,
             accel: Accel::Settled,
         }
     }
@@ -83,6 +99,8 @@ pub struct Packets {
     /// Every mesh of the sequence, by its clip's id, as an `inst_id` ([`inst_ids`]).
     inst: HashMap<String, InstId>,
     options: PacketOptions,
+    /// How many metres a frame height is ([`Packets::metres_per_frame_height`]).
+    metres: f64,
     /// The frame sent last, and its shot.
     last: Option<(i64, String)>,
 }
@@ -136,9 +154,6 @@ impl Packets {
                 options.scale
             ));
         }
-        if !(options.metres_per_frame_height.is_finite() && options.metres_per_frame_height > 0.0) {
-            return Err("a frame height is a number of metres above 0".to_owned());
-        }
         let sequence = match options.sequence.as_deref() {
             Some(id) => project
                 .sequence(id)
@@ -149,6 +164,12 @@ impl Packets {
                 .ok_or("the project has no sequence")?,
         }
         .clone();
+        let metres = options
+            .metres_per_frame_height
+            .unwrap_or_else(|| sequence.metres_per_frame_height());
+        if !(metres.is_finite() && metres > 0.0) {
+            return Err("a frame height is a number of metres above 0".to_owned());
+        }
         let compositor = Compositor::new(
             project,
             catalog,
@@ -172,8 +193,15 @@ impl Packets {
             sequence,
             inst,
             options: options.clone(),
+            metres,
             last: None,
         })
+    }
+
+    /// How many metres a frame height is in every length these packets say: what was asked,
+    /// else what the sequence says, else 1.
+    pub fn metres_per_frame_height(&self) -> f64 {
+        self.metres
     }
 
     /// The width and height of every frame's tensors.
@@ -252,7 +280,7 @@ impl Packets {
     /// The tensors of Stream B the visibility buffer gives, `[1, H, W, C]`.
     fn geometry(&self, seen: &Seen) -> Vec<PacketTensor> {
         let size = self.size();
-        let metres = self.options.metres_per_frame_height as f32;
+        let metres = self.metres as f32;
         let pixels = seen.pixels();
         let (mut depth, mut world, mut canonical, mut normals, mut motion, mut ids) = (
             Vec::with_capacity(pixels),
@@ -297,7 +325,7 @@ impl Packets {
     /// Stream C of the frame `seen` is of, sent after the one this sent last.
     fn stream_c(&mut self, seen: &Seen) -> StreamC {
         let [width, height] = self.size();
-        let metres = self.options.metres_per_frame_height;
+        let metres = self.metres;
         let camera = &seen.scene.camera;
         let focal = camera.focal_norm * f64::from(height);
         let rotation = Quat::from_basis(camera.right, camera.down, camera.forward);
@@ -667,6 +695,9 @@ pub struct PackReport {
     pub f16_infinite: BTreeMap<String, u64>,
 }
 
+/// The greatest finite value a half float holds.
+const F16_MOST: f32 = 65504.0;
+
 /// The tensors of a frame of a file, in the file's order: those of [`Packets::request`], then
 /// those of a held-out file.
 const PLAIN: [&str; 7] = [
@@ -678,10 +709,11 @@ const PLAIN: [&str; 7] = [
     "motion_fwd",
     "entity_id",
 ];
-const HELD_OUT: [&str; 8] = [
+const HELD_OUT: [&str; 9] = [
     "footage_rgb",
     "footage_alpha",
     "precision",
+    "anisotropy",
     "residual",
     "obs_count",
     "target_rgb",
@@ -878,7 +910,7 @@ fn write_pack(
                     let exposed = held.exposure(index, size);
                     seen.hidden(&exposed)
                 } else {
-                    Observation::itself(index, &target.rgb, &target.alpha)
+                    Observation::itself(index, &target.seen, &target.rgb, &target.alpha)
                 };
                 if held.is_target(index) {
                     for source in &observation.source {
@@ -932,7 +964,7 @@ fn write_pack(
             "frames": [range.start, range.end],
             "rate": [packets.sequence.rate.num(), packets.sequence.rate.den()],
             "scale": options.packets.scale,
-            "metres_per_frame_height": options.packets.metres_per_frame_height,
+            "metres_per_frame_height": packets.metres_per_frame_height(),
             "pixels": "a pixel (x, y) is the square from x to x + 1 and y to y + 1. Stream A is the pixel's light. Stream B is of one point: of the pixel's four subsamples (at x + 0.25 or x + 0.75, y + 0.25 or y + 0.75) the one the visibility buffer chose, which a mesh covers; world_xyz is that point, depth its distance along the camera's forward axis. Unprojecting depth through the pixel's centre (x + 0.5, y + 0.5) misses the point by up to about 0.35 of a pixel; which subsample it is, the catalog has no tensor for",
             "sh_basis": "[1, y, z, x, xy, yz, 3z^2 - 1, xz, x^2 - y^2] of the world way the light comes from",
             "entities": packets.entities(),
@@ -951,8 +983,14 @@ fn write_pack(
                 "exposure_patch_px": held.options.patch,
                 "roles": "each frame's stream_c.extra.role: target, made by the model, or anchor, shown it as it is",
                 "direct_radiance": "of a target frame, its observation from other frames, as footage_rgb; of an anchor frame, its own light",
-                "precision": "+inf where a frame drawn by the engine is observed, its own colour being exact; residual says how far its anchors disagree",
-                "observed": "a pixel is observed, of an anchor frame and of a target's anchor alike, only where the meshes cover it whole (the scene's light has alpha 1): footage_alpha is 1 there and 0 elsewhere, where obs_source_frame is -1, obs_count 0, precision 0 and footage_rgb 0. A pixel covered in part, at a silhouette, is the light of a surface and of what is behind it, and is not observed",
+                "observation_version": kerf_generate_api::kpb2::HOLDOUT_OBSERVATION_VERSION,
+                "weight": "one frame's sight of a surface point weighs w = facing^2 * border / (ahead^2 + 0.05): facing is the cosine between the surface's normal and the way to that frame's camera, ahead is how far the point is along that camera's forward axis in frame heights (not metres, whatever metres_per_frame_height is), and border is 1 inside that frame's picture, falling to 0.25 at its edge over the outer twentieth of each side. Where three or more anchors see a point, one whose colour is further than 0.06 (linear radiance, the distance over R, G and B) from their estimate weighs 0.06 over that distance of its w. It is the weight the texture projection gives a camera's sight of a texel",
+                "precision": "the sum of the weights w of the anchors that see the pixel's point; of an anchor frame, the w of its own sight of itself. Finite, above 0 where the pixel is observed and 0 where it is not. An inverse variance of radiance, 1 / radiance^2, in the unit in which a sight of weight 1 has variance 1: the noise of the engine's own pictures is not measured, so it says how well one pixel is known beside another, not an absolute variance. A policy's preserve_observed_min_precision is a threshold on it, and any above 0 up to the least precision of the file holds a model to every observed pixel",
+                "footage_rgb": "the mean of the colours of the anchors that see the pixel's point, each by its weight w: sum(w c) / sum(w). Each anchor's colour is that of its one pixel the point falls in. Of an anchor frame, its own colour",
+                "residual": "the root of the mean, by the weights before any anchor is weighed down, of the squared distance (over R, G and B together) of the anchors' colours from footage_rgb, in linear radiance; 0 where fewer than two anchors see the point",
+                "anisotropy": "G = sum(w J^T J) over the anchors that see the pixel's point, as (g11, g12, g22). J is the 2x2 Jacobian of where the point falls in the anchor's picture, in the anchor's pixels (x right, y down), by where it is in this frame's, in this frame's pixels (x right, y down), the surface taken as its tangent plane at the point; w is the anchor's weight as in precision, so G over precision is the weighted mean of J^T J. Of an anchor frame J is the identity and G is (w, 0, w). An axis along which G is small is one the anchors saw the surface foreshortened or from further off",
+                "obs_source_frame": "of the anchors a pixel's colour is fused from, the one that weighs most, the nearest in time of those that weigh the same; -1 where none sees it",
+                "observed": "a pixel is observed, of an anchor frame and of a target's anchor alike, only where the meshes cover it whole (the scene's light has alpha 1): footage_alpha is 1 there and 0 elsewhere, where obs_source_frame is -1, obs_count 0, precision 0, anisotropy 0 and footage_rgb 0. A pixel covered in part, at a silhouette, is the light of a surface and of what is behind it, and is not observed",
             }),
         );
     }
@@ -1331,6 +1369,7 @@ impl Holdout {
                 seed: self.options.seed,
                 mask_tensor: Some("exposure_mask".to_owned()),
             },
+            observation_version: kerf_generate_api::kpb2::HOLDOUT_OBSERVATION_VERSION,
         }
     }
 }
@@ -1383,33 +1422,64 @@ struct Anchor<'a> {
 
 /// What a frame of a held-out file observes, a pixel at a time.
 struct Observation {
-    /// Linear Rec.709, three floats a pixel, 0 where nothing is observed.
+    /// Linear Rec.709, three floats a pixel, the mean of what was seen by its weights; 0 where
+    /// nothing is observed.
     rgb: Vec<f32>,
-    /// The frame of the file each pixel's colour is from; -1 where none.
+    /// The frame of the file that weighs most in each pixel's colour; -1 where none.
     source: Vec<i32>,
     count: Vec<u16>,
     residual: Vec<f32>,
+    /// `Λ`, the sum of the weights of what was seen; 0 where nothing is observed.
+    precision: Vec<f32>,
+    /// `G = Σ w JᵀJ` as `(g11, g12, g22)`, three floats a pixel; 0 where nothing is observed.
+    metric: Vec<f32>,
     exposed: Vec<bool>,
 }
 
 impl Observation {
+    /// Of `pixels` pixels, none of them observed.
+    fn none(pixels: usize) -> Self {
+        Self {
+            rgb: vec![0.0; pixels * 3],
+            source: vec![-1; pixels],
+            count: vec![0; pixels],
+            residual: vec![0.0; pixels],
+            precision: vec![0.0; pixels],
+            metric: vec![0.0; pixels * 3],
+            exposed: vec![true; pixels],
+        }
+    }
+
     /// An anchor frame, observed as itself where its meshes cover a pixel whole (`alpha` 1). A
     /// pixel they cover in part, at a silhouette, is the light of a surface and of what is
     /// behind it, which is no one surface's light: it is unobserved, as one they do not cover.
-    fn itself(frame: u32, rgb: &[f32], alpha: &[f32]) -> Self {
-        let whole = |at: usize| alpha[at] == 1.0;
+    /// It is one sight of itself through its own camera, weighed as an anchor's sight of a
+    /// target is: a pixel of it covers one pixel of it, so `J` is the identity and `G` is
+    /// `(w, 0, w)`.
+    fn itself(frame: u32, seen: &Seen, rgb: &[f32], alpha: &[f32]) -> Self {
         let pixels = alpha.len();
-        Self {
-            rgb: (0..pixels * 3)
-                .map(|at| if whole(at / 3) { rgb[at] } else { 0.0 })
-                .collect(),
-            source: (0..pixels)
-                .map(|at| if whole(at) { frame as i32 } else { -1 })
-                .collect(),
-            count: (0..pixels).map(|at| u16::from(whole(at))).collect(),
-            residual: vec![0.0; pixels],
-            exposed: vec![true; pixels],
+        let view = View::of(seen);
+        let mut observed = Self::none(pixels);
+        for at in 0..pixels {
+            let pixel = seen.pixel(at);
+            if alpha[at] != 1.0 || pixel.triangle.is_none() {
+                continue;
+            }
+            let point = pixel.world.map(f64::from);
+            let Some(weight) = view
+                .project(point)
+                .map(|(x, y, ahead)| view.weight(point, view.normal(&pixel), [x, y], ahead) as f32)
+                .filter(|weight| *weight > 0.0 && weight.is_finite())
+            else {
+                continue;
+            };
+            observed.rgb[at * 3..at * 3 + 3].copy_from_slice(&rgb[at * 3..at * 3 + 3]);
+            observed.source[at] = frame as i32;
+            observed.count[at] = 1;
+            observed.precision[at] = weight;
+            observed.metric[at * 3..at * 3 + 3].copy_from_slice(&[weight, 0.0, weight]);
         }
+        observed
     }
 
     /// The same, with every pixel `exposed` does not leave hidden: no observation there.
@@ -1420,6 +1490,8 @@ impl Observation {
                 self.source[at] = -1;
                 self.count[at] = 0;
                 self.residual[at] = 0.0;
+                self.precision[at] = 0.0;
+                self.metric[at * 3..at * 3 + 3].fill(0.0);
             }
         }
         self.exposed = exposed.to_vec();
@@ -1433,9 +1505,6 @@ impl Observation {
         let pixels = self.source.len();
         let alpha: Vec<f32> = (0..pixels)
             .map(|at| if seen(at) { 1.0 } else { 0.0 })
-            .collect();
-        let precision: Vec<f32> = (0..pixels)
-            .map(|at| if seen(at) { f32::INFINITY } else { 0.0 })
             .collect();
         let count: Vec<i64> = self.count.iter().map(|count| i64::from(*count)).collect();
         let source: Vec<i64> = self
@@ -1451,7 +1520,8 @@ impl Observation {
         vec![
             radiance("footage_rgb", &self.rgb, size),
             floats("footage_alpha", &alpha, size),
-            floats("precision", &precision, size),
+            floats("precision", &self.precision, size),
+            floats("anisotropy", &self.metric, size),
             floats("residual", &self.residual, size),
             PacketTensor::integers("obs_count", Dtype::U16, shape(size, 1), &count),
             radiance("target_rgb", truth, size),
@@ -1464,54 +1534,73 @@ impl Observation {
 /// What `target` (a frame's surfaces, without its colours) observes of `anchors`' colours,
 /// nearest anchor first: each surface point it sees, moved to where its mesh has it at the
 /// anchor (`fits` of the target and of the anchor), seen through the anchor's camera at the
-/// nearest pixel, and kept where the anchor sees the same point there. Only the anchors'
-/// colours are read: what the target looks like cannot reach what it observes.
+/// pixel it falls in, and kept where the anchor sees the same point there. What the anchors
+/// saw of a point is fused by their weights ([`kerf_geom::epistemic`]), as the texture
+/// projection fuses what its cameras saw of a texel. Only the anchors' colours are read: what
+/// the target looks like cannot reach what it observes.
 fn observe(target: &Seen, fits: &Fits, anchors: &[Anchor<'_>]) -> Observation {
     let pixels = target.pixels();
-    let mut observed = Observation {
-        rgb: vec![0.0; pixels * 3],
-        source: vec![-1; pixels],
-        count: vec![0; pixels],
-        residual: vec![0.0; pixels],
-        exposed: vec![true; pixels],
-    };
-    let views: Vec<View<'_>> = anchors.iter().map(View::of).collect();
-    let mut colours: Vec<[f32; 3]> = Vec::with_capacity(anchors.len());
+    let mut observed = Observation::none(pixels);
+    let own = View::of(target);
+    let views: Vec<(View<'_>, &Anchor<'_>)> = anchors
+        .iter()
+        .map(|anchor| (View::of(&anchor.drawn.seen), anchor))
+        .collect();
+    let mut samples: Vec<([f64; 3], f64)> = Vec::with_capacity(anchors.len());
+    let mut metrics: Vec<[f64; 3]> = Vec::with_capacity(anchors.len());
+    let mut from: Vec<u32> = Vec::with_capacity(anchors.len());
+    let mut effective: Vec<f64> = Vec::with_capacity(anchors.len());
     for at in 0..pixels {
         let pixel = target.pixel(at);
         let Some(clip) = target.clip_of(&pixel).filter(|_| pixel.triangle.is_some()) else {
             continue;
         };
-        colours.clear();
-        for view in &views {
-            if let Some(colour) = view.sees(clip, &pixel, fits.get(clip)) {
-                if colours.is_empty() {
-                    observed.source[at] = view.anchor.index as i32;
-                    observed.rgb[at * 3..at * 3 + 3].copy_from_slice(&colour);
-                }
-                colours.push(colour);
+        let tangents = own.tangents(&pixel);
+        samples.clear();
+        metrics.clear();
+        from.clear();
+        for (view, anchor) in &views {
+            if let Some(sight) = view.sees(anchor, clip, &pixel, fits.get(clip), tangents) {
+                samples.push((sight.colour.map(f64::from), sight.weight));
+                metrics.push(sight.metric);
+                from.push(anchor.index);
             }
         }
-        if colours.is_empty() {
+        let fused = fuse_multiview_huber(&samples, &mut effective);
+        let precision = fused.precision as f32;
+        // Nothing saw it, or what did weighs less than an `f32` holds: unobserved either way,
+        // so that a pixel is observed exactly where its precision is above 0.
+        if !(precision > 0.0 && precision.is_finite()) {
             continue;
         }
-        let n = colours.len() as f32;
-        let mean: [f32; 3] =
-            std::array::from_fn(|channel| colours.iter().map(|c| c[channel]).sum::<f32>() / n);
-        let spread: f32 = colours
-            .iter()
-            .flat_map(|c| (0..3).map(move |channel| (c[channel] - mean[channel]).powi(2)))
-            .sum::<f32>()
-            / (3.0 * n);
-        observed.count[at] = colours.len().min(usize::from(u16::MAX)) as u16;
-        observed.residual[at] = spread.sqrt();
+        let heaviest = (1..effective.len()).fold(0, |heaviest, next| {
+            match effective[next] > effective[heaviest] {
+                true => next,
+                false => heaviest,
+            }
+        });
+        // The tensor is f16: a metric past its greatest finite value is scaled down whole, so
+        // that a grazing shading normal writes a long ellipse and never an infinity.
+        let mut metric = clamp_metric_f32(accumulate_metric(metrics.iter().copied(), &effective));
+        let most = metric.iter().fold(0.0f32, |most, g| most.max(g.abs()));
+        if most > F16_MOST {
+            metric = metric.map(|g| g * (F16_MOST / most));
+        }
+        observed.source[at] = from[heaviest] as i32;
+        for channel in 0..3 {
+            observed.rgb[at * 3 + channel] = fused.rgb[channel] as f32;
+        }
+        observed.count[at] = samples.len().min(usize::from(u16::MAX)) as u16;
+        observed.residual[at] = fused.residual_rms as f32;
+        observed.precision[at] = precision;
+        observed.metric[at * 3..at * 3 + 3].copy_from_slice(&metric);
     }
     observed
 }
 
-/// An anchor's camera, in the target's terms.
+/// A frame's camera, and what it sees.
 struct View<'a> {
-    anchor: &'a Anchor<'a>,
+    seen: &'a Seen,
     eye: [f64; 3],
     right: [f64; 3],
     down: [f64; 3],
@@ -1519,6 +1608,18 @@ struct View<'a> {
     /// Focal length, and the picture's middle, in pixels.
     focal: f64,
     centre: [f64; 2],
+    /// The same camera of a frame one high, as [`camera_pullback_jacobian`] reads it.
+    camera: kerf_geom::place::Camera,
+}
+
+/// One anchor's sight of a point a target sees.
+struct Sight {
+    colour: [f32; 3],
+    /// [`footprint_weight`] of the sight.
+    weight: f64,
+    /// `JᵀJ` as `(g11, g12, g22)`, `J` the anchor's pixels a pixel of the target covers there;
+    /// 0 where the target's surface has no tangent plane the anchor's camera can be told of.
+    metric: [f64; 3],
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -1531,41 +1632,118 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 impl<'a> View<'a> {
-    fn of(anchor: &'a Anchor<'a>) -> Self {
-        let camera = &anchor.drawn.seen.scene.camera;
-        let aovs = &anchor.drawn.seen.aovs;
+    fn of(seen: &'a Seen) -> Self {
+        let camera = &seen.scene.camera;
+        let aovs = &seen.aovs;
+        let aspect = aovs.w as f64 / aovs.h as f64;
         Self {
-            anchor,
+            seen,
             eye: camera.eye,
             right: camera.right,
             down: camera.down,
             forward: camera.forward,
             focal: camera.focal_norm * aovs.h as f64,
             centre: [aovs.w as f64 / 2.0, aovs.h as f64 / 2.0],
+            camera: kerf_geom::place::Camera {
+                eye: camera.eye,
+                right: camera.right,
+                down: camera.down,
+                forward: camera.forward,
+                focal: camera.focal_norm,
+                center: (aspect / 2.0, 0.5),
+                height: 1.0,
+            },
         }
     }
 
-    /// The anchor's colour of the point of mesh `clip` the target sees at `pixel`, where the
-    /// anchor sees that point; `fit` is how the target has the mesh placed.
-    fn sees(&self, clip: &str, pixel: &SurfacePixel, fit: Option<&Sim3>) -> Option<[f32; 3]> {
-        let seen = &self.anchor.drawn.seen;
+    /// Where the world's `point` falls in the picture, in pixels, and how far ahead of the eye
+    /// it is; none for one not ahead of it.
+    fn project(&self, point: [f64; 3]) -> Option<(f64, f64, f64)> {
+        let from = [0, 1, 2].map(|k| point[k] - self.eye[k]);
+        let ahead = dot(from, self.forward);
+        if ahead <= 1e-6 {
+            return None;
+        }
+        Some((
+            self.centre[0] + self.focal * dot(from, self.right) / ahead,
+            self.centre[1] + self.focal * dot(from, self.down) / ahead,
+            ahead,
+        ))
+    }
+
+    /// The unit normal of the surface `pixel` of this frame shows, in the world: the buffer has
+    /// it in the camera's axes.
+    fn normal(&self, pixel: &SurfacePixel) -> [f64; 3] {
+        let [x, y, z] = pixel.normal.map(f64::from);
+        let normal = [0, 1, 2].map(|k| x * self.right[k] + y * self.down[k] + z * self.forward[k]);
+        let length = dot(normal, normal).sqrt();
+        match length > 0.0 {
+            true => normal.map(|value| value / length),
+            false => normal,
+        }
+    }
+
+    /// What this camera's sight of the world's `point` weighs ([`footprint_weight`]), the
+    /// surface's unit `normal` there, where it falls in the picture `at`, in pixels, and how
+    /// far `ahead` it is. A surface is seen from the side it shows, whichever way its normal
+    /// is said.
+    fn weight(&self, point: [f64; 3], normal: [f64; 3], at: [f64; 2], ahead: f64) -> f64 {
+        let reach = distance(self.eye, point);
+        let to_eye = [0, 1, 2].map(|k| (self.eye[k] - point[k]) / reach.max(1e-300));
+        let facing = dot(normal, to_eye).abs();
+        let (w, h) = (self.seen.aovs.w as f64, self.seen.aovs.h as f64);
+        footprint_weight(facing, border_weight(at[0] / w, at[1] / h), ahead)
+    }
+
+    /// How the point `pixel` of this frame shows moves in the world as the pixel moves one to
+    /// the right and one down, on the surface's tangent plane there
+    /// ([`ray_plane_differential`]); none where the camera sees the plane edge on.
+    fn tangents(&self, pixel: &SurfacePixel) -> Option<([f64; 3], [f64; 3])> {
+        let ahead = f64::from(pixel.depth);
+        if !(ahead > 0.0 && ahead.is_finite()) {
+            return None;
+        }
+        let point = pixel.world.map(f64::from);
+        // The ray whose length along the camera's forward axis is 1: the point is the eye plus
+        // `ahead` of it, and a pixel across moves it by a right over the focal length.
+        let ray = [0, 1, 2].map(|k| (point[k] - self.eye[k]) / ahead);
+        ray_plane_differential(
+            ahead,
+            ray,
+            self.right.map(|value| value / self.focal),
+            self.down.map(|value| value / self.focal),
+            self.normal(pixel),
+        )
+    }
+
+    /// This frame's sight, as `anchor`, of the point of mesh `clip` a target sees at `pixel`,
+    /// where this frame sees that point; `fit` is how the target has the mesh placed, and
+    /// `tangents` how the point moves in the target's world across a pixel of the target
+    /// ([`View::tangents`]).
+    fn sees(
+        &self,
+        anchor: &Anchor<'_>,
+        clip: &str,
+        pixel: &SurfacePixel,
+        fit: Option<&Sim3>,
+        tangents: Option<([f64; 3], [f64; 3])>,
+    ) -> Option<Sight> {
+        let seen = self.seen;
         let here = pixel.world.map(f64::from);
         // Where the point is at the anchor: moved as its mesh moved between the two frames.
         let rest = pixel.canonical.map(|rest| rest.map(f64::from));
-        let there = match (rest, fit, self.anchor.fits.get(clip)) {
-            (Some(rest), Some(now), Some(then)) => {
+        let moved = match (fit, anchor.fits.get(clip)) {
+            (Some(now), Some(then)) => Some((now, then)),
+            _ => None,
+        };
+        let there = match (rest, moved) {
+            (Some(rest), Some((now, then))) => {
                 let (a, b) = (then.apply_point(rest), now.apply_point(rest));
                 [0, 1, 2].map(|k| here[k] + a[k] - b[k])
             }
             _ => here,
         };
-        let from = [0, 1, 2].map(|k| there[k] - self.eye[k]);
-        let ahead = dot(from, self.forward);
-        if ahead <= 1e-6 {
-            return None;
-        }
-        let x = self.centre[0] + self.focal * dot(from, self.right) / ahead;
-        let y = self.centre[1] + self.focal * dot(from, self.down) / ahead;
+        let (x, y, ahead) = self.project(there)?;
         let (w, h) = (seen.aovs.w, seen.aovs.h);
         if !(x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64) {
             return None;
@@ -1597,8 +1775,7 @@ impl<'a> View<'a> {
         // same place in the world.
         let same = match (rest, hit.canonical) {
             (Some(rest), Some(then)) => {
-                let per = self
-                    .anchor
+                let per = anchor
                     .fits
                     .get(clip)
                     .map_or(1.0, |fit| fit.scale.max(1e-12));
@@ -1610,12 +1787,45 @@ impl<'a> View<'a> {
             return None;
         }
         // Its light is the mesh's own, whole: nothing behind it shows through it.
-        let drawn = &self.anchor.drawn;
+        let drawn = anchor.drawn;
         if drawn.alpha[row * w + column] != 1.0 {
             return None;
         }
+        // The surface faces the anchor's camera as the anchor's own buffer says it does there.
+        let weight = self.weight(there, self.normal(&hit), [x, y], ahead);
+        if !(weight > 0.0 && weight.is_finite()) {
+            return None;
+        }
+        // The target's tangents, turned and scaled as the mesh was between the two frames.
+        let metric = tangents
+            .map(|(across, down)| match moved {
+                Some((now, then)) => {
+                    let back = now.inverse();
+                    (
+                        then.apply_vec(back.apply_vec(across)),
+                        then.apply_vec(back.apply_vec(down)),
+                    )
+                }
+                None => (across, down),
+            })
+            .and_then(|(across, down)| {
+                camera_pullback_jacobian(
+                    &self.camera,
+                    there,
+                    across,
+                    down,
+                    (w, h),
+                    (1, 1),
+                    w as f64 / h as f64,
+                )
+            })
+            .map_or([0.0; 3], metric_from_jacobian);
         let at = (row * w + column) * 3;
-        Some([drawn.rgb[at], drawn.rgb[at + 1], drawn.rgb[at + 2]])
+        Some(Sight {
+            colour: [drawn.rgb[at], drawn.rgb[at + 1], drawn.rgb[at + 2]],
+            weight,
+            metric,
+        })
     }
 }
 

@@ -2,9 +2,9 @@
 //! loudness range, true peak per channel, and the momentary and short-term
 //! loudness every 100 ms.
 //!
-//! The program's sound is mixed by the same FFmpeg graph a render mixes
-//! it with (`kerf-core`, sound only), and FFmpeg's `ebur128` filter
-//! measures it in one pass. Nothing is encoded or written.
+//! The program's sound is mixed by the mixer a render mixes it with
+//! (`kerf-audio`, sound only), and FFmpeg's `ebur128` filter measures it
+//! in one pass. Nothing is encoded or written.
 //!
 //! A level with no signal behind it (silence, or a window not yet full) is
 //! `f64::NEG_INFINITY`, and JSON writes it as `null`.
@@ -164,10 +164,10 @@ pub fn measure_program_with_progress(
     }
     let sound = kerf_render::program_sound(&project, catalog, sequence, cancellation)?;
     let duration = sound.duration.seconds();
-    let args = measure_args(&sound.argv)?;
+    let args = measure_args(&sound.input);
     // The same command over the same sound hears the same: what an earlier
     // pass kept of it in the project is the measurement.
-    let kept = crate::qc::kept::sound_file(dir, &measure_args(&sound.key)?);
+    let kept = crate::qc::kept::sound_file(dir, &measure_args(&sound.key));
     let known = kept
         .as_deref()
         .and_then(|file| std::fs::read_to_string(file).ok())
@@ -241,37 +241,22 @@ pub fn measure_file(src: &Path, cancellation: &CancellationToken) -> Result<Loud
     Ok(parser.finish(duration))
 }
 
-/// The FFmpeg arguments (without the binary) that run the program's
-/// sound graph `argv` through `ebur128` into nothing.
-fn measure_args(argv: &[String]) -> Result<Vec<String>> {
-    let mut args: Vec<String> = argv.iter().skip(1).cloned().collect();
-    let graph = args
-        .iter()
-        .position(|arg| arg == "-filter_complex")
-        .map(|index| index + 1)
-        .filter(|index| *index < args.len())
-        .ok_or_else(|| EngineError::msg("the program has no sound graph"))?;
-    let map = args
-        .iter()
-        .rposition(|arg| arg == "-map")
-        .map(|index| index + 1)
-        .filter(|index| *index < args.len())
-        .ok_or_else(|| EngineError::msg("the program maps no sound"))?;
-    let sound = args[map].clone();
-    if !(sound.starts_with('[') && sound.ends_with(']')) {
-        return Err(EngineError::msg(format!(
-            "the program's sound is not a graph output: {sound}"
-        )));
-    }
-    args[graph] = format!(
-        "{};{sound}ebur128=peak=true:metadata=1,ametadata=mode=print[r128]",
-        args[graph]
-    );
-    args[map] = "[r128]".into();
+/// The FFmpeg arguments (without the binary) that run the program's sound, read as `input`
+/// says, through `ebur128` into nothing.
+fn measure_args(input: &[String]) -> Vec<String> {
     let mut measured = vec!["-hide_banner".to_owned(), "-nostats".to_owned()];
-    measured.extend(args);
-    measured.extend(["-f", "null", "-"].map(String::from));
-    Ok(measured)
+    measured.extend(input.iter().cloned());
+    measured.extend(
+        [
+            "-af",
+            "ebur128=peak=true:metadata=1,ametadata=mode=print",
+            "-f",
+            "null",
+            "-",
+        ]
+        .map(String::from),
+    );
+    measured
 }
 
 /// Reads `ametadata` print lines of `ebur128` frames.

@@ -608,6 +608,49 @@ proptest! {
         prop_assert_eq!(&again.name, &name);
     }
 
+    /// How many metres a frame height is, any number above 0 a sequence's line or a script
+    /// says, is the number read back from the document Kerf prints and from the script it
+    /// prints; a sequence that says none says none after either.
+    #[test]
+    fn the_metres_of_a_frame_height_are_read_back_as_written(
+        metres in prop_oneof![
+            f64::MIN_POSITIVE..=f64::MAX,
+            0.001..1000.0f64,
+            prop::sample::select(vec![1.0, 0.5, 1.8, 2.54e-2]),
+        ],
+    ) {
+        let catalog = Catalog::builtin();
+        let document = |key: &str| {
+            format!(
+                "kerf 1\nproject name=\"\"\n\n\
+                 sequence s1 name=\"\" rate=24 size=1920x1080 audio=48000{key} start=00:00:00:00\n"
+            )
+        };
+        let said = document(&format!(" metres={metres}"));
+        let read = parse_document(&said, catalog).expect("the document reads").project;
+        prop_assert_eq!(read.sequences[0].metres, Some(metres));
+        let printed = print_document(&read, catalog, PrintOptions::default());
+        prop_assert_eq!(&printed, &said);
+        let again = parse_document(&printed, catalog).expect("the printed document reads");
+        prop_assert_eq!(&again.project, &read);
+
+        let unsaid = parse_document(&document(""), catalog).expect("the document reads").project;
+        prop_assert_eq!(unsaid.sequences[0].metres, None);
+        prop_assert_eq!(print_document(&unsaid, catalog, PrintOptions::default()), document(""));
+        let set = apply_script(&unsaid, catalog, &format!("sequence set s1 metres={metres}"))
+            .expect("the script runs");
+        prop_assert_eq!(&set.project, &read);
+        let script = print_ops(&unsaid, catalog, &set.ops);
+        let rerun = apply_script(&unsaid, catalog, &script).expect("the printed script runs");
+        prop_assert_eq!(&rerun.project, &read);
+        let cleared = apply_script(&read, catalog, "sequence set s1 metres=none")
+            .expect("the script runs");
+        prop_assert_eq!(&cleared.project, &unsaid);
+        let script = print_ops(&read, catalog, &cleared.ops);
+        let rerun = apply_script(&read, catalog, &script).expect("the printed script runs");
+        prop_assert_eq!(&rerun.project, &unsaid);
+    }
+
     #[test]
     fn reading_any_preset_never_panics(text in text(presets)) {
         let catalog = Catalog::builtin();
@@ -618,6 +661,41 @@ proptest! {
             let _script = preset::instantiate(project, catalog, &text, &target, &bindings, &texts);
         }
     }
+}
+
+/// A frame height of no metres, fewer than none, or a number of them that is no number is
+/// refused on the sequence's line and in a script, with the value it was given.
+#[test]
+fn a_frame_height_of_no_real_size_is_refused() {
+    let catalog = Catalog::builtin();
+    let document = |key: &str| {
+        format!(
+            "kerf 1\nproject name=\"\"\n\n\
+             sequence s1 name=\"\" rate=24 size=1920x1080 audio=48000{key} start=00:00:00:00\n"
+        )
+    };
+    let unsaid = parse_document(&document(""), catalog).unwrap().project;
+    for bad in ["0", "-0", "-1.5", "nan", "inf", "-inf", "1e999", "tall"] {
+        let wanted = format!("`{bad}` is not a number of metres above 0");
+        let refused = parse_document(&document(&format!(" metres={bad}")), catalog).unwrap_err();
+        assert_eq!(refused[0].message, wanted, "{refused:#?}");
+        let refused =
+            apply_script(&unsaid, catalog, &format!("sequence set s1 metres={bad}")).unwrap_err();
+        assert_eq!(refused[0].message, wanted, "{refused:#?}");
+        let refused = apply_script(
+            &unsaid,
+            catalog,
+            &format!("sequence add s2 rate=24 size=64x36 metres={bad}"),
+        )
+        .unwrap_err();
+        assert_eq!(refused[0].message, wanted, "{refused:#?}");
+    }
+    // `none` unsays it in a `sequence set` alone: a document's line says a number or nothing.
+    let refused = parse_document(&document(" metres=none"), catalog).unwrap_err();
+    assert_eq!(
+        refused[0].message,
+        "`none` is not a number of metres above 0"
+    );
 }
 
 /// What the properties found, each once a panic: more frames than a time holds, the least

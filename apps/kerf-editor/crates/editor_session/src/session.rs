@@ -160,9 +160,6 @@ pub struct Session {
     pub selection: Vec<String>,
     /// The media chosen in the band.
     pub chosen_media: Option<String>,
-    /// The mask chosen on the picture or in the inspector, by its id on
-    /// the chosen clip, so both choose the same one.
-    pub chosen_mask: Option<String>,
     /// The kerfd this window was started with, if one was given; a project
     /// opened from it keeps it.
     kerfd: Option<PathBuf>,
@@ -188,7 +185,7 @@ pub struct Session {
     pub pinned_proposal: Option<String>,
     /// What the window and Kerf did, a line each (Activity, in the title's menu).
     pub activity: ActivityLog,
-    /// Each media's poster, filmstrip and peaks, made off the window's
+    /// Each media's poster, made off the window's
     /// thread as the project's media come and change ([`crate::artwork`]).
     pub artwork: crate::artwork::Artwork,
     /// Whether the window shows its picture: a request is stamped with the
@@ -322,16 +319,15 @@ pub struct CutRender {
 
 impl CutRender {
     /// The first cut shown changed: once Kerf's edits have been quiet for
-    /// [`CUT_SETTLE`] it renders, under Follow Kerf and while no reel
-    /// plays, unless it is the one rendered last. A cut no longer shown
-    /// forgets what it rendered.
-    pub fn follow(&mut self, cut: Option<&str>, follow_kerf: bool, reel: bool, now: Instant) {
+    /// [`CUT_SETTLE`] it renders, while no reel plays, unless it is the
+    /// one rendered last. A cut no longer shown forgets what it rendered.
+    pub fn follow(&mut self, cut: Option<&str>, reel: bool, now: Instant) {
         let Some(id) = cut else {
             self.due = None;
             self.previewed = None;
             return;
         };
-        if follow_kerf && !reel && self.previewed.as_deref() != Some(id) {
+        if !reel && self.previewed.as_deref() != Some(id) {
             self.due = Some(now + CUT_SETTLE);
         }
     }
@@ -358,13 +354,13 @@ impl CutRender {
 
     /// A preview stopped running (`still`: another still renders): the
     /// next settled cut may render, and the cut shown, changed while it
-    /// rendered, is due under Follow Kerf.
-    pub fn rendered(&mut self, cut: Option<&str>, still: bool, follow_kerf: bool, now: Instant) {
+    /// rendered, is due.
+    pub fn rendered(&mut self, cut: Option<&str>, still: bool, now: Instant) {
         if !self.rendering || still {
             return;
         }
         self.rendering = false;
-        if follow_kerf && cut.is_some_and(|id| self.previewed.as_deref() != Some(id)) {
+        if cut.is_some_and(|id| self.previewed.as_deref() != Some(id)) {
             self.due = Some(now + CUT_SETTLE);
         }
     }
@@ -535,7 +531,6 @@ impl Session {
                 conversation: None,
                 selection: Vec::new(),
                 chosen_media: None,
-                chosen_mask: None,
                 kerfd: kerfd.clone(),
                 // Quitting closes the bridge as closing the window does: the
                 // render running stops, the queued ones are cancelled. It
@@ -732,19 +727,8 @@ impl Session {
                     if self.state.connection == editor_state::store::Connection::Connected =>
                 {
                     // The jobs kerfd has, this window's or another's, finished
-                    // ones among them (Finish's Deliver page, the toolbar).
+                    // ones among them (the toolbar's Export).
                     self.send(Command::RenderQueue);
-                    // Live Sync as it was left for this project.
-                    if self
-                        .project
-                        .as_ref()
-                        .is_some_and(|project| self.prefs.live_sync.contains(project))
-                    {
-                        self.send(Command::CollabLive {
-                            enabled: true,
-                            interval: None,
-                        });
-                    }
                 }
                 // Gone, or only connecting: nothing plays, and the picture
                 // and its caption go.
@@ -1026,8 +1010,7 @@ impl Session {
     /// Follows the project's media as a snapshot has it: its artwork is
     /// made for media new or changed.
     fn follow_media(&mut self) {
-        let sources = &self.state.snapshot.timeline.sources;
-        self.artwork.sync(sources);
+        self.artwork.sync(&self.state.snapshot.timeline.sources);
     }
 
     /// Media `id`'s readable name ([`editor_state::names`]).
@@ -1359,10 +1342,10 @@ impl Session {
         }
     }
 
-    /// Queues a render of `quality` as [`editor_state::delivery::request`] makes it:
-    /// a master goes where the project keeps it (its master output, else
-    /// deliveries/), a review copy into deliveries/, as ⌘E and the
-    /// toolbar's Export send them. False when it was not sent.
+    /// Queues a render of `quality` as
+    /// [`editor_state::delivery::export_request`] makes it: a master or a
+    /// review copy goes into deliveries/, as ⌘E and the toolbar's Export
+    /// send them. False when it was not sent.
     pub fn export(&mut self, quality: RenderQuality) -> bool {
         let name = match &quality {
             RenderQuality::Master => "Master",
@@ -1372,8 +1355,7 @@ impl Session {
             other @ RenderQuality::Other(_) => other.as_str(),
         }
         .to_owned();
-        let command =
-            editor_state::delivery::request(self.project.as_deref(), &self.prefs, quality);
+        let command = editor_state::delivery::export_request(self.project.as_deref(), quality);
         let sent = self.send(command);
         if sent {
             self.activity
@@ -1386,22 +1368,6 @@ impl Session {
     /// (Finish, ⌘E): [`Session::export`].
     pub fn deliver(&mut self, quality: RenderQuality) {
         self.export(quality);
-    }
-
-    /// Turns Live Sync on or off for this project, and remembers it for the
-    /// next time the project opens.
-    pub fn set_live_sync(&mut self, on: bool) {
-        self.send(Command::CollabLive {
-            enabled: on,
-            interval: None,
-        });
-        if let Some(project) = self.project.clone() {
-            self.prefs.live_sync.retain(|known| known != &project);
-            if on {
-                self.prefs.live_sync.push(project);
-            }
-            self.prefs.save();
-        }
     }
 
     pub fn cancel_export(&mut self, job: &str) {
@@ -1434,8 +1400,8 @@ impl Session {
         };
     }
 
-    /// While Kerf works, the playhead goes where it is looking (Follow
-    /// Kerf, View ▸ Follow Kerf): the first time it names, else the start
+    /// While Kerf works, the playhead goes where it is looking: the first
+    /// time it names, else the start
     /// of the first clip it names (in the program, else in the cut it
     /// proposes).
     fn follow_kerf(&mut self) {
@@ -1450,15 +1416,10 @@ impl Session {
         }
     }
 
-    /// The playhead goes to `at`, where Kerf is at work, under Follow Kerf,
-    /// unless something is playing or there is nothing to play.
+    /// The playhead goes to `at`, where Kerf is at work, unless something
+    /// is playing or there is nothing to play.
     fn show_agent_at(&mut self, at: f64) {
-        if !self.prefs.follow_kerf
-            || self.state.playing
-            || self.reel.is_some()
-            || !at.is_finite()
-            || at < 0.0
-        {
+        if self.state.playing || self.reel.is_some() || !at.is_finite() || at < 0.0 {
             return;
         }
         let proposed = self.live_cut().map_or(0.0, |(_, cut)| timeline_end(cut));
@@ -1549,16 +1510,12 @@ impl Session {
     }
 
     /// A first cut changed: once Kerf's edits have been quiet for
-    /// [`CUT_SETTLE`] it renders by itself, under Follow Kerf. A cut no
-    /// longer shown forgets what it rendered.
+    /// [`CUT_SETTLE`] it renders by itself. A cut no longer shown forgets
+    /// what it rendered.
     fn follow_cut(&mut self) {
         let cut = self.first_cut_id();
-        self.cut.follow(
-            cut.as_deref(),
-            self.prefs.follow_kerf,
-            self.reel.is_some(),
-            Instant::now(),
-        );
+        self.cut
+            .follow(cut.as_deref(), self.reel.is_some(), Instant::now());
     }
 
     /// The id of the first cut shown ([`Session::first_cut`]).
@@ -1593,7 +1550,6 @@ impl Session {
         self.cut.rendered(
             cut.as_deref(),
             self.state.preview.rendering(),
-            self.prefs.follow_kerf,
             Instant::now(),
         );
     }
@@ -1981,23 +1937,6 @@ impl Session {
     /// stamp is on and there is a picture to play.
     pub fn stamps(&self) -> bool {
         self.prefs.send_playhead && self.picture_open != Some(false)
-    }
-
-    /// Asks Kerf from the Ask popover: about the chosen clip (`Clip`) or the
-    /// whole sequence around it (`Sequence`), else the sequence at the
-    /// playhead; stamped at the start of what it is about.
-    pub fn ask_about(&mut self, text: &str, scope: AskScope) -> bool {
-        let timeline = self.timeline();
-        let clip = self
-            .selection
-            .first()
-            .and_then(|id| timeline.clip(id))
-            .map(|(_, clip)| clip.id.clone());
-        let at = self.state.position;
-        let focus = ask_focus(timeline, clip.as_deref(), scope, at);
-        let label = ask_label(timeline, clip.as_deref(), scope, at);
-        let from = focus.from_frame as f64 / timeline.rate();
-        self.ask_with(text, focus, &label, Some(from))
     }
 
     /// Asks `text` again (Ask again, under an answer that failed or was
@@ -2527,7 +2466,7 @@ pub fn nearer_frame(shown: Option<f64>, frame: f64, target: f64, fps: f64) -> bo
 
 /// Whether `command` goes to the bridge while kerfd is connecting or gone:
 /// what the bridge answers by itself (the conversations kept beside the
-/// project, Git, Kerf's account and models, an effect's previews,
+/// project, Kerf's account and models, an effect's previews,
 /// a preview stopped or left or its side shown,
 /// and the volume), Reconnect and Stop, and a
 /// request to Kerf (the composer says whether it can ask). Edits, renders and the rest of what
@@ -2535,8 +2474,7 @@ pub fn nearer_frame(shown: Option<f64>, frame: f64, target: f64, fps: f64) -> bo
 pub fn sent_unconnected(kind: &CommandName) -> bool {
     matches!(
         kind,
-        CommandName::CollabLive
-            | CommandName::CloudSignIn
+        CommandName::CloudSignIn
             | CommandName::CloudSignOut
             | CommandName::CloudRefresh
             | CommandName::Reconnect

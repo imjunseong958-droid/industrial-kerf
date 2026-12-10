@@ -5,8 +5,8 @@
 //! [`Bridge::send`], and takes its [`Event`]s with [`Bridge::poll`] and its pictures with
 //! [`Bridge::frame`], waiting for them on [`Bridge::wake`]. Every
 //! call returns at once and never waits on
-//! project I/O: canonical edits stay in kerfd, and runtime, media, agent, render and
-//! collaboration work run on Rust workers. Media frames travel through a latest-frame slot
+//! project I/O: canonical edits stay in kerfd, and runtime, media, agent and render
+//! work run on Rust workers. Media frames travel through a latest-frame slot
 //! rather than an event or an accumulating queue. All text is UTF-8.
 //!
 //! Dropping the bridge closes it without waiting for its workers: the agent's turn, the
@@ -237,7 +237,6 @@ pub struct Bridge {
     events_tx: Outbox,
     commands: SyncSender<Command>,
     media: SyncSender<Command>,
-    collab: SyncSender<Command>,
     prompts: SyncSender<AgentRequest>,
     /// The conversations' own worker: their files are read and written off
     /// the caller's thread, in the order asked.
@@ -416,7 +415,6 @@ impl Bridge {
         let (commands, rx) = mpsc::sync_channel(32);
         let (media, media_rx) = mpsc::sync_channel(32);
         let (prompts, prompt_rx) = mpsc::sync_channel(1);
-        let (collab, collab_rx) = mpsc::sync_channel(16);
         let (conversations, conversations_rx) = mpsc::sync_channel(64);
         let (emit, events) = wake::outbox(256);
         let shared = Arc::new(Shared {
@@ -451,11 +449,8 @@ impl Bridge {
         {
             let directory = directory.clone();
             let binary = binary.clone();
-            let runtime = commands.clone();
-            let tx = emit.clone();
-            let shared = shared.clone();
             workers.spawn("bridge:collab", move || {
-                collab::run(directory, binary, collab_rx, runtime, tx, shared)
+                collab::ensure_merge_driver(&directory, &binary)
             });
         }
         {
@@ -496,7 +491,6 @@ impl Bridge {
             events_tx: emit,
             commands,
             media,
-            collab,
             prompts,
             conversations,
             events,
@@ -629,7 +623,6 @@ impl Bridge {
                 exit_preview(&self.shared, &self.events_tx);
                 Ok(())
             }
-            Command::CollabLive { .. } => room(self.collab.try_send(command)),
             Command::Agent {
                 text,
                 focus,

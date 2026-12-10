@@ -10,13 +10,12 @@ mod draw;
 pub(crate) use kerf_decode::footage;
 mod frames;
 mod worldsheet;
-pub use kerf_decode::ramps;
 pub(crate) use kerf_decode::sound;
 
 use kerf_model::{Catalog, Project, Rate, Time};
 
 pub use draw::kernel::{kernel_scene_warnings, validate_kernels, KernelCompileError};
-pub use kerf_core::ComposeError;
+pub use kerf_model::program::ComposeError;
 pub use worldsheet::CompiledWorldsheet;
 
 /// Where frames are drawn.

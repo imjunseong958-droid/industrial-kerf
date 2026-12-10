@@ -4,11 +4,10 @@
 //! was written as, writes back the text it was read from.
 
 use kerf_bridge::event::{
-    AgentState, AgentUpdate, CaptionsExport, CloudAccess, CloudAccount, CloudStatus, CollabSync,
-    ConnectionStatus, ConversationSummary, ErrorCode, ErrorEvent, Export, ExportStatus, Kept,
+    AgentState, AgentUpdate, CaptionsExport, CloudAccess, CloudAccount, CloudStatus,
+    ConnectionStatus, ConversationSummary, ErrorCode, ErrorEvent, Export, ExportStatus,
     ListedModel, MeterReading, Preview, PreviewSide, PreviewStatus, QueuedRender, RenderCodec,
-    RenderExport, RenderQuality, RenderStatus, Snapshot, SyncCommit, SyncConflict, SyncReport,
-    TimelineView, ToolState, ViewParamDef,
+    RenderExport, RenderQuality, RenderStatus, Snapshot, TimelineView, ToolState, ViewParamDef,
 };
 use kerf_bridge::{AgentSettings, Command, Event, Mode};
 use kerf_model::{Content, Interp, Param, Rgba, Time, Value};
@@ -22,13 +21,9 @@ use std::collections::BTreeSet;
 
 /// One event of each kind (and of each status the session gave) the editor was sent in a
 /// recorded session, as it got them, with the recording machine's paths and names made
-/// neutral, less the kinds this version of the wire no longer has. The four `collab_sync`
-/// after the session's own are finished syncs (`done`) of two people sharing a project, as
-/// the bridge wrote them when their report was JSON it passed on unread, so that the type it
-/// now is writes the same text: one that brought a commit in, a new branch, a commit
-/// with nothing to commit, and a first sync that committed and pushed with nothing to merge,
-/// so no commit to go back to (`"previous": null`); the commits' ids are made up. The two
-/// after those were written the same way: the person's models as `look` lists them (one with
+/// neutral, less the kinds this version of the wire no longer has. The two
+/// after the session's own were written by the bridge when they were JSON it passed on
+/// unread, so that the types they now are write the same text: the person's models as `look` lists them (one with
 /// what its file says under names of its own), and a signed-in Kerf account out of requests.
 /// The recorded `state`'s timeline carries the catalog's definitions as kerfd writes
 /// them (`properties`, `maskProperties`, `generators`), which were JSON passed on unread too
@@ -297,7 +292,6 @@ fn event() -> impl Strategy<Value = Event> {
             take,
             line,
         }),
-        collab_sync(),
         state(),
         cloud(),
         models(),
@@ -700,77 +694,6 @@ fn queued_render() -> impl Strategy<Value = QueuedRender> {
         )
 }
 
-fn collab_sync() -> impl Strategy<Value = Event> {
-    prop_oneof![
-        select(vec![
-            CollabSync::Committing,
-            CollabSync::Fetching,
-            CollabSync::Merging,
-            CollabSync::Pushing,
-            CollabSync::Downloading,
-        ]),
-        text().prop_map(|message| CollabSync::Failed { message }),
-        sync_report().prop_map(|report| CollabSync::Done { report }),
-    ]
-    .prop_map(Event::CollabSync)
-}
-
-fn sync_report() -> impl Strategy<Value = SyncReport> {
-    let commits = vec(
-        (text(), text(), text()).prop_map(|(commit, author, subject)| SyncCommit {
-            commit,
-            author,
-            subject,
-        }),
-        0..3,
-    );
-    let conflicts = vec(
-        (text(), text(), select(vec![Kept::Ours, Kept::Theirs]))
-            .prop_map(|(path, what, kept)| SyncConflict { path, what, kept }),
-        0..3,
-    );
-    // What the command adds under names of its own, each said or not, and when said a
-    // text or `null`: kerfd's `projectChanged` and `previous`, and the `remote` a publish
-    // pushed to.
-    let said = || option::of(option::of(text()));
-    let rest =
-        (option::of(any::<bool>()), said(), said()).prop_map(|(changed, previous, remote)| {
-            let mut rest = serde_json::Map::new();
-            if let Some(changed) = changed {
-                rest.insert("projectChanged".to_owned(), json!(changed));
-            }
-            if let Some(previous) = previous {
-                rest.insert("previous".to_owned(), json!(previous));
-            }
-            if let Some(remote) = remote {
-                rest.insert("remote".to_owned(), json!(remote));
-            }
-            rest
-        });
-    (
-        (option::of(text()), commits, any::<bool>(), any::<bool>()),
-        (conflicts, vec((text(), text()), 0..3), vec(text(), 0..3)),
-        (option::of(text()), rest),
-    )
-        .prop_map(
-            |(
-                (committed, incoming, fast_forward, pushed),
-                (conflicts, renamed, summary),
-                (branch, rest),
-            )| SyncReport {
-                committed,
-                incoming,
-                fast_forward,
-                pushed,
-                conflicts,
-                renamed,
-                summary,
-                branch,
-                rest,
-            },
-        )
-}
-
 fn command() -> impl Strategy<Value = Command> {
     prop_oneof![
         (number(), any::<bool>()).prop_map(|(position, scrub)| Command::Seek { position, scrub }),
@@ -1015,8 +938,6 @@ fn event_kind(event: &Event) -> Option<&'static str> {
         Event::MediaMaking { .. } => "media_making",
         Event::MediaMade { .. } => "media_made",
         Event::MediaMakeCancelled { .. } => "media_make_cancelled",
-        Event::Collab { .. } => "collab",
-        Event::CollabSync(_) => "collab_sync",
         Event::Unknown => return None,
     })
 }
@@ -1049,8 +970,6 @@ const EVENT_KINDS: &[&str] = &[
     "media_making",
     "media_made",
     "media_make_cancelled",
-    "collab",
-    "collab_sync",
 ];
 
 // ------------------------------------------------- what a command or an event holds
@@ -1444,25 +1363,6 @@ wire_names! {
 }
 
 wire_names! {
-    fn collab_stage_name(CollabSync) in COLLAB_STAGES {
-        CollabSync::Committing => "committing",
-        CollabSync::Fetching => "fetching",
-        CollabSync::Merging => "merging",
-        CollabSync::Pushing => "pushing",
-        CollabSync::Downloading => "downloading",
-        CollabSync::Done { .. } => "done",
-        CollabSync::Failed { .. } => "failed",
-    }
-}
-
-wire_names! {
-    fn kept_name(Kept) in KEPTS {
-        Kept::Ours => "ours",
-        Kept::Theirs => "theirs",
-    }
-}
-
-wire_names! {
     fn pending_proposal_name(kerf_bridge::event::PendingProposal) in PENDING_PROPOSALS {
         kerf_bridge::event::PendingProposal::Pending { .. } => "pending",
         kerf_bridge::event::PendingProposal::Accepted { .. } => "accepted",
@@ -1568,24 +1468,6 @@ fn each_value_an_event_of_the_wire_holds_is_filed() {
         as_read,
         cloud_access_name,
         CLOUD_ACCESSES,
-    );
-    every_value_is_filed(
-        "a sync's stage",
-        EVENTS,
-        &[("collab_sync", "")],
-        Said::Under("stage"),
-        as_read,
-        collab_stage_name,
-        COLLAB_STAGES,
-    );
-    every_value_is_filed(
-        "whose side a conflict kept",
-        EVENTS,
-        &[("collab_sync", "report.conflicts.*.kept")],
-        Said::Itself,
-        as_read,
-        kept_name,
-        KEPTS,
     );
     every_value_is_filed(
         "the pending proposal",

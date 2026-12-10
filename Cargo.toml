@@ -5,7 +5,6 @@ members = [
     "crates/core/kerf-paths",
     "crates/core/kerf-protocol",
     "crates/core/kerf-lang",
-    "crates/core/kerf-core",
     "crates/core/kerf-geom",
     "crates/core/kerf-color",
     "crates/core/kerf-text",
