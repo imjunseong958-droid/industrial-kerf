@@ -520,6 +520,63 @@ fn composited_programs_play_and_seek_frame_exactly() {
     assert!(ended, "the program never ended");
 }
 
+/// Played from the picture showing, a paused seek's or the last one played before a pause,
+/// composited playback goes on from a later frame: it does not deliver that picture's frame
+/// again.
+#[test]
+fn composited_play_goes_on_from_the_frame_showing() {
+    let binary = ffmpeg_binary();
+    if !ffmpeg_available(&binary) {
+        eprintln!("skipping playback integration test: ffmpeg is unavailable");
+        return;
+    }
+    let directory = tempdir().expect("temporary directory");
+    let source = counting_source(&binary, directory.path());
+    let text = format!(
+        "kerf 1\nproject name=\"Composited\"\n\
+         media source-a path=\"{}\" rate=10 dur=20f video=64x36\n\
+         sequence s1 rate=10 size=64x36 audio=48000\n\
+         \x20 track video-1 video\n\
+         \x20   clip clip-a media=source-a src=0f at=0f dur=20f\n\
+         \x20     set scale=0.5\n",
+        source.display()
+    );
+    let project = kerf_lang::parse_document(&text, kerf_model::Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project;
+    let session = crate::Composited::open(
+        project,
+        PlaybackConfig::default()
+            .with_audio_enabled(false)
+            .with_frame_size(64, 36)
+            .with_composited(true),
+    )
+    .expect("open playback session");
+
+    // The paused seek's frame has arrived before playing starts.
+    session.seek(0.5).expect("seek");
+    let showing = next_frame(&session, |time| (time - 0.5).abs() < 1e-6).timeline_time;
+    session.play().expect("play");
+    let played = next_frame(&session, |_| true).timeline_time;
+    assert!(played > showing, "played {played} after the seek showed {showing}");
+
+    // Paused: the last frame to arrive before it says so is the one showing.
+    session.pause().expect("pause");
+    let mut showing = played;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "playback never paused");
+        match session.next_event_timeout(Duration::from_millis(100)) {
+            Some(PlaybackEvent::Frame(frame)) => showing = frame.timeline_time,
+            Some(PlaybackEvent::StateChanged(PlaybackState::Paused)) => break,
+            _ => {}
+        }
+    }
+    session.play().expect("play again");
+    let played = next_frame(&session, |_| true).timeline_time;
+    assert!(played > showing, "played {played} after the pause showed {showing}");
+}
+
 #[test]
 #[expect(
     clippy::disallowed_methods,
