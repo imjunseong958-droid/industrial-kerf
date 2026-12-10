@@ -9,15 +9,15 @@
 //! depth of what it sees. So a clip placed where a thing shows on that frame, at z = 0, is there and
 //! about as far away.
 //!
-//! EffectCraft's camera tracker, in Kerf's terms ([`reconstruct`]). Lens distortion is left out, having
-//! no place in a document. A lens that changes during a shot is solved where what is in the picture
+//! The cameras and points come from structure from motion ([`reconstruct`]). Lens distortion is left
+//! out, having no place in a document. A lens that changes during a shot is solved where what is in the picture
 //! lies at enough depths to tell it from a camera moving along its line, which grows near things more
 //! than far ones where a zoom grows all alike. Where nothing can tell them apart it says so.
 
 #![expect(
     clippy::needless_range_loop,
     clippy::type_complexity,
-    reason = "carried from EffectCraft, whose solve indexes matrices by position and spells out nested types"
+    reason = "the solve indexes matrices by position and spells out nested types"
 )]
 
 mod adjust;

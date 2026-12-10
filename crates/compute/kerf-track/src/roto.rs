@@ -12,15 +12,11 @@
 //! follows it is another program's, reached by a `generate` step (a model named `matte`, say),
 //! where one is set up.
 //!
-//! Carried from EffectCraft's `track/src/roto`. Kerf keeps no matte of its own: what this finds is
-//! written as a mask whose outline has keyframes, which merges, reads, and edits like any other, with
-//! how soft its edge is at each corner, measured from the picture ([`soft`]).
+//! Kerf keeps no matte of its own: what this finds is written as a mask whose outline has keyframes,
+//! which merges, reads, and edits like any other, with how soft its edge is at each corner, measured
+//! from the picture ([`soft`]).
 
-#![expect(
-    clippy::needless_range_loop,
-    clippy::too_many_arguments,
-    reason = "carried from EffectCraft: loops index by position, and the cut takes many inputs"
-)]
+#![expect(clippy::too_many_arguments, reason = "the cut takes many inputs")]
 
 pub mod gmm;
 pub mod matting;
@@ -47,47 +43,79 @@ const GAMMA: f64 = 50.0;
 const PRIOR: f64 = 1.0;
 /// Fixed-point scale of the energies.
 const K: f64 = 16.0;
-const INF: i64 = 1 << 40;
+/// A terminal link no cut can afford, which holds a pixel to its side.
+const UNBREAKABLE: i64 = 1 << 40;
 
-const NB: [(i64, i64, bool); 8] = [
-    (1, 0, true),
-    (0, 1, true),
-    (1, 1, true),
-    (-1, 1, true),
-    (-1, 0, false),
-    (0, -1, false),
-    (-1, -1, false),
-    (1, -1, false),
-];
+/// Steps to the half of the 8 neighbours that come later in raster order. The other half are
+/// these turned around, and [`around`] gives them after these.
+const LATER: [[i64; 2]; 4] = [[1, 0], [0, 1], [1, 1], [-1, 1]];
 
-const COMPONENTS: usize = 5;
-const MAX_SAMPLES: usize = 24_000;
+/// Gaussians in each colour model, and the most colours one is fitted to.
+const MIXTURE: usize = 5;
+const MOST_FITTED: usize = 24_000;
 
-fn beta(img: &[[f32; 3]], free: &[bool], w: usize, h: usize) -> f64 {
-    let (mut s, mut n) = (0.0f64, 0.0f64);
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            if !free[i] {
-                continue;
-            }
-            let c = img[i];
-            for (dx, dy) in [(1usize, 0usize), (0, 1)] {
-                let (nx, ny) = (x + dx, y + dy);
-                if nx < w && ny < h {
-                    let q = img[ny * w + nx];
-                    s += ((c[0] - q[0]).powi(2) + (c[1] - q[1]).powi(2) + (c[2] - q[2]).powi(2))
-                        as f64;
-                    n += 1.0;
-                }
-            }
+/// The neighbours of pixel `i` that are in the `w` by `h` frame, as `(k, j)`: the `k`th step of
+/// [`LATER`] for `k` below 4 and the `(k - 4)`th turned around above, to pixel `j`.
+fn around(i: usize, w: usize, h: usize) -> impl Iterator<Item = (usize, usize)> {
+    let (x, y) = ((i % w) as i64, (i / w) as i64);
+    let steps = LATER.into_iter().chain(LATER.map(|[dx, dy]| [-dx, -dy]));
+    steps.enumerate().filter_map(move |(k, [dx, dy])| {
+        let (to_x, to_y) = (x + dx, y + dy);
+        let inside = (0..w as i64).contains(&to_x) && (0..h as i64).contains(&to_y);
+        inside.then(|| (k, to_y as usize * w + to_x as usize))
+    })
+}
+
+/// Whether pixel `i` is on the frame's edge.
+fn on_border(i: usize, w: usize, h: usize) -> bool {
+    let (x, y) = (i % w, i / w);
+    x == 0 || y == 0 || x + 1 == w || y + 1 == h
+}
+
+/// Squared distance between two colours.
+fn colour_gap(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let squared = a
+        .iter()
+        .zip(b)
+        .map(|(p, q)| (p - q).powi(2))
+        .fold(0.0f32, |sum, v| sum + v);
+    f64::from(squared)
+}
+
+/// The β of the contrast term (Rother et al. 2004): one over twice the mean squared colour gap
+/// between free pixels and their right and lower neighbours.
+fn contrast_scale(img: &[[f32; 3]], free: &[bool], w: usize, h: usize) -> f64 {
+    let (mut gaps, mut pairs) = (0.0f64, 0.0f64);
+    for i in (0..w * h).filter(|i| free[*i]) {
+        let right = (i % w + 1 < w).then_some(i + 1);
+        let below = (i / w + 1 < h).then_some(i + w);
+        for j in [right, below].into_iter().flatten() {
+            gaps += colour_gap(img[i], img[j]);
+            pairs += 1.0;
         }
     }
-    if s <= 1e-12 {
+    if gaps <= 1e-12 {
         1.0
     } else {
-        n / (2.0 * s)
+        pairs / (2.0 * gaps)
     }
+}
+
+/// What labelling a pixel of colour `c` foreground, and background, costs: −log of each model's
+/// density, plus −log of the prior's odds when there is one, weighted.
+fn data_costs(c: [f32; 3], fg: &Gmm, bg: &Gmm, prior: Option<(f32, f64)>) -> (f64, f64) {
+    let (mut on_fg, mut on_bg) = (fg.cost(c), bg.cost(c));
+    if let Some((p, weight)) = prior {
+        let p = f64::from(p).clamp(0.02, 0.98);
+        on_fg -= weight * p.ln();
+        on_bg -= weight * (1.0 - p).ln();
+    }
+    (on_fg, on_bg)
+}
+
+/// An energy in the graph's whole units.
+fn units(energy: f64) -> i64 {
+    (energy * K).round() as i64
 }
 
 /// One min-cut over the `free` pixels; others keep `labels`. `prior`: P(foreground) per pixel
@@ -103,95 +131,75 @@ fn cut(
     bg: &Gmm,
     prior: Option<(&[f32], f64)>,
 ) {
-    let mut idx = vec![u32::MAX; w * h];
-    let mut nodes = vec![];
-    for i in 0..w * h {
-        if free[i] {
-            idx[i] = nodes.len() as u32;
-            nodes.push(i);
-        }
-    }
-    if nodes.is_empty() {
+    let pixels: Vec<usize> = (0..w * h).filter(|i| free[*i]).collect();
+    if pixels.is_empty() {
         return;
     }
-    let b = beta(img, free, w, h);
-    let costs: Vec<(f64, f64)> = nodes
+    let mut node = vec![None; w * h];
+    for (n, i) in pixels.iter().enumerate() {
+        node[*i] = Some(n);
+    }
+    let scale = contrast_scale(img, free, w, h);
+    let data: Vec<(f64, f64)> = pixels
         .par_iter()
-        .map(|&i| {
-            let c = img[i];
-            let (mut cf, mut cb) = (fg.cost(c), bg.cost(c));
-            if let Some((p, wt)) = prior {
-                let pf = (p[i] as f64).clamp(0.02, 0.98);
-                cf += wt * -pf.ln();
-                cb += wt * -(1.0 - pf).ln();
-            }
-            (cf, cb)
-        })
+        .map(|i| data_costs(img[*i], fg, bg, prior.map(|(p, weight)| (p[*i], weight))))
         .collect();
-    let mut g = Graph::new(nodes.len(), nodes.len() * 4);
-    for (n, &i) in nodes.iter().enumerate() {
-        let (x, y) = ((i % w) as i64, (i / w) as i64);
-        let (cf, cb) = costs[n];
-        let m = cf.min(cb);
-        let (mut src, mut snk) = (((cb - m) * K).round() as i64, ((cf - m) * K).round() as i64);
-        match hard[i] {
-            HARD_FG => (src, snk) = (INF, 0),
-            HARD_BG => (src, snk) = (0, INF),
-            _ => {}
+    // A straight neighbour is one away, a diagonal one √2.
+    let reach = |k: usize| {
+        let [dx, dy] = LATER[k % 4];
+        if dx != 0 && dy != 0 {
+            GAMMA / std::f64::consts::SQRT_2
+        } else {
+            GAMMA / 1.0
         }
-        g.add_tweights(n, src, snk);
-        let c = img[i];
-        for (dx, dy, fwd) in NB {
-            let (nx, ny) = (x + dx, y + dy);
-            if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+    };
+    let mut graph = Graph::new(pixels.len(), pixels.len() * 4);
+    for (n, (&i, &(on_fg, on_bg))) in pixels.iter().zip(&data).enumerate() {
+        let (to_source, to_sink) = match hard[i] {
+            HARD_FG => (UNBREAKABLE, 0),
+            HARD_BG => (0, UNBREAKABLE),
+            _ => {
+                let least = on_fg.min(on_bg);
+                (units(on_bg - least), units(on_fg - least))
+            }
+        };
+        graph.add_tweights(n, to_source, to_sink);
+        for (k, j) in around(i, w, h) {
+            let falloff = (-(scale * colour_gap(img[i], img[j]))).exp();
+            let link = (reach(k) * falloff * K).round() as i32;
+            if link <= 0 {
                 continue;
             }
-            let j = ny as usize * w + nx as usize;
-            let q = img[j];
-            let d2 = ((c[0] - q[0]).powi(2) + (c[1] - q[1]).powi(2) + (c[2] - q[2]).powi(2)) as f64;
-            let dist = if dx != 0 && dy != 0 {
-                std::f64::consts::SQRT_2
-            } else {
-                1.0
-            };
-            let wt = ((GAMMA / dist * (-b * d2).exp()) * K).round() as i32;
-            if wt <= 0 {
-                continue;
-            }
-            if idx[j] == u32::MAX {
-                // Fixed neighbour: disagreeing with it costs the edge.
-                if labels[j] != 0 {
-                    g.add_tweights(n, wt as i64, 0);
-                } else {
-                    g.add_tweights(n, 0, wt as i64);
-                }
-            } else if fwd {
-                g.add_edge(n, idx[j] as usize, wt, wt);
+            match node[j] {
+                // A neighbour that stays as it is: differing from it costs the link.
+                None if labels[j] != 0 => graph.add_tweights(n, link.into(), 0),
+                None => graph.add_tweights(n, 0, link.into()),
+                Some(m) if k < LATER.len() => graph.add_edge(n, m, link, link),
+                Some(_) => {}
             }
         }
     }
-    g.maxflow();
-    for (n, &i) in nodes.iter().enumerate() {
-        labels[i] = (g.segment(n) == Segment::Source) as u8;
+    graph.maxflow();
+    for (n, i) in pixels.into_iter().enumerate() {
+        labels[i] = u8::from(graph.segment(n) == Segment::Source);
     }
 }
 
 /// Colour samples of the pixels where `sel` holds.
 fn samples(img: &[[f32; 3]], sel: impl Fn(usize) -> bool) -> Vec<[f32; 3]> {
-    img.iter()
-        .enumerate()
-        .filter(|(i, _)| sel(*i))
-        .map(|(_, c)| *c)
-        .collect()
+    (0..img.len()).filter(|i| sel(*i)).map(|i| img[i]).collect()
 }
 
+/// A colour model for what `labels` has in, and one for what it has out.
 fn fit_models(img: &[[f32; 3]], labels: &[u8]) -> (Gmm, Gmm) {
-    let fg = samples(img, |i| labels[i] != 0);
-    let bg = samples(img, |i| labels[i] == 0);
-    (
-        Gmm::fit(&fg, COMPONENTS, MAX_SAMPLES),
-        Gmm::fit(&bg, COMPONENTS, MAX_SAMPLES),
-    )
+    let [inside, outside] = [true, false].map(|wanted| {
+        Gmm::fit(
+            &samples(img, |i| (labels[i] != 0) == wanted),
+            MIXTURE,
+            MOST_FITTED,
+        )
+    });
+    (inside, outside)
 }
 
 /// Keep the foreground components (8-connected) that touch `seeds`; fill small background
@@ -209,7 +217,7 @@ fn clean(labels: &mut [u8], seeds: &[bool], bg_seeds: &[bool], w: usize, h: usiz
     if (x0, y0, x1, y1) == (0, 0, w, h) {
         return clean_all(labels, seeds, bg_seeds, w, h);
     }
-    let (cw, ch) = (x1 - x0, y1 - y0);
+    let crop_width = x1 - x0;
     fn within<T: Copy>(
         all: &[T],
         w: usize,
@@ -221,112 +229,100 @@ fn clean(labels: &mut [u8], seeds: &[bool], bg_seeds: &[bool], w: usize, h: usiz
         }
         out
     }
-    let around = (x0, y0, x1, y1);
-    let mut inner = within(labels, w, around);
+    let window = (x0, y0, x1, y1);
+    let mut inner = within(labels, w, window);
     clean_all(
         &mut inner,
-        &within(seeds, w, around),
-        &within(bg_seeds, w, around),
-        cw,
-        ch,
+        &within(seeds, w, window),
+        &within(bg_seeds, w, window),
+        crop_width,
+        y1 - y0,
     );
-    for (row, y) in inner.chunks_exact(cw).zip(y0..y1) {
+    for (row, y) in inner.chunks_exact(crop_width).zip(y0..y1) {
         labels[y * w + x0..y * w + x1].copy_from_slice(row);
     }
 }
 
 /// [`clean`], going through every pixel of a `w` by `h` matte.
 fn clean_all(labels: &mut [u8], seeds: &[bool], bg_seeds: &[bool], w: usize, h: usize) {
-    let n = w * h;
-    let mut comp = vec![u32::MAX; n];
-    let mut stack = vec![];
-    let mut fg_area = 0usize;
-    for start in 0..n {
-        if comp[start] != u32::MAX {
+    let mut reached = vec![false; w * h];
+    // Background pieces that touch neither the frame's edge nor a background seed: holes, once
+    // the foreground around them is known to stay.
+    let mut in_hole = vec![false; w * h];
+    let mut holes: Vec<Vec<usize>> = vec![];
+    let mut kept = 0usize;
+    for start in 0..w * h {
+        if reached[start] {
             continue;
         }
-        let lab = labels[start];
-        let id = start as u32;
-        comp[start] = id;
-        stack.push(start);
-        let mut members = vec![];
-        let (mut seeded, mut edge, mut bgs) = (false, false, false);
-        while let Some(i) = stack.pop() {
-            members.push(i);
-            seeded |= seeds[i];
-            bgs |= bg_seeds[i];
-            let (x, y) = ((i % w) as i64, (i / w) as i64);
-            edge |= x == 0 || y == 0 || x == w as i64 - 1 || y == h as i64 - 1;
-            for (dx, dy, _) in NB {
-                let (nx, ny) = (x + dx, y + dy);
-                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                    continue;
-                }
-                let j = ny as usize * w + nx as usize;
-                if comp[j] == u32::MAX && labels[j] == lab {
-                    comp[j] = id;
-                    stack.push(j);
-                }
-            }
-        }
-        if lab != 0 {
-            if seeded {
-                fg_area += members.len();
+        let label = labels[start];
+        let piece = flood(
+            start,
+            |i| around(i, w, h).map(|(_, j)| j),
+            |j| {
+                let joins = !reached[j] && labels[j] == label;
+                reached[j] |= joins;
+                joins
+            },
+        );
+        if label != 0 {
+            if piece.iter().any(|i| seeds[*i]) {
+                kept += piece.len();
             } else {
-                for i in members {
+                for i in piece {
                     labels[i] = 0;
                 }
             }
-        } else if !edge && !bgs {
-            // Remember holes as negative candidates (resolved below once fg_area is known).
-            for i in members {
-                comp[i] = u32::MAX - 1;
+        } else if !piece.iter().any(|i| bg_seeds[*i] || on_border(*i, w, h)) {
+            for i in &piece {
+                in_hole[*i] = true;
             }
+            holes.push(piece);
         }
     }
-    // Fill holes smaller than 2 % of the foreground.
-    let mut seen = vec![false; n];
-    for start in 0..n {
-        if comp[start] != u32::MAX - 1 || seen[start] || labels[start] != 0 {
-            continue;
-        }
-        let mut members = vec![start];
-        seen[start] = true;
-        let mut k = 0;
-        while k < members.len() {
-            let i = members[k];
-            k += 1;
-            let (x, y) = ((i % w) as i64, (i / w) as i64);
-            for (dx, dy, _) in NB {
-                let (nx, ny) = (x + dx, y + dy);
-                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                    continue;
-                }
-                let j = ny as usize * w + nx as usize;
-                if !seen[j] && comp[j] == u32::MAX - 1 && labels[j] == 0 {
-                    seen[j] = true;
-                    members.push(j);
-                }
-            }
-        }
-        // A hole is enclosed by foreground that survived the component filter.
-        let enclosed = members.iter().all(|&i| {
-            let (x, y) = ((i % w) as i64, (i / w) as i64);
-            NB.iter().all(|(dx, dy, _)| {
-                let (nx, ny) = (x + dx, y + dy);
-                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                    return false;
-                }
-                let j = ny as usize * w + nx as usize;
-                labels[j] != 0 || comp[j] == u32::MAX - 1
-            })
+    // Fill those smaller than 2 % of the foreground that are walled in on every side by
+    // foreground, kept or filled.
+    let most = 0.02 * kept as f64;
+    for hole in holes {
+        let walled_in = hole.iter().all(|i| {
+            !on_border(*i, w, h) && around(*i, w, h).all(|(_, j)| labels[j] != 0 || in_hole[j])
         });
-        if enclosed && (members.len() as f64) < 0.02 * fg_area as f64 {
-            for i in members {
+        if walled_in && (hole.len() as f64) < most {
+            for i in hole {
                 labels[i] = 1;
             }
         }
     }
+}
+
+/// The piece grown from `start` to the `neighbours` of what it has, through the pixels `joins` takes
+/// (it marks what it takes, so that none is taken twice).
+fn flood<N: Iterator<Item = usize>>(
+    start: usize,
+    neighbours: impl Fn(usize) -> N,
+    mut joins: impl FnMut(usize) -> bool,
+) -> Vec<usize> {
+    let mut piece = vec![start];
+    joins(start);
+    let mut next = 0;
+    while let Some(&i) = piece.get(next) {
+        next += 1;
+        piece.extend(neighbours(i).filter(|j| joins(*j)));
+    }
+    piece
+}
+
+/// The pixels left, right, above and below pixel `i` that are in the `w` by `h` frame.
+fn beside(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
+    let (x, y) = (i % w, i / w);
+    [
+        (x > 0).then(|| i - 1),
+        (x + 1 < w).then_some(i + 1),
+        (y > 0).then(|| i - w),
+        (y + 1 < h).then_some(i + w),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// What is known of the object on the first frame, in fractions of the frame.
@@ -622,8 +618,8 @@ fn first_matte(picture: &Picture, hints: &Hints) -> Option<(Vec<u8>, Gmm, Gmm)> 
         }
     }
     let (mut fg, mut bg) = (
-        Gmm::fit(&fg_samples, COMPONENTS, MAX_SAMPLES),
-        Gmm::fit(&bg_samples, COMPONENTS, MAX_SAMPLES),
+        Gmm::fit(&fg_samples, MIXTURE, MOST_FITTED),
+        Gmm::fit(&bg_samples, MIXTURE, MOST_FITTED),
     );
     let mut labels: Vec<u8> = if box_only {
         bgs.iter().map(|b| u8::from(!*b)).collect()
@@ -968,39 +964,26 @@ fn next_matte(
 fn edge_of(matte: &[u8], w: usize, h: usize) -> Vec<[f64; 2]> {
     // Its largest piece.
     let mut piece = vec![0u32; w * h];
-    let (mut best, mut best_size, mut next) = (0u32, 0usize, 0u32);
+    let (mut best, mut best_size, mut pieces) = (0u32, 0usize, 0u32);
     for start in 0..w * h {
         if matte[start] == 0 || piece[start] != 0 {
             continue;
         }
-        next += 1;
-        piece[start] = next;
-        let mut stack = vec![start];
-        let mut size = 0;
-        while let Some(i) = stack.pop() {
-            size += 1;
-            let (x, y) = (i % w, i / w);
-            let mut visit = |j: usize| {
-                if matte[j] != 0 && piece[j] == 0 {
-                    piece[j] = next;
-                    stack.push(j);
+        pieces += 1;
+        let size = flood(
+            start,
+            |i| beside(i, w, h),
+            |j| {
+                let joins = matte[j] != 0 && piece[j] == 0;
+                if joins {
+                    piece[j] = pieces;
                 }
-            };
-            if x > 0 {
-                visit(i - 1);
-            }
-            if x + 1 < w {
-                visit(i + 1);
-            }
-            if y > 0 {
-                visit(i - w);
-            }
-            if y + 1 < h {
-                visit(i + w);
-            }
-        }
+                joins
+            },
+        )
+        .len();
         if size > best_size {
-            (best, best_size) = (next, size);
+            (best, best_size) = (pieces, size);
         }
     }
     if best_size == 0 {

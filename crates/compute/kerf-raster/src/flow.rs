@@ -1,13 +1,14 @@
-//! Optical flow on the CPU: block motion fields for tracking ([`block_flow`]) and the dense
-//! flow that makes the frame between two frames of a speed-changed clip ([`interpolate`]).
+//! Motion between two frames, estimated on the CPU: a coarse field of one vector per tile for
+//! the trackers ([`block_flow`]), and the per-pixel flow that synthesises an in-between frame
+//! for retimed footage ([`interpolate`]).
 //!
-//! The block matcher, carried from EffectCraft, is the textbook hierarchical block matcher used
-//! in video coding and frame-rate conversion: build a luma pyramid of both frames; at the
-//! coarsest level, find for each block of frame A the integer displacement into frame B with the
-//! smallest sum of absolute differences (SAD) in a search window; at each finer level, start from
-//! the doubled coarse vectors (and the neighbours' vectors) and refine in a small window; finish
-//! with a sub-pixel parabola fit of the SAD around the best vector and a 3×3 vector median to
-//! remove outliers.
+//! [`block_flow`] is hierarchical block matching, the standard motion search of video coders and
+//! frame-rate converters. Both frames are reduced to luma pyramids. On the smallest level every
+//! tile searches a square neighbourhood for the whole-pixel offset with the least sum of absolute
+//! differences (SAD). Going one level finer, each tile only re-searches one pixel around the
+//! doubled vectors of itself and its four neighbours on the coarser level. At full resolution the
+//! SAD of the two neighbours along each axis gives a parabola whose vertex is the sub-pixel
+//! offset, and a component-wise median over 3 × 3 tiles discards stray vectors.
 
 use rayon::prelude::*;
 
@@ -17,228 +18,254 @@ mod dense;
 
 pub use dense::{interpolate, WIN, WORK_W};
 
-/// A block motion field: one vector per `block × block` tile of frame A (in pixels, A → B).
+/// Tile motion from frame A to frame B: one vector (pixels) per `block × block` tile of A.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Flow {
     pub width: u32,
     pub height: u32,
     pub block: u32,
-    /// Tiles across / down.
+    /// Number of tiles in a row and in a column.
     pub cols: usize,
     pub rows: usize,
     pub v: Vec<[f32; 2]>,
 }
 
+#[inline]
+fn lerp(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
+
 impl Flow {
-    /// The motion at pixel position (x, y), bilinearly interpolated between tile centres.
+    /// Motion at the pixel position `(x, y)`, blended bilinearly from the four nearest tile
+    /// centres (the outermost tiles' vectors hold beyond their centres).
     pub fn at(&self, x: f64, y: f64) -> [f32; 2] {
         if self.v.is_empty() {
             return [0.0; 2];
         }
-        let b = self.block as f64;
-        let fx = (x / b - 0.5).clamp(0.0, (self.cols - 1) as f64);
-        let fy = (y / b - 0.5).clamp(0.0, (self.rows - 1) as f64);
-        let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
-        let (x1, y1) = ((x0 + 1).min(self.cols - 1), (y0 + 1).min(self.rows - 1));
-        let (tx, ty) = ((fx - x0 as f64) as f32, (fy - y0 as f64) as f32);
-        let g = |c: usize, r: usize| self.v[r * self.cols + c];
-        let mut o = [0.0; 2];
-        for i in 0..2 {
-            let top = g(x0, y0)[i] + (g(x1, y0)[i] - g(x0, y0)[i]) * tx;
-            let bot = g(x0, y1)[i] + (g(x1, y1)[i] - g(x0, y1)[i]) * tx;
-            o[i] = top + (bot - top) * ty;
-        }
-        o
+        let size = self.block as f64;
+        let (last_col, last_row) = (self.cols - 1, self.rows - 1);
+        let gx = (x / size - 0.5).clamp(0.0, last_col as f64);
+        let gy = (y / size - 0.5).clamp(0.0, last_row as f64);
+        let (c0, r0) = (gx.floor() as usize, gy.floor() as usize);
+        let (c1, r1) = ((c0 + 1).min(last_col), (r0 + 1).min(last_row));
+        let (fx, fy) = ((gx - c0 as f64) as f32, (gy - r0 as f64) as f32);
+        let tile = |c: usize, r: usize| self.v[c + r * self.cols];
+        let (nw, ne, sw, se) = (tile(c0, r0), tile(c1, r0), tile(c0, r1), tile(c1, r1));
+        [0, 1].map(|k| lerp(lerp(nw[k], ne[k], fx), lerp(sw[k], se[k], fx), fy))
     }
 }
 
-/// A single-channel plane.
-struct Plane {
+/// One level of a luma pyramid.
+struct Luma {
     w: usize,
     h: usize,
-    d: Vec<f32>,
+    v: Vec<f32>,
 }
 
-impl Plane {
-    fn luma(img: &Image) -> Plane {
-        let d = img
+impl Luma {
+    /// Rec. 709 luma of the premultiplied pixels, with a quarter of alpha added so coverage
+    /// edges match even where colours do not.
+    fn of(img: &Image) -> Luma {
+        let v = img
             .pixels()
             .par_iter()
-            .map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2] + 0.25 * p[3])
+            .map(|&[r, g, b, a]| 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.25 * a)
             .collect();
-        Plane {
+        Luma {
             w: img.w,
             h: img.h,
-            d,
+            v,
         }
     }
-    fn half(&self) -> Plane {
-        let (w, h) = ((self.w / 2).max(1), (self.h / 2).max(1));
-        let d = (0..w * h)
+
+    /// Half size (rounded down, at least 1): the mean of each 2 × 2 cell, clamped at the edges.
+    fn halved(&self) -> Luma {
+        let w = (self.w / 2).max(1);
+        let h = (self.h / 2).max(1);
+        let v = (0..w * h)
             .into_par_iter()
             .map(|i| {
-                let (x, y) = (i % w * 2, i / w * 2);
-                let g = |dx: usize, dy: usize| {
-                    self.d[(y + dy).min(self.h - 1) * self.w + (x + dx).min(self.w - 1)]
-                };
-                (g(0, 0) + g(1, 0) + g(0, 1) + g(1, 1)) * 0.25
+                let (x, y) = (2 * (i % w), 2 * (i / w));
+                let (x0, x1) = (x.min(self.w - 1), (x + 1).min(self.w - 1));
+                let row0 = y.min(self.h - 1) * self.w;
+                let row1 = (y + 1).min(self.h - 1) * self.w;
+                (self.v[row0 + x0] + self.v[row0 + x1] + self.v[row1 + x0] + self.v[row1 + x1])
+                    * 0.25
             })
             .collect();
-        Plane { w, h, d }
+        Luma { w, h, v }
     }
+
     #[inline]
-    fn get(&self, x: i64, y: i64) -> f32 {
-        self.d[y.clamp(0, self.h as i64 - 1) as usize * self.w
-            + x.clamp(0, self.w as i64 - 1) as usize]
+    fn clamped(&self, x: i64, y: i64) -> f32 {
+        let col = x.clamp(0, self.w as i64 - 1) as usize;
+        let row = y.clamp(0, self.h as i64 - 1) as usize;
+        self.v[row * self.w + col]
     }
 }
 
-/// SAD of the `bs` block at (bx, by) in `a` against `b` displaced by (dx, dy).
-fn sad(a: &Plane, b: &Plane, bx: i64, by: i64, bs: i64, dx: i64, dy: i64) -> f32 {
-    let mut s = 0.0;
-    for y in by..by + bs {
-        for x in bx..bx + bs {
-            s += (a.get(x, y) - b.get(x + dx, y + dy)).abs();
+/// Sum of absolute differences between the `size`-square block of `a` whose top-left is
+/// `corner` and the same block of `b` moved by `offset`.
+fn block_sad(a: &Luma, b: &Luma, corner: [i64; 2], size: i64, offset: [i64; 2]) -> f32 {
+    let mut total = 0.0f32;
+    for y in corner[1]..corner[1] + size {
+        for x in corner[0]..corner[0] + size {
+            total += (a.clamped(x, y) - b.clamped(x + offset[0], y + offset[1])).abs();
         }
     }
-    s
+    total
 }
 
-/// Block-matching flow from `a` to `b` (same size). `block` is the tile size at full resolution;
-/// `radius` the search range at the coarsest level (motion up to about `radius · 2^levels`).
+/// Tile `(col, row)` moved by each of `offsets`, as flat indices, skipping those off the grid.
+fn neighbours(
+    col: i64,
+    row: i64,
+    cols: usize,
+    rows: usize,
+    offsets: impl IntoIterator<Item = (i64, i64)>,
+) -> impl Iterator<Item = usize> {
+    offsets.into_iter().filter_map(move |(dc, dr)| {
+        let c = usize::try_from(col + dc).ok()?;
+        let r = usize::try_from(row + dr).ok()?;
+        (c < cols && r < rows).then_some(r * cols + c)
+    })
+}
+
+/// Luma pyramids of `a` and `b` (full resolution first), halved while a level still spans at
+/// least four `extent`-sized blocks each way, and at most four levels deep.
+fn pyramids(a: &Image, b: &Image, extent: usize) -> (Vec<Luma>, Vec<Luma>) {
+    let mut pa = vec![Luma::of(a)];
+    let mut pb = vec![Luma::of(b)];
+    while pa.len() < 4 {
+        let Some(last) = pa.last() else { break };
+        if last.w / 2 < extent * 2 || last.h / 2 < extent * 2 {
+            break;
+        }
+        let next_a = last.halved();
+        let next_b = pb.last().map(Luma::halved);
+        pa.push(next_a);
+        pb.extend(next_b);
+    }
+    (pa, pb)
+}
+
+/// Block matching from `a` to `b` (same size). `block` is both the tile size and the matched
+/// block at full resolution; `radius` the search reach on the coarsest level, which covers
+/// motion of roughly `radius · 2^levels` pixels.
 pub fn block_flow(a: &Image, b: &Image, block: u32, radius: i32) -> Flow {
     block_flow_window(a, b, block, block, radius)
 }
 
-/// [`block_flow`] with separate vector spacing and matching window: one vector per
-/// `tile × tile` tile, each matched with the `window × window` block centred on its tile
-/// (Timewarp's Vector Detail and Block Size).
+/// [`block_flow`] with the vector spacing and the matched block chosen apart: a vector for every
+/// `tile × tile` tile, matched with the `window × window` block centred on that tile (as
+/// Timewarp's Vector Detail and Block Size set them).
 pub fn block_flow_window(a: &Image, b: &Image, tile: u32, window: u32, radius: i32) -> Flow {
-    let bs = tile.max(2) as usize;
-    let win = window.max(4) as i64;
-    // Window origin relative to the tile origin.
-    let wo = bs as i64 / 2 - win / 2;
-    let (w, h) = (a.w, a.h);
-    let cols = w.div_ceil(bs).max(1);
-    let rows = h.div_ceil(bs).max(1);
+    let tile = tile.max(2) as usize;
+    let window = window.max(4) as i64;
+    let (cols, rows) = (a.w.div_ceil(tile).max(1), a.h.div_ceil(tile).max(1));
     let mut flow = Flow {
         width: a.width(),
         height: a.height(),
-        block: bs as u32,
+        block: tile as u32,
         cols,
         rows,
         v: vec![[0.0; 2]; cols * rows],
     };
-    if a.w != b.w || a.h != b.h || w < bs || h < bs || (w as i64) < win || (h as i64) < win {
+    let too_small = a.w < tile || a.h < tile || (a.w as i64) < window || (a.h as i64) < window;
+    if (a.w, a.h) != (b.w, b.h) || too_small {
         return flow;
     }
-    // Pyramids (level 0 = full resolution); stop while blocks still fit.
-    let mut pa = vec![Plane::luma(a)];
-    let mut pb = vec![Plane::luma(b)];
-    while pa.len() < 4
-        && pa.last().is_some_and(|p| {
-            p.w / 2 >= (bs as i64).max(win) as usize * 2
-                && p.h / 2 >= (bs as i64).max(win) as usize * 2
-        })
-    {
-        let (na, nb) = (pa.last().map(Plane::half), pb.last().map(Plane::half));
-        pa.extend(na);
-        pb.extend(nb);
-    }
-    let top = pa.len() - 1;
-    // Integer vectors at the current level, per full-resolution tile.
-    let mut cur: Vec<[i64; 2]> = vec![[0, 0]; cols * rows];
-    for level in (0..=top).rev() {
+    let tiles = cols * rows;
+    let grid = |i: usize| ((i % cols) as i64, (i / cols) as i64);
+    // Top-left of tile `i`'s matched block on the full-resolution frame.
+    let shift = tile as i64 / 2 - window / 2;
+    let corner = |i: usize| {
+        let (col, row) = grid(i);
+        [col * tile as i64 + shift, row * tile as i64 + shift]
+    };
+    let (pa, pb) = pyramids(a, b, (tile as i64).max(window) as usize);
+
+    // Whole-pixel search, coarsest level first.
+    let coarsest = pa.len() - 1;
+    let mut found: Vec<[i64; 2]> = vec![[0, 0]; tiles];
+    for level in (0..=coarsest).rev() {
         let (la, lb) = (&pa[level], &pb[level]);
-        let k = 1i64 << level;
-        // The block covers the tile's footprint at this level (at least 4 pixels).
-        let lbs = (win / k).max(4);
-        let r = if level == top { radius as i64 } else { 1 };
-        let prev = cur.clone();
-        cur = (0..cols * rows)
+        let factor = 1i64 << level;
+        let size = (window / factor).max(4);
+        let reach = if level == coarsest { radius as i64 } else { 1 };
+        let coarser = std::mem::take(&mut found);
+        found = (0..tiles)
             .into_par_iter()
             .map(|i| {
-                let (c, rr) = ((i % cols) as i64, (i / cols) as i64);
-                let bx = (c * bs as i64 + wo) / k;
-                let by = (rr * bs as i64 + wo) / k;
-                // Candidates: this tile's and its neighbours' vectors from the coarser level.
-                let mut seeds: Vec<[i64; 2]> = vec![[0, 0]];
-                if level != top {
-                    for (dc, dr) in [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)] {
-                        let (nc, nr) = (c + dc, rr + dr);
-                        if nc >= 0 && nr >= 0 && (nc as usize) < cols && (nr as usize) < rows {
-                            let v = prev[nr as usize * cols + nc as usize];
-                            seeds.push([v[0] * 2, v[1] * 2]);
-                        }
-                    }
+                let full = corner(i);
+                let at = [full[0] / factor, full[1] / factor];
+                let mut starts = vec![[0i64, 0]];
+                if level != coarsest {
+                    let (col, row) = grid(i);
+                    let cross = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)];
+                    starts.extend(
+                        neighbours(col, row, cols, rows, cross).map(|j| coarser[j].map(|d| 2 * d)),
+                    );
                 }
-                seeds.sort_unstable();
-                seeds.dedup();
-                let mut best = ([0i64, 0i64], f32::INFINITY);
-                for s in seeds {
-                    for dy in -r..=r {
-                        for dx in -r..=r {
-                            let d = [s[0] + dx, s[1] + dy];
-                            // A tiny bias towards short vectors breaks ties in flat areas.
-                            let e = sad(la, lb, bx, by, lbs, d[0], d[1])
-                                + 1e-4 * (d[0].abs() + d[1].abs()) as f32;
-                            if e < best.1 {
-                                best = (d, e);
+                starts.sort_unstable();
+                starts.dedup();
+                let mut best = [0i64, 0];
+                let mut best_cost = f32::INFINITY;
+                for start in starts {
+                    for dy in -reach..=reach {
+                        for dx in -reach..=reach {
+                            let d = [start[0] + dx, start[1] + dy];
+                            // Prefer shorter vectors by a hair, so flat areas do not wander.
+                            let length = (d[0].abs() + d[1].abs()) as f32;
+                            let cost = block_sad(la, lb, at, size, d) + 1e-4 * length;
+                            if cost < best_cost {
+                                (best, best_cost) = (d, cost);
                             }
                         }
                     }
                 }
-                best.0
+                best
             })
             .collect();
     }
-    // Sub-pixel refinement (parabola through the SAD of the neighbours) at full resolution.
+
+    // Sub-pixel vertex of the SAD parabola along each axis, on the full-resolution frames.
     let (la, lb) = (&pa[0], &pb[0]);
-    let bsi = bs as i64;
-    let wsi = win;
-    let fine: Vec<[f32; 2]> = (0..cols * rows)
+    let refined: Vec<[f32; 2]> = (0..tiles)
         .into_par_iter()
         .map(|i| {
-            let (bx, by) = ((i % cols) as i64 * bsi + wo, (i / cols) as i64 * bsi + wo);
-            let d = cur[i];
-            let e0 = sad(la, lb, bx, by, wsi, d[0], d[1]);
-            let fit = |em: f32, ep: f32| {
-                let den = em - 2.0 * e0 + ep;
-                // An exact match is exact: the fit would lean toward whichever side matches less.
-                if den > 1e-6 && e0 > 1e-6 {
-                    (0.5 * (em - ep) / den).clamp(-0.5, 0.5)
+            let at = corner(i);
+            let d = found[i];
+            let cost = |ox: i64, oy: i64| block_sad(la, lb, at, window, [d[0] + ox, d[1] + oy]);
+            let centre = cost(0, 0);
+            let vertex = |before: f32, after: f32| {
+                let curvature = before - 2.0 * centre + after;
+                // A perfect match stays put: the parabola would only drift to the worse side.
+                if curvature > 1e-6 && centre > 1e-6 {
+                    (0.5 * (before - after) / curvature).clamp(-0.5, 0.5)
                 } else {
                     0.0
                 }
             };
-            let sx = fit(
-                sad(la, lb, bx, by, wsi, d[0] - 1, d[1]),
-                sad(la, lb, bx, by, wsi, d[0] + 1, d[1]),
-            );
-            let sy = fit(
-                sad(la, lb, bx, by, wsi, d[0], d[1] - 1),
-                sad(la, lb, bx, by, wsi, d[0], d[1] + 1),
-            );
-            [d[0] as f32 + sx, d[1] as f32 + sy]
+            [
+                d[0] as f32 + vertex(cost(-1, 0), cost(1, 0)),
+                d[1] as f32 + vertex(cost(0, -1), cost(0, 1)),
+            ]
         })
         .collect();
-    // 3×3 vector median (component-wise) against outliers.
-    flow.v = (0..cols * rows)
+
+    // Component-wise median of each tile's 3 × 3 neighbourhood.
+    let square: Vec<(i64, i64)> = (-1..=1)
+        .flat_map(|dr| (-1..=1).map(move |dc| (dc, dr)))
+        .collect();
+    flow.v = (0..tiles)
         .into_par_iter()
         .map(|i| {
-            let (c, r) = ((i % cols) as i64, (i / cols) as i64);
-            let mut xs = Vec::with_capacity(9);
-            let mut ys = Vec::with_capacity(9);
-            for dr in -1..=1 {
-                for dc in -1..=1 {
-                    let (nc, nr) = (c + dc, r + dr);
-                    if nc >= 0 && nr >= 0 && (nc as usize) < cols && (nr as usize) < rows {
-                        let v = fine[nr as usize * cols + nc as usize];
-                        xs.push(v[0]);
-                        ys.push(v[1]);
-                    }
-                }
-            }
+            let (col, row) = grid(i);
+            let (mut xs, mut ys): (Vec<f32>, Vec<f32>) =
+                neighbours(col, row, cols, rows, square.iter().copied())
+                    .map(|j| (refined[j][0], refined[j][1]))
+                    .unzip();
             xs.sort_by(f32::total_cmp);
             ys.sort_by(f32::total_cmp);
             [xs[xs.len() / 2], ys[ys.len() / 2]]
@@ -247,15 +274,19 @@ pub fn block_flow_window(a: &Image, b: &Image, tile: u32, window: u32, radius: i
     flow
 }
 
-/// Zero-copy cross-fade of two flat RGBA `f32` buffers: `a·(1 − w) + b·w`.
+/// The cross-fade `a·(1 − w) + b·w` of two flat RGBA `f32` buffers; buffers of different
+/// lengths give the nearer one unchanged.
 pub fn mix_rgba_slices(a: &[f32], b: &[f32], w: f32) -> Vec<f32> {
-    if a.len() != b.len() {
-        return if w < 0.5 { a.to_vec() } else { b.to_vec() };
+    if a.len() == b.len() {
+        a.par_iter()
+            .zip(b)
+            .map(|(&x, &y)| x + (y - x) * w)
+            .collect()
+    } else if w < 0.5 {
+        a.to_vec()
+    } else {
+        b.to_vec()
     }
-    a.par_iter()
-        .zip(b.par_iter())
-        .map(|(&p, &q)| p + (q - p) * w)
-        .collect()
 }
 
 #[cfg(test)]

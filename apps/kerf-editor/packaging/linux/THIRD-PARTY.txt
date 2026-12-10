@@ -20,7 +20,7 @@ Rust crates (compiled into bin/kerf-editor, bin/kerfd, bin/kerf and bin/kerf-mcp
 Inter, JetBrains Mono, Pretendard, IBM Plex, Noto Serif and Nanum Myeongjo (compiled into bin/kerf-editor)
   SIL OFL 1.1. See fonts/.
 
-Code from ArtCraft's EffectCraft and FilmCraft, and the fonts of its text engine
+The fonts of the text engine (Inter, Noto Serif, JetBrains Mono)
   See licenses/NOTICE.
 
 Libraries from Ubuntu (the rest of lib/, if any)

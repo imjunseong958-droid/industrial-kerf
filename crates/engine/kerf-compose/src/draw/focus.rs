@@ -1,9 +1,8 @@
 //! Depth of field for a clip in depth: a gather blur by each pixel's circle of confusion.
 //!
-//! How it is done is carried from EffectCraft's `render/three_d/bokeh.rs`: the picture is blurred at a
-//! few radii spanning those it needs, and each pixel blends the two around its own, so a plane turned
-//! away from the camera goes softer along its length. Kerf's iris is round, with none of EffectCraft's
-//! shapes or highlights. Each clip is blurred alone, before it goes down, so a sharp clip keeps its
+//! The picture is blurred at a few radii spanning those it needs, and each pixel blends the two
+//! around its own, so a plane turned away from the camera goes softer along its length. The iris is
+//! round, with no blade shapes or highlights. Each clip is blurred alone, before it goes down, so a sharp clip keeps its
 //! edges against a soft one behind it. A wide blur gathers at a lower resolution, since it has no
 //! detail to lose, which keeps what a frame costs near constant in the radius. Past the frame's edge a
 //! picture reads as its edge, or a clip that fills the frame would fade towards it. The GPU does the
@@ -24,7 +23,7 @@ const GATHERED_RADIUS: f32 = 4.0;
 pub(super) const MARGIN: (f32, f32) = (1.9, 2.0);
 
 /// The radius in pixels of the circle of confusion at `depth`, from the eye: nothing at the focus,
-/// and approaching `aperture` far away. EffectCraft's `Dof::coc`, halved to a radius.
+/// and approaching `aperture` far away: the thin-lens circle of confusion, halved to a radius.
 pub(super) fn radius_at(depth: f32, focus: f32, aperture: f32, most: f32) -> f32 {
     if !depth.is_finite() || depth <= 0.0 {
         return most;
@@ -33,7 +32,7 @@ pub(super) fn radius_at(depth: f32, focus: f32, aperture: f32, most: f32) -> f32
 }
 
 /// The radii to blur at for those in `radius`: from the least to the most, at no more than
-/// [`LEVEL_RATIO`] apart where [`MOST_LEVELS`] allows. EffectCraft's `blur_levels`, spaced by ratio, as
+/// [`LEVEL_RATIO`] apart where [`MOST_LEVELS`] allows. Spaced by ratio, as
 /// a radius of 2 is further from 1 than one of 40 is from 39.
 pub(super) fn levels(least: f32, most: f32) -> Vec<f32> {
     if most - least < 0.75 {

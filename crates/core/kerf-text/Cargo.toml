@@ -1,6 +1,6 @@
 [package]
 name = "kerf-text"
-description = "Kerf's text engine (from FilmCraft): font database (bundled + system), shaping, bidi, line breaking, paragraph layout and anti-aliased glyph/path rasterisation"
+description = "Kerf's text engine: font database (bundled + system), shaping, bidi, line breaking, paragraph layout and anti-aliased glyph/path rasterisation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

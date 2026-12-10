@@ -14,10 +14,6 @@
     clippy::todo,
     clippy::unreachable
 )]
-#![expect(
-    clippy::needless_range_loop,
-    reason = "carried from EffectCraft, whose pixel loops index several buffers by position"
-)]
 
 pub mod blur;
 pub mod buffer;
@@ -39,13 +35,18 @@ pub type Px = [f32; 4];
 /// Unified premultiplied RGBA `f32` image buffer (alias for [`FrameBuffer`]).
 pub type Image = FrameBuffer;
 
-/// Deterministic per-pixel noise in 0..1.
+/// Deterministic per-pixel noise in 0..1: the coordinates and seed, each multiplied by its own
+/// odd constant, folded together and run through a multiply–xorshift finaliser; the low 24 bits
+/// become the fraction.
 #[inline]
 pub fn hash_noise(x: u32, y: u32, seed: u32) -> f32 {
-    let mut h =
-        x.wrapping_mul(0x8da6_b343) ^ y.wrapping_mul(0xd816_3841) ^ seed.wrapping_mul(0xcb1a_b31f);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0x5bd1_e995);
-    h ^= h >> 15;
-    (h & 0x00ff_ffff) as f32 / 16_777_216.0
+    const KEYS: [u32; 3] = [0x8da6_b343, 0xd816_3841, 0xcb1a_b31f];
+    const SCRAMBLE: u32 = 0x5bd1_e995;
+    let folded = [x, y, seed]
+        .into_iter()
+        .zip(KEYS)
+        .fold(0u32, |acc, (v, key)| acc ^ v.wrapping_mul(key));
+    let spread = (folded ^ (folded >> 13)).wrapping_mul(SCRAMBLE);
+    let low = (spread ^ (spread >> 15)) & 0x00ff_ffff;
+    low as f32 * (1.0 / 16_777_216.0)
 }

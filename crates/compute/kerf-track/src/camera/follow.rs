@@ -1,7 +1,6 @@
 //! Long paths of points through a shot, for a solve to read: corners of detail followed with
 //! Lucas-Kanade and a forward-backward check, a lost one ending its path, and new ones found where the
-//! frame has none, as EffectCraft's `track/src/camtrack/features.rs` does. A frame most of them do not
-//! get to is a cut, and where the shot ends.
+//! frame has none. A frame most of them do not get to is a cut, and where the shot ends.
 
 use crate::planar::corners_inside;
 use crate::pyramid;

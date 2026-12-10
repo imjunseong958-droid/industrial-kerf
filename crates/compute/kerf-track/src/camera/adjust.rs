@@ -1,7 +1,7 @@
 //! Bundle adjustment: Levenberg-Marquardt over cameras and points, with the Schur complement taking
 //! the points out of the normal equations (Triggs et al., "Bundle Adjustment: A Modern Synthesis",
 //! 2000; Hartley & Zisserman, Appendix 6), and a Huber loss so that what does not fit pulls only so
-//! hard. EffectCraft's `track/src/camtrack/bundle.rs`, with no lens distortion.
+//! hard. Lens distortion is not modelled.
 //!
 //! A camera turns by small rotations from where it is, and all cameras share one focal length when it
 //! is let go, or have one each for a lens that zooms, adjusted by how much it grows.

@@ -1,5 +1,4 @@
-//! A clip's masks as coverage, carried from FilmCraft's renderer
-//! (`mask.rs`).
+//! A clip's masks as coverage: how much of each pixel an outline covers.
 //!
 //! Each outline is flattened to a polygon in the pixels it is drawn at. For
 //! a pixel center the signed distance `d` to the polygon (positive inside)
@@ -169,11 +168,13 @@ fn combine(mode: MaskMode, kept: f32, covered: f32) -> f32 {
 
 /// The falloff of a signed, expanded distance for a feather width.
 #[inline]
-fn falloff(s: f32, feather: f32) -> f32 {
-    let w = feather.max(1.0);
-    let u = (s / w + 0.5).clamp(0.0, 1.0);
-    let smooth = u * u * (3.0 - 2.0 * u);
-    u + (smooth - u) * feather.min(1.0)
+fn falloff(signed: f32, feather: f32) -> f32 {
+    let width = feather.max(1.0);
+    let ramp = (signed / width + 0.5).clamp(0.0, 1.0);
+    // A feather under a pixel wide eases from the plain ramp towards the Hermite curve.
+    let hermite = ramp * ramp * (3.0 - 2.0 * ramp);
+    let eased = feather.min(1.0);
+    ramp + (hermite - ramp) * eased
 }
 
 /// How far from the edge coverage stops changing.
@@ -186,16 +187,16 @@ fn band(mask: &FlatMask) -> f32 {
 /// that is, from 0 to 1.
 #[inline]
 fn segment_distance2(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> (f32, f32) {
-    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let (qx, qy) = (px - a[0], py - a[1]);
-    let length2 = dx * dx + dy * dy;
-    let t = if length2 > 0.0 {
-        ((qx * dx + qy * dy) / length2).clamp(0.0, 1.0)
-    } else {
-        0.0
+    let edge = [b[0] - a[0], b[1] - a[1]];
+    let from_a = [px - a[0], py - a[1]];
+    let edge_len2 = edge[0] * edge[0] + edge[1] * edge[1];
+    // A segment of no length is its start point.
+    let along = match edge_len2 > 0.0 {
+        true => ((from_a[0] * edge[0] + from_a[1] * edge[1]) / edge_len2).clamp(0.0, 1.0),
+        false => 0.0,
     };
-    let (ex, ey) = (qx - dx * t, qy - dy * t);
-    (ex * ex + ey * ey, t)
+    let off = [from_a[0] - edge[0] * along, from_a[1] - edge[1] * along];
+    (off[0] * off[0] + off[1] * off[1], along)
 }
 
 /// An edge of an outline near a row: from `a` to `b`, near what lies from `left` to `right`, starting

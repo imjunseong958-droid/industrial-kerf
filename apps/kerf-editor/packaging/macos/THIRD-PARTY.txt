@@ -24,5 +24,5 @@ The other libraries in Contents/Frameworks
 Inter, JetBrains Mono, Pretendard, IBM Plex, Noto Serif and Nanum Myeongjo (compiled into kerf-editor)
   SIL OFL 1.1. See fonts/.
 
-Code from ArtCraft's EffectCraft and FilmCraft, and the fonts of its text engine
+The fonts of the text engine (Inter, Noto Serif, JetBrains Mono)
   See licenses/NOTICE.

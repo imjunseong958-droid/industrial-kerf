@@ -1,7 +1,12 @@
-// Kerf's drawing on the GPU: the arithmetic of `kerf_draw::image`, `kerf_draw::blend`, and
-// `kerf_draw::color`, the CPU reference, on premultiplied linear-light RGBA f32. Each kernel reads
-// `src` (and `aux`) and writes `dst`. The blend modes and the dissolve pattern are carried from
-// FilmCraft's GPU compositor (`composite.wgsl`).
+// Kerf's picture kernels: the GPU side of `kerf_draw::image`, `kerf_draw::blend` and
+// `kerf_draw::color`, which stay the reference these must agree with. Pictures are premultiplied
+// linear-light RGBA f32. Every kernel reads `src` (and, where it needs a second picture, `aux`)
+// and writes `dst`. Blend modes follow the W3C Compositing and Blending Level 1 definitions,
+// applied to sRGB-encoded straight colour.
+
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(3) var aux: texture_2d<f32>;
+@group(0) @binding(2) var dst: texture_storage_2d<rgba32float, write>;
 
 struct U {
     a: vec4<u32>,   // blend mode, the picture's transparency counts, roi origin x, roi origin y
@@ -14,18 +19,19 @@ struct U {
 };
 
 @group(0) @binding(0) var<uniform> u: U;
-@group(0) @binding(1) var src: texture_2d<f32>;
-@group(0) @binding(2) var dst: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(3) var aux: texture_2d<f32>;
 
-fn srgb_to_linear(v: vec3<f32>) -> vec3<f32> {
-    let hi = pow((max(v, vec3(0.0)) + 0.055) / 1.055, vec3(2.4));
-    return select(hi, v / 12.92, v <= vec3(0.04045));
+// The sRGB transfer curve (IEC 61966-2-1): encoded values to linear light ...
+fn decode_srgb(e: vec3<f32>) -> vec3<f32> {
+    let toe = e / 12.92;
+    let curve = pow((max(e, vec3(0.0)) + 0.055) / 1.055, vec3(2.4));
+    return select(curve, toe, e <= vec3(0.04045));
 }
 
-fn linear_to_srgb(v: vec3<f32>) -> vec3<f32> {
-    let hi = 1.055 * pow(max(v, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
-    return select(hi, v * 12.92, v <= vec3(0.0031308));
+// ... and back.
+fn encode_srgb(l: vec3<f32>) -> vec3<f32> {
+    let toe = l * 12.92;
+    let curve = 1.055 * pow(max(l, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055;
+    return select(curve, toe, l <= vec3(0.0031308));
 }
 
 fn inside(id: vec3<u32>) -> bool {
@@ -37,10 +43,10 @@ fn inside(id: vec3<u32>) -> bool {
 @compute @workgroup_size(16, 16)
 fn decode(@builtin(global_invocation_id) id: vec3<u32>) {
     if !inside(id) { return; }
-    let p = vec2<i32>(id.xy);
-    let c = textureLoad(src, p, 0);
-    let a = select(1.0, c.a, u.a.y != 0u);
-    textureStore(dst, p, vec4(srgb_to_linear(c.rgb) * a, a));
+    let at = vec2<i32>(id.xy);
+    let encoded = textureLoad(src, at, 0);
+    let alpha = select(1.0, encoded.a, u.a.y != 0u);
+    textureStore(dst, at, vec4(decode_srgb(encoded.rgb) * alpha, alpha));
 }
 
 // A picture of one color.
@@ -54,12 +60,12 @@ fn fill(@builtin(global_invocation_id) id: vec3<u32>) {
 @compute @workgroup_size(16, 16)
 fn halve(@builtin(global_invocation_id) id: vec3<u32>) {
     if !inside(id) { return; }
-    let p = vec2<i32>(id.xy) * 2;
+    let corner = vec2<i32>(id.xy) * 2;
     let last = vec2<i32>(textureDimensions(src)) - 1;
-    let a = textureLoad(src, min(p, last), 0);
-    let b = textureLoad(src, min(p + vec2(1, 0), last), 0);
-    let c = textureLoad(src, min(p + vec2(0, 1), last), 0);
-    let d = textureLoad(src, min(p + vec2(1, 1), last), 0);
+    let a = textureLoad(src, min(corner, last), 0);
+    let b = textureLoad(src, min(corner + vec2(1, 0), last), 0);
+    let c = textureLoad(src, min(corner + vec2(0, 1), last), 0);
+    let d = textureLoad(src, min(corner + vec2(1, 1), last), 0);
     textureStore(dst, vec2<i32>(id.xy), (a + b + c + d) * 0.25);
 }
 
@@ -83,152 +89,188 @@ fn edge(distance: f32, scale: f32) -> f32 {
     return clamp(distance / scale + 0.5, 0.0, 1.0);
 }
 
-// 32-bit multiply with the high word.
-fn mul32(a: u32, b: u32) -> vec2<u32> {
-    let a0 = a & 0xffffu;
-    let a1 = a >> 16u;
-    let b0 = b & 0xffffu;
-    let b1 = b >> 16u;
-    let p00 = a0 * b0;
-    let p01 = a0 * b1;
-    let p10 = a1 * b0;
-    let p11 = a1 * b1;
-    let mid = (p00 >> 16u) + (p01 & 0xffffu) + (p10 & 0xffffu);
-    return vec2((mid << 16u) | (p00 & 0xffffu), p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u));
+// ---------------------------------------------------------------------------------------------
+// Dissolve's pattern: the same hash as the CPU's (`blend.rs`), a 64-bit multiply–xorshift mix of
+// the pixel's column and row. WGSL has no 64-bit integers, so a 64-bit value is a pair of words
+// `(low, high)`.
+
+// The upper word of the full 64-bit product of two words, from their 16-bit halves.
+fn product_high(a: u32, b: u32) -> u32 {
+    let al = a & 0xffffu;
+    let ah = a >> 16u;
+    let bl = b & 0xffffu;
+    let bh = b >> 16u;
+    let cross_ab = ah * bl;
+    let cross_ba = al * bh;
+    let carry = ((al * bl) >> 16u) + (cross_ab & 0xffffu) + (cross_ba & 0xffffu);
+    return ah * bh + (cross_ab >> 16u) + (cross_ba >> 16u) + (carry >> 16u);
 }
 
-// Wrapping 64-bit multiply.
-fn mul64(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
-    let p = mul32(a.x, b.x);
-    return vec2(p.x, p.y + a.x * b.y + a.y * b.x);
+// `a · k` modulo 2^64.
+fn times(a: vec2<u32>, k: vec2<u32>) -> vec2<u32> {
+    let high = product_high(a.x, k.x) + a.x * k.y + a.y * k.x;
+    return vec2(a.x * k.x, high);
 }
 
-// 64-bit shift right by 0 < n < 32.
-fn shr64(a: vec2<u32>, n: u32) -> vec2<u32> {
-    return vec2((a.x >> n) | (a.y << (32u - n)), a.y >> n);
+// `h ^ (h >> n)` for 0 < n < 32.
+fn fold_down(h: vec2<u32>, n: u32) -> vec2<u32> {
+    let shifted = vec2((h.x >> n) | (h.y << (32u - n)), h.y >> n);
+    return h ^ shifted;
 }
 
-fn hash2(x: u32, y: u32) -> f32 {
-    var h = mul64(vec2(x, 0u), vec2(0x7F4A7C15u, 0x9E3779B9u)) ^ mul64(vec2(y, 0u), vec2(0x27D4EB4Fu, 0xC2B2AE3Du));
-    h = h ^ shr64(h, 31u);
-    h = mul64(h, vec2(0x1CE4E5B9u, 0xBF58476Du));
-    h = h ^ shr64(h, 29u);
-    return f32(h.y >> 8u) / 16777216.0;
+// A fraction in [0, 1) for the pixel at `at`: Dissolve keeps a pixel when it is under the alpha.
+fn dissolve_threshold(at: vec2<u32>) -> f32 {
+    let column = times(vec2(at.x, 0u), vec2(0x7F4A7C15u, 0x9E3779B9u));
+    let row = times(vec2(at.y, 0u), vec2(0x27D4EB4Fu, 0xC2B2AE3Du));
+    let mixed = fold_down(times(fold_down(column ^ row, 31u), vec2(0x1CE4E5B9u, 0xBF58476Du)), 29u);
+    // The top 24 bits of the 64.
+    return f32(mixed.y >> 8u) * (1.0 / 16777216.0);
 }
 
-fn screen(b: f32, s: f32) -> f32 { return b + s - b * s; }
+// ---------------------------------------------------------------------------------------------
+// Blend modes, B(Cb, Cs) of the W3C spec, on all three channels at once: `cb` is the backdrop,
+// `cs` the source, both straight sRGB-encoded colour. Branches of the separable modes are taken
+// per channel with `select`.
 
-fn color_burn(b: f32, s: f32) -> f32 {
-    if b >= 1.0 { return 1.0; }
-    if s <= 0.0 { return 0.0; }
-    return 1.0 - min((1.0 - b) / s, 1.0);
+fn screen_of(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    return cb + cs - cb * cs;
 }
 
-fn color_dodge(b: f32, s: f32) -> f32 {
-    if b <= 0.0 { return 0.0; }
-    if s >= 1.0 { return 1.0; }
-    return min(b / (1.0 - s), 1.0);
+fn burn_of(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    let general = 1.0 - min((1.0 - cb) / cs, vec3(1.0));
+    let no_source = select(general, vec3(0.0), cs <= vec3(0.0));
+    return select(no_source, vec3(1.0), cb >= vec3(1.0));
 }
 
-fn hard_light(b: f32, s: f32) -> f32 {
-    if s <= 0.5 { return b * 2.0 * s; }
-    return screen(b, 2.0 * s - 1.0);
+fn dodge_of(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    let general = min(cb / (1.0 - cs), vec3(1.0));
+    let full_source = select(general, vec3(1.0), cs >= vec3(1.0));
+    return select(full_source, vec3(0.0), cb <= vec3(0.0));
 }
 
-fn vivid_light(b: f32, s: f32) -> f32 {
-    if s <= 0.5 { return color_burn(b, 2.0 * s); }
-    return color_dodge(b, 2.0 * s - 1.0);
+fn hard_light_of(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    let low = cs <= vec3(0.5);
+    return select(screen_of(cb, 2.0 * cs - 1.0), cb * 2.0 * cs, low);
 }
 
-fn sep(mode: u32, b: f32, s: f32) -> f32 {
+fn soft_light_of(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    let darkened = cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+    let ramp = select(sqrt(cb), ((16.0 * cb - 12.0) * cb + 4.0) * cb, cb <= vec3(0.25));
+    let lightened = cb + (2.0 * cs - 1.0) * (ramp - cb);
+    return select(lightened, darkened, cs <= vec3(0.5));
+}
+
+fn vivid_light_of(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    return select(dodge_of(cb, 2.0 * cs - 1.0), burn_of(cb, 2.0 * cs), cs <= vec3(0.5));
+}
+
+fn pin_light_of(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    return select(max(cb, 2.0 * cs - 1.0), min(cb, 2.0 * cs), cs <= vec3(0.5));
+}
+
+fn divide_of(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    return select(min(cb / cs, vec3(1.0)), vec3(1.0), cs <= vec3(0.0));
+}
+
+// Rec. 601 luma weights, as the spec's Lum.
+fn luma(c: vec3<f32>) -> f32 {
+    return 0.3 * c.r + 0.59 * c.g + 0.11 * c.b;
+}
+
+fn largest(c: vec3<f32>) -> f32 {
+    return max(max(c.r, c.g), c.b);
+}
+
+fn smallest(c: vec3<f32>) -> f32 {
+    return min(min(c.r, c.g), c.b);
+}
+
+// The spec's ClipColor: pull a colour back into [0, 1] towards its own luma.
+fn into_gamut(c: vec3<f32>) -> vec3<f32> {
+    let l = luma(c);
+    let low = smallest(c);
+    let high = largest(c);
+    var out = c;
+    if low < 0.0 {
+        out = l + (out - l) * l / max(l - low, 1e-6);
+    }
+    if high > 1.0 {
+        out = l + (out - l) * (1.0 - l) / max(high - l, 1e-6);
+    }
+    return out;
+}
+
+// SetLum.
+fn with_luma(c: vec3<f32>, l: f32) -> vec3<f32> {
+    return into_gamut(c + (l - luma(c)));
+}
+
+// SetSat: the colour's range of channels rescaled to `s`.
+fn with_range(c: vec3<f32>, s: f32) -> vec3<f32> {
+    let high = largest(c);
+    let low = smallest(c);
+    if high - low <= 1e-6 {
+        return vec3(0.0);
+    }
+    return (c - low) * s / (high - low);
+}
+
+// B(cb, cs) for `mode`, numbered as `kerf_draw::blend::Blend`: 0 Normal, 1 Dissolve, 2 Darken,
+// 3 Multiply, 4 Color Burn, 5 Linear Burn, 6 Darker Color, 7 Lighten, 8 Screen, 9 Color Dodge,
+// 10 Linear Dodge (Add), 11 Lighter Color, 12 Overlay, 13 Soft Light, 14 Hard Light,
+// 15 Vivid Light, 16 Linear Light, 17 Pin Light, 18 Hard Mix, 19 Difference, 20 Exclusion,
+// 21 Subtract, 22 Divide, 23 Hue, 24 Saturation, 25 Color, 26 Luminosity.
+fn blend_function(mode: u32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
     switch mode {
-        case 2u: { return min(b, s); }                       // Darken
-        case 3u: { return b * s; }                           // Multiply
-        case 4u: { return color_burn(b, s); }
-        case 5u: { return max(b + s - 1.0, 0.0); }           // Linear Burn
-        case 7u: { return max(b, s); }                       // Lighten
-        case 8u: { return screen(b, s); }
-        case 9u: { return color_dodge(b, s); }
-        case 10u: { return min(b + s, 1.0); }                // Linear Dodge (Add)
-        case 12u: { return hard_light(s, b); }               // Overlay
-        case 13u: {                                          // Soft Light
-            if s <= 0.5 { return b - (1.0 - 2.0 * s) * b * (1.0 - b); }
-            var d = sqrt(b);
-            if b <= 0.25 { d = ((16.0 * b - 12.0) * b + 4.0) * b; }
-            return b + (2.0 * s - 1.0) * (d - b);
-        }
-        case 14u: { return hard_light(b, s); }
-        case 15u: { return vivid_light(b, s); }
-        case 16u: { return clamp(b + 2.0 * s - 1.0, 0.0, 1.0); } // Linear Light
-        case 17u: {                                          // Pin Light
-            if s <= 0.5 { return min(b, 2.0 * s); }
-            return max(b, 2.0 * s - 1.0);
-        }
-        case 18u: { return select(0.0, 1.0, vivid_light(b, s) >= 0.5); } // Hard Mix
-        case 19u: { return abs(b - s); }                     // Difference
-        case 20u: { return b + s - 2.0 * b * s; }            // Exclusion
-        case 21u: { return max(b - s, 0.0); }                // Subtract
-        case 22u: {                                          // Divide
-            if s <= 0.0 { return 1.0; }
-            return min(b / s, 1.0);
-        }
-        default: { return s; }
+        case 2u: { return min(cb, cs); }
+        case 3u: { return cb * cs; }
+        case 4u: { return burn_of(cb, cs); }
+        case 5u: { return max(cb + cs - 1.0, vec3(0.0)); }
+        case 6u: { return select(cb, cs, luma(cs) < luma(cb)); }
+        case 7u: { return max(cb, cs); }
+        case 8u: { return screen_of(cb, cs); }
+        case 9u: { return dodge_of(cb, cs); }
+        case 10u: { return min(cb + cs, vec3(1.0)); }
+        case 11u: { return select(cb, cs, luma(cs) > luma(cb)); }
+        case 12u: { return hard_light_of(cs, cb); }
+        case 13u: { return soft_light_of(cb, cs); }
+        case 14u: { return hard_light_of(cb, cs); }
+        case 15u: { return vivid_light_of(cb, cs); }
+        case 16u: { return clamp(cb + 2.0 * cs - 1.0, vec3(0.0), vec3(1.0)); }
+        case 17u: { return pin_light_of(cb, cs); }
+        case 18u: { return select(vec3(0.0), vec3(1.0), vivid_light_of(cb, cs) >= vec3(0.5)); }
+        case 19u: { return abs(cb - cs); }
+        case 20u: { return cb + cs - 2.0 * cb * cs; }
+        case 21u: { return max(cb - cs, vec3(0.0)); }
+        case 22u: { return divide_of(cb, cs); }
+        case 23u: { return with_luma(with_range(cs, largest(cb) - smallest(cb)), luma(cb)); }
+        case 24u: { return with_luma(with_range(cb, largest(cs) - smallest(cs)), luma(cb)); }
+        case 25u: { return with_luma(cs, luma(cb)); }
+        case 26u: { return with_luma(cb, luma(cs)); }
+        default: { return cs; }
     }
 }
 
-fn lum(c: vec3<f32>) -> f32 { return 0.3 * c.r + 0.59 * c.g + 0.11 * c.b; }
-
-fn clip_color(c: vec3<f32>) -> vec3<f32> {
-    let l = lum(c);
-    let n = min(min(c.r, c.g), c.b);
-    let x = max(max(c.r, c.g), c.b);
-    var o = c;
-    if n < 0.0 { o = l + (o - l) * l / max(l - n, 1e-6); }
-    if x > 1.0 { o = l + (o - l) * (1.0 - l) / max(x - l, 1e-6); }
-    return o;
-}
-
-fn set_lum(c: vec3<f32>, l: f32) -> vec3<f32> { return clip_color(c + (l - lum(c))); }
-
-fn sat(c: vec3<f32>) -> f32 { return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b); }
-
-fn set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
-    let mx = max(max(c.r, c.g), c.b);
-    let mn = min(min(c.r, c.g), c.b);
-    if mx - mn <= 1e-6 { return vec3(0.0); }
-    return (c - mn) * s / (mx - mn);
-}
-
-fn blend_rgb(mode: u32, b: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
-    switch mode {
-        case 23u: { return set_lum(set_sat(s, sat(b)), lum(b)); } // Hue
-        case 24u: { return set_lum(set_sat(b, sat(s)), lum(b)); } // Saturation
-        case 25u: { return set_lum(s, lum(b)); }                  // Color
-        case 26u: { return set_lum(b, lum(s)); }                  // Luminosity
-        case 6u: { return select(b, s, lum(s) < lum(b)); }        // Darker Color
-        case 11u: { return select(b, s, lum(s) > lum(b)); }       // Lighter Color
-        default: { return vec3(sep(mode, b.r, s.r), sep(mode, b.g, s.g), sep(mode, b.b, s.b)); }
-    }
-}
-
-// Mix the premultiplied color `color` into `d` at `id` (`blend::mix`).
+// The premultiplied colour `color` laid over the pixel `d` at `id` in `mode` (`blend::mix`).
 fn mix(d: vec4<f32>, color: vec4<f32>, id: vec2<u32>, mode: u32) -> vec4<f32> {
-    var sp = color;
-    var sa = sp.a;
-    if sa <= 0.0 { return d; }
+    if color.a <= 0.0 { return d; }
+    var over = color;
     if mode == 1u {
-        if hash2(id.x, id.y) >= sa { return d; }
-        sp = vec4(sp.rgb / sa, 1.0);
-        sa = 1.0;
+        // Dissolve: all of the colour or none of it, kept with the probability of its alpha.
+        if dissolve_threshold(id) >= color.a { return d; }
+        over = vec4(color.rgb / color.a, 1.0);
     }
+    let sa = over.a;
     let da = d.a;
     if mode <= 1u || da <= 0.0 {
-        return sp + d * (1.0 - sa);
+        return over + d * (1.0 - sa);
     }
-    let cs = linear_to_srgb(sp.rgb / sa);
-    let cb = linear_to_srgb(d.rgb / da);
-    let mixed = srgb_to_linear(clamp(blend_rgb(mode, cb, cs), vec3(0.0), vec3(1.0)));
-    return vec4(sp.rgb * (1.0 - da) + d.rgb * (1.0 - sa) + sa * da * mixed, sa + da - sa * da);
+    let cs = encode_srgb(over.rgb / sa);
+    let cb = encode_srgb(d.rgb / da);
+    let blended = decode_srgb(clamp(blend_function(mode, cb, cs), vec3(0.0), vec3(1.0)));
+    // Source only, backdrop only, and both: the premultiplied general compositing formula.
+    let rgb = over.rgb * (1.0 - da) + d.rgb * (1.0 - sa) + sa * da * blended;
+    return vec4(rgb, sa + da - sa * da);
 }
 
 // `aux` placed over `src` (`blend::composite_placed`, `Placement::sample`).

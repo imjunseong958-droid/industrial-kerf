@@ -1,90 +1,113 @@
-//! Optional craft-fonts build input (see storytold/craft-fonts `docs/integration.md` and
-//! craftrules `standards/fonts.md`).
+//! Writes `CRAFT_FONTS`, the fonts of an optional craft-fonts checkout (storytold/craft-fonts
+//! `docs/integration.md`; craftrules `standards/fonts.md`).
 //!
-//! With `CRAFT_FONTS_DIR=<absolute path of a craft-fonts checkout>` (a relative path resolves from
-//! `crates/core/kerf-text`) this embeds every font listed in its
-//! `fonts/manifest.txt` as [`CRAFT_FONTS`](crate::fonts::CRAFT_FONTS); unset, `CRAFT_FONTS` is
-//! empty and nothing else changes. A `CRAFT_FONTS_DIR` that is not a checkout is a warning, or an
-//! error with `CRAFT_FONTS_REQUIRED=1` (release builds), which also makes an unset or empty
-//! `CRAFT_FONTS_DIR` an error.
+//! `CRAFT_FONTS_DIR` names the checkout, best as an absolute path (a relative one is taken from
+//! `crates/core/kerf-text`). Each font its `fonts/manifest.txt` lists is embedded as a
+//! [`CraftFont`](crate::fonts::CraftFont) in [`CRAFT_FONTS`](crate::fonts::CRAFT_FONTS). Without
+//! it the list is empty and the build is otherwise the same. A directory that is not a checkout
+//! gives a warning; with `CRAFT_FONTS_REQUIRED=1`, as release builds set, it is an error, and so is
+//! leaving `CRAFT_FONTS_DIR` unset or empty.
 //!
-//! Native builds embed every font. The web (wasm32) build embeds only the UI font (BIZ UDPGothic
-//! Regular, ~4.5 MB) to stay under the web size budget (Cloudflare serves files up to 25 MiB).
-//! Only the local directory is read: no network.
+//! A web (wasm32) build embeds only the UI font, BIZ UDPGothic Regular (about 4.5 MB), to keep
+//! within the web size budget (Cloudflare serves files of at most 25 MiB); native builds embed
+//! them all. Nothing but the local directory is read.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+const DIR_VAR: &str = "CRAFT_FONTS_DIR";
+const REQUIRED_VAR: &str = "CRAFT_FONTS_REQUIRED";
+/// The one font the web build embeds, as `(family, style)`.
+const WEB_FONT: (&str, &str) = ("BIZ UDPGothic", "Regular");
+
+fn cargo(directive: &str, value: impl std::fmt::Display) {
+    println!("cargo::{directive}={value}");
+}
 
 fn main() {
-    println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rerun-if-env-changed=CRAFT_FONTS_DIR");
-    println!("cargo::rerun-if-env-changed=CRAFT_FONTS_REQUIRED");
-    let required = std::env::var_os("CRAFT_FONTS_REQUIRED").is_some_and(|v| v == "1");
-    let mut src = String::from("pub static CRAFT_FONTS: &[CraftFont] = &[\n");
-    match std::env::var_os("CRAFT_FONTS_DIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-    {
-        Some(dir) => match craft_fonts(&dir) {
-            Ok(entries) => src.push_str(&entries),
-            Err(e) if required => println!("cargo::error=CRAFT_FONTS_DIR={}: {e}", dir.display()),
-            Err(e) => println!(
-                "cargo::warning=building without craft-fonts: CRAFT_FONTS_DIR={}: {e}",
-                dir.display()
-            ),
-        },
-        None if required => {
-            println!("cargo::error=CRAFT_FONTS_REQUIRED=1 but CRAFT_FONTS_DIR is unset or empty: point it at a craft-fonts checkout (absolute path)");
-        }
-        None => {}
+    cargo("rerun-if-changed", "build.rs");
+    for var in [DIR_VAR, REQUIRED_VAR] {
+        cargo("rerun-if-env-changed", var);
     }
-    src.push_str("];\n");
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap_or_default()).join("craft_fonts.rs");
-    if let Err(e) = std::fs::write(&out, src) {
-        println!("cargo::error=writing {}: {e}", out.display());
+    let strict = std::env::var_os(REQUIRED_VAR).is_some_and(|v| v == "1");
+    let dir = std::env::var_os(DIR_VAR)
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from);
+    let entries = match &dir {
+        None => {
+            if strict {
+                cargo(
+                    "error",
+                    format_args!(
+                        "{REQUIRED_VAR}=1 but {DIR_VAR} is unset or empty: point it at a \
+                         craft-fonts checkout (absolute path)"
+                    ),
+                );
+            }
+            String::new()
+        }
+        Some(dir) => manifest_entries(dir).unwrap_or_else(|why| {
+            let shown = dir.display();
+            if strict {
+                cargo("error", format_args!("{DIR_VAR}={shown}: {why}"));
+            } else {
+                let msg = format_args!("building without craft-fonts: {DIR_VAR}={shown}: {why}");
+                cargo("warning", msg);
+            }
+            String::new()
+        }),
+    };
+    let generated = format!("pub static CRAFT_FONTS: &[CraftFont] = &[\n{entries}];\n");
+    let target = Path::new(&std::env::var_os("OUT_DIR").unwrap_or_default()).join("craft_fonts.rs");
+    if let Err(e) = std::fs::write(&target, generated) {
+        cargo("error", format_args!("writing {}: {e}", target.display()));
     }
 }
 
-/// One `CraftFont { .. }` initialiser per manifest line.
-fn craft_fonts(dir: &std::path::Path) -> Result<String, String> {
+/// The `CraftFont { .. }` initialisers for the fonts `dir`'s manifest lists, one line each. Each
+/// manifest line reads `family | style | file | scripts[ | ...]`; blank lines and `#` comments
+/// are skipped.
+fn manifest_entries(dir: &Path) -> Result<String, String> {
     let manifest = dir.join("fonts/manifest.txt");
-    println!("cargo::rerun-if-changed={}", manifest.display());
-    let text =
+    cargo("rerun-if-changed", manifest.display());
+    let listing =
         std::fs::read_to_string(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
-    let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32");
-    let mut out = String::new();
-    for line in text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-    {
-        let f: Vec<&str> = line.split(" | ").map(str::trim).collect();
-        let [family, style, file, scripts, ..] = f.as_slice() else {
-            return Err(format!("malformed manifest line: {line}"));
-        };
-        if wasm && !(*family == "BIZ UDPGothic" && *style == "Regular") {
+    let web = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "wasm32");
+    let mut code = String::new();
+    for entry in listing.lines().map(str::trim) {
+        if entry.is_empty() || entry.starts_with('#') {
             continue;
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "only include_bytes! and cargo read this path, and both take a verbatim one"
-        )]
-        let path = dir
-            .join(file)
-            .canonicalize()
-            .map_err(|e| format!("{file}: {e}"))?;
-        println!("cargo::rerun-if-changed={}", path.display());
-        let scripts: Vec<String> = scripts
+        let fields: Vec<&str> = entry.split(" | ").map(str::trim).collect();
+        let &[family, style, file, scripts, ..] = fields.as_slice() else {
+            return Err(format!("malformed manifest line: {entry}"));
+        };
+        if web && (family, style) != WEB_FONT {
+            continue;
+        }
+        let path = font_path(dir, file)?;
+        cargo("rerun-if-changed", path.display());
+        let script_list = scripts
             .split(',')
             .map(|s| format!("{:?}", s.trim()))
-            .collect();
-        // Writing to a String cannot fail.
+            .collect::<Vec<_>>()
+            .join(", ");
+        let bytes = format!("include_bytes!({:?})", path.display().to_string());
+        // Formatting into a String cannot fail.
         let _ = writeln!(
-            out,
-            "    CraftFont {{ family: {family:?}, style: {style:?}, scripts: &[{}], bytes: include_bytes!({:?}) }},",
-            scripts.join(", "),
-            path.display().to_string(),
+            code,
+            "    CraftFont {{ family: {family:?}, style: {style:?}, scripts: &[{script_list}], bytes: {bytes} }},"
         );
     }
-    Ok(out)
+    Ok(code)
+}
+
+/// The full, symlink-free path of a manifest's `file`, as `include_bytes!` is given it.
+fn font_path(dir: &Path, file: &str) -> Result<PathBuf, String> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "only include_bytes! and cargo read this path, and both take a verbatim one"
+    )]
+    let resolved = dir.join(file).canonicalize();
+    resolved.map_err(|e| format!("{file}: {e}"))
 }

@@ -3,8 +3,7 @@
 //! A single point cannot say how a surface turned. So corners of detail inside its outline
 //! (Shi-Tomasi) are each followed with Lucas-Kanade, and a homography from the first frame to this
 //! one is fitted to them by RANSAC (Fischler & Bolles 1981; Hartley & Zisserman, *Multiple View
-//! Geometry*, 4.7-4.8), as EffectCraft's `track/src/fit.rs` fits one, which drops what does not move
-//! with the surface: a hand passing in front, a reflection. Fitting from the first frame every time
+//! Geometry*, 4.7-4.8), which drops what does not move with the surface: a hand passing in front, a reflection. Fitting from the first frame every time
 //! keeps a small error in one frame from adding up over the rest. As the points run out, new ones
 //! are found inside the outline.
 

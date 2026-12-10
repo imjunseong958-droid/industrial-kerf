@@ -1,51 +1,66 @@
-//! Min-cut / max-flow on sparse graphs with source and sink terminals, by the
-//! Boykov–Kolmogorov algorithm (Y. Boykov and V. Kolmogorov, "An Experimental Comparison of
-//! Min-Cut/Max-Flow Algorithms for Energy Minimization in Vision", IEEE PAMI 26(9), 2004).
+//! Minimum s-t cut of a sparse graph, found as a maximum flow by the method of Boykov and
+//! Kolmogorov ("An Experimental Comparison of Min-Cut/Max-Flow Algorithms for Energy Minimization
+//! in Vision", IEEE PAMI 26(9), 2004).
 //!
-//! Two search trees grow from the terminals (S from the source, T from the sink) through
-//! non-saturated edges; when they touch, the path found is augmented; saturated tree edges turn
-//! the nodes below them into *orphans*, which the adoption stage re-attaches to their tree (or
-//! frees). Trees are reused between augmentations, which is what makes the method fast on the
-//! grid graphs of image segmentation. The timestamp/distance heuristic of section 3.2.3 keeps
-//! adoption paths short.
+//! Two forests are kept, one rooted at the source and one at the sink, each made of nodes that can
+//! still be reached from (or still reach) their terminal through edges with room left. A round
+//! takes one active node and lets its forest spread to free neighbours; once a neighbour belongs to
+//! the other forest, the path through both is pushed full. Edges it fills cut nodes off from their
+//! roots; those nodes are re-hung on another node of the same forest or let go. The forests outlive
+//! each push, and that is why the method is quick on the near-regular grids pictures make. Each
+//! node remembers when its distance to the root was last known (§3.2.3 of the paper), so a new
+//! parent is the one nearest the root.
 //!
-//! Capacities are integers (callers scale their energies), so saturation tests are exact and
-//! the result is deterministic.
+//! Every capacity is a whole number (callers scale their energies to fit), so an edge is full
+//! exactly when nothing is left on it and the same graph always gives the same cut.
 
 use std::collections::VecDeque;
 
-const NONE: u32 = u32::MAX;
-const TERMINAL: u32 = u32::MAX - 1;
-const ORPHAN: u32 = u32::MAX - 2;
+/// End of a node's list of edges.
+const END: u32 = u32::MAX;
 
-#[derive(Clone, Copy)]
-struct Node {
-    first: u32,
-    /// Arc to the parent (from this node), or TERMINAL / ORPHAN / NONE (free).
-    parent: u32,
-    /// Residual terminal capacity: > 0 towards the source, < 0 towards the sink.
-    tr_cap: i64,
-    is_sink: bool,
-    active: bool,
-    ts: u32,
-    dist: u32,
+/// Where a node hangs in its forest.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hook {
+    /// In neither forest.
+    Loose,
+    /// Joined straight to its terminal.
+    Terminal,
+    /// Cut off from its root, waiting to be re-hung.
+    Orphan,
+    /// Joined to its parent by this edge, which leaves the node.
+    Edge(u32),
 }
 
 #[derive(Clone, Copy)]
-struct Arc {
-    head: u32,
-    next: u32,
-    r_cap: i32,
+struct Vertex {
+    hook: Hook,
+    /// The forest it is in, while `hook` is not `Loose`.
+    forest: Segment,
+    /// What its terminal edges can still carry: above zero from the source, below zero to the
+    /// sink.
+    terminal: i64,
+    /// Waiting in the queue of nodes to grow from.
+    queued: bool,
+    /// The round its distance below the root was last known in, and that distance.
+    stamp: u32,
+    depth: u32,
 }
 
 /// A graph for one min-cut computation.
 pub struct Graph {
-    nodes: Vec<Node>,
-    arcs: Vec<Arc>,
-    flow: i64,
-    time: u32,
-    queue: VecDeque<u32>,
-    orphans: VecDeque<u32>,
+    vertices: Vec<Vertex>,
+    /// First edge leaving each node, threaded through `next`.
+    first: Vec<u32>,
+    /// Per edge: the node it enters, what it can still carry, and the next edge leaving the same
+    /// node. Edges come in pairs, `e` and `e ^ 1` the two ways along one link.
+    to: Vec<u32>,
+    room: Vec<i32>,
+    next: Vec<u32>,
+    total: i64,
+    round: u32,
+    waiting: VecDeque<u32>,
+    cut_off: VecDeque<u32>,
 }
 
 /// Which side of the cut a node ended on.
@@ -55,348 +70,336 @@ pub enum Segment {
     Sink,
 }
 
+impl Segment {
+    /// What an edge `e` leaving a node of this forest can carry away from the root: `e` itself on
+    /// the source side, its reverse on the sink side.
+    fn away(self, e: u32) -> u32 {
+        match self {
+            Segment::Source => e,
+            Segment::Sink => e ^ 1,
+        }
+    }
+}
+
 impl Graph {
     pub fn new(nodes: usize, edges_hint: usize) -> Graph {
+        let loose = Vertex {
+            hook: Hook::Loose,
+            forest: Segment::Source,
+            terminal: 0,
+            queued: false,
+            stamp: 0,
+            depth: 0,
+        };
         Graph {
-            nodes: vec![
-                Node {
-                    first: NONE,
-                    parent: NONE,
-                    tr_cap: 0,
-                    is_sink: false,
-                    active: false,
-                    ts: 0,
-                    dist: 0
-                };
-                nodes
-            ],
-            arcs: Vec::with_capacity(edges_hint * 2),
-            flow: 0,
-            time: 0,
-            queue: VecDeque::new(),
-            orphans: VecDeque::new(),
+            vertices: vec![loose; nodes],
+            first: vec![END; nodes],
+            to: Vec::with_capacity(edges_hint * 2),
+            room: Vec::with_capacity(edges_hint * 2),
+            next: Vec::with_capacity(edges_hint * 2),
+            total: 0,
+            round: 0,
+            waiting: VecDeque::new(),
+            cut_off: VecDeque::new(),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.vertices.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.vertices.is_empty()
     }
 
     /// Terminal capacities of node `i`: `source` is paid when `i` ends on the sink side, `sink`
     /// when it ends on the source side.
     pub fn add_tweights(&mut self, i: usize, source: i64, sink: i64) {
-        let n = &mut self.nodes[i];
-        let d = n.tr_cap;
-        let (s, t) = if d > 0 {
-            (source + d, sink)
-        } else {
-            (source, sink - d)
-        };
-        self.flow += s.min(t);
-        n.tr_cap = s - t;
+        // Whatever both terminals offer flows straight through: only the difference is kept.
+        let held = self.vertices[i].terminal;
+        let from_source = source + held.max(0);
+        let to_sink = sink + (-held).max(0);
+        self.total += from_source.min(to_sink);
+        self.vertices[i].terminal = from_source - to_sink;
     }
 
     /// An edge between `i` and `j` with capacity `cap` from i to j and `rev` from j to i.
     pub fn add_edge(&mut self, i: usize, j: usize, cap: i32, rev: i32) {
         debug_assert!(i != j);
-        let a = self.arcs.len() as u32;
-        self.arcs.push(Arc {
-            head: j as u32,
-            next: self.nodes[i].first,
-            r_cap: cap,
-        });
-        self.nodes[i].first = a;
-        self.arcs.push(Arc {
-            head: i as u32,
-            next: self.nodes[j].first,
-            r_cap: rev,
-        });
-        self.nodes[j].first = a + 1;
+        for (from, into, can) in [(i, j, cap), (j, i, rev)] {
+            let e = self.to.len() as u32;
+            self.to.push(into as u32);
+            self.room.push(can);
+            self.next.push(self.first[from]);
+            self.first[from] = e;
+        }
+    }
+
+    /// The edge after `e` around the same node, moving `at` on.
+    #[inline]
+    fn advance(&self, at: &mut u32) -> Option<u32> {
+        let e = *at;
+        if e == END {
+            return None;
+        }
+        *at = self.next[e as usize];
+        Some(e)
     }
 
     #[inline]
-    fn set_active(&mut self, i: u32) {
-        let n = &mut self.nodes[i as usize];
-        if !n.active {
-            n.active = true;
-            self.queue.push_back(i);
+    fn enqueue(&mut self, v: u32) {
+        let vertex = &mut self.vertices[v as usize];
+        if !vertex.queued {
+            vertex.queued = true;
+            self.waiting.push_back(v);
         }
+    }
+
+    #[inline]
+    fn hung(&self, v: u32) -> bool {
+        self.vertices[v as usize].hook != Hook::Loose
+    }
+
+    /// The next queued node still in a forest, or `None` when the queue runs dry.
+    fn next_waiting(&mut self) -> Option<u32> {
+        while let Some(v) = self.waiting.pop_front() {
+            self.vertices[v as usize].queued = false;
+            if self.hung(v) {
+                return Some(v);
+            }
+        }
+        None
     }
 
     /// Compute the maximum flow (= the minimum cut's cost).
     pub fn maxflow(&mut self) -> i64 {
-        for i in 0..self.nodes.len() {
-            let n = &mut self.nodes[i];
-            if n.tr_cap != 0 {
-                n.is_sink = n.tr_cap < 0;
-                n.parent = TERMINAL;
-                n.ts = 0;
-                n.dist = 1;
-                self.set_active(i as u32);
-            }
-        }
-        let mut current: Option<u32> = None;
-        loop {
-            let i = match current.take() {
-                Some(i) if self.nodes[i as usize].parent != NONE => i,
-                _ => loop {
-                    let Some(i) = self.queue.pop_front() else {
-                        return self.flow;
-                    };
-                    self.nodes[i as usize].active = false;
-                    if self.nodes[i as usize].parent != NONE {
-                        break i;
-                    }
-                },
-            };
-            // Growth.
-            let mut found = NONE;
-            let ni = self.nodes[i as usize];
-            let mut a = ni.first;
-            if !ni.is_sink {
-                while a != NONE {
-                    let arc = self.arcs[a as usize];
-                    if arc.r_cap > 0 {
-                        let j = arc.head as usize;
-                        let nj = self.nodes[j];
-                        if nj.parent == NONE {
-                            let n = &mut self.nodes[j];
-                            n.is_sink = false;
-                            n.parent = a ^ 1;
-                            n.ts = ni.ts;
-                            n.dist = ni.dist + 1;
-                            self.set_active(j as u32);
-                        } else if nj.is_sink {
-                            found = a;
-                            break;
-                        } else if nj.ts <= ni.ts && nj.dist > ni.dist {
-                            let n = &mut self.nodes[j];
-                            n.parent = a ^ 1;
-                            n.ts = ni.ts;
-                            n.dist = ni.dist + 1;
-                        }
-                    }
-                    a = arc.next;
-                }
-            } else {
-                while a != NONE {
-                    let arc = self.arcs[a as usize];
-                    if self.arcs[(a ^ 1) as usize].r_cap > 0 {
-                        let j = arc.head as usize;
-                        let nj = self.nodes[j];
-                        if nj.parent == NONE {
-                            let n = &mut self.nodes[j];
-                            n.is_sink = true;
-                            n.parent = a ^ 1;
-                            n.ts = ni.ts;
-                            n.dist = ni.dist + 1;
-                            self.set_active(j as u32);
-                        } else if !nj.is_sink {
-                            found = a ^ 1;
-                            break;
-                        } else if nj.ts <= ni.ts && nj.dist > ni.dist {
-                            let n = &mut self.nodes[j];
-                            n.parent = a ^ 1;
-                            n.ts = ni.ts;
-                            n.dist = ni.dist + 1;
-                        }
-                    }
-                    a = arc.next;
-                }
-            }
-            self.time = self.time.wrapping_add(1);
-            if found != NONE {
-                // Keep `i` current: it may have more paths.
-                current = Some(i);
-                self.augment(found);
-                self.adopt();
-            }
-        }
-    }
-
-    fn augment(&mut self, middle: u32) {
-        let mut b = self.arcs[middle as usize].r_cap as i64;
-        // Source side.
-        let mut i = self.arcs[(middle ^ 1) as usize].head;
-        loop {
-            let a = self.nodes[i as usize].parent;
-            if a == TERMINAL {
-                break;
-            }
-            b = b.min(self.arcs[(a ^ 1) as usize].r_cap as i64);
-            i = self.arcs[a as usize].head;
-        }
-        b = b.min(self.nodes[i as usize].tr_cap);
-        // Sink side.
-        let mut i = self.arcs[middle as usize].head;
-        loop {
-            let a = self.nodes[i as usize].parent;
-            if a == TERMINAL {
-                break;
-            }
-            b = b.min(self.arcs[a as usize].r_cap as i64);
-            i = self.arcs[a as usize].head;
-        }
-        b = b.min(-self.nodes[i as usize].tr_cap);
-        let bi = b as i32;
-        self.arcs[(middle ^ 1) as usize].r_cap += bi;
-        self.arcs[middle as usize].r_cap -= bi;
-        // Source side.
-        let mut i = self.arcs[(middle ^ 1) as usize].head;
-        loop {
-            let a = self.nodes[i as usize].parent;
-            if a == TERMINAL {
-                break;
-            }
-            self.arcs[a as usize].r_cap += bi;
-            self.arcs[(a ^ 1) as usize].r_cap -= bi;
-            if self.arcs[(a ^ 1) as usize].r_cap == 0 {
-                self.make_orphan(i);
-            }
-            i = self.arcs[a as usize].head;
-        }
-        self.nodes[i as usize].tr_cap -= b;
-        if self.nodes[i as usize].tr_cap == 0 {
-            self.make_orphan(i);
-        }
-        // Sink side.
-        let mut i = self.arcs[middle as usize].head;
-        loop {
-            let a = self.nodes[i as usize].parent;
-            if a == TERMINAL {
-                break;
-            }
-            self.arcs[(a ^ 1) as usize].r_cap += bi;
-            self.arcs[a as usize].r_cap -= bi;
-            if self.arcs[a as usize].r_cap == 0 {
-                self.make_orphan(i);
-            }
-            i = self.arcs[a as usize].head;
-        }
-        self.nodes[i as usize].tr_cap += b;
-        if self.nodes[i as usize].tr_cap == 0 {
-            self.make_orphan(i);
-        }
-        self.flow += b;
-    }
-
-    fn make_orphan(&mut self, i: u32) {
-        self.nodes[i as usize].parent = ORPHAN;
-        self.orphans.push_back(i);
-    }
-
-    /// Whether node `j`'s path to its terminal is intact; returns its distance (marking the
-    /// path with the current time) or None.
-    fn origin_dist(&mut self, j: u32) -> Option<u32> {
-        let mut d = 0u32;
-        let mut k = j;
-        loop {
-            let n = self.nodes[k as usize];
-            if n.ts == self.time {
-                d += n.dist;
-                break;
-            }
-            let a = n.parent;
-            d += 1;
-            if a == TERMINAL {
-                let n = &mut self.nodes[k as usize];
-                n.ts = self.time;
-                n.dist = 1;
-                break;
-            }
-            if a == ORPHAN || a == NONE {
-                return None;
-            }
-            k = self.arcs[a as usize].head;
-        }
-        // Mark the path.
-        let total = d;
-        let mut k = j;
-        let mut dd = d;
-        while self.nodes[k as usize].ts != self.time {
-            let n = &mut self.nodes[k as usize];
-            n.ts = self.time;
-            n.dist = dd;
-            dd -= 1;
-            k = self.arcs[n.parent as usize].head;
-        }
-        Some(total)
-    }
-
-    fn adopt(&mut self) {
-        while let Some(i) = self.orphans.pop_front() {
-            let sink = self.nodes[i as usize].is_sink;
-            let mut best = NONE;
-            let mut best_d = u32::MAX;
-            let mut a = self.nodes[i as usize].first;
-            while a != NONE {
-                let arc = self.arcs[a as usize];
-                // S orphan: the parent must push flow into i (residual on j→i = sister of i→j).
-                // T orphan: i must push flow into the parent (residual on i→j).
-                let cap = if sink {
-                    arc.r_cap
-                } else {
-                    self.arcs[(a ^ 1) as usize].r_cap
-                };
-                if cap > 0 {
-                    let j = arc.head;
-                    let nj = self.nodes[j as usize];
-                    if nj.is_sink == sink
-                        && nj.parent != NONE
-                        && let Some(d) = self.origin_dist(j)
-                        && d < best_d
-                    {
-                        best = a;
-                        best_d = d;
-                    }
-                }
-                a = arc.next;
-            }
-            if best != NONE {
-                let n = &mut self.nodes[i as usize];
-                n.parent = best;
-                n.ts = self.time;
-                n.dist = best_d + 1;
+        for v in 0..self.vertices.len() as u32 {
+            let vertex = &mut self.vertices[v as usize];
+            if vertex.terminal == 0 {
                 continue;
             }
-            // No parent: free the node; its children become orphans, neighbours that could
-            // reach it become active.
-            self.nodes[i as usize].ts = 0;
-            let mut a = self.nodes[i as usize].first;
-            while a != NONE {
-                let arc = self.arcs[a as usize];
-                let j = arc.head;
-                let nj = self.nodes[j as usize];
-                if nj.is_sink == sink && nj.parent != NONE {
-                    let cap = if sink {
-                        arc.r_cap
-                    } else {
-                        self.arcs[(a ^ 1) as usize].r_cap
-                    };
-                    if cap > 0 {
-                        self.set_active(j);
-                    }
-                    let pa = nj.parent;
-                    if pa != TERMINAL && pa != ORPHAN && self.arcs[pa as usize].head == i {
-                        self.make_orphan(j);
-                    }
-                }
-                a = arc.next;
+            vertex.forest = if vertex.terminal > 0 {
+                Segment::Source
+            } else {
+                Segment::Sink
+            };
+            vertex.hook = Hook::Terminal;
+            vertex.stamp = 0;
+            vertex.depth = 1;
+            self.enqueue(v);
+        }
+        // A node that just led to a push may lead to another, so it is tried again first.
+        let mut again: Option<u32> = None;
+        loop {
+            let from = match again.take().filter(|v| self.hung(*v)) {
+                Some(v) => v,
+                None => match self.next_waiting() {
+                    Some(v) => v,
+                    None => return self.total,
+                },
+            };
+            let bridge = self.spread(from);
+            self.round = self.round.wrapping_add(1);
+            if let Some(bridge) = bridge {
+                again = Some(from);
+                self.push(bridge);
+                self.rehang();
             }
-            self.nodes[i as usize].parent = NONE;
+        }
+    }
+
+    /// Let `from`'s forest take in its free neighbours. Returns the edge, pointing from the source
+    /// forest into the sink forest, where the two meet, if they do.
+    fn spread(&mut self, from: u32) -> Option<u32> {
+        let here = self.vertices[from as usize];
+        let side = here.forest;
+        let mut at = self.first[from as usize];
+        while let Some(e) = self.advance(&mut at) {
+            if self.room[side.away(e) as usize] <= 0 {
+                continue;
+            }
+            let there = &mut self.vertices[self.to[e as usize] as usize];
+            if there.hook == Hook::Loose {
+                there.forest = side;
+                there.hook = Hook::Edge(e ^ 1);
+                there.stamp = here.stamp;
+                there.depth = here.depth + 1;
+                let v = self.to[e as usize];
+                self.enqueue(v);
+            } else if there.forest != side {
+                return Some(side.away(e));
+            } else if there.stamp <= here.stamp && there.depth > here.depth {
+                there.hook = Hook::Edge(e ^ 1);
+                there.stamp = here.stamp;
+                there.depth = here.depth + 1;
+            }
+        }
+        None
+    }
+
+    /// The least any edge from `start` up to its root, or the root's terminal, can carry away from
+    /// the root.
+    fn narrowest(&self, start: u32, side: Segment) -> i64 {
+        let mut least = i64::MAX;
+        let mut v = start;
+        while let Hook::Edge(up) = self.vertices[v as usize].hook {
+            least = least.min(i64::from(self.room[side.away(up ^ 1) as usize]));
+            v = self.to[up as usize];
+        }
+        let terminal = self.vertices[v as usize].terminal;
+        least.min(match side {
+            Segment::Source => terminal,
+            Segment::Sink => -terminal,
+        })
+    }
+
+    /// Send `amount` along the path from `start` to its root, orphaning every node, from `start`
+    /// up, whose edge to its parent (or terminal) it fills.
+    fn drain(&mut self, start: u32, side: Segment, amount: i64) {
+        let step = amount as i32;
+        let mut v = start;
+        while let Hook::Edge(up) = self.vertices[v as usize].hook {
+            let along = side.away(up ^ 1);
+            self.room[(along ^ 1) as usize] += step;
+            self.room[along as usize] -= step;
+            if self.room[along as usize] == 0 {
+                self.orphan(v);
+            }
+            v = self.to[up as usize];
+        }
+        let terminal = &mut self.vertices[v as usize].terminal;
+        match side {
+            Segment::Source => *terminal -= amount,
+            Segment::Sink => *terminal += amount,
+        }
+        if *terminal == 0 {
+            self.orphan(v);
+        }
+    }
+
+    /// Push as much as fits along the path through `bridge`: the source half first, then the sink
+    /// half, which is the order its orphans are re-hung in.
+    fn push(&mut self, bridge: u32) {
+        let halves = [
+            (self.to[(bridge ^ 1) as usize], Segment::Source),
+            (self.to[bridge as usize], Segment::Sink),
+        ];
+        let amount = halves
+            .iter()
+            .map(|&(start, side)| self.narrowest(start, side))
+            .fold(i64::from(self.room[bridge as usize]), i64::min);
+        let step = amount as i32;
+        self.room[(bridge ^ 1) as usize] += step;
+        self.room[bridge as usize] -= step;
+        for (start, side) in halves {
+            self.drain(start, side, amount);
+        }
+        self.total += amount;
+    }
+
+    fn orphan(&mut self, v: u32) {
+        self.vertices[v as usize].hook = Hook::Orphan;
+        self.cut_off.push_back(v);
+    }
+
+    /// How far `start` is below its root, if it still has one, stamping each node passed with this
+    /// round and its distance.
+    fn depth_now(&mut self, start: u32) -> Option<u32> {
+        let mut steps = 0u32;
+        let mut v = start;
+        loop {
+            let vertex = self.vertices[v as usize];
+            if vertex.stamp == self.round {
+                steps += vertex.depth;
+                break;
+            }
+            steps += 1;
+            match vertex.hook {
+                Hook::Terminal => {
+                    let root = &mut self.vertices[v as usize];
+                    root.stamp = self.round;
+                    root.depth = 1;
+                    break;
+                }
+                Hook::Edge(up) => v = self.to[up as usize],
+                Hook::Orphan | Hook::Loose => return None,
+            }
+        }
+        let mut depth = steps;
+        let mut v = start;
+        while self.vertices[v as usize].stamp != self.round {
+            let vertex = &mut self.vertices[v as usize];
+            vertex.stamp = self.round;
+            vertex.depth = depth;
+            depth -= 1;
+            let Hook::Edge(up) = vertex.hook else {
+                unreachable!("a node on a stamped path hangs by an edge");
+            };
+            v = self.to[up as usize];
+        }
+        Some(steps)
+    }
+
+    /// Re-hang every orphan on the neighbour of its forest nearest the root that can feed it, or
+    /// let it go.
+    fn rehang(&mut self) {
+        while let Some(v) = self.cut_off.pop_front() {
+            let side = self.vertices[v as usize].forest;
+            // The edge flow would take into `v` from a parent `e` leads to.
+            let feeds = |e: u32| side.away(e ^ 1);
+            let mut best: Option<(u32, u32)> = None;
+            let mut at = self.first[v as usize];
+            while let Some(e) = self.advance(&mut at) {
+                if self.room[feeds(e) as usize] <= 0 {
+                    continue;
+                }
+                let u = self.to[e as usize];
+                let near = self.vertices[u as usize];
+                if near.forest != side || near.hook == Hook::Loose {
+                    continue;
+                }
+                if let Some(depth) = self.depth_now(u)
+                    && best.is_none_or(|(_, least)| depth < least)
+                {
+                    best = Some((e, depth));
+                }
+            }
+            if let Some((e, depth)) = best {
+                let vertex = &mut self.vertices[v as usize];
+                vertex.hook = Hook::Edge(e);
+                vertex.stamp = self.round;
+                vertex.depth = depth + 1;
+                continue;
+            }
+            // Nothing feeds it: it leaves the forest. Neighbours that could feed it grow again,
+            // and those hanging from it are orphans in turn.
+            self.vertices[v as usize].stamp = 0;
+            let mut at = self.first[v as usize];
+            while let Some(e) = self.advance(&mut at) {
+                let u = self.to[e as usize];
+                let near = self.vertices[u as usize];
+                if near.forest != side || near.hook == Hook::Loose {
+                    continue;
+                }
+                if self.room[feeds(e) as usize] > 0 {
+                    self.enqueue(u);
+                }
+                if let Hook::Edge(up) = near.hook
+                    && self.to[up as usize] == v
+                {
+                    self.orphan(u);
+                }
+            }
+            self.vertices[v as usize].hook = Hook::Loose;
         }
     }
 
     /// The side of node `i` after [`Graph::maxflow`] (free nodes go to the sink).
     pub fn segment(&self, i: usize) -> Segment {
-        let n = &self.nodes[i];
-        if n.parent != NONE && !n.is_sink {
-            Segment::Source
-        } else {
+        let vertex = &self.vertices[i];
+        if vertex.hook == Hook::Loose {
             Segment::Sink
+        } else {
+            vertex.forest
         }
     }
 }
@@ -405,71 +408,84 @@ impl Graph {
 mod tests {
     use super::*;
 
-    /// Brute-force min cut over all labelings of a small graph.
-    fn brute(n: usize, t: &[(i64, i64)], e: &[(usize, usize, i32, i32)]) -> i64 {
-        let mut best = i64::MAX;
-        for m in 0..(1u32 << n) {
-            let src = |i: usize| m & (1 << i) != 0;
-            let mut c = 0i64;
-            for (i, (s, k)) in t.iter().enumerate() {
-                c += if src(i) { *k } else { *s };
-            }
-            for (i, j, a, b) in e {
-                if src(*i) && !src(*j) {
-                    c += *a as i64;
-                }
-                if src(*j) && !src(*i) {
-                    c += *b as i64;
-                }
-            }
-            best = best.min(c);
+    /// A small graph to cut: per node what each terminal charges, and links `(i, j, i→j, j→i)`.
+    struct Case {
+        terminals: Vec<(i64, i64)>,
+        links: Vec<(usize, usize, i32, i32)>,
+    }
+
+    impl Case {
+        /// What putting the nodes where `on_source` says costs.
+        fn cost(&self, on_source: impl Fn(usize) -> bool) -> i64 {
+            let terminals: i64 = self
+                .terminals
+                .iter()
+                .enumerate()
+                .map(|(i, &(source, sink))| if on_source(i) { sink } else { source })
+                .sum();
+            let links: i64 = self
+                .links
+                .iter()
+                .map(|&(i, j, there, back)| match (on_source(i), on_source(j)) {
+                    (true, false) => i64::from(there),
+                    (false, true) => i64::from(back),
+                    _ => 0,
+                })
+                .sum();
+            terminals + links
         }
-        best
+
+        /// The cheapest of every way to place the nodes.
+        fn cheapest(&self) -> i64 {
+            let n = self.terminals.len();
+            (0u32..1 << n)
+                .map(|mask| self.cost(|i| mask >> i & 1 == 1))
+                .min()
+                .unwrap_or(0)
+        }
+    }
+
+    /// Xorshift, for graphs that are the same on every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, below: u64) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x % below
+        }
     }
 
     #[test]
     fn matches_brute_force_on_random_graphs() {
-        let mut s = 12345u64;
-        let mut rnd = |m: u64| {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            s % m
-        };
+        let mut dice = Dice(12345);
         for _ in 0..300 {
-            let n = 2 + rnd(9) as usize;
-            let t: Vec<(i64, i64)> = (0..n).map(|_| (rnd(20) as i64, rnd(20) as i64)).collect();
-            let mut e = vec![];
-            for _ in 0..rnd(20) {
-                let (i, j) = (rnd(n as u64) as usize, rnd(n as u64) as usize);
+            let n = 2 + dice.roll(9) as usize;
+            let terminals = (0..n)
+                .map(|_| (dice.roll(20) as i64, dice.roll(20) as i64))
+                .collect();
+            let mut links = vec![];
+            for _ in 0..dice.roll(20) {
+                let (i, j) = (dice.roll(n as u64) as usize, dice.roll(n as u64) as usize);
                 if i != j {
-                    e.push((i, j, rnd(15) as i32, rnd(15) as i32));
+                    links.push((i, j, dice.roll(15) as i32, dice.roll(15) as i32));
                 }
             }
-            let mut g = Graph::new(n, e.len());
-            for (i, (a, b)) in t.iter().enumerate() {
-                g.add_tweights(i, *a, *b);
+            let case = Case { terminals, links };
+            let mut graph = Graph::new(n, case.links.len());
+            for (i, &(source, sink)) in case.terminals.iter().enumerate() {
+                graph.add_tweights(i, source, sink);
             }
-            for (i, j, a, b) in &e {
-                g.add_edge(*i, *j, *a, *b);
+            for &(i, j, there, back) in &case.links {
+                graph.add_edge(i, j, there, back);
             }
-            let f = g.maxflow();
-            assert_eq!(f, brute(n, &t, &e));
+            let flow = graph.maxflow();
+            assert_eq!(flow, case.cheapest());
             // The labeling realises the cut.
-            let src = |i: usize| g.segment(i) == Segment::Source;
-            let mut c = 0i64;
-            for (i, (a, b)) in t.iter().enumerate() {
-                c += if src(i) { *b } else { *a };
-            }
-            for (i, j, a, b) in &e {
-                if src(*i) && !src(*j) {
-                    c += *a as i64;
-                }
-                if src(*j) && !src(*i) {
-                    c += *b as i64;
-                }
-            }
-            assert_eq!(c, f);
+            assert_eq!(case.cost(|i| graph.segment(i) == Segment::Source), flow);
         }
     }
 }

@@ -447,7 +447,7 @@ fn pixel_at(path: &Path, index: u32, x: usize) -> [u8; 3] {
 }
 
 #[test]
-fn filmcraft_transitions_render_from_one_clip_to_the_next() {
+fn transitions_render_from_one_clip_to_the_next() {
     let dir = tempfile::tempdir().unwrap();
     let project = project(
         dir.path(),

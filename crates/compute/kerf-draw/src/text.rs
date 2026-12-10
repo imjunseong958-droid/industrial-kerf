@@ -1,4 +1,4 @@
-//! Titles and captions, laid out and drawn by FilmCraft's text engine:
+//! Titles and captions, laid out and drawn by `kerf-text`:
 //! OpenType shaping, line breaks at `\n`, and antialiased glyphs whose
 //! coverage is linear, so they composite correctly in linear light.
 //! A character the font lacks is drawn by an installed font that has it,

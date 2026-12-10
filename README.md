@@ -29,10 +29,7 @@ own model setup without configuring a provider key in Kerf.
   composer; proposals appear as cards in the conversation with diffs, change
   reels, and stage previews to accept or reject in place.
 - **Native rendering & audio**: Kerf renders in linear light on GPU, OpenCL
-  compute cards (`KERF_GPU=opencl`), or CPU (`KERF_GPU=0`), using drawing and
-  color primitives carried from
-  [FilmCraft](https://github.com/storytold/filmcraft) and
-  [EffectCraft](https://github.com/storytold/effectcraft) (MIT/Apache), and
+  compute cards (`KERF_GPU=opencl`), or CPU (`KERF_GPU=0`), and
   mixes audio in Rust across renders, live playback, and audio-reactive visuals
   (`KERF_SOUND=ffmpeg` falls back to FFmpeg's audio filter graph). FFmpeg and
   ffprobe remain controlled native sidecars for decode, encode, and probing.
@@ -338,6 +335,5 @@ requires a separate commercial license from the copyright holder.
 Required Notice: Copyright (c) 2026 LIM JUN SEONG (https://github.com/imjunseong958-droid/industrial-kerf)
 ```
 
-Code carried from EffectCraft and FilmCraft remains MIT OR Apache-2.0, and
-bundled fonts are under the SIL OFL 1.1; see
+Bundled fonts are under the SIL OFL 1.1; see
 [licenses/README.md](licenses/README.md).

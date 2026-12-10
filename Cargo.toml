@@ -134,9 +134,9 @@ x11rb = "0.13"
 # operating system and FFmpeg, and a crash handler) expect it on just the
 # module or item that holds it, each `unsafe` block saying why it is sound
 # (`// SAFETY:`). Clippy runs on its defaults. Where code needs one loosened it
-# expects it on that code alone: at the root of what is carried from
-# EffectCraft and FilmCraft (licenses/README.md), and on the functions of
-# Kerf's own whose many arguments stay separate.
+# expects it on that code alone: at the root of the crates that index pixel
+# buffers by position, and on the functions whose many arguments stay
+# separate.
 #
 # A lint is loosened with `#[expect(lint, reason = "...")]`, not `allow`: an
 # expectation warns once the code it excused is gone, where an `allow` stays

@@ -1,19 +1,21 @@
-//! FilmCraft text engine (layer L1).
+//! Kerf's text engine (layer L1): from a string and its styles to positioned glyphs and coverage.
 //!
-//! - [`fonts`]: font database — bundled OFL fonts (Inter, JetBrains Mono, Noto Serif), the optional
-//!   craft-fonts ([`fonts::CRAFT_FONTS`], Japanese; empty unless built with `CRAFT_FONTS_DIR`) plus faces
-//!   discovered by [`fonts::FontSource`]s (system font folders on native platforms; nothing on the
-//!   web unless the host registers font data), family/style resolution (by family, face name or
-//!   weight) with synthetic bold/italic, and per-cluster fallback to bundled, craft-fonts and
-//!   installed faces, colour emoji faces first for emoji.
-//! - [`mod@layout`]: shaping (harfrust: kerning, ligatures, complex scripts), bidi, line breaking,
-//!   paragraph layout, per-character style runs, carets and hit testing; cached.
-//! - [`raster`]: our own anti-aliased path rasteriser (linear coverage, so compositing in linear
-//!   light is correct) and vector shapes.
-//! - [`render`]: glyph outlines and the glyph-mask cache (sub-pixel positioned), drawing layouts
-//!   under any affine transform.
-//! - [`mask`]: strokes (outer/centre/inner via a Euclidean distance transform), blur, offsets.
-//! - [`color`]: colour glyphs (emoji): `COLR` v0/v1 layers and `CBDT`/`sbix` PNG bitmaps.
+//! - [`fonts`]: the font database. The bundled OFL fonts (Inter, JetBrains Mono, Noto Serif), the
+//!   optional craft-fonts for Japanese ([`fonts::CRAFT_FONTS`], empty unless built with
+//!   `CRAFT_FONTS_DIR`) and whatever [`fonts::FontSource`]s find (the system font folders on
+//!   native platforms; on the web, only font data the host registers). Families and styles are
+//!   resolved by family, face name or weight, with synthetic bold and italic where a face is
+//!   missing, and each cluster falls back to bundled, craft-fonts and installed faces in turn,
+//!   colour emoji faces first for emoji.
+//! - [`mod@layout`]: shaping with harfrust (kerning, ligatures, complex scripts), bidirectional
+//!   text, line breaking, paragraph layout, per-character style runs, carets and hit testing;
+//!   results are cached.
+//! - [`raster`]: Kerf's own anti-aliased path filler, whose coverage is linear so that it blends
+//!   correctly in linear light, and vector shapes.
+//! - [`render`]: glyph outlines and a cache of glyph masks at sub-pixel positions, used to draw a
+//!   layout under any affine transform.
+//! - [`mask`]: strokes outside, across or inside the edge, from a Euclidean distance transform.
+//! - [`color`]: colour glyphs (emoji): `COLR` v0/v1 layers and `CBDT` / `sbix` PNG bitmaps.
 
 #![cfg_attr(
     not(test),
@@ -25,12 +27,6 @@
         clippy::todo,
         clippy::unreachable
     )
-)]
-#![expect(
-    clippy::needless_range_loop,
-    clippy::too_many_arguments,
-    clippy::type_complexity,
-    reason = "carried from FilmCraft: loops index by position, shaping takes many inputs, caches nest types"
 )]
 
 pub mod color;

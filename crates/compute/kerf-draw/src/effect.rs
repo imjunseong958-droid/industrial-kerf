@@ -62,12 +62,13 @@ pub trait EffectHost: Sync {
         Affine::IDENTITY
     }
 
-    /// The timecode of the clip's source now.
-    fn source_timecode(&self) -> String {
+    /// The sequence's name.
+    fn sequence_name(&self) -> String {
         String::new()
     }
 
-    fn sequence_name(&self) -> String {
+    /// The timecode of the clip's source now.
+    fn source_timecode(&self) -> String {
         String::new()
     }
 

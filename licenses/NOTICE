@@ -2,21 +2,7 @@ Industrial Kerf
 Required Notice: Copyright (c) 2026 LIM JUN SEONG (https://github.com/imjunseong958-droid/industrial-kerf)
 Licensed under the PolyForm Noncommercial License 1.0.0 (LICENSE).
 
-Kerf carries code from EffectCraft and FilmCraft, and bundles fonts.
-Their notices follow. README.md says where each part lives.
-
-EffectCraft
-Copyright (c) 2026 ArtCraft Team and the EffectCraft contributors.
-Licensed under the MIT License or the Apache License, Version 2.0, at your option
-(LICENSE-MIT-ArtCraft, LICENSE-APACHE-2.0).
-
-FilmCraft
-Copyright (c) 2026 ArtCraft Team and the FilmCraft contributors.
-Licensed under the MIT License or the Apache License, Version 2.0, at your option
-(LICENSE-MIT-ArtCraft, LICENSE-APACHE-2.0).
-
-The ArtCraft name, wordmark and logos are trademarks of the ArtCraft Team. They are not open
-source, are not covered by the licenses above, and are not carried here.
+Kerf bundles fonts. Their notices follow. README.md says where each lives.
 
 Third-party material
 

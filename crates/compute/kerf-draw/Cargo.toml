@@ -10,7 +10,6 @@ description = "Kerf's drawing: pictures in premultiplied linear light, and the b
 default = ["text"]
 text = ["dep:kerf-text"]
 
-# The drawing here is carried from FilmCraft's renderer in Kerf's terms.
 [dependencies]
 kerf-model = { path = "../../core/kerf-model" }
 kerf-color = { path = "../../core/kerf-color" }

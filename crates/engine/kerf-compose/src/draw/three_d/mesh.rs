@@ -2,8 +2,7 @@
 //!
 //! A clip in depth is a plane, or with a `depth` its outline pushed straight back, and each output
 //! pixel's ray meets it where the plane says. That does not do for a mesh, which wants triangles
-//! and a depth for each pixel. So a mesh is drawn as EffectCraft's `render/three_d/adv/raster.rs`
-//! drew one, carried into Kerf's terms and without its materials: triangles are cut where they
+//! and a depth for each pixel. So a mesh is rasterised, without materials: triangles are cut where they
 //! come nearer than the camera sees, put on the screen, and scanned with edge functions (pixel
 //! centers, the top and left edges a triangle's own), keeping at each place the nearest, with
 //! weights that are right in perspective. What comes of it is what a plane's rays give, a picture
