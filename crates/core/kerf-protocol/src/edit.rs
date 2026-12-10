@@ -408,9 +408,13 @@ pub enum EditOp {
         color: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<String>,
+        /// How many metres a frame height of its world is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metres: Option<f64>,
     },
-    /// A sequence's name, frame size, frame rate, sample rate, color space, and start timecode;
-    /// what is absent stays as it is. `width` and `height` go together.
+    /// A sequence's name, frame size, frame rate, sample rate, color space, start timecode, and
+    /// metres to a frame height; what is absent stays as it is. `width` and `height` go
+    /// together.
     /// `rate` (`{"num": 30, "den": 1}`, or text such as `"29.97"`) changes
     /// only while the sequence has no clips or markers, and the start
     /// keeps its timecode at the new rate. `start` is timecode text, with
@@ -430,6 +434,8 @@ pub enum EditOp {
         color: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         start: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metres: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sequence: Option<String>,
     },

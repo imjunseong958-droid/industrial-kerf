@@ -215,6 +215,9 @@ pub struct ViewSequence {
     pub duration: f64,
     /// What it is finished in: `rec709`, or an HDR signal.
     pub color: String,
+    /// How many metres a frame height of its world is, where it says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metres: Option<f64>,
 }
 
 /// What a track holds.

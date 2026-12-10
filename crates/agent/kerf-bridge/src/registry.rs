@@ -1382,6 +1382,7 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<crate::Command
             sample_rate: None,
             color: None,
             start: None,
+            metres: None,
             sequence: context.sequence.clone(),
         }),
         "clip.move" => edit(EditOp::Move {

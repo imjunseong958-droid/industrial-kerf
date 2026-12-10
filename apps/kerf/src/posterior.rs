@@ -78,9 +78,10 @@ pub enum PosteriorAction {
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         holdout: Option<String>,
         /// How many metres a frame height is: the catalog's lengths are metres, and a
-        /// document's world is in frame heights.
-        #[arg(long, default_value_t = 1.0)]
-        metres_per_frame_height: f64,
+        /// document's world is in frame heights. What the sequence says (`metres=` on its
+        /// line) when absent, and 1 where it says nothing.
+        #[arg(long)]
+        metres_per_frame_height: Option<f64>,
         /// Measure the surfaces on the CPU, even where there is a GPU.
         #[arg(long)]
         cpu: bool,
@@ -119,9 +120,10 @@ pub enum PosteriorAction {
         /// What every frame asks of the model: a mode, or a whole policy as JSON.
         #[arg(long)]
         policy: Option<String>,
-        /// How many metres a frame height is.
-        #[arg(long, default_value_t = 1.0)]
-        metres_per_frame_height: f64,
+        /// How many metres a frame height is; what the sequence says (`metres=` on its line)
+        /// when absent, and 1 where it says nothing.
+        #[arg(long)]
+        metres_per_frame_height: Option<f64>,
         /// Measure the surfaces on the CPU, even where there is a GPU.
         #[arg(long)]
         cpu: bool,

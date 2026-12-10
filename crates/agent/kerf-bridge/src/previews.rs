@@ -359,6 +359,7 @@ fn compose_generator(
         sample_rate: 48_000,
         color: Default::default(),
         start: Time::ZERO,
+        metres: None,
         tracks: vec![track],
         markers: Vec::new(),
         world: None,

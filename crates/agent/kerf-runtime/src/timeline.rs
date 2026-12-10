@@ -144,6 +144,7 @@ fn sequence_view(sequence: &Sequence) -> ViewSequence {
         drop_frame: sequence.drop_frame,
         duration: sequence.duration().seconds(),
         color: sequence.color.id().to_owned(),
+        metres: sequence.metres,
     }
 }
 

@@ -472,6 +472,16 @@ impl Validator<'_> {
                 format!("sequence `{id}` has an odd frame size that most codecs reject"),
             );
         }
+        if sequence
+            .metres
+            .is_some_and(|metres| !(metres.is_finite() && metres > 0.0))
+        {
+            self.error(
+                "sequence.metres",
+                id,
+                format!("sequence `{id}` needs a frame height of a number of metres above 0"),
+            );
+        }
         if sequence.start.is_negative() || !sequence.rate.is_aligned(sequence.start) {
             self.error(
                 "sequence.timecode",

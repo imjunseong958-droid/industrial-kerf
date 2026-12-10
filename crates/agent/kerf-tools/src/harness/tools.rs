@@ -913,7 +913,7 @@ pub(crate) struct Kpb2Input {
     pub(crate) policy: Option<Value>,
     /// Packed only: each target frame held out of its own observations, `anchors=near2` or `anchors=0+8+16`, `nearest=2`, `seed=N`, `exposure=0.75`, `patch=16`, comma-separated.
     pub(crate) holdout: Option<String>,
-    /// Metres in a frame height (default 1).
+    /// Metres in a frame height (default: the sequence's `metres=`, else 1).
     pub(crate) metres_per_frame_height: Option<f64>,
     /// Instead of packing: the frames streamed through the person's Posterior v2 render model, those it made written; only in `auto`, as a `preview`.
     pub(crate) live: Option<LiveInput>,

@@ -1404,7 +1404,15 @@ pub(crate) fn parse_sequence_color(text: &str) -> Result<kerf_model::ColorSpace,
     }
 }
 
-/// `[name=] rate= size= [audio=] [color=] [start=]`, with no tracks.
+/// `metres=`: how many metres a frame height is, a number above 0.
+pub(crate) fn parse_metres(text: &str) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|metres| metres.is_finite() && *metres > 0.0)
+        .ok_or_else(|| format!("`{text}` is not a number of metres above 0"))
+}
+
+/// `[name=] rate= size= [audio=] [color=] [metres=] [start=]`, with no tracks.
 pub(crate) fn sequence_fields(fields: &mut Fields<'_>, id: Id) -> Result<Sequence, Diagnostic> {
     let line = fields.line();
     let name = fields.take_text("name")?.unwrap_or_default().to_owned();
@@ -1425,7 +1433,9 @@ pub(crate) fn sequence_fields(fields: &mut Fields<'_>, id: Id) -> Result<Sequenc
             parse_timecode(text, rate).map_err(|e| e.to_string())
         })?
         .unwrap_or((Time::ZERO, false));
+    let metres = fields.take_with("metres", parse_metres)?;
     Ok(Sequence {
+        metres,
         buses: Vec::new(),
         id,
         name,
@@ -1813,8 +1823,12 @@ pub(crate) fn sequence_line(sequence: &Sequence) -> String {
     } else {
         format!(" color={}", sequence.color.id())
     };
+    let metres = sequence
+        .metres
+        .map(|metres| format!(" metres={}", number(metres)))
+        .unwrap_or_default();
     format!(
-        "sequence {} name={} rate={} size={}x{} audio={}{color} start={}",
+        "sequence {} name={} rate={} size={}x{} audio={}{color}{metres} start={}",
         sequence.id,
         quote(&sequence.name),
         sequence.rate,

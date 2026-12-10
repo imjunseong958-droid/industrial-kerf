@@ -536,6 +536,7 @@ fn edited() -> Project {
         sample_rate: 48_000,
         color: Default::default(),
         start: Time::ZERO,
+        metres: None,
         buses: Vec::new(),
         tracks: vec![track, cameras],
         markers: Vec::new(),
