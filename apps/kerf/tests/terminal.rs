@@ -1451,7 +1451,7 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
         .iter()
         .map(|schema| schema.as_str().expect("a name"))
         .collect();
-    assert_eq!(schemas, ["kpy.world.v2", "kpy.world.sheet.v1"]);
+    assert_eq!(schemas, ["kerf.world.v2", "kerf.world.sheet.v1"]);
 
     let package = include_str!("../../../sdk/python/kpy/contract.py");
     let says = |line: String| assert!(package.contains(&line), "contract.py lacks `{line}`");
@@ -2644,7 +2644,7 @@ fn write_world(dir: &Path) {
         &assets.join("world_0123456789ab.glb"),
         &serde_json::json!({
             "asset": {"version": "2.0", "extras": {"kerf": {
-                "schema": "kpy.world.v2",
+                "schema": "kerf.world.v2",
                 "camera_base_keys": [
                     {"t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
                     {"t": 1.0, "x": 0.05, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
@@ -2712,7 +2712,7 @@ fn write_world(dir: &Path) {
 /// The sheet of [`write_world`]'s world: the numbers `World.matrix_sheet()` gives for it.
 fn world_sheet() -> serde_json::Value {
     serde_json::json!({
-        "schema": "kpy.world.sheet.v1",
+        "schema": "kerf.world.sheet.v1",
         "size": [1280, 720],
         "fps": 30.0,
         "duration_s": 2.0,
@@ -2790,7 +2790,7 @@ fn kerf_world_sheet_is_computed_from_project_kerf_and_its_anchor() {
     // A manifest left from before the document held the world is not read beside one that does.
     std::fs::write(
         dir.path().join("world.json"),
-        r#"{"schema":"kpy.world.v1","matrix_sheet":{"schema":"kpy.world.sheet.v1","objects":[{"id":"stale"}]}}"#,
+        r#"{"schema":"kerf.world.v1","matrix_sheet":{"schema":"kerf.world.sheet.v1","objects":[{"id":"stale"}]}}"#,
     )
     .unwrap();
 
@@ -2841,7 +2841,7 @@ fn kerf_world_sheet_marks_a_missing_glb_and_refuses_a_malformed_one() {
         &stage,
         &serde_json::json!({
             "asset": {"version": "2.0", "extras": {"kerf": {
-                "schema": "kpy.world.object.v1", "kind": "video_shell",
+                "schema": "kerf.world.object.v1", "kind": "video_shell",
             }}},
             "nodes": [{"name": "stage", "mesh": 0}],
         }),
@@ -2878,7 +2878,7 @@ fn kerf_world_sheet_marks_a_missing_glb_and_refuses_a_malformed_one() {
 /// read: a folder whose world is one has no world, and is told what to do with it.
 #[test]
 fn kerf_world_sheet_reads_no_world_json_and_says_what_to_do_with_one() {
-    let manifest = r#"{"schema":"kpy.world.v1","size":[640,360],"objects":[{"id":"bg_shell","mid_world":[0.1,0.2,0.3]}]}"#;
+    let manifest = r#"{"schema":"kerf.world.v1","size":[640,360],"objects":[{"id":"bg_shell","mid_world":[0.1,0.2,0.3]}]}"#;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("project.kerf"), DOCUMENT).unwrap();
     let manifest_path = dir.path().join("world.json");
@@ -2937,7 +2937,7 @@ fn kerf_world_sheet_and_mcp_look_world_give_the_same_sheet() {
     std::fs::write(before.path().join("project.kerf"), DOCUMENT).unwrap();
     std::fs::write(
         before.path().join("world.json"),
-        r#"{"schema":"kpy.world.v1","size":[640,360],"objects":[{"id":"bg","mid_world":[0.1,0.2,0.3]}]}"#,
+        r#"{"schema":"kerf.world.v1","size":[640,360],"objects":[{"id":"bg","mid_world":[0.1,0.2,0.3]}]}"#,
     )
     .unwrap();
     let router = kerf_mcp::KerfMcpRouter::new(before.path(), Some(&kerfd)).unwrap();

@@ -9519,7 +9519,7 @@ fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
     // not read: the folder still holds no world.
     std::fs::write(
         dir.path().join("world.json"),
-        r#"{"schema":"kpy.world.v1","matrix_sheet":{"schema":"kpy.world.sheet.v1","objects":[{"id":"bg_shell"}]}}"#,
+        r#"{"schema":"kerf.world.v1","matrix_sheet":{"schema":"kerf.world.sheet.v1","objects":[{"id":"bg_shell"}]}}"#,
     )
     .unwrap();
     assert_eq!(
@@ -9594,7 +9594,7 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
     world_glb(
         &assets.join("world_0123456789ab.glb"),
         &json!({"asset": {"version": "2.0", "extras": {"kerf": {
-            "schema": "kpy.world.v2",
+            "schema": "kerf.world.v2",
             "camera_base_keys": [
                 {"t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 35.0},
             ],
@@ -9605,12 +9605,12 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
     // A manifest left from before the document held the world is not read beside one that does.
     std::fs::write(
         dir.path().join("world.json"),
-        r#"{"schema":"kpy.world.v1","matrix_sheet":{"schema":"kpy.world.sheet.v1","objects":[{"id":"stale"}]}}"#,
+        r#"{"schema":"kerf.world.v1","matrix_sheet":{"schema":"kerf.world.sheet.v1","objects":[{"id":"stale"}]}}"#,
     )
     .unwrap();
 
     let mut expected = json!({
-        "schema": "kpy.world.sheet.v1",
+        "schema": "kerf.world.sheet.v1",
         "size": [640, 360],
         "fps": 24.0,
         "duration_s": 2.0,
