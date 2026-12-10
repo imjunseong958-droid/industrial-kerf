@@ -338,7 +338,7 @@ pub(crate) struct PoseKey {
     pub(crate) interp: Option<String>,
 }
 
-/// A clip's 3D pose: `position` `[x, y, z]` (`x` in frame widths, `y`, `z` in heights), `rotation` `[rotate_x, rotate_y, rotation]` degrees, `scale`; static, or keyed by `keys`. `geodesic`: SE(3) between keys.
+/// A clip's 3D pose: `position` `[x, y, z]` (`x` in frame widths, `y`, `z` in heights), `rotation` `[rotate_x, rotate_y, rotation]` degrees, `scale`; static, or keyed by `keys`. `geodesic`: SE(3) between keys; `cubic`: C¹ cubic SE(3) spline.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetPose {
@@ -349,9 +349,10 @@ pub(crate) struct SetPose {
     #[serde(default)]
     pub(crate) keys: Vec<PoseKey>,
     pub(crate) geodesic: Option<bool>,
+    pub(crate) cubic: Option<bool>,
 }
 
-/// A `gen=camera@1` clip: `position`, `pan`, `tilt`, `roll`, `fov` (degrees), `focus`, `aperture`, `lookAt` (a clip id), `geodesic` (kept unless given).
+/// A `gen=camera@1` clip: `position`, `pan`, `tilt`, `roll`, `fov` (degrees), `focus`, `aperture`, `lookAt` (a clip id), `geodesic`, `cubic`, `framing` (`none|ecu|closeup|mcu|medium|full|wide`), `headroom`, `frameX`, `avoid`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct SetCamera {
@@ -365,6 +366,11 @@ pub(crate) struct SetCamera {
     pub(crate) aperture: Option<f64>,
     pub(crate) look_at: Option<String>,
     pub(crate) geodesic: Option<bool>,
+    pub(crate) cubic: Option<bool>,
+    pub(crate) framing: Option<String>,
+    pub(crate) headroom: Option<f64>,
+    pub(crate) frame_x: Option<f64>,
+    pub(crate) avoid: Option<String>,
 }
 
 /// A `gen=mesh@1` clip's joint handles, as the language writes `handles=` (`id:dx,dy,dz[,rx,ry,rz] …`).
@@ -375,7 +381,7 @@ pub(crate) struct SetHandles {
     pub(crate) handles: String,
 }
 
-/// A clip as a DEC cloth surface (`physics=cloth`): `stretch`, `bending`, `pin` (`top`, `corners`, `left`, `right`, `none`), `mass`, `windX`, `windZ`.
+/// A clip as a DEC cloth surface (`physics=cloth`): `stretch`, `bending`, `pin` (`top`, `corners`, `left`, `right`, `none`), `mass`, `windX`, `windZ`, `worldGravity`, `linearDrag`, `friction`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct SetSoftSurface {
@@ -386,6 +392,9 @@ pub(crate) struct SetSoftSurface {
     pub(crate) mass: Option<f64>,
     pub(crate) wind_x: Option<f64>,
     pub(crate) wind_z: Option<f64>,
+    pub(crate) world_gravity: Option<f64>,
+    pub(crate) linear_drag: Option<f64>,
+    pub(crate) friction: Option<f64>,
 }
 
 /// A `gen=light@1` clip, set where `clip` is one, else placed on `track` at `at` for `dur`: `kind` (`point`, `ambient`, `directional`, `environment`, `sh`), `position`, `color` (`#rrggbb`), `intensity`, `shadow`, `size`, `shCoeffs` (27 numbers), `image`.
@@ -406,7 +415,7 @@ pub(crate) struct UpsertLight {
     pub(crate) image: Option<String>,
 }
 
-/// A `kernel.fx@1` effect on `clip` (the one at `index` set, else one added), or `kernel.transition@1` `transition`'s parameters. `params`: `op`, `stdlib`, `code`, `p0`..`p7`, `c0`, `c1`, `mix`.
+/// A `kernel.fx@1` effect on `clip` (the one at `index` set, else one added), or `kernel.transition@1` `transition`'s parameters. `params`: `op`, `stdlib`, `code`, `aux`, `p0`..`p7`, `c0`, `c1`, `mix`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpsertKernel {
@@ -1127,16 +1136,29 @@ impl KerfMcpRouter {
                     ("fov", camera.fov),
                     ("focus", camera.focus),
                     ("aperture", camera.aperture),
+                    ("headroom", camera.headroom),
+                    ("frame_x", camera.frame_x),
                 ] {
                     put_number(&mut props, name, value);
                 }
                 if let Some(target) = &camera.look_at {
                     props.insert("look_at".into(), EditParam::Value(json!(target)));
                 }
+                if let Some(framing) = &camera.framing {
+                    props.insert("framing".into(), EditParam::Value(json!(framing)));
+                }
+                if let Some(avoid) = &camera.avoid {
+                    props.insert("avoid".into(), EditParam::Value(json!(avoid)));
+                }
                 if let Some(geodesic) = camera.geodesic
                     && has_param(state, catalog, &camera.clip, "geodesic")
                 {
                     props.insert("geodesic".into(), EditParam::Value(json!(geodesic)));
+                }
+                if let Some(cubic) = camera.cubic
+                    && has_param(state, catalog, &camera.clip, "cubic")
+                {
+                    props.insert("cubic".into(), EditParam::Value(json!(cubic)));
                 }
                 edits(vec![set(&camera.clip, props)])
             }
@@ -1153,6 +1175,9 @@ impl KerfMcpRouter {
                 put_number(&mut props, "mass", surface.mass);
                 put_number(&mut props, "wind_x", surface.wind_x);
                 put_number(&mut props, "wind_z", surface.wind_z);
+                put_number(&mut props, "world_gravity", surface.world_gravity);
+                put_number(&mut props, "linear_drag", surface.linear_drag);
+                put_number(&mut props, "friction", surface.friction);
                 if let Some(pin) = &surface.pin {
                     props.insert("cloth_pin".into(), EditParam::Value(json!(pin)));
                 }
@@ -1489,6 +1514,11 @@ fn set_pose(project: &Project, catalog: &Catalog, pose: &SetPose) -> Result<Edit
         && has_param(project, catalog, &pose.clip, "geodesic")
     {
         props.insert("geodesic".into(), EditParam::Value(json!(geodesic)));
+    }
+    if let Some(cubic) = pose.cubic
+        && has_param(project, catalog, &pose.clip, "cubic")
+    {
+        props.insert("cubic".into(), EditParam::Value(json!(cubic)));
     }
     Ok(set(&pose.clip, props))
 }

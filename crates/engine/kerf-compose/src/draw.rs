@@ -392,10 +392,13 @@ impl Drawing {
     }
 
     /// Whether hard-edged unblended IDs are active (either primary `Pass::Ids` with `hard_edges`
-    /// or a camera `Pass::Ids` AOV sub-pass).
+    /// or a camera `Pass::Ids` AOV sub-pass, respecting `with_pass` overrides).
     #[inline]
     pub(super) fn is_hard(&self) -> bool {
-        self.hard || PASS_OVERRIDE.with(|slot| slot.get() == Some(Pass::Ids))
+        PASS_OVERRIDE.with(|slot| match slot.get() {
+            Some(pass) => pass == Pass::Ids,
+            None => self.hard,
+        })
     }
 
     /// Run `body` with `pass` active on this thread, restoring any previous override on exit/panic.

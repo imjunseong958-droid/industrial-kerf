@@ -307,14 +307,22 @@ pub(super) fn required_inputs(effects: &[Effect]) -> InputMask {
     mask
 }
 
+/// Read the optional `aux` video track parameter of `kernel.fx@1`.
+pub(super) fn aux_track(params: &Params) -> Option<&str> {
+    static_text(params, "aux")
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
 /// Prepare maximal fused batches of consecutive `kernel.fx` (`op=map`) effects.
 ///
-/// Adjacent stages with `mix == 1.0` where stages `1..K` are pointwise in `color` are composed
-/// into one [`CompiledProgram`] via [`CompiledProgram::compose`], eliminating intermediate passes
-/// and enabling cross-stage E-Graph color-gauge cancellation.
+/// Adjacent stages with `mix == 1.0`, matching `aux` track bindings, and where stages `1..K` are
+/// pointwise in `color` are composed into one [`CompiledProgram`] via [`CompiledProgram::compose`],
+/// eliminating intermediate passes and enabling cross-stage E-Graph color-gauge cancellation.
 pub(super) struct FusedKernelBatch {
     pub(super) program: Arc<CompiledProgram>,
     pub(super) uniforms: ProgramUniforms,
+    pub(super) aux: Option<String>,
 }
 
 pub(super) fn fuse_kernel_run(
@@ -329,17 +337,22 @@ pub(super) fn fuse_kernel_run(
         let (src0, std0) = resolve_fx_source(&effects[i].params).ok()?;
         let mut program = compile_cached(std::slice::from_ref(&src0)).ok()?;
         let mix0 = eval_mix(&effects[i].params, at);
+        let aux0 = aux_track(&effects[i].params);
         let stage0 = eval_stage_params(&effects[i].params, std0, at);
 
         let mut sources = vec![src0];
         let mut stages = vec![stage0];
         let mut j = i + 1;
 
-        // Only fuse subsequent stages when stage 0 has full mix (1.0) and each next stage is
-        // pointwise in `color` and also has mix == 1.0. Speculatively compile before extending
-        // so hitting an IR/loop cap flushes the valid prefix instead of failing the whole run.
+        // Only fuse subsequent stages when stage 0 has full mix (1.0), the `aux` track binding
+        // matches, and each next stage is pointwise in `color` and also has mix == 1.0.
+        // Speculatively compile before extending so hitting an IR/loop cap flushes the valid
+        // prefix instead of failing the whole run.
         if (mix0 - 1.0).abs() <= 1e-6 {
             while j < effects.len() && sources.len() < MAX_COMPOSED_STAGES {
+                if aux_track(&effects[j].params) != aux0 {
+                    break;
+                }
                 let mix_j = eval_mix(&effects[j].params, at);
                 if (mix_j - 1.0).abs() > 1e-6 {
                     break;
@@ -374,6 +387,7 @@ pub(super) fn fuse_kernel_run(
                 audio,
                 stages,
             },
+            aux: aux0.map(str::to_owned),
         });
         i = j;
     }
@@ -451,6 +465,10 @@ pub(super) fn run_transition_cpu(
 
 /// Execute a mixed list of `kernel.fx` effects (any combination of `op=map` and non-`map` ops)
 /// on CPU, fusing contiguous `op=map` runs via [`fuse_kernel_run`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CPU kernel runner takes picture, effects, time, scale, audio, onset, AOVs, and aux-track resolver"
+)]
 pub(super) fn run_effects_cpu(
     picture: &mut Image,
     effects: &[Effect],
@@ -459,6 +477,7 @@ pub(super) fn run_effects_cpu(
     audio: [f32; 4],
     onset: f32,
     aovs: CpuAovs<'_>,
+    mut resolve_aux: impl FnMut(&str) -> Option<Image>,
 ) {
     let mut index = 0usize;
     while index < effects.len() {
@@ -495,7 +514,18 @@ pub(super) fn run_effects_cpu(
                 && let Some(batches) = fuse_kernel_run(&run, time, audio, onset)
             {
                 for batch in &batches {
-                    run_program_cpu(picture, &batch.program, &batch.uniforms, None, aovs);
+                    let aux_img = if batch.program.inputs().contains(InputMask::AUX) {
+                        batch.aux.as_deref().and_then(&mut resolve_aux)
+                    } else {
+                        None
+                    };
+                    run_program_cpu(
+                        picture,
+                        &batch.program,
+                        &batch.uniforms,
+                        aux_img.as_ref(),
+                        aovs,
+                    );
                 }
             }
             index = end;

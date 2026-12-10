@@ -260,6 +260,18 @@ pub const ALL: &[KernelStdlibEntry] = &[
         defaults: [0.05, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
     },
     KernelStdlibEntry {
+        id: "matte.track_luma",
+        kind: KernelStdlibKind::Effect,
+        summary: "External track luminance matte using `aux=<track>` (p0=low, p1=high, p2=invert).",
+        defaults: [0.05, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    KernelStdlibEntry {
+        id: "matte.track_alpha",
+        kind: KernelStdlibKind::Effect,
+        summary: "External track alpha matte using `aux=<track>` (p0=low, p1=high, p2=invert).",
+        defaults: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    },
+    KernelStdlibEntry {
         id: "surface.curvature_cavity",
         kind: KernelStdlibKind::Surface,
         summary: "DEC mean-curvature ridge highlight and cavity shading on gen=mesh (p0=strength, p1=bias, c0=ridge_color, c1=cavity_color).",

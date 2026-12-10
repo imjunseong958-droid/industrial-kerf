@@ -3666,6 +3666,41 @@ impl Drawing {
         self.run_gpu_ops_with_aovs(frame, picture, ops, ctx, (None, None, None, None))
     }
 
+    /// Render a referenced video track `id` (even when disabled) into a canvas-sized [`GpuPicture`]
+    /// for `kernel.fx@1 aux=<track>` shaders. Returns `Ok(None)` when the track is absent or
+    /// cyclic, and `Err(())` when the referenced track needs CPU rendering (e.g. 3D clips or a GPU
+    /// fallback inside that track) so the caller falls back cleanly to CPU.
+    fn render_aux_track_gpu(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        sequence: &SequencePlan,
+        id: &str,
+        at: Time,
+        scale: f64,
+    ) -> std::result::Result<Option<GpuPicture>, ()> {
+        let Some(_guard) = effects::AuxTrackGuard::enter(id) else {
+            return Ok(None);
+        };
+        let Some(track) = sequence.tracks.iter().find(|track| track.id.as_str() == id) else {
+            return Ok(None);
+        };
+        if track
+            .shown
+            .iter()
+            .any(|shown| shown.plan.three_d && shown.shows(at))
+        {
+            return Err(());
+        }
+        self.with_pass(Pass::Picture, || {
+            let (w, h) = output_size(sequence.width, sequence.height, scale);
+            let canvas = frame.clear(w as u32, h as u32);
+            match self.gpu_render_track(frame, canvas, sequence, track, None, (at, scale), (w, h)) {
+                Some(rendered) => Ok(Some(rendered)),
+                None => Err(()),
+            }
+        })
+    }
+
     /// Run a sequence of `kernel.fx` GPU ops, fusing maximal contiguous `op=map` runs via the
     /// E-Graph compiler and executing non-`map` operators (`blur`, `unsharp`, `bloom`, `bokeh`,
     /// `sdf_outline`) natively on GPU.
@@ -3701,14 +3736,47 @@ impl Drawing {
                 let (audio, onset) = kernel::sequence_audio_at(ctx.sequence, ctx.at);
                 let batches = kernel::fuse_kernel_run(&k_effects, *at, audio, onset)?;
                 for batch in &batches {
+                    let aux_pic = match batch.aux.as_deref() {
+                        Some(track_id)
+                            if batch
+                                .program
+                                .inputs()
+                                .contains(kerf_kernel::program::InputMask::AUX) =>
+                        {
+                            match self.render_aux_track_gpu(
+                                frame,
+                                ctx.sequence,
+                                track_id,
+                                ctx.at,
+                                ctx.scale,
+                            ) {
+                                Ok(pic) => pic,
+                                Err(()) => {
+                                    frame.release(picture);
+                                    return None;
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
                     let next = kernel::run_program_gpu(
                         frame,
                         &picture,
                         &batch.program,
                         &batch.uniforms,
-                        None,
+                        aux_pic.as_ref(),
                         aovs,
-                    )?;
+                    );
+                    if let Some(aux) = aux_pic {
+                        frame.release(aux);
+                    }
+                    let next = match next {
+                        Some(next) => next,
+                        None => {
+                            frame.release(picture);
+                            return None;
+                        }
+                    };
                     frame.release(picture);
                     picture = next;
                 }
