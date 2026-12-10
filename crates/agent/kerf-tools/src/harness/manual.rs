@@ -206,7 +206,7 @@ Physics & cinematography solvers returning ready-to-run `tx` scripts:
         body: "\
 # Generative Steps, `make`, & Neural `preview` Workflow
 
-- `observe` `state` with `include: [\"toMake\", \"cast\", \"models\"]` reports `toMake` media (steps unrun or stale inputs, with `cannot` blockers and `notes`), `cast`, `styles`, `brand` (colors/fonts/tone/words), and `models` (`size`, `rate`, max `seconds`, `reads`, `more`, `guide`).
+- `observe` `state` with `include: [\"toMake\", \"cast\", \"models\"]` reports `toMake` media (steps unrun or stale inputs, with `cannot` blockers and `notes`), `cast`, `styles`, `brand` (colors/fonts/tone/words), and `models` (`size`, `rate`, max `seconds`, `reads`, `more`, `guide`). Where the person has set up a Posterior v2 render model's server, `renderModels` lists it beside `models` (`provider`, `protocol` `posterior-v2`, `renderModel`): it is no `generate` model, and `produce` `export_kpb` with `kpb2.live` streams frames through it (`help: \"produce.kpb2\"`).
 - Write steps directly under a media with `tx`: `media add` (at model's size & rate) + `step <media> add …`.
 - For shots longer than a model's `seconds`: split into parts with `render <seq> {d2.mp4} from=<s> seconds=<s>`, continue with `generate … guide={d2.mp4} first={a.mp4} from=<s> out={b.mp4}`, and join with `join {a.mp4} {b.mp4} {out} lap=1`.
 - Call `produce(op=\"make\", media=\"<id>\"[, why=\"...\", rolls=1..8, wait=true])` once the edit is accepted (fix any `toMake.cannot` first). In `ask` mode it presents a Make card (`asked`); in `auto` mode it runs (`making`) as a `job` to poll/wait/cancel. Remove scratch trial media with `media remove <id>` once inspected.
