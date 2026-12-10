@@ -3211,6 +3211,141 @@ class KernelAuthoringTests(unittest.TestCase):
             self.assertAlmostEqual(got.wind_z, 1.2, places=3)
 
 
+# -- one transaction, as the agent a script acts for ------------------------------------------------
+
+
+class OneTransaction(WorldCase):
+    """`Project.submit()` commits a script's work as one `TransactionEnvelope` through `kerf tx`,
+    and `Project.observe()` reads the project through `kerf observe`: where an agent's script
+    runs (`KERF_ACTING_AS`), each is that agent's own tool's call, with its gates."""
+
+    AGENT = {"kind": "mcp", "name": "Script Agent", "role": "MCP", "session": "session-of-the-agent"}
+
+    def started(self) -> tuple[str, str]:
+        kerf_bin, kerfd_bin = self.need_kerfd()
+        (self.tmp / "project.kerf").write_text(
+            "kerf 1\nproject name=\"tx\"\nsequence s1 rate=24 size=160x90 audio=48000\n"
+            "  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n      set color=#223344\n",
+            encoding="utf-8",
+        )
+        self.kerf("--dir", str(self.tmp), "--kerfd", kerfd_bin, "proposals")
+        return kerf_bin, kerfd_bin
+
+    def as_agent(self, mode: str = "ask") -> None:
+        patch = mock.patch.dict(
+            os.environ,
+            {
+                "KERF_ACTING_AS": json.dumps(self.AGENT),
+                "KERF_ACTING_IN": str(self.tmp),
+                "KERF_AGENT_PERMISSIONS": mode,
+                "KERF_AGENT": str(self.tmp / "no-agent.json"),
+                "KERF_WORKER": "0",
+            },
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_scripts_work_is_one_proposal_of_its_agent_and_the_project_is_read_as_kerfd_holds_it(self):
+        _, kerfd_bin = self.started()
+        self.as_agent("ask")
+        proj = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        before = proj.observe(kerfd=kerfd_bin)
+        self.assertEqual(before["schema"], "kerf.state.v1")
+        self.assertEqual(before["proposals"], [])
+        seq = proj.sequence("s1", rate=24, size=(160, 90))
+        seq.mesh("crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0)
+        receipt = proj.submit(
+            [{"op": "script", "script": "set bg opacity=0.5"}],
+            kerfd=kerfd_bin,
+        )
+        proposal = receipt["proposal"]
+        after = proj.observe(kerfd=kerfd_bin)
+        # Staged, not accepted: the person keeps an agent's edits for review in `ask`.
+        self.assertEqual(after["revision"], before["revision"])
+        [waiting] = after["proposals"]
+        self.assertEqual((waiting["id"], waiting["author"]), (proposal, "Script Agent"))
+        # One proposal of both: the compiled project and the op given.
+        staged = proj.observe(include=["document"], proposal=proposal, kerfd=kerfd_bin)["document"]
+        self.assertIn("clip crate gen=mesh@1", staged)
+        self.assertIn("opacity=0.5", staged)
+
+        # Decided only as the agent's own `tx` would: not accepted in `ask`.
+        with self.assertRaises(kerf.KerfError) as refused:
+            proj.submit(mode="accept", proposal=proposal, compile_project=False, kerfd=kerfd_bin)
+        self.assertEqual(refused.exception.code, "PERMISSIONS", refused.exception.message)
+        # Written on a revision the project has left: refused, nothing staged.
+        with self.assertRaises(kerf.KerfError) as stale:
+            proj.submit([{"op": "script", "script": "set bg opacity=0.7"}], base_revision=after["revision"] + 7,
+                        compile_project=False, kerfd=kerfd_bin)
+        self.assertEqual(stale.exception.code, "REVISION_CONFLICT", stale.exception.message)
+        self.assertEqual(len(proj.observe(kerfd=kerfd_bin)["proposals"]), 1)
+
+    def test_an_agent_scripts_transaction_neither_revises_nor_decides_the_persons_proposal(self):
+        _, kerfd_bin = self.started()
+        person = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        mine = person.submit([{"op": "script", "script": "set bg opacity=0.25"}], compile_project=False,
+                             kerfd=kerfd_bin)["proposal"]
+        self.as_agent("auto")
+        agent = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        for mode in ("revise", "extend", "reject", "accept"):
+            ops = [{"op": "script", "script": "set bg opacity=0.75"}] if mode in ("revise", "extend") else []
+            with self.assertRaises(kerf.KerfError) as refused:
+                agent.submit(ops, mode=mode, proposal=mine, compile_project=False, kerfd=kerfd_bin)
+            self.assertEqual(refused.exception.code, "PERMISSIONS", f"{mode}: {refused.exception.message}")
+        [waiting] = agent.observe(kerfd=kerfd_bin)["proposals"]
+        self.assertEqual(waiting["id"], mine)
+
+    def staged_document(self, proj: "kerf.Project", proposal: str, kerfd_bin: str) -> str:
+        return proj.observe(include=["document"], proposal=proposal, kerfd=kerfd_bin)["document"]
+
+    def test_extending_a_proposal_adds_only_what_the_script_added_since(self):
+        _, kerfd_bin = self.started()
+        self.as_agent("ask")
+        proj = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        seq = proj.sequence("s1", rate=24, size=(160, 90))
+        seq.mesh("crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0)
+        first = proj.submit(kerfd=kerfd_bin)["proposal"]
+        seq.mesh("lamp", kind="ball", track="V3", at=0.0, dur="24f", z=3.0)
+        extended = proj.submit(mode="extend", proposal=first, kerfd=kerfd_bin)["proposal"]
+        staged = self.staged_document(proj, extended, kerfd_bin)
+        # Each clip and track once: what the proposal held is not added again.
+        self.assertEqual(staged.count("clip crate "), 1, staged)
+        self.assertEqual(staged.count("clip lamp "), 1, staged)
+        self.assertEqual(staged.count("track V2 "), 1, staged)
+        # `revise` replaces the proposal with what is sent, written on the project.
+        again = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        again.sequence("s1", rate=24, size=(160, 90)).mesh(
+            "crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0
+        )
+        revised = again.submit(mode="revise", proposal=extended, kerfd=kerfd_bin)["proposal"]
+        staged = self.staged_document(again, revised, kerfd_bin)
+        self.assertEqual(staged.count("clip crate "), 1, staged)
+        self.assertNotIn("clip lamp ", staged)
+
+    def test_a_decision_sends_no_operations_of_the_project(self):
+        _, kerfd_bin = self.started()
+        self.as_agent("auto")
+        proj = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        proj.sequence("s1", rate=24, size=(160, 90)).mesh(
+            "crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0
+        )
+        dropped = proj.submit(kerfd=kerfd_bin)["proposal"]
+        proj.submit(mode="reject", proposal=dropped, kerfd=kerfd_bin)
+        kept = proj.submit(kerfd=kerfd_bin)["proposal"]
+        before = proj.observe(kerfd=kerfd_bin)["revision"]
+        proj.submit(mode="accept", proposal=kept, kerfd=kerfd_bin)
+        after = proj.observe(include=["document"], kerfd=kerfd_bin)
+        self.assertGreater(after["revision"], before)
+        self.assertEqual(after["proposals"], [])
+        self.assertEqual(after["document"].count("clip crate "), 1, after["document"])
+        # Operations given to a decision are still sent, and refused.
+        with self.assertRaises(kerf.KerfError) as refused:
+            proj.submit([{"op": "script", "script": "set bg opacity=0.5"}], mode="undo", kerfd=kerfd_bin)
+        self.assertEqual(refused.exception.code, "INVALID_ARGUMENTS", refused.exception.message)
+        proj.submit(mode="undo", kerfd=kerfd_bin)
+        self.assertNotIn("clip crate ", proj.observe(include=["document"], kerfd=kerfd_bin)["document"])
+
+
 if __name__ == "__main__":
     unittest.main()
 
