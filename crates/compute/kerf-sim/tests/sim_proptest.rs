@@ -1101,6 +1101,95 @@ proptest! {
             prop_assert_eq!(&met.state_at(at), &expected);
         }
     }
+
+    /// A plate or a small ball thrown at a sheet, from under a body's width a tick to many,
+    /// passes no free vertex: over every tick, the path of each vertex as the body sees it
+    /// stays out of the body, so the plate ends no tick with a vertex behind it.
+    #[test]
+    fn a_thrown_body_never_passes_a_cloth_vertex(
+        ball in proptest::bool::ANY,
+        thin in 0.002f64..0.02,
+        widths in 0.3f64..40.0,
+        tilt in -0.3f64..0.3,
+        aim in (-0.5f64..0.5, -0.5f64..0.5),
+        sticky in proptest::bool::ANY,
+    ) {
+        let ticks = 10usize;
+        let spec = falling_sheet(7, false);
+        let (sin, cos) = tilt.sin_cos();
+        // The body flies along its own `-z`, toward the sheet, from 0.1 under it.
+        let (collider, rot, start) = if ball {
+            // At the sheet's middle vertex, off its centre by less than the radius.
+            (
+                Collider::Sphere { radius: thin },
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                [aim.0 * thin, aim.1 * thin, 0.1],
+            )
+        } else {
+            (
+                Collider::Box { half_extents: [0.8, 0.8, thin] },
+                [[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]],
+                [0.0, -0.1 * sin, 0.1 * cos],
+            )
+        };
+        let axis = [rot[0][2], rot[1][2], rot[2][2]];
+        let speed = widths * 2.0 * thin;
+        let table: Vec<Vec<SurfaceObstacle>> = (0..ticks)
+            .map(|tick| {
+                // The first tick has no earlier placement and takes the body to have stood.
+                let far = speed * tick as f64;
+                vec![SurfaceObstacle {
+                    collider: collider.clone(),
+                    rot,
+                    trans: [0, 1, 2].map(|k| start[k] - far * axis[k]),
+                    friction: if sticky { 0.6 } else { 0.0 },
+                    margin: CLOTH_CONTACT_MARGIN,
+                    active: true,
+                }]
+            })
+            .collect();
+        let mut met = SurfaceTimeline::try_new(spec.clone(), spec.initial_state(), 0, 5, 8)
+            .unwrap()
+            .with_obstacles(table.clone())
+            .unwrap();
+        // Where the body sees `p` when it stands at `trans`.
+        let seen = |trans: [f64; 3], p: [f64; 3]| {
+            [0, 1, 2].map(|col| (0..3).map(|row| rot[row][col] * (p[row] - trans[row])).sum::<f64>())
+        };
+        let mut was = spec.initial_state();
+        let mut stood = start;
+        for (tick, obstacles) in table.iter().enumerate() {
+            let state = met.state_at_step(tick as u64 + 1);
+            prop_assert_eq!(state.step, tick as u64 + 1);
+            let stands = obstacles[0].trans;
+            for (i, (p, q)) in was.positions.iter().zip(&state.positions).enumerate() {
+                let (from, to) = (seen(stood, *p), seen(stands, *q));
+                if ball {
+                    // The nearest the segment `from -> to` comes to the ball's centre.
+                    let d = [0, 1, 2].map(|k| to[k] - from[k]);
+                    let dd = d.iter().map(|c| c * c).sum::<f64>();
+                    let t = if dd > 0.0 {
+                        (-(0..3).map(|k| from[k] * d[k]).sum::<f64>() / dd).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let near = (0..3).map(|k| (from[k] + t * d[k]).powi(2)).sum::<f64>().sqrt();
+                    prop_assert!(
+                        near >= thin - CLOTH_CONTACT_TOLERANCE,
+                        "tick {}, vertex {}: its path comes {} from the centre of a ball of {}",
+                        tick, i, near, thin
+                    );
+                } else {
+                    prop_assert!(
+                        to[2] <= -(thin + CLOTH_CONTACT_MARGIN) + CLOTH_CONTACT_TOLERANCE,
+                        "tick {}, vertex {}: {} past the plate's near face", tick, i, to[2] + thin
+                    );
+                }
+            }
+            was = state;
+            stood = stands;
+        }
+    }
 }
 
 /// A sheet at rest that a standing ball is put into is moved out of it and not thrown: the

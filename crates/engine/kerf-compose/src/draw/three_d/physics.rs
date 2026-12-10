@@ -15,6 +15,11 @@ use std::hash::{Hash, Hasher};
 /// meets a body at its vertices alone, and the gap keeps the faces between them off the shape.
 const CLOTH_CONTACT_MARGIN: f64 = 0.005;
 
+/// The name of the rule a cloth meets rigid bodies by, in the key of every frame of a sequence
+/// that has both: frames kept from an earlier rule are not taken for these. A new name whenever
+/// `kerf_sim`'s contact of a surface with its obstacles gives other positions.
+const CLOTH_CONTACT_RULE: &str = "swept";
+
 /// Maximum welded vertex count simulated per `physics=cloth` clip (guards against accidentally
 /// tagging giant external `.glb` meshes as cloth).
 const MAX_CLOTH_VERTICES: usize = 16_384;
@@ -1182,6 +1187,7 @@ pub(in crate::draw) fn build_sequence_physics(
             // sequence with no rigid body hashes nothing here and keeps its keys.
             if rigid_spec.is_some() {
                 "obstacles".hash(&mut hasher);
+                CLOTH_CONTACT_RULE.hash(&mut hasher);
                 CLOTH_CONTACT_MARGIN.to_bits().hash(&mut hasher);
                 for v in pose.trans {
                     v.to_bits().hash(&mut hasher);

@@ -11,6 +11,16 @@
 //! vertex against the obstacle over the tick is removed whole when it is shorter than
 //! `friction * depth`, and shortened by that much otherwise.
 //!
+//! A vertex is tested along its whole path over the tick, not only where it ended: the segment
+//! from where the tick found it, in the shape's frame of one tick earlier, to where the solve
+//! left it, in the shape's frame now. A vertex whose segment enters a sphere, a box or a mesh
+//! face from outside is kept on the side it came from, so a free vertex never crosses one of
+//! them whose motion relative to it over the tick is a translation, however fast and however
+//! thin the shape (a half-space has no far side to reach). The segment is the chord of the
+//! true relative path: when the shape turns by `w` a second about a point `r` away from the
+//! vertex, the path bows away from it by `O(w^2 dt^2 r)`, and a shape thinner than that, or the
+//! rim of one, can still pass a vertex. That case is not guaranteed.
+//!
 //! The surface never pushes back: an obstacle's motion is given, not solved for.
 
 use crate::surface::{SurfaceMeshSpec, SurfaceState};
@@ -151,11 +161,16 @@ impl SurfaceObstacle {
         }
     }
 
-    /// Where the vertex at `l` (shape space), which the tick found at `from`, leaves the shape.
+    /// Where the vertex at `l` (shape space), which the tick found at `from`, leaves the shape:
+    /// by where its path entered a sphere, a box or a mesh face when it did, and by the nearest
+    /// point of the shape's offset surface otherwise.
     fn exit(&self, from: V3, l: V3) -> Option<Exit> {
         let margin = self.margin;
         match &self.collider {
             Collider::Sphere { radius } => {
+                if let Some(exit) = sphere_entry(*radius, margin, from, l) {
+                    return Some(exit);
+                }
                 let dist = dot(l, l).sqrt();
                 let depth = radius + margin - dist;
                 if depth <= SKIN {
@@ -182,6 +197,9 @@ impl SurfaceObstacle {
                 })
             }
             Collider::Box { half_extents } => {
+                if let Some(exit) = box_entry(*half_extents, margin, from, l) {
+                    return Some(exit);
+                }
                 let side = l.map(|v| if v >= 0.0 { 1.0 } else { -1.0 });
                 let q = [0, 1, 2].map(|k| l[k].abs() - half_extents[k]);
                 let outside = q.map(|v| v.max(0.0));
@@ -249,6 +267,87 @@ impl SurfaceObstacle {
             carried: dot(sub(carried, old), normal),
         })
     }
+}
+
+/// A vertex that moved from `from`, outside a sphere about the origin, to `to` along a segment
+/// that enters the sphere: it stays on the side it came from, `margin` off the plane that
+/// touches the sphere where it entered. `None` when the segment does not enter, or starts
+/// inside.
+fn sphere_entry(radius: f64, margin: f64, from: V3, to: V3) -> Option<Exit> {
+    let c = dot(from, from) - radius * radius;
+    if c < 0.0 {
+        return None;
+    }
+    let d = sub(to, from);
+    let a = dot(d, d);
+    let b = dot(from, d);
+    if a <= 0.0 || b >= 0.0 {
+        return None;
+    }
+    let disc = b * b - a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let t = (-b - disc.sqrt()) / a;
+    if !(0.0..=1.0).contains(&t) {
+        return None;
+    }
+    let entry = add(from, scaled(d, t));
+    let length = dot(entry, entry).sqrt();
+    if length <= 1e-12 {
+        return None;
+    }
+    let normal = scaled(entry, 1.0 / length);
+    let depth = radius + margin - dot(to, normal);
+    (depth > SKIN).then(|| Exit {
+        point: add(to, scaled(normal, depth)),
+        normal,
+        depth,
+    })
+}
+
+/// A vertex that moved from `from`, outside a box about the origin, to `to` along a segment
+/// that enters the box: it stays `margin` outside the face it entered by. `None` when the
+/// segment does not enter, or starts inside.
+fn box_entry(half: V3, margin: f64, from: V3, to: V3) -> Option<Exit> {
+    if half.iter().any(|h| *h < 0.0) || (0..3).all(|k| from[k].abs() < half[k]) {
+        return None;
+    }
+    // The slab test (Kay and Kajiya 1986): the segment is in the box between the last of the
+    // times it enters a pair of faces and the first of the times it leaves one.
+    let (mut enter, mut leave) = (f64::NEG_INFINITY, 1.0f64);
+    let mut axis = None;
+    for k in 0..3 {
+        let d = to[k] - from[k];
+        if d == 0.0 {
+            if from[k].abs() > half[k] {
+                return None;
+            }
+            continue;
+        }
+        let (t0, t1) = ((-half[k] - from[k]) / d, (half[k] - from[k]) / d);
+        let (t0, t1) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+        if t0 > enter {
+            enter = t0;
+            axis = Some(k);
+        }
+        leave = leave.min(t1);
+        if enter > leave {
+            return None;
+        }
+    }
+    let axis = axis.filter(|_| enter >= 0.0)?;
+    let side = if from[axis] >= 0.0 { 1.0 } else { -1.0 };
+    let depth = half[axis] + margin - side * to[axis];
+    let mut normal = [0.0; 3];
+    normal[axis] = side;
+    let mut point = to;
+    point[axis] = side * (half[axis] + margin);
+    (depth > SKIN).then_some(Exit {
+        point,
+        normal,
+        depth,
+    })
 }
 
 /// Whether `p`, a point of the plane of the triangle, lies in it (edges included).
