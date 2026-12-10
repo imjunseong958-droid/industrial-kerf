@@ -695,6 +695,9 @@ pub struct PackReport {
     pub f16_infinite: BTreeMap<String, u64>,
 }
 
+/// The greatest finite value a half float holds.
+const F16_MOST: f32 = 65504.0;
+
 /// The tensors of a frame of a file, in the file's order: those of [`Packets::request`], then
 /// those of a held-out file.
 const PLAIN: [&str; 7] = [
@@ -1576,7 +1579,13 @@ fn observe(target: &Seen, fits: &Fits, anchors: &[Anchor<'_>]) -> Observation {
                 false => heaviest,
             }
         });
-        let metric = clamp_metric_f32(accumulate_metric(metrics.iter().copied(), &effective));
+        // The tensor is f16: a metric past its greatest finite value is scaled down whole, so
+        // that a grazing shading normal writes a long ellipse and never an infinity.
+        let mut metric = clamp_metric_f32(accumulate_metric(metrics.iter().copied(), &effective));
+        let most = metric.iter().fold(0.0f32, |most, g| most.max(g.abs()));
+        if most > F16_MOST {
+            metric = metric.map(|g| g * (F16_MOST / most));
+        }
         observed.source[at] = from[heaviest] as i32;
         for channel in 0..3 {
             observed.rgb[at * 3 + channel] = fused.rgb[channel] as f32;

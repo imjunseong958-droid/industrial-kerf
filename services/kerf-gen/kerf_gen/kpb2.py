@@ -427,7 +427,7 @@ def verify_cross_time_holdout(container):
     if not holdout:
         raise Kpb2Error("the file says no cross-time holdout")
     version = holdout.get("observation_version", 1) if isinstance(holdout, dict) else None
-    if isinstance(holdout, dict) and version != HOLDOUT_OBSERVATION_VERSION:
+    if isinstance(holdout, dict) and (not _whole(version) or version != HOLDOUT_OBSERVATION_VERSION):
         raise Kpb2Error(
             f"the holdout's observations are of version {version}, and this Kerf reads version "
             f"{HOLDOUT_OBSERVATION_VERSION}: its precision and footage do not mean what they do here, "
