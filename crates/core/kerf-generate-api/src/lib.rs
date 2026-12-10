@@ -21,7 +21,8 @@
 //!
 //! A render model that makes frames as the engine draws them is spoken to in Posterior v2
 //! ([`posterior`]), under `/v2`, with the same key; its tensors travel in one container,
-//! live and in training files alike ([`kpb2`]).
+//! live and in training files alike ([`kpb2`]), and a live session's frames are numbered, sent
+//! and handed back in order by one set of rules ([`session`]).
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -32,6 +33,7 @@ use std::fmt;
 pub mod host;
 pub mod kpb2;
 pub mod posterior;
+pub mod session;
 pub use host::{Catalog, CatalogModel, GenerateError, Generation, Generator, HostResult};
 
 /// The version of this API: what `GET /v1` answers ([`ApiInfo::api`]) and `kerf contract`

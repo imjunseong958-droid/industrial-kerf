@@ -86,6 +86,20 @@ pub trait PosteriorSession: Send {
         ctx: &OracleContext,
     ) -> OracleResult<Vec<FrameResponse>>;
 
+    /// As [`PosteriorSession::step`], each answer handed to `made` as it comes, in the order the
+    /// model's side sends them, as many as it sends. An error is a chunk the model's side did
+    /// not take. Once it took the chunk, what does not come is for the caller to count as
+    /// unanswered, and why the answer ended early is said: none where it came whole.
+    fn stream(
+        &mut self,
+        frames: &[FrameRequest],
+        ctx: &OracleContext,
+        made: &mut dyn FnMut(FrameResponse),
+    ) -> OracleResult<Option<String>> {
+        self.step(frames, ctx)?.into_iter().for_each(made);
+        Ok(None)
+    }
+
     /// Close it.
     fn close(self: Box<Self>, ctx: &OracleContext) -> OracleResult<SessionClosed>;
 }

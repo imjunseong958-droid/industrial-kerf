@@ -688,6 +688,84 @@ mod posterior_v2 {
         (body, whole, answer)
     }
 
+    /// A live session as Kerf drives it ([`kerf_generate_api::session`]): five frames of a
+    /// playhead that plays, cuts, seeks and plays on, four a chunk, the first said to follow on
+    /// and so sent as a seek, and the plate and the depth that do not change sent once each as a
+    /// slab when they come again. What it sends, slab by slab and body by body, and what each
+    /// frame is sent as.
+    fn session_stream() -> Value {
+        use kerf_generate_api::kpb2::{FrameEncoder, FrameRequest, PacketData, PacketTensor};
+        use kerf_generate_api::session::{Placement, SlabLedger, StreamState};
+        let plate: Vec<f32> = (0..24).map(|i| (i % 5) as f32 / 4.0).collect();
+        let asked = [
+            (0, Continuity::Continuous),
+            (1, Continuity::Continuous),
+            (2, Continuity::Cut),
+            (10, Continuity::Seek),
+            (11, Continuity::Continuous),
+        ];
+        let round_trip = 32;
+        let mut ledger = SlabLedger::new(round_trip);
+        let mut state = StreamState::new();
+        let mut encoder = FrameEncoder::new();
+        let (mut chunks, mut slabs, mut frames) = (Vec::new(), Vec::new(), Vec::new());
+        for (chunk, asks) in asked.chunks(4).enumerate() {
+            let mut sending = Vec::new();
+            for (tag, continuity) in asks {
+                let mut frame = FrameRequest {
+                    seq_id: *tag as u64,
+                    stream_c: stream_c(*tag, *continuity),
+                    tensors: vec![
+                        PacketTensor::floats(
+                            "direct_radiance",
+                            Dtype::F16,
+                            [1, 2, 4, 3],
+                            &(0..24).map(|i| (i + tag) as f32 / 16.0).collect::<Vec<_>>(),
+                        ),
+                        PacketTensor::floats("depth", Dtype::F32, [1, 2, 4, 1], &[3.0; 8]),
+                        PacketTensor::floats("footage_rgb", Dtype::F16, [1, 2, 4, 3], &plate),
+                    ],
+                };
+                let placed = ledger.place(&mut frame);
+                let sent = state.admit(&mut frame, i64::from(*tag));
+                let mut tensors = Map::new();
+                for (placement, tensor) in placed.iter().zip(&frame.tensors) {
+                    let said = match placement {
+                        Placement::Inline => json!("inline"),
+                        Placement::Upload { sha256, bytes } => {
+                            slabs.push(json!({
+                                "before_chunk": chunk,
+                                "sha256": sha256,
+                                "bytes": hex::encode(bytes),
+                            }));
+                            json!({"slab": sha256})
+                        }
+                        Placement::Held(sha256) => json!({"slab": sha256}),
+                    };
+                    assert_eq!(matches!(tensor.data, PacketData::Slab(_)), said != "inline");
+                    tensors.insert(tensor.name.clone(), said);
+                }
+                frames.push(json!({
+                    "seq_id": sent.seq_id,
+                    "tag": sent.tag,
+                    "asked": sent.asked,
+                    "continuity": sent.continuity,
+                    "tensors": tensors,
+                }));
+                sending.push(frame);
+            }
+            chunks.push(hex::encode(encoder.encode(&sending).unwrap()));
+        }
+        json!({
+            "size": [4, 2],
+            "chunk_frames": 4,
+            "round_trip_bytes": round_trip,
+            "slabs": slabs,
+            "chunks": chunks,
+            "frames": frames,
+        })
+    }
+
     pub fn samples() -> Value {
         let capabilities = Capabilities {
             posterior: posterior::POSTERIOR_VERSION,
@@ -783,6 +861,7 @@ mod posterior_v2 {
             "request_frames": hex::encode(&request_frames),
             "request_stream_c": stream_cs,
             "response_frame": hex::encode(&response_frame),
+            "session_stream": session_stream(),
             "holdout_cases": holdout_cases(),
             "numbers": numbers.0,
             "numbers_written": numbers.1,

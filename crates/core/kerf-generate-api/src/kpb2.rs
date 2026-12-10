@@ -24,7 +24,8 @@
 //! The manifest is a JSON object whose `tensors` are [`TensorEntry`]s; each tensor's
 //! `offset` counts from the start of the data. A frame's tensor may instead name a slab sent
 //! before (`slab`), and then has no bytes here. Containers are self-delimiting: a body of
-//! several is each after the other ([`split`]).
+//! several is each after the other ([`split`]), and one read as it comes is handed on frame by
+//! frame, each as soon as its own bytes are in ([`read_next`]).
 
 use crate::posterior::{tensor_spec, well_formed_name, Continuity, Dtype, StreamC};
 use crate::Sha256;
@@ -382,6 +383,88 @@ pub fn read_header(bytes: &[u8]) -> Result<Header> {
             have,
         });
     }
+    let header = header_alone(bytes)?;
+    if header.total_len > have {
+        return Err(Kpb2Error::Truncated {
+            need: header.total_len,
+            have,
+        });
+    }
+    Ok(header)
+}
+
+/// The next container of a body as it comes, its bytes whole: none where the body ends before
+/// its first byte. Its header is checked before the rest is read, and one longer than `most`
+/// bytes is refused unread; one cut short is an error of kind `UnexpectedEof`. A reader hands
+/// each frame of a stream on as soon as it is whole, before the frames after it arrive.
+pub fn read_next<R: std::io::Read>(reader: &mut R, most: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let invalid = |error: Kpb2Error| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+    let mut head = [0u8; HEADER_LEN as usize];
+    let mut filled = 0;
+    while filled < head.len() {
+        match reader.read(&mut head[filled..]) {
+            Ok(0) if filled == 0 => return Ok(None),
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    invalid(Kpb2Error::Truncated {
+                        need: HEADER_LEN,
+                        have: filled as u64,
+                    }),
+                ));
+            }
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let header = header_alone(&head).map_err(invalid)?;
+    if header.total_len > most {
+        return Err(invalid(Kpb2Error::Header(format!(
+            "the container is {} bytes, more than the {most} read",
+            header.total_len
+        ))));
+    }
+    // Memory grows as bytes come, never on the header's word alone: a header that says more
+    // than follows it costs what followed.
+    use std::io::Read as _;
+    let rest = header.total_len - HEADER_LEN;
+    let mut bytes = head.to_vec();
+    let read = reader.by_ref().take(rest).read_to_end(&mut bytes)? as u64;
+    if read < rest {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            invalid(Kpb2Error::Truncated {
+                need: header.total_len,
+                have: HEADER_LEN + read,
+            }),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// The most bytes one response frame of frames `size` takes: its header, the longest manifest,
+/// and every tensor of the catalog at the widest dtype, each padded. What a reader of a
+/// session's answer takes from the server's word at most.
+pub fn most_response_frame(size: [u32; 2]) -> u64 {
+    let pixels = u64::from(size[0]) * u64::from(size[1]);
+    let widest = Dtype::ALL
+        .iter()
+        .map(|dtype| dtype.size())
+        .max()
+        .unwrap_or(4);
+    crate::posterior::CATALOG
+        .iter()
+        .fold(HEADER_LEN + MAX_MANIFEST_LEN + ALIGN, |most, spec| {
+            let bytes = pixels
+                .saturating_mul(u64::from(spec.channels))
+                .saturating_mul(widest);
+            most.saturating_add(bytes).saturating_add(ALIGN)
+        })
+}
+
+/// The header of the first 64 bytes of `bytes`, checked against itself alone.
+fn header_alone(bytes: &[u8]) -> Result<Header> {
     let mut magic = [0u8; 4];
     magic.copy_from_slice(&bytes[0..4]);
     let kind = Kind::from_magic(magic).ok_or(Kpb2Error::Magic {
@@ -432,12 +515,6 @@ pub fn read_header(bytes: &[u8]) -> Result<Header> {
         return Err(Kpb2Error::Header(
             "the data does not run to the container's end".to_owned(),
         ));
-    }
-    if total_len > have {
-        return Err(Kpb2Error::Truncated {
-            need: total_len,
-            have,
-        });
     }
     Ok(Header {
         kind,
@@ -891,7 +968,9 @@ pub fn verify_cross_time_holdout(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RequestManifest {
     /// The frame's Stream C as an RFC 7386 merge patch over the session's last
-    /// ([`crate::posterior::merge_patch`]); the first frame's is whole.
+    /// ([`crate::posterior::merge_patch`]); the first frame's is whole. A server that answers a
+    /// body of frames with a success has taken every frame's patch, whether it made the frame or
+    /// not; one that refuses the body took none of them.
     pub stream_c: Value,
     #[serde(default)]
     pub tensors: Vec<TensorEntry>,

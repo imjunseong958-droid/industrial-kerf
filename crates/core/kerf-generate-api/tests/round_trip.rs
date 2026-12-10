@@ -862,4 +862,455 @@ mod posterior_v2 {
             "{said}"
         );
     }
+
+    /// A reader that hands a body on in pieces of the sizes `pieces` says, over and over.
+    struct Pieces<'a> {
+        body: &'a [u8],
+        pieces: Vec<usize>,
+        at: usize,
+    }
+
+    impl std::io::Read for Pieces<'_> {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            let piece = self.pieces[self.at % self.pieces.len()].max(1);
+            self.at += 1;
+            let length = piece.min(into.len()).min(self.body.len());
+            into[..length].copy_from_slice(&self.body[..length]);
+            self.body = &self.body[length..];
+            Ok(length)
+        }
+    }
+
+    proptest! {
+        /// A body of frames read as it comes, in pieces of any size, is the frames it was, each
+        /// whole as soon as its own bytes are in; one cut short ends in an error after the
+        /// frames wholly before the cut, never in a frame misread.
+        #[test]
+        fn frames_read_as_they_come_are_the_frames_sent(
+            tensors in prop::collection::vec(tensor(), 1..4),
+            count in 1u64..5,
+            pieces in prop::collection::vec(1usize..200, 1..6),
+            cut in any::<prop::sample::Index>(),
+        ) {
+            let tensors: Vec<Tensor> = unique(tensors)
+                .into_iter()
+                .map(|(name, dtype, shape, bytes)| {
+                    let shape = [1, shape[1], shape[2], shape[3]];
+                    let length = kpb2::byte_length(dtype, shape).unwrap() as usize;
+                    (name, dtype, shape, bytes[..length].to_vec())
+                })
+                .collect();
+            let mut body = Vec::new();
+            for seq_id in 0..count {
+                let out: Vec<TensorOut<'_>> = tensors
+                    .iter()
+                    .map(|(name, dtype, shape, bytes)| TensorOut {
+                        name,
+                        dtype: *dtype,
+                        shape: *shape,
+                        data: Data::Inline(bytes),
+                    })
+                    .collect();
+                let manifest = ResponseManifest {
+                    elapsed_ms: seq_id as f64,
+                    observed_consistency_rms: None,
+                    error: None,
+                    surface_memory_delta: None,
+                    tensors: Vec::new(),
+                    extra: Map::new(),
+                };
+                kpb2::write(
+                    &mut body,
+                    Kind::Response,
+                    seq_id,
+                    Continuity::Continuous,
+                    kpb2::manifest_object(&manifest).unwrap(),
+                    &out,
+                    true,
+                )
+                .unwrap();
+            }
+            let whole: Vec<Vec<u8>> = kpb2::split(&body, Kind::Response)
+                .unwrap()
+                .iter()
+                .map(|frame| frame.bytes.to_vec())
+                .collect();
+            let mut reader = Pieces { body: &body, pieces: pieces.clone(), at: 0 };
+            let mut read = Vec::new();
+            while let Some(frame) = kpb2::read_next(&mut reader, u64::MAX).unwrap() {
+                read.push(frame);
+            }
+            prop_assert_eq!(&read, &whole);
+            // Cut anywhere: every frame wholly before the cut, then an error unless the cut
+            // falls between frames.
+            let at = cut.index(body.len());
+            let mut reader = Pieces { body: &body[..at], pieces, at: 0 };
+            let mut before = 0;
+            let ended_well = loop {
+                match kpb2::read_next(&mut reader, u64::MAX) {
+                    Ok(Some(frame)) => {
+                        prop_assert_eq!(&frame, &whole[before]);
+                        before += 1;
+                    }
+                    Ok(None) => break true,
+                    Err(_) => break false,
+                }
+            };
+            let ends: Vec<usize> = whole
+                .iter()
+                .scan(0, |end, frame| {
+                    *end += frame.len();
+                    Some(*end)
+                })
+                .collect();
+            prop_assert_eq!(before, ends.iter().filter(|end| **end <= at).count());
+            prop_assert_eq!(ended_well, at == 0 || ends.contains(&at));
+            // One longer than the reader takes is refused before its bytes are read.
+            let mut reader = Pieces { body: &body, pieces: vec![64], at: 0 };
+            prop_assert!(kpb2::read_next(&mut reader, whole[0].len() as u64 - 1).is_err());
+        }
+    }
+
+    /// A header that says its frame is a terabyte, then a stream that ends: the frame is cut
+    /// short, and costs the bytes that came, never the bytes the header said (a reader that
+    /// believed it would ask for a terabyte, and abort the test).
+    #[test]
+    fn a_header_that_says_more_than_comes_is_cut_short_not_believed() {
+        let manifest = ResponseManifest {
+            elapsed_ms: 0.0,
+            observed_consistency_rms: None,
+            error: None,
+            surface_memory_delta: None,
+            tensors: Vec::new(),
+            extra: Map::new(),
+        };
+        let mut frame = Vec::new();
+        kpb2::write(
+            &mut frame,
+            Kind::Response,
+            0,
+            Continuity::Continuous,
+            kpb2::manifest_object(&manifest).unwrap(),
+            &[],
+            true,
+        )
+        .unwrap();
+        let more = 1u64 << 40;
+        // The container's length and its data's, each a terabyte longer.
+        for at in [8usize, 40] {
+            let said = u64::from_le_bytes(frame[at..at + 8].try_into().unwrap()) + more;
+            frame[at..at + 8].copy_from_slice(&said.to_le_bytes());
+        }
+        let mut reader = Pieces {
+            body: &frame,
+            pieces: vec![7],
+            at: 0,
+        };
+        let error = kpb2::read_next(&mut reader, u64::MAX).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
+        // Where the reader takes less than the header says, it is refused before any is read.
+        let mut reader = Pieces {
+            body: &frame,
+            pieces: vec![7],
+            at: 0,
+        };
+        let error = kpb2::read_next(&mut reader, 1 << 20).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    }
+
+    mod session {
+        //! A live session's rules hold whatever the frames, the answers and the failures:
+        //! what goes as a slab, which frame may follow on, and the order frames come back in.
+
+        use super::stream_c;
+        use kerf_generate_api::kpb2::{
+            FrameRequest, FrameResponse, PacketData, PacketTensor, ResponseManifest,
+        };
+        use kerf_generate_api::posterior::{Continuity, Dtype};
+        use kerf_generate_api::session::{Delivery, Outcome, Placement, SlabLedger, StreamState};
+        use kerf_generate_api::Sha256;
+        use proptest::prelude::*;
+        use serde_json::Map;
+        use std::collections::HashMap;
+
+        /// Bytes `index`, of a few lengths: a frame's tensors are drawn from them, so that they
+        /// repeat.
+        fn content(index: usize) -> Vec<u8> {
+            let length = [8, 64, 200, 1000, 3, 500][index % 6];
+            vec![index as u8; length]
+        }
+
+        fn frame(contents: &[usize], continuity: Continuity) -> FrameRequest {
+            FrameRequest {
+                seq_id: 99,
+                stream_c: stream_c(0, continuity),
+                tensors: contents
+                    .iter()
+                    .enumerate()
+                    .map(|(at, index)| PacketTensor {
+                        name: format!("t{at}"),
+                        dtype: Dtype::U8,
+                        shape: [1, 1, 1, content(*index).len() as u32],
+                        data: PacketData::Inline(content(*index)),
+                    })
+                    .collect(),
+            }
+        }
+
+        /// Each tensor's placement, said without its bytes.
+        fn decided(placed: &[Placement]) -> Vec<(u8, Option<Sha256>)> {
+            placed
+                .iter()
+                .map(|placement| match placement {
+                    Placement::Inline => (0, None),
+                    Placement::Upload { sha256, .. } => (1, Some(sha256.clone())),
+                    Placement::Held(sha256) => (2, Some(sha256.clone())),
+                })
+                .collect()
+        }
+
+        fn frames() -> impl Strategy<Value = Vec<Vec<usize>>> {
+            prop::collection::vec(prop::collection::vec(0usize..6, 1..4), 0..24)
+        }
+
+        proptest! {
+            /// Where each tensor goes is decided by the frames up to it alone: a session
+            /// replayed to any frame decides that far as it did.
+            #[test]
+            fn a_prefix_replayed_decides_as_it_did(frames in frames(), round_trip in 0u64..3000) {
+                let decide = |frames: &[Vec<usize>]| {
+                    let mut ledger = SlabLedger::new(round_trip);
+                    frames
+                        .iter()
+                        .map(|contents| {
+                            decided(&ledger.place(&mut frame(contents, Continuity::Continuous)))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let whole = decide(&frames);
+                for end in 0..=frames.len() {
+                    prop_assert_eq!(&decide(&frames[..end]), &whole[..end]);
+                }
+            }
+
+            /// Bytes go as a slab once at most, are named only once sent, and before that go in
+            /// frames for less than a round trip and their own length: never more than the
+            /// break-even rule spends. The frames, their slabs read back, are the frames.
+            #[test]
+            fn bytes_go_as_a_slab_once_and_are_named_only_once_sent(
+                frames in frames(),
+                round_trip in 0u64..3000,
+            ) {
+                let mut ledger = SlabLedger::new(round_trip);
+                let mut slabs: HashMap<Sha256, Vec<u8>> = HashMap::new();
+                let mut inline: HashMap<Vec<u8>, u64> = HashMap::new();
+                for contents in &frames {
+                    let asked = frame(contents, Continuity::Continuous);
+                    let mut sent = asked.clone();
+                    let placed = ledger.place(&mut sent);
+                    for ((placement, tensor), was) in placed.iter().zip(&sent.tensors).zip(&asked.tensors) {
+                        let bytes = was.bytes().unwrap().to_vec();
+                        match placement {
+                            Placement::Inline => {
+                                prop_assert_eq!(tensor.bytes(), Some(&bytes[..]));
+                                *inline.entry(bytes.clone()).or_insert(0) += bytes.len() as u64;
+                                prop_assert!(inline[&bytes] < round_trip + bytes.len() as u64);
+                            }
+                            Placement::Upload { sha256, bytes: uploaded } => {
+                                prop_assert!(
+                                    slabs.insert(sha256.clone(), uploaded.clone()).is_none(),
+                                    "slab {} sent twice",
+                                    sha256
+                                );
+                                prop_assert_eq!(uploaded, &bytes);
+                                prop_assert_eq!(&tensor.data, &PacketData::Slab(sha256.clone()));
+                            }
+                            Placement::Held(sha256) => {
+                                prop_assert_eq!(slabs.get(sha256), Some(&bytes), "named before it was sent");
+                                prop_assert_eq!(&tensor.data, &PacketData::Slab(sha256.clone()));
+                            }
+                        }
+                    }
+                    if round_trip == 0 {
+                        prop_assert!(!placed.contains(&Placement::Inline));
+                    }
+                }
+            }
+        }
+
+        /// What a driver does to a session.
+        #[derive(Clone, Debug)]
+        enum Step {
+            /// Send a frame the engine says follows on so.
+            Offer(Continuity),
+            /// The answers to the frames waiting come, each made (0), refused (1) or never
+            /// (else), in an order.
+            Answer(Vec<u8>, u64),
+            /// The chain breaks where the driver alone sees it.
+            Break,
+        }
+
+        fn steps() -> impl Strategy<Value = Vec<Step>> {
+            prop::collection::vec(
+                prop_oneof![
+                    4 => prop::sample::select(Continuity::ALL.to_vec()).prop_map(Step::Offer),
+                    2 => (prop::collection::vec(0u8..3, 0..8), any::<u64>())
+                        .prop_map(|(fates, order)| Step::Answer(fates, order)),
+                    1 => Just(Step::Break),
+                ],
+                0..40,
+            )
+        }
+
+        fn answer(seq_id: u64, refused: bool) -> FrameResponse {
+            FrameResponse {
+                seq_id,
+                manifest: ResponseManifest {
+                    elapsed_ms: 0.0,
+                    observed_consistency_rms: None,
+                    error: refused.then(|| "refused".to_owned()),
+                    surface_memory_delta: None,
+                    tensors: Vec::new(),
+                    extra: Map::new(),
+                },
+                tensors: Vec::new(),
+            }
+        }
+
+        /// `items` shuffled by `seed`.
+        fn shuffled<T>(mut items: Vec<T>, mut seed: u64) -> Vec<T> {
+            for at in (1..items.len()).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                items.swap(at, (seed % (at as u64 + 1)) as usize);
+            }
+            items
+        }
+
+        /// The answers `fates` says for the frames `waiting`, handed to `state` in an order,
+        /// then the rest given up: what reached the caller.
+        fn answered(
+            state: &mut StreamState,
+            waiting: &[u64],
+            fates: &[u8],
+            order: u64,
+        ) -> Vec<Delivery> {
+            let answers: Vec<FrameResponse> = waiting
+                .iter()
+                .enumerate()
+                .filter_map(|(at, seq_id)| match fates.get(at).copied().unwrap_or(2) {
+                    0 => Some(answer(*seq_id, false)),
+                    1 => Some(answer(*seq_id, true)),
+                    _ => None,
+                })
+                .collect();
+            let mut handed = Vec::new();
+            for made in shuffled(answers, order | 1) {
+                handed.extend(state.receive(made).unwrap());
+            }
+            handed.extend(state.unanswered("no answer came"));
+            handed
+        }
+
+        proptest! {
+            /// No frame is sent as following on from a frame the model does not hold as the
+            /// engine drew it: the first of a session, a frame after a drag's, after a frame
+            /// dropped, or after a break. Every other frame is sent as the engine said, and
+            /// nothing is made to follow on that the engine did not say does.
+            #[test]
+            fn no_frame_of_a_broken_chain_is_sent_as_following_on(steps in steps()) {
+                let mut state = StreamState::new();
+                let mut waiting = Vec::new();
+                let mut last: Option<Continuity> = None;
+                let mut broken = true;
+                for step in steps {
+                    match step {
+                        Step::Offer(asked) => {
+                            let mut sent = frame(&[0], asked);
+                            let said = state.admit(&mut sent, 0);
+                            prop_assert_eq!(said.asked, asked);
+                            prop_assert_eq!(sent.stream_c.clock.continuity, said.continuity);
+                            prop_assert_eq!(sent.seq_id, said.seq_id);
+                            let follows = matches!(
+                                asked,
+                                Continuity::Continuous | Continuity::Cut | Continuity::EditDelta
+                            );
+                            let held = !broken
+                                && last.is_some_and(|before| before != Continuity::DragPreview);
+                            let expected = if follows && !held { Continuity::Seek } else { asked };
+                            prop_assert_eq!(said.continuity, expected, "after {:?}, broken {}", last, broken);
+                            waiting.push(said.seq_id);
+                            last = Some(said.continuity);
+                            broken = false;
+                        }
+                        Step::Answer(fates, order) => {
+                            let handed = answered(&mut state, &waiting, &fates, order);
+                            if handed
+                                .iter()
+                                .any(|delivery| matches!(delivery.outcome, Outcome::Dropped(_)))
+                            {
+                                broken = true;
+                            }
+                            waiting.clear();
+                        }
+                        Step::Break => {
+                            state.break_continuity();
+                            broken = true;
+                        }
+                    }
+                }
+            }
+
+            /// Every frame sent reaches the caller once, in the order it was sent: made where its
+            /// first answer made it, dropped where that answer refused it or none came. An answer
+            /// for a frame already handed on is counted late and never handed on; one for a
+            /// frame never sent is refused.
+            #[test]
+            fn frames_come_back_once_each_in_the_order_sent(
+                arrivals in prop::collection::vec((0u64..12, any::<bool>()), 0..30),
+                order in any::<u64>(),
+                count in 0u64..12,
+            ) {
+                let mut state = StreamState::new();
+                for tag in 0..count {
+                    state.admit(&mut frame(&[0], Continuity::Continuous), tag as i64);
+                }
+                let arrivals: Vec<(u64, bool)> = shuffled(arrivals, order | 1)
+                    .into_iter()
+                    .filter(|(seq_id, _)| *seq_id < count)
+                    .collect();
+                let mut handed = Vec::new();
+                for (seq_id, refused) in &arrivals {
+                    handed.extend(state.receive(answer(*seq_id, *refused)).unwrap());
+                }
+                handed.extend(state.unanswered("no answer came"));
+                let numbers: Vec<u64> = handed.iter().map(|delivery| delivery.sent.seq_id).collect();
+                prop_assert_eq!(numbers, (0..count).collect::<Vec<_>>());
+                let mut first: HashMap<u64, bool> = HashMap::new();
+                for (seq_id, refused) in &arrivals {
+                    first.entry(*seq_id).or_insert(*refused);
+                }
+                for delivery in &handed {
+                    prop_assert_eq!(delivery.sent.tag, delivery.sent.seq_id as i64);
+                    match (first.get(&delivery.sent.seq_id), &delivery.outcome) {
+                        (Some(false), Outcome::Made(made)) => {
+                            prop_assert_eq!(made.seq_id, delivery.sent.seq_id)
+                        }
+                        (Some(true), Outcome::Dropped(why)) => prop_assert_eq!(why, "refused"),
+                        (None, Outcome::Dropped(why)) => prop_assert_eq!(why, "no answer came"),
+                        (said, outcome) => prop_assert!(false, "{:?} came for {:?}", outcome, said),
+                    }
+                }
+                prop_assert_eq!(state.late(), (arrivals.len() - first.len()) as u64);
+                // An answer after its frame was given up: dropped, and counted.
+                if count > 0 {
+                    prop_assert_eq!(state.receive(answer(0, false)).unwrap(), Vec::new());
+                    prop_assert_eq!(state.late(), (arrivals.len() - first.len()) as u64 + 1);
+                }
+                prop_assert!(state.receive(answer(count, false)).is_err());
+                prop_assert_eq!(state.waiting(), 0);
+            }
+        }
+    }
 }
