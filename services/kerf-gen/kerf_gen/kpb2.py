@@ -419,7 +419,8 @@ def verify_cross_time_holdout(container):
     anchors, none of them `t`, every pixel of `t` with an observation took it from an anchor and
     never from `t`, and a pixel the exposure mask hides carries none: where a pixel of `t` has no
     observation its `direct_radiance`, `footage_rgb`, `footage_alpha`, `precision` and `anisotropy`
-    are each 0, and where it has one its `precision` is finite and above 0. A file whose
+    are each 0, and where it has one its `precision` is finite and above 0 and its `anisotropy`
+    finite. A file whose
     observations are of another version than `HOLDOUT_OBSERVATION_VERSION` is refused first.
     Gives back what it counted; raises `Kpb2Error` at the first pixel that is wrong."""
     manifest = container.manifest
@@ -513,12 +514,20 @@ def verify_cross_time_holdout(container):
                 )
             if hidden:
                 raise Kpb2Error(f"pixel ({column}, {row}) of target frame {t} is hidden and still carries an observation")
-            for name, _, values in carriers:
+            for name, channels, values in carriers:
                 if name == "precision" and not (math.isfinite(values[at]) and values[at] > 0):
                     raise Kpb2Error(
                         f"pixel ({column}, {row}) of target frame {t} is observed, and its `precision` "
                         f"is {values[at]}, not a finite number above 0"
                     )
+                if name == "anisotropy":
+                    for channel in range(channels):
+                        metric = values[at * channels + channel]
+                        if not math.isfinite(metric):
+                            raise Kpb2Error(
+                                f"pixel ({column}, {row}) of target frame {t} is observed, and its "
+                                f"`anisotropy` is {metric}, not a finite number"
+                            )
             report["observed"] += 1
         report["targets"] += 1
     return report

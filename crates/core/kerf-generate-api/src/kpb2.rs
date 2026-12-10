@@ -839,7 +839,7 @@ pub struct HoldoutReport {
 /// not taken for it: where a pixel of `t` has no observation, or is hidden, its light
 /// (`direct_radiance`, which a model is always shown), its footage, its footage's alpha, its
 /// precision and its anisotropy are each 0 where the file has them; and where it has one, its
-/// precision, where the file has it, is finite and above 0. A file whose observations are of
+/// precision, where the file has it, is finite and above 0, and its anisotropy finite. A file whose observations are of
 /// another version than [`HOLDOUT_OBSERVATION_VERSION`] is refused before any pixel is read.
 /// What is wrong is the first pixel that is.
 pub fn verify_cross_time_holdout(
@@ -1002,6 +1002,20 @@ pub fn verify_cross_time_holdout(
                     return Err(format!(
                         "pixel ({column}, {row}) of target frame {t} is observed, and its `precision` is {known}, not a finite number above 0"
                     ));
+                }
+            }
+            if let Some((_, channels, anisotropy)) =
+                carriers.iter().find(|(name, ..)| *name == "anisotropy")
+            {
+                for channel in 0..*channels {
+                    let metric = anisotropy
+                        .float(at * channels + channel)
+                        .ok_or("`anisotropy` has no bytes here")?;
+                    if !metric.is_finite() {
+                        return Err(format!(
+                            "pixel ({column}, {row}) of target frame {t} is observed, and its `anisotropy` is {metric}, not a finite number"
+                        ));
+                    }
                 }
             }
             report.observed += 1;
