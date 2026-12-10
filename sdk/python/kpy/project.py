@@ -2804,19 +2804,36 @@ class Project:
         self._run_kerf(cmd, kerf_bin=kerf_bin)
         return resolved
 
+    def inspect_preset(
+        self,
+        preset: str | Path,
+        *,
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Inspect a `.kerfpreset` (v1 or v2) file via `kerf preset show`."""
+        cmd: list[str] = ["--dir", str(self.dir)]
+        kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
+        if kerfd_bin:
+            cmd.extend(["--kerfd", kerfd_bin])
+        cmd.extend(["preset", "show", str(preset)])
+        out = self._run_kerf(cmd, kerf_bin=kerf_bin)
+        return json.loads(out.stdout)
+
     def apply_preset(
         self,
         preset: str | Path,
         *,
         bindings: dict[str, dict[str, Any]] | None = None,
         texts: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
         sequence: str | None = None,
         mode: str = "stage",
         base_revision: int | None = None,
         kerfd: str | Path | None = None,
         kerf_bin: str | Path | None = None,
     ) -> dict[str, Any]:
-        """Apply a portable `.kerfpreset` template onto `self.dir` as a single `tx` transaction."""
+        """Apply a portable `.kerfpreset` (v1 or v2) template onto `self.dir` as a single `tx` transaction."""
         op: dict[str, Any] = {"op": "apply-preset", "preset": str(preset)}
         if sequence is not None:
             op["sequence"] = str(sequence)
@@ -2824,6 +2841,8 @@ class Project:
             op["bindings"] = dict(bindings)
         if texts:
             op["texts"] = {str(k): str(v) for k, v in texts.items()}
+        if params:
+            op["params"] = {str(k): str(v) for k, v in params.items()}
         return self.submit(
             [op],
             mode=mode,

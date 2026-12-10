@@ -21,7 +21,8 @@ pub mod three_d;
 
 pub use making::{kept_ask, MakingAsk, MakingEvent, MakingWatcher};
 pub use presets::{
-    InspectedMade, InspectedSlot, PresetInspection, SlotClip, SlotFit, PRESET_FOLDERS,
+    InspectedAsset, InspectedKernel, InspectedMade, InspectedParam, InspectedSlot,
+    PresetInspection, SlotClip, SlotFit, PRESET_FOLDERS,
 };
 
 use kerf_providers::{AgentTool, ToolMap};

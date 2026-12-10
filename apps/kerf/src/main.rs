@@ -537,6 +537,9 @@ enum PresetAction {
         /// TEMPLATE_CLIP=TEXT; quote values containing spaces.
         #[arg(long = "text")]
         texts: Vec<String>,
+        /// NAME=VALUE parameter override for `.kerfpreset` v2 (`param <name>: ...`).
+        #[arg(long = "param")]
+        params: Vec<String>,
         /// SLOT of music: move the markers over its clips to its beats.
         #[arg(long = "beats")]
         beats: Vec<String>,

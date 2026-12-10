@@ -89,71 +89,87 @@ impl KerfMcpRouter {
         let catalog = self.catalog();
         let facts = CachedFacts::new(&self.dir);
         let mut preset_ids = None;
-        let (revision, before, source_script, applied_project, applied_snapped, carried) =
-            if let Some((revision, before, after)) = preloaded {
-                (
-                    revision,
-                    before,
-                    input.script.clone().unwrap_or_default(),
-                    after,
-                    Vec::new(),
-                    Vec::new(),
-                )
-            } else {
-                // `extend` runs the script on what the proposal makes; `revise` on
-                // the project.
-                let (revision, before) = self.project_at(input.extend.as_deref())?;
-                if let Some(expected) = input.base_revision
-                    && expected != revision
-                {
-                    return Err(super::revision_conflict(expected, revision));
+        let (
+            revision,
+            before,
+            source_script,
+            applied_project,
+            applied_snapped,
+            carried,
+            preset_files,
+        ) = if let Some((revision, before, after)) = preloaded {
+            (
+                revision,
+                before,
+                input.script.clone().unwrap_or_default(),
+                after,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            // `extend` runs the script on what the proposal makes; `revise` on
+            // the project.
+            let (revision, before) = self.project_at(input.extend.as_deref())?;
+            if let Some(expected) = input.base_revision
+                && expected != revision
+            {
+                return Err(super::revision_conflict(expected, revision));
+            }
+            let mut preset_files = Vec::new();
+            // A preset's clips, markers and transitions are given ids of the
+            // project's own: the answer says which, by the ids its pattern has.
+            let source_script = match &input.preset {
+                Some(file) => {
+                    let (script, ids, staged_assets) = self.preset_script(
+                        &before,
+                        file,
+                        input.sequence.as_deref(),
+                        &input.bindings,
+                        &input.texts,
+                        &input.params,
+                    )?;
+                    preset_ids = Some(ids);
+                    preset_files = staged_assets;
+                    script
                 }
-                // A preset's clips, markers and transitions are given ids of the
-                // project's own: the answer says which, by the ids its pattern has.
-                let source_script = match &input.preset {
-                    Some(file) => {
-                        let (script, ids) = self.preset_script(
-                            &before,
-                            file,
-                            input.sequence.as_deref(),
-                            &input.bindings,
-                            &input.texts,
-                        )?;
-                        preset_ids = Some(ids);
-                        script
-                    }
-                    None => input.script.clone().unwrap_or_default(),
-                };
-                // A recipe carried into the document: the lines that write its steps under its
-                // media come first, so that the script's own lines can change them.
-                let carried = self.carried(&before, &input)?;
-                let source_script = with_carried(&carried, source_script);
-                let mut applied = apply_script_with(&before, &catalog, &facts, &source_script)
-                    .map_err(refused)?;
-                // A take gone back to changes steps: by lines of the script itself, after its own.
-                // No file says how a media is made, and undo takes them back with the rest of the
-                // edit. They are read from the steps as the script left them, so that a word it set
-                // on the same step stays.
-                let steps = self.shot_changes(&applied.project, &input)?;
-                let mut source_script = source_script;
-                if !steps.is_empty() {
-                    source_script = with_shot_lines(&steps, &source_script);
-                    applied = apply_script_with(&before, &catalog, &facts, &source_script)
-                        .map_err(refused)?;
-                }
-                (
-                    revision,
-                    before,
-                    source_script,
-                    applied.project,
-                    applied.snapped,
-                    carried,
-                )
+                None => input.script.clone().unwrap_or_default(),
             };
+            // A recipe carried into the document: the lines that write its steps under its
+            // media come first, so that the script's own lines can change them.
+            let carried = self.carried(&before, &input)?;
+            let source_script = with_carried(&carried, source_script);
+            let mut applied =
+                apply_script_with(&before, &catalog, &facts, &source_script).map_err(refused)?;
+            // A take gone back to changes steps: by lines of the script itself, after its own.
+            // No file says how a media is made, and undo takes them back with the rest of the
+            // edit. They are read from the steps as the script left them, so that a word it set
+            // on the same step stays.
+            let steps = self.shot_changes(&applied.project, &input)?;
+            let mut source_script = source_script;
+            if !steps.is_empty() {
+                source_script = with_shot_lines(&steps, &source_script);
+                applied = apply_script_with(&before, &catalog, &facts, &source_script)
+                    .map_err(refused)?;
+            }
+            (
+                revision,
+                before,
+                source_script,
+                applied.project,
+                applied.snapped,
+                carried,
+                preset_files,
+            )
+        };
         // Who and what the edit's steps show that the project has not said yet is added to its
         // cast file, which asks for no shot again; one it has is the person's to change. The
         // file is written with the proposal, when it is accepted, and undo takes it back.
         let mut files = input.files.clone();
+        for asset_file in preset_files {
+            files.retain(|file| file.path != asset_file.path);
+            files.push(asset_file);
+        }
         let cast_added = if input.cast.is_empty() {
             Vec::new()
         } else {
