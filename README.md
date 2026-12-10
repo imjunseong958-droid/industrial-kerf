@@ -490,7 +490,17 @@ kerf posterior inspect shot.kpb2  # a .kpb2 file's tensors, hashes and holdout c
 kerf posterior inspect --verify shot.kpb2   # also: each frame keeps what it observes
 kerf posterior pack shot.kerf --frames 0..48 --scale 0.5 -o shot.kpb2   # frames as training data
 kerf posterior pack shot.kerf --holdout anchors=near2,seed=7,exposure=0.75 -o held.kpb2
+kerf posterior stream shot.kerf --frames 0..48,12..24 --chunk 4 -o made.kpb2   # live, as a playhead asks
 ```
+
+`kerf posterior stream` sends the frames a playhead asks for, in order (a
+comma between ranges is a seek), through one session, each packet the same
+as `pack` writes for that frame. A frame goes as a `seek` wherever the model
+cannot follow on from the one before: the first, after a jump, after a frame
+it dropped. Bytes repeated across frames are sent inline until they have cost
+a round trip (64 KiB), then uploaded once as a slab and named after. Every
+frame asked for comes back in its place, made or dropped with the reason; the
+frames made are written to `-o`.
 
 `--provider <name>` picks one where there are several. `services/kerf-gen`
 serves Posterior v2 under `/v2` beside its generation API, with a reference

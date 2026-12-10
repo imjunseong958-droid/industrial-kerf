@@ -365,3 +365,439 @@ fn a_render_model_is_spoken_to_with_its_key_through_a_session_and_a_file() {
     assert_eq!(report["session"]["closed"]["frames"], 6);
     assert_eq!(report["batch"]["observed_pixels_kept"], 6 * 32);
 }
+
+/// What happens to a frame at an in-process render model's side.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fate {
+    Made,
+    Refused,
+    Unanswered,
+}
+
+type WireFrame = (
+    u64,
+    kerf_generate_api::posterior::Continuity,
+    kerf_generate_api::posterior::StreamC,
+    Vec<(String, Vec<u8>)>,
+);
+
+/// What an in-process render model's side was sent, as it read it off the wire: each frame's
+/// number, continuity, whole Stream C and tensors, slabs read for those named.
+#[derive(Default)]
+struct Wire {
+    slabs: std::collections::HashMap<kerf_generate_api::Sha256, Vec<u8>>,
+    puts: usize,
+    opened: usize,
+    chunks: usize,
+    frames: Vec<WireFrame>,
+}
+
+/// A render model's side in this process that reads frames as a server does: each chunk written
+/// as the client writes it, read back, each delta merged and each slab read, and answered as
+/// `fate` says of the frame's number in its session, chunk `refuse` (counting from 1 over every
+/// session) not taken.
+struct InProcess {
+    wire: std::sync::Mutex<Wire>,
+    fate: fn(u64) -> Fate,
+    refuse: Option<usize>,
+}
+
+impl InProcess {
+    fn new(fate: fn(u64) -> Fate, refuse: Option<usize>) -> Self {
+        Self {
+            wire: Default::default(),
+            fate,
+            refuse,
+        }
+    }
+}
+
+struct InProcessSession<'a> {
+    model: &'a InProcess,
+    encoder: kerf_generate_api::kpb2::FrameEncoder,
+    stream_c: Value,
+}
+
+impl PosteriorOracle for InProcess {
+    fn descriptor(&self) -> kerf_oracle::OracleDescriptor {
+        kerf_oracle::OracleDescriptor {
+            id: "in-process".into(),
+            name: "in process".into(),
+            kind: kerf_oracle::OracleBackendKind::LocalModel,
+            deterministic: true,
+            version: "2".into(),
+        }
+    }
+
+    fn capabilities(
+        &self,
+        _: &OracleContext,
+    ) -> kerf_oracle::OracleResult<kerf_generate_api::posterior::Capabilities> {
+        let contract: Value = serde_json::from_str(include_str!(
+            "../../../../../services/kerf-gen/tests/contract_v2.json"
+        ))
+        .unwrap();
+        Ok(serde_json::from_value(contract["capabilities"].clone()).unwrap())
+    }
+
+    fn put_slab(
+        &self,
+        bytes: &[u8],
+        _: &OracleContext,
+    ) -> kerf_oracle::OracleResult<kerf_oracle::SlabPut> {
+        let sha256 = kerf_generate_api::kpb2::sha256(bytes);
+        let mut wire = self.wire.lock().unwrap();
+        let sent = !wire.slabs.contains_key(&sha256);
+        if sent {
+            wire.puts += 1;
+            wire.slabs.insert(sha256.clone(), bytes.to_vec());
+        }
+        Ok(kerf_oracle::SlabPut { sha256, sent })
+    }
+
+    fn open_session(
+        &self,
+        open: &kerf_generate_api::posterior::SessionOpen,
+        _: &OracleContext,
+    ) -> kerf_oracle::OracleResult<Box<dyn kerf_oracle::PosteriorSession + '_>> {
+        self.wire.lock().unwrap().opened += 1;
+        assert!([1, 4, 8].contains(&open.chunk_frames));
+        Ok(Box::new(InProcessSession {
+            model: self,
+            encoder: Default::default(),
+            stream_c: Value::Null,
+        }))
+    }
+
+    fn posterior(
+        &self,
+        _: &[u8],
+        _: Option<&str>,
+        _: &OracleContext,
+    ) -> kerf_oracle::OracleResult<Vec<u8>> {
+        Err(kerf_oracle::OracleError::Unavailable(
+            "no batch here".into(),
+        ))
+    }
+}
+
+impl kerf_oracle::PosteriorSession for InProcessSession<'_> {
+    fn id(&self) -> &str {
+        "in-process"
+    }
+
+    fn chunk_frames(&self) -> u32 {
+        8
+    }
+
+    fn step(
+        &mut self,
+        frames: &[kerf_generate_api::kpb2::FrameRequest],
+        _: &OracleContext,
+    ) -> kerf_oracle::OracleResult<Vec<kerf_generate_api::kpb2::FrameResponse>> {
+        use kerf_generate_api::kpb2::{self, Kind, RequestManifest, ResponseManifest};
+        let mut wire = self.model.wire.lock().unwrap();
+        wire.chunks += 1;
+        if Some(wire.chunks) == self.model.refuse {
+            return Err(kerf_oracle::OracleError::Backend("503 busy".into()));
+        }
+        let body = self.encoder.encode(frames).unwrap();
+        let mut answers = Vec::new();
+        for frame in kpb2::split(&body, Kind::Request).unwrap() {
+            let manifest: RequestManifest = frame.manifest_as().unwrap();
+            kerf_generate_api::posterior::merge_patch(&mut self.stream_c, &manifest.stream_c);
+            let tensors = frame
+                .tensors()
+                .map(|view| {
+                    let bytes = match (&view.entry.slab, view.data) {
+                        (Some(slab), None) => wire
+                            .slabs
+                            .get(slab)
+                            .unwrap_or_else(|| {
+                                panic!("`{}` names a slab never sent", view.entry.name)
+                            })
+                            .clone(),
+                        (None, Some(bytes)) => bytes.to_vec(),
+                        _ => unreachable!(),
+                    };
+                    (view.entry.name.clone(), bytes)
+                })
+                .collect();
+            let seq_id = frame.header.seq_id;
+            wire.frames.push((
+                seq_id,
+                frame.header.continuity,
+                serde_json::from_value(self.stream_c.clone()).unwrap(),
+                tensors,
+            ));
+            let fate = (self.model.fate)(seq_id);
+            if fate != Fate::Unanswered {
+                answers.push(kerf_generate_api::kpb2::FrameResponse {
+                    seq_id,
+                    manifest: ResponseManifest {
+                        elapsed_ms: 0.0,
+                        observed_consistency_rms: None,
+                        error: (fate == Fate::Refused).then(|| "not made".to_owned()),
+                        surface_memory_delta: None,
+                        tensors: Vec::new(),
+                        extra: Default::default(),
+                    },
+                    tensors: Vec::new(),
+                });
+            }
+        }
+        Ok(answers)
+    }
+
+    fn close(
+        self: Box<Self>,
+        _: &OracleContext,
+    ) -> kerf_oracle::OracleResult<kerf_generate_api::posterior::SessionClosed> {
+        Ok(kerf_generate_api::posterior::SessionClosed {
+            closed: "in-process".into(),
+            frames: 0,
+        })
+    }
+}
+
+/// A room around a box and a ball that moves, lit, seen by a camera that moves and then by
+/// another: a cut at frame 3.
+fn moving_scene() -> kerf_model::Project {
+    let text = concat!(
+        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
+        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=8f role=shell\n",
+        "      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
+        "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=8f\n",
+        "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733 rotate_y=30\n",
+        "  track V3 video\n    clip orb gen=mesh@1 at=0f dur=8f\n",
+        "      set kind=ball width=0.3 length=0.3 height=0.3 y=0.1 color=#44aa66 x={0f:0.15 7f:0.25} z={0f:0.2 7f:0.4}\n",
+        "  track V4 video\n    clip key gen=light@1 at=0f dur=8f\n",
+        "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
+        "  track V5 video\n    clip cam1 gen=camera@1 at=0f dur=3f\n",
+        "      set x={0f:-0.05 2f:0.0} pan={0f:-4 2f:0} fov=50\n",
+        "    clip cam2 gen=camera@1 at=3f dur=5f\n",
+        "      set x={3f:0.02 7f:0.06} pan={3f:2 7f:6} tilt=-4 fov=50\n",
+    );
+    kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project
+}
+
+fn packet_options() -> kerf_engine::render::kpb2::PacketOptions {
+    kerf_engine::render::kpb2::PacketOptions {
+        accel: kerf_engine::compose::Accel::Never,
+        ..Default::default()
+    }
+}
+
+type Streamed = (
+    Result<kerf_generate::live::LiveReport, String>,
+    Vec<kerf_generate_api::session::Delivery>,
+);
+
+/// Stream `asks` of `project` through `model`, with what came back.
+fn streamed(
+    project: &kerf_model::Project,
+    model: &InProcess,
+    asks: &[kerf_generate::live::Ask],
+    options: &kerf_generate::live::LiveOptions,
+) -> Streamed {
+    let mut packets = kerf_engine::render::kpb2::Packets::new(
+        project,
+        kerf_model::Catalog::builtin(),
+        &packet_options(),
+    )
+    .unwrap();
+    let size = packets.size();
+    let mut came = Vec::new();
+    let report = kerf_generate::live::drive(
+        model,
+        project,
+        &kerf_model::Id::new("s1").unwrap(),
+        size,
+        asks,
+        &mut |frame| packets.request(frame),
+        options,
+        &OracleContext::default(),
+        &mut |delivery, _| came.push(delivery.clone()),
+    );
+    (report, came)
+}
+
+/// Train and serve are one: a frame streamed live reaches the model, tensor for tensor and byte
+/// for byte, with the Stream C a `.kpb2` file packs for it, its slabs read back.
+#[test]
+fn a_frame_streamed_is_the_frame_a_file_packs() {
+    use kerf_engine::render::kpb2::{pack, PackOptions};
+    use kerf_generate::live::{Ask, LiveOptions};
+    use kerf_generate_api::kpb2::{Container, Kind, Kpb2Manifest};
+    let project = moving_scene();
+    let folder = tempfile::tempdir().unwrap();
+    let out = folder.path().join("shot.kpb2");
+    pack(
+        &project,
+        kerf_model::Catalog::builtin(),
+        &PackOptions {
+            packets: packet_options(),
+            frames: Some(0..8),
+            holdout: None,
+        },
+        &out,
+    )
+    .unwrap();
+    let bytes = std::fs::read(&out).unwrap();
+    let file = Container::parse(&bytes, Kind::File).unwrap();
+    let manifest: Kpb2Manifest = file.manifest_as().unwrap();
+    // Every tensor sent as a slab, and every tensor in its frame: either way the same bytes.
+    for round_trip_bytes in [0, u64::MAX] {
+        let model = InProcess::new(|_| Fate::Made, None);
+        let asks: Vec<Ask> = (0..8).map(Ask::play).collect();
+        let options = LiveOptions {
+            chunk: Some(4),
+            round_trip_bytes,
+            ..Default::default()
+        };
+        let (report, came) = streamed(&project, &model, &asks, &options);
+        let report = report.unwrap();
+        assert_eq!(came.len(), 8);
+        let wire = model.wire.lock().unwrap();
+        assert_eq!(wire.frames.len(), 8);
+        for (k, (seq_id, continuity, stream_c, tensors)) in wire.frames.iter().enumerate() {
+            assert_eq!(*seq_id, k as u64);
+            assert_eq!(stream_c, &manifest.stream_c[k], "frame {k}'s Stream C");
+            assert_eq!(*continuity, manifest.stream_c[k].clock.continuity);
+            let names: Vec<&str> = tensors.iter().map(|(name, _)| name.as_str()).collect();
+            let packed: Vec<&str> = file.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(names, packed);
+            for (name, bytes) in tensors {
+                let whole = file.tensor(name).unwrap().data.unwrap();
+                let one = whole.len() / 8;
+                assert_eq!(
+                    bytes[..],
+                    whole[k * one..(k + 1) * one],
+                    "frame {k}'s `{name}`"
+                );
+            }
+        }
+        match round_trip_bytes {
+            0 => assert_eq!(report.slabs.inline, 0),
+            _ => assert_eq!((report.slabs.sent, wire.puts), (0, 0)),
+        }
+    }
+}
+
+/// A frame is sent with the continuity the engine says, made a seek wherever the model cannot
+/// hold what it would follow on from: a seek of the playhead, a cut where the camera changes,
+/// a frame asked for again of an edited document, a drag's frame and the one after it.
+#[test]
+fn a_playheads_seeks_cuts_edits_and_drags_reach_the_model() {
+    use kerf_generate::live::{Ask, LiveOptions};
+    use kerf_generate_api::posterior::Continuity::*;
+    let project = moving_scene();
+    let at = |frame, revision, drag| Ask {
+        frame,
+        revision,
+        drag,
+    };
+    let asks = [
+        Ask::play(0),
+        Ask::play(1),
+        Ask::play(2),
+        Ask::play(3),
+        Ask::play(1),
+        Ask::play(2),
+        at(2, 1, false),
+        at(3, 1, true),
+        at(4, 1, false),
+        at(5, 1, false),
+        at(6, 2, false),
+    ];
+    let model = InProcess::new(|_| Fate::Made, None);
+    let options = LiveOptions {
+        chunk: Some(4),
+        ..Default::default()
+    };
+    let (report, came) = streamed(&project, &model, &asks, &options);
+    let report = report.unwrap();
+    let sent: Vec<_> = report.frames.iter().map(|frame| frame.sent).collect();
+    assert_eq!(
+        sent,
+        [
+            Seek,
+            Continuous,
+            Continuous,
+            Cut,
+            Seek,
+            Continuous,
+            EditDelta,
+            DragPreview,
+            Seek,
+            Continuous,
+            Seek
+        ]
+    );
+    let wire = model.wire.lock().unwrap();
+    let on_wire: Vec<_> = wire.frames.iter().map(|frame| frame.1).collect();
+    assert_eq!(on_wire, sent);
+    let frames: Vec<i64> = came.iter().map(|delivery| delivery.sent.tag).collect();
+    assert_eq!(frames, [0, 1, 2, 3, 1, 2, 2, 3, 4, 5, 6]);
+}
+
+/// A frame the model does not make, or does not answer, comes back as dropped in its place, and
+/// the frame after it is sent as a seek; a chunk not taken comes back dropped, and the frames
+/// after it go to a session opened again.
+#[test]
+fn a_frame_dropped_comes_back_in_its_place_and_breaks_the_chain() {
+    use kerf_generate::live::{Ask, LiveOptions};
+    use kerf_generate_api::posterior::Continuity::*;
+    use kerf_generate_api::session::Outcome;
+    let project = moving_scene();
+    let asks: Vec<Ask> = (0..8).map(Ask::play).collect();
+    let options = LiveOptions {
+        chunk: Some(4),
+        ..Default::default()
+    };
+    // Frame 2 refused, frame 3 not answered at all.
+    let model = InProcess::new(
+        |seq_id| match seq_id {
+            2 => Fate::Refused,
+            3 => Fate::Unanswered,
+            _ => Fate::Made,
+        },
+        None,
+    );
+    let (report, came) = streamed(&project, &model, &asks, &options);
+    let report = report.unwrap();
+    let made: Vec<bool> = came
+        .iter()
+        .map(|delivery| matches!(delivery.outcome, Outcome::Made(_)))
+        .collect();
+    assert_eq!(made, [true, true, false, false, true, true, true, true]);
+    assert_eq!(report.frames[2].dropped.as_deref(), Some("not made"));
+    assert!(report.frames[3]
+        .dropped
+        .as_deref()
+        .unwrap()
+        .contains("ended without it"));
+    let sent: Vec<_> = report.frames.iter().map(|frame| frame.sent).collect();
+    assert_eq!(
+        sent,
+        [Seek, Continuous, Continuous, Cut, Seek, Continuous, Continuous, Continuous]
+    );
+
+    // The second chunk not taken: its frames dropped, and a new session for the rest.
+    let model = InProcess::new(|_| Fate::Made, Some(2));
+    let asks: Vec<Ask> = (0..8).chain(0..4).map(Ask::play).collect();
+    let (report, came) = streamed(&project, &model, &asks, &options);
+    let report = report.unwrap();
+    assert_eq!(report.sessions, 2);
+    assert_eq!(model.wire.lock().unwrap().opened, 2);
+    let tags: Vec<i64> = came.iter().map(|delivery| delivery.sent.tag).collect();
+    assert_eq!(tags, [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3]);
+    for frame in &report.frames[4..8] {
+        let why = frame.dropped.as_deref().unwrap();
+        assert!(why.contains("503 busy"), "{why}");
+    }
+    assert_eq!(report.frames[8].seq_id, 0);
+    assert_eq!(report.frames[8].sent, Seek);
+}

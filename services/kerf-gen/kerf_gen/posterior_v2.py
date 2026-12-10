@@ -15,6 +15,7 @@ import math
 import os
 import re
 import socket
+import sys
 import threading
 import time
 import urllib.parse
@@ -285,16 +286,22 @@ class Service:
             tensors[entry["name"]] = (entry, data)
         return tensors
 
-    def answer_frame(self, session, container):
-        """The response frame to one request frame of `session`."""
+    def take_deltas(self, session, frames):
+        """Each frame's whole Stream C, its delta taken over the one before. Every delta of a
+        body is taken before any frame is made, whatever becomes of the frames: the client's
+        next is over the last, and a client that sees the answer begin knows they all were."""
+        taken = []
+        for container in frames:
+            session.stream_c = merge_patch(session.stream_c, container.manifest.get("stream_c"))
+            taken.append(session.stream_c)
+        return taken
+
+    def answer_frame(self, session, container, stream_c):
+        """The response frame to one request frame of `session`, its Stream C whole."""
         started = time.perf_counter()
         manifest = {}
         outputs = []
         try:
-            patch = container.manifest.get("stream_c")
-            # The delta is taken whatever becomes of the frame: the client's next is over it.
-            session.stream_c = merge_patch(session.stream_c, patch)
-            stream_c = session.stream_c
             if not isinstance(stream_c, dict) or "camera" not in stream_c or "clock" not in stream_c:
                 raise Refused("the frame's Stream C has no camera or no clock: the first frame's is whole")
             if stream_c["clock"].get("continuity") != container.continuity:
@@ -320,8 +327,8 @@ class Service:
         return kpb2.encode("response", manifest, outputs, seq_id=container.seq_id)
 
     def stream(self, session_id, body):
-        """The response frames to a body of request frames of session `session_id`, or None
-        where there is no such session."""
+        """Session `session_id` and the request frames of `body`, checked, or None where there
+        is no such session. Their answers are [`Service.answers`]."""
         with self.lock:
             session = self.sessions.get(session_id)
         if session is None:
@@ -331,8 +338,20 @@ class Service:
             raise kpb2.Kpb2Error("a stream request carries at least one frame")
         if len(frames) > session.opened["chunk_frames"]:
             raise kpb2.Kpb2Error(f"a stream request carries at most {session.opened['chunk_frames']} frames")
-        with session.lock:
-            return b"".join(self.answer_frame(session, frame) for frame in frames)
+        return session, frames
+
+    def answers(self, session_id, session, frames):
+        """The response frame to each of `frames`, each made as the one before it is sent on,
+        every frame's delta taken first. The caller holds `session.lock` until the last."""
+        for container, stream_c in zip(frames, self.take_deltas(session, frames)):
+            answered = self.answer_frame(session, container, stream_c)
+            # What a client can watch a session by: each frame, and the continuity it came as.
+            print(
+                f"posterior session {session_id[:8]} frame {container.seq_id} {container.continuity}",
+                file=sys.stderr,
+                flush=True,
+            )
+            yield answered
 
     def posterior(self, body, model_name):
         """A `.kpb2` file of what the model made of the file `body`, frame by frame."""
@@ -396,6 +415,22 @@ def _send(handler, status, body=b"", content_type=None):
     handler.end_headers()
     if handler.command != "HEAD":
         handler.wfile.write(body)
+
+
+def _send_each(handler, frames):
+    """Answer with `frames`, each sent as soon as it is made: one HTTP chunk a frame. A client
+    hands each on as it comes, the containers being self-delimiting; one that reads the answer
+    whole reads the same bytes."""
+    handler.send_response(200)
+    handler.send_header(VERSION_HEADER, str(POSTERIOR_VERSION))
+    handler.send_header("Content-Type", FRAMES_CONTENT_TYPE)
+    handler.send_header("Transfer-Encoding", "chunked")
+    handler.end_headers()
+    for frame in frames:
+        handler.wfile.write(b"%x\r\n" % len(frame) + frame + b"\r\n")
+        handler.wfile.flush()
+    handler.wfile.write(b"0\r\n\r\n")
+    handler.wfile.flush()
 
 
 def _json(handler, status, value):
@@ -495,12 +530,14 @@ def handle(handler, service):
         if found and method == "POST":
             body = _body(handler, MAX_REQUEST_BYTES)
             try:
-                answered = service.stream(found.group(1), body)
+                asked = service.stream(found.group(1), body)
             except kpb2.Kpb2Error as why:
                 return _refuse(handler, 400, f"the frames are not Posterior v2 frames: {why}")
-            if answered is None:
+            if asked is None:
                 return _refuse(handler, 404, "no such session")
-            return _send(handler, 200, answered, FRAMES_CONTENT_TYPE)
+            session, frames = asked
+            with session.lock:
+                return _send_each(handler, service.answers(found.group(1), session, frames))
         if path == "/v2/posterior" and method == "POST":
             body = _body(handler, MAX_REQUEST_BYTES)
             model = urllib.parse.parse_qs(parsed.query).get("model", [None])[0]

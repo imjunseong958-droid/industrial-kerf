@@ -11,10 +11,11 @@
 //!
 //! A server that says `"protocol": "posterior-v2"` is a render model's, which makes frames as
 //! the engine draws them: it is spoken to in Posterior v2 ([`posterior`]), with the same keys,
-//! and lists no models here.
+//! and lists no models here. A playhead drives one live, frame by frame ([`live`]).
 
 pub mod command;
 pub mod endpoint;
+pub mod live;
 pub mod posterior;
 pub mod settings;
 
