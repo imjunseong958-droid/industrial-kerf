@@ -184,9 +184,9 @@ class GlbRoundTrip(unittest.TestCase):
 
     def test_a_scene_without_geometry_is_a_file_of_json_alone(self):
         """The world anchor's form: `asset.extras` and no node, mesh or buffer."""
-        data = Scene3D("world", asset_extras={"kerf": {"schema": "kpy.world.v2", "duration_s": 1.25}}).to_glb_bytes()
+        data = Scene3D("world", asset_extras={"kerf": {"schema": "kerf.world.v2", "duration_s": 1.25}}).to_glb_bytes()
         doc = read_glb(data)
-        self.assertEqual(doc.asset_extras, {"kerf": {"schema": "kpy.world.v2", "duration_s": 1.25}})
+        self.assertEqual(doc.asset_extras, {"kerf": {"schema": "kerf.world.v2", "duration_s": 1.25}})
         self.assertEqual(doc.bin, b"")
         for absent in ("nodes", "meshes", "buffers", "bufferViews", "accessors"):
             self.assertNotIn(absent, doc.json)
