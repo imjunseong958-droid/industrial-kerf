@@ -1,7 +1,7 @@
 //! `render`: the sequence, a range of it, or what a pending proposal would make, rendered to a
 //! file by a job; or written whole as a timeline file another editor opens.
 
-use super::tools::{input, BundleInput, Kpb2Input, RenderInput, StreamInput};
+use super::tools::{input, BundleInput, Kpb2Input, LiveInput, RenderInput};
 use super::{program, program_position};
 use crate::{engine_error, Begins, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::render::kpb2::{
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 /// The most frames one `.kpb2` file `produce` writes holds: as many as a `.kpb` bundle.
 const MAX_KPB2_FRAMES: i64 = 4096;
 
-/// The most frames one `posterior_stream` sends a render model: as many as a neural preview
+/// The most frames one `kpb2.live` stream sends a render model: as many as a neural preview
 /// makes (4k + 1 frames of up to 2 s at 16 fps).
 const MAX_STREAM_FRAMES: usize = 33;
 
@@ -461,18 +461,22 @@ impl KerfMcpRouter {
     /// of no more frames than one preview makes. The key is in no answer or error.
     fn posterior_stream(
         &self,
-        asked: &StreamInput,
+        asked: &Kpb2Input,
+        live: &LiveInput,
         sequence: Option<&str>,
         proposal: Option<&str>,
     ) -> Result<Value, McpError> {
         let invalid = |field: &str, why: String| {
-            McpError::new(
-                McpCode::InvalidArguments,
-                format!("`stream.{field}`: {why}"),
-            )
+            McpError::new(McpCode::InvalidArguments, format!("`kpb2.{field}`: {why}"))
         };
-        let (rel, out_path) = self.kpb2_out("stream", &asked.out)?;
-        let policy = policy_of("stream", asked.policy.as_ref())?;
+        if asked.holdout.is_some() {
+            return Err(invalid(
+                "holdout",
+                "a frame the model makes is no training data to hold out of; `holdout` is for a packed file, without `live`".to_owned(),
+            ));
+        }
+        let (rel, out_path) = self.kpb2_out("kpb2", &asked.out)?;
+        let policy = policy_of("kpb2", asked.policy.as_ref())?;
         let catalog = self.catalog();
         let (revision, project) = self.project_at(proposal)?;
         let mut resolved = project;
@@ -480,9 +484,12 @@ impl KerfMcpRouter {
         let seq = program(&resolved, sequence)?;
         let seq_id = seq.id.to_string();
         let whole = 0..seq.rate.frames_floor(seq.duration()).max(1);
-        let count = crate::posterior::asks(&asked.frames, &whole)
-            .map_err(|why| invalid("frames", why))?
-            .len();
+        let count = match asked.frames.as_deref() {
+            Some(frames) => crate::posterior::asks(frames, &whole)
+                .map_err(|why| invalid("frames", why))?
+                .len(),
+            None => whole.clone().count(),
+        };
         if count > MAX_STREAM_FRAMES {
             return Err(invalid(
                 "frames",
@@ -494,7 +501,7 @@ impl KerfMcpRouter {
         }
         // Refused before the provider is looked for, and a slot taken just before it is asked.
         self.authorize_preview(false)?;
-        let client = kerf_generate::posterior::client(asked.provider.as_deref())
+        let client = kerf_generate::posterior::client(live.provider.as_deref())
             .map_err(|why| McpError::new(McpCode::HandlerFailed, why))?;
         self.authorize_preview(true)?;
         make_parent(&out_path)?;
@@ -505,15 +512,15 @@ impl KerfMcpRouter {
                 sequence: Some(seq_id.clone()),
                 scale: asked.scale.unwrap_or(1.0),
                 policy,
-                metres_per_frame_height: 1.0,
+                metres_per_frame_height: asked.metres_per_frame_height.unwrap_or(1.0),
                 accel: kerf_engine::compose::Accel::Settled,
             },
-            Some(&asked.frames),
+            asked.frames.as_deref(),
             &client,
             &LiveOptions {
-                model: asked.model.clone(),
-                chunk: asked.chunk,
-                prompt: asked.prompt.clone(),
+                model: live.model.clone(),
+                chunk: live.chunk,
+                prompt: live.prompt.clone(),
                 ..LiveOptions::default()
             },
             &out_path,
@@ -524,7 +531,7 @@ impl KerfMcpRouter {
         let mut result = json!({
             "sequence": seq_id,
             "revision": revision,
-            "stream": streamed,
+            "live": streamed,
         });
         if let Some(proposal) = proposal {
             result["proposal"] = json!(proposal);
@@ -534,27 +541,6 @@ impl KerfMcpRouter {
 
     pub(crate) fn render(&self, arguments: Value) -> Result<Value, McpError> {
         let input: RenderInput = input(arguments)?;
-        if let Some(ref stream) = input.stream {
-            if input.kpb2.is_some()
-                || input.bundle.is_some()
-                || input.handoff.is_some()
-                || input.job.is_some()
-                || input.cancel
-                || input.quality.is_some()
-                || input.from.is_some()
-                || input.to.is_some()
-            {
-                return Err(McpError::new(
-                    McpCode::InvalidArguments,
-                    "`stream` streams frames through a render model; it takes no kpb2, bundle, handoff, job, quality, or range (its `frames` say which)",
-                ));
-            }
-            return self.posterior_stream(
-                stream,
-                input.sequence.as_deref(),
-                input.proposal.as_deref(),
-            );
-        }
         if let Some(ref kpb2) = input.kpb2 {
             if input.bundle.is_some()
                 || input.handoff.is_some()
@@ -568,6 +554,14 @@ impl KerfMcpRouter {
                     McpCode::InvalidArguments,
                     "`kpb2` writes a Posterior v2 `.kpb2` file; it takes no bundle, handoff, job, quality, or range (its `frames` say which)",
                 ));
+            }
+            if let Some(ref live) = kpb2.live {
+                return self.posterior_stream(
+                    kpb2,
+                    live,
+                    input.sequence.as_deref(),
+                    input.proposal.as_deref(),
+                );
             }
             return self.render_kpb2(kpb2, input.sequence.as_deref(), input.proposal.as_deref());
         }

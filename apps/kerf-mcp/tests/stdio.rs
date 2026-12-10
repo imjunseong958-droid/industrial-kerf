@@ -264,9 +264,9 @@ fn answers(
     (bodies, printed)
 }
 
-/// `produce` `posterior_stream` streams a sequence's frames through the person's Posterior v2
-/// render model, as `kerf posterior stream` does, and writes the frames it made as a `.kpb2`
-/// file: only where the person lets an agent run previews on its own, never more frames than a
+/// `produce` `export_kpb` with `kpb2.live` streams a sequence's frames through the person's
+/// Posterior v2 render model, as `kerf posterior stream` does, and writes the frames it made as
+/// a `.kpb2` file: only where the person lets an agent run previews on its own, never more frames than a
 /// preview makes, and with the key in no answer, and nothing written, where the server does
 /// not take it.
 #[test]
@@ -300,8 +300,8 @@ fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
     let settings = settings.to_str().unwrap().to_owned();
     let cache = folder.path().join("cache").to_str().unwrap().to_owned();
     let stream = |frames: &str| {
-        serde_json::json!({"name": "produce", "arguments": {"op": "posterior_stream",
-            "stream": {"out": "assets/live.kpb2", "frames": frames, "chunk": 4}}})
+        serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+            "kpb2": {"out": "assets/live.kpb2", "frames": frames, "live": {"chunk": 4}}}})
     };
     let out = directory.join("assets/live.kpb2");
     let call = |mode: &str, key: &str, asked: Value| {
@@ -353,7 +353,7 @@ fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
     let (said, printed) = call("auto", &server.key, stream("0..4,2..6"));
     assert_eq!(said["ok"], true, "{printed}");
     assert!(!printed.contains(&server.key), "{printed}");
-    let streamed = &said["result"]["stream"];
+    let streamed = &said["result"]["live"];
     let frames: Vec<i64> = streamed["frames"]
         .as_array()
         .unwrap()

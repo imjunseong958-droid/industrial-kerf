@@ -88,23 +88,12 @@ const PRODUCE: &[(&str, &str, &[&str], &[&str])] = &[
         &[],
     ),
     ("handoff", "render", &["handoff", "sequence"], &["handoff"]),
+    // `bundle` (a `.kpb`) or `kpb2` (a `.kpb2`), the one the op is refused without.
     (
         "export_kpb",
         "render",
-        &["bundle", "sequence", "proposal"],
-        &["bundle"],
-    ),
-    (
-        "export_kpb2",
-        "render",
-        &["kpb2", "sequence", "proposal"],
-        &["kpb2"],
-    ),
-    (
-        "posterior_stream",
-        "render",
-        &["stream", "sequence", "proposal"],
-        &["stream"],
+        &["bundle", "kpb2", "sequence", "proposal"],
+        &[],
     ),
     (
         "make",
@@ -266,7 +255,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
                 })
                 .collect();
             (
-                "Make a deliverable or a media: `op` `render` (draft/full video job), `handoff` (`.otio`/`.fcpxml`), `export_kpb` (lossless G-buffer bundle), `export_kpb2` (Posterior v2 `.kpb2` training/packet file, as `kerf posterior pack`), `posterior_stream` (frames streamed live through the person's Posterior v2 render model, as `kerf posterior stream`, to a `.kpb2`), `make` (run a media's generation steps), `preview` (neural lookdev), `job` (poll or cancel), `scene` (proxy `project`/`vdtm` projections), `save_preset` (the sequence as a new `.kerfpreset`). Makings ask the person unless they allow them; `preview` and `posterior_stream` call the person's model and run only in `auto`.",
+                "Make a deliverable or a media: `op` `render` (draft/full video job), `handoff`, `export_kpb` (G-buffer `.kpb` or `.kpb2`), `make` (run a media's generation steps), `preview`, `job`, `scene` (proxy `project`/`vdtm` projections), `save_preset` (the sequence as a new `.kerfpreset`). Makings ask the person unless they allow them.",
                 ops_schema(&sources),
                 writes,
             )
@@ -291,8 +280,13 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
 /// are for one solver a turn may never call.
 const DESCRIBED_DEPTH: usize = 2;
 
+/// Marks a field `tools/list` gives its type and description alone, at whatever depth: a
+/// field of many fields for an op a turn seldom asks, read whole when it is used (`observe`
+/// `catalog` `help: "<tool>.<field>"`). Set with `#[schemars(extend(...))]`.
+const DESCRIBED_ON_ASKING: &str = "x-described-on-asking";
+
 /// `schema` as `tools/list` shows it: described to [`DESCRIBED_DEPTH`], and of what is
-/// deeper, the types.
+/// deeper, the types; of a field [`DESCRIBED_ON_ASKING`], its type and description.
 pub(crate) fn disclosed(mut schema: Value) -> Value {
     disclose(&mut schema, 0);
     schema
@@ -304,7 +298,13 @@ fn disclose(schema: &mut Value, depth: usize) {
     };
     if let Some(Value::Object(properties)) = fields.get_mut("properties") {
         for field in properties.values_mut() {
-            if depth + 1 > DESCRIBED_DEPTH {
+            if field.get(DESCRIBED_ON_ASKING).is_some() {
+                let mut named = typed(field);
+                if let Some(about) = field.get("description") {
+                    named["description"] = about.clone();
+                }
+                *field = named;
+            } else if depth + 1 > DESCRIBED_DEPTH {
                 *field = typed(field);
             } else {
                 disclose(field, depth + 1);
@@ -367,6 +367,9 @@ fn field_schema(path: &str) -> Result<Value, McpError> {
     }
     if !said {
         return Err(not_one());
+    }
+    if let Some(fields) = schema.as_object_mut() {
+        fields.remove(DESCRIBED_ON_ASKING);
     }
     Ok(json!({"field": path, "schema": schema}))
 }
@@ -741,6 +744,12 @@ impl KerfMcpRouter {
             ));
         };
         only(&op, &given, fields)?;
+        if op == "export_kpb" && given.contains_key("bundle") == given.contains_key("kpb2") {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`export_kpb` writes a `bundle` (`.kpb`) or a `kpb2` (`.kpb2`): one of them",
+            ));
+        }
         let tool = match *tool {
             "" => match given.get("job").and_then(Value::as_str) {
                 Some(job) if job.starts_with("make-") => "make",

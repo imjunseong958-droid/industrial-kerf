@@ -502,10 +502,10 @@ a round trip (64 KiB), then uploaded once as a slab and named after. Every
 frame asked for comes back in its place, made or dropped with the reason; the
 frames made are written to `-o`.
 
-An agent asks the same of `produce`: `export_kpb2` writes what `pack` writes, with
-the same settings and checks, to a `.kpb2` path inside the project; `posterior_stream`
-streams at most 33 frames, as a preview does, only in `auto` and counted against its
-`previews`.
+An agent asks the same of `produce`: `export_kpb` with `kpb2` writes what `pack`
+writes, with the same settings and checks, to a `.kpb2` path inside the project;
+with `kpb2.live` it streams, as `stream` does, at most 33 frames, as a preview
+does, only in `auto` and counted against its `previews`.
 
 `--provider <name>` picks one where there are several. `services/kerf-gen`
 serves Posterior v2 under `/v2` beside its generation API, with a reference

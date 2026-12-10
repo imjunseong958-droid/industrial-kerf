@@ -10996,6 +10996,29 @@ fn a_fields_whole_schema_is_read_on_demand() {
         keys["schema"]["items"]["properties"]["at"].is_object(),
         "{keys}"
     );
+    // A field described on asking is its type and description alone, however shallow.
+    let produce = router
+        .list_tools()
+        .into_iter()
+        .find(|tool| tool.name == "produce")
+        .unwrap();
+    let kpb2 = &produce.input_schema["properties"]["kpb2"];
+    assert_eq!(kpb2["type"], "object", "{kpb2}");
+    assert!(kpb2["description"].is_string(), "{kpb2}");
+    assert_eq!(kpb2.as_object().unwrap().len(), 2, "{kpb2}");
+    let whole = ok(
+        &router,
+        "observe",
+        json!({"op": "catalog", "help": "produce.kpb2"}),
+    );
+    assert!(
+        whole["schema"]["properties"]["live"]["properties"]["chunk"].is_object(),
+        "{whole}"
+    );
+    assert!(
+        whole["schema"].get("x-described-on-asking").is_none(),
+        "{whole}"
+    );
     for wrong in ["solve.nothing", "look.proxy"] {
         let refused = error(&router, "observe", json!({"op": "catalog", "help": wrong}));
         assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{wrong}: {refused}");
@@ -12822,9 +12845,9 @@ fn a_tool_never_writes_its_output_through_a_second_name_of_a_kept_file() {
     );
 }
 
-/// `produce` `export_kpb2` writes the `.kpb2` file `kerf posterior pack` writes, by the one packer
-/// with its options read as that command reads them: byte for byte what the packer makes of the
-/// same options, its policy in every frame and its holdout held to. It refuses what the command
+/// `produce` `export_kpb` with `kpb2` writes the `.kpb2` file `kerf posterior pack` writes, by
+/// the one packer with its options read as that command reads them: byte for byte what the
+/// packer makes of the same options, its policy in every frame and its holdout held to. It refuses what the command
 /// refuses, and a file where a `.kpb` bundle may not be written: outside the project, hidden,
 /// over a file of its media, or over a file that is not a `.kpb2` file.
 #[test]
@@ -12855,7 +12878,7 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
     let produced = ok(
         &router,
         "produce",
-        json!({"op": "export_kpb2", "kpb2": {
+        json!({"op": "export_kpb", "kpb2": {
             "out": "assets/shot.kpb2",
             "frames": "0..=4",
             "scale": 0.5,
@@ -12941,12 +12964,24 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
         let refused = error(
             &router,
             "produce",
-            json!({"op": "export_kpb2", "kpb2": kpb2}),
+            json!({"op": "export_kpb", "kpb2": kpb2}),
         );
         assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{kpb2}: {refused}");
         assert!(
             refused["message"].as_str().unwrap().contains(why),
             "{kpb2}: {refused}"
+        );
+    }
+    // The op writes one file: a `bundle` or a `kpb2`, never neither or both.
+    for asked in [
+        json!({"op": "export_kpb"}),
+        json!({"op": "export_kpb", "kpb2": {"out": "assets/a.kpb2"}, "bundle": {"out": "a.kpb"}}),
+    ] {
+        let refused = error(&router, "produce", asked.clone());
+        assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{asked}: {refused}");
+        assert!(
+            refused["message"].as_str().unwrap().contains("one of them"),
+            "{asked}: {refused}"
         );
     }
     assert!(!dir.path().join("assets/a.kpb2").exists());
