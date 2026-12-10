@@ -260,37 +260,41 @@ mod tests {
 
     #[test]
     fn gaussian_preserves_mass() {
-        let mut img = Image::new(64, 64);
-        img.set(32, 32, [1.0; 4]);
-        let b = gaussian_blur(&img, 4.0, 4.0, false);
-        let sum: f32 = b.pixels().iter().map(|p| p[3]).sum();
-        assert!((sum - 1.0).abs() < 1e-3, "{sum}");
-        assert!(b.get(32, 32)[3] < 0.05);
+        let mut dot = Image::new(64, 64);
+        dot.set(32, 32, [1.0; 4]);
+        let spread = gaussian_blur(&dot, 4.0, 4.0, false);
+        let total = spread.pixels().iter().fold(0.0f32, |acc, p| acc + p[3]);
+        assert!((total - 1.0).abs() < 1e-3, "{total}");
+        assert!(
+            spread.get(32, 32)[3] < 0.05,
+            "the dot should have spread out"
+        );
     }
 
-    /// Direct (windowed sum) box filter along x or y: the definition the passes must match.
-    fn box_ref(img: &Image, r: usize, vertical: bool, repeat: bool) -> Image {
-        let mut out = Image::with_encoding(img.w, img.h, img.encoding);
-        let (w, h) = (img.w as isize, img.h as isize);
-        for y in 0..h {
-            for x in 0..w {
-                let mut acc = [0.0f64; 4];
-                for k in -(r as isize)..=(r as isize) {
-                    let (sx, sy) = if vertical { (x, y + k) } else { (x + k, y) };
-                    let p = if repeat {
-                        img.get_clamped(sx, sy)
-                    } else {
-                        img.get_or_clear(sx, sy)
+    /// One box filter of radius `radius`, summed out in full at every pixel in f64 along rows (or
+    /// along columns when `down`): what the fast passes must agree with.
+    fn summed_box(src: &Image, radius: usize, down: bool, repeat: bool) -> Image {
+        let reach = radius as isize;
+        let taps = (2 * radius + 1) as f64;
+        let mut out = Image::with_encoding(src.w, src.h, src.encoding);
+        for row in 0..src.h as isize {
+            for col in 0..src.w as isize {
+                let mut total = [0.0f64; 4];
+                for step in -reach..=reach {
+                    let (at_x, at_y) = match down {
+                        true => (col, row + step),
+                        false => (col + step, row),
                     };
-                    for c in 0..4 {
-                        acc[c] += p[c] as f64;
-                    }
+                    let tap = match repeat {
+                        true => src.get_clamped(at_x, at_y),
+                        false => src.get_or_clear(at_x, at_y),
+                    };
+                    total
+                        .iter_mut()
+                        .zip(tap)
+                        .for_each(|(sum, v)| *sum += f64::from(v));
                 }
-                out.set(
-                    x as u32,
-                    y as u32,
-                    acc.map(|v| (v / (2 * r + 1) as f64) as f32),
-                );
+                out.set(col as u32, row as u32, total.map(|sum| (sum / taps) as f32));
             }
         }
         out
@@ -298,31 +302,35 @@ mod tests {
 
     #[test]
     fn passes_match_direct_box_filter() {
-        let mut img = Image::new(53, 301);
-        for y in 0..301 {
-            for x in 0..53 {
-                let v = crate::hash_noise(x, y, 3);
-                img.set(x, y, [v * 0.5, v * 0.25, v, v]);
+        let mut noise = Image::new(53, 301);
+        for row in 0..301 {
+            for col in 0..53 {
+                let n = crate::hash_noise(col, row, 3);
+                noise.set(col, row, [n * 0.5, n * 0.25, n, n]);
             }
         }
-        for repeat in [false, true] {
-            for (rx, ry) in [(0, 3), (2, 0), (5, 9), (40, 70), (1, 200)] {
-                let fast = box_passes(&img, &[rx, rx + 1], &[ry, ry / 2], repeat);
-                let mut slow = img.clone();
-                for r in [rx, rx + 1] {
-                    slow = box_ref(&slow, r, false, repeat);
-                }
-                for r in [ry, ry / 2] {
-                    slow = box_ref(&slow, r, true, repeat);
-                }
-                for (i, (p, q)) in fast.pixels().iter().zip(slow.pixels()).enumerate() {
-                    for c in 0..4 {
-                        assert!(
-                            (p[c] - q[c]).abs() < 1e-4,
-                            "r {rx},{ry} repeat {repeat} px {i}: {p:?} vs {q:?}"
-                        );
-                    }
-                }
+        let cases = [(0, 3), (2, 0), (5, 9), (40, 70), (1, 200)];
+        for (repeat, (across, down)) in [false, true]
+            .into_iter()
+            .flat_map(|r| cases.map(|c| (r, c)))
+        {
+            let (across_radii, down_radii) = ([across, across + 1], [down, down / 2]);
+            let fast = box_passes(&noise, &across_radii, &down_radii, repeat);
+            let reference = across_radii
+                .iter()
+                .map(|&r| (r, false))
+                .chain(down_radii.iter().map(|&r| (r, true)));
+            let slow = reference.fold(noise.clone(), |img, (r, vertical)| {
+                summed_box(&img, r, vertical, repeat)
+            });
+            for (at, (got, want)) in fast.pixels().iter().zip(slow.pixels()).enumerate() {
+                let worst = (0..4)
+                    .map(|c| (got[c] - want[c]).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    worst < 1e-4,
+                    "radii {across},{down} repeat {repeat} pixel {at}: {got:?} vs {want:?}"
+                );
             }
         }
     }

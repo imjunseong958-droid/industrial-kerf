@@ -658,127 +658,135 @@ pub fn interpolate(a: &Image, b: &Image, t: f32) -> Image {
 mod tests {
     use super::*;
 
-    /// A smooth, textured, premultiplied opaque picture sampled with the content offset by `(dx, dy)`.
-    fn texture(w: usize, h: usize, dx: f32, dy: f32) -> Image {
-        let mut img = Image::new(w, h);
-        for y in 0..h {
-            for x in 0..w {
-                let (u, v) = (x as f32 + 0.5 - dx, y as f32 + 0.5 - dy);
-                let l = 0.35
-                    + 0.15 * (u * 0.21).sin() * (v * 0.17).cos()
-                    + 0.1 * ((u + v) * 0.11).sin()
-                    + 0.05 * (u * 0.53 - v * 0.31).cos();
-                let i = (y * w + x) * 4;
-                img.px[i..i + 4].copy_from_slice(&[l, l * 0.9, l * 0.8, 1.0]);
-            }
+    /// Fills an opaque-or-not picture of `w` × `h` from what `paint` gives at each pixel's column
+    /// and row.
+    fn painted(w: usize, h: usize, paint: impl Fn(f32, f32) -> [f32; 4]) -> Image {
+        let mut out = Image::new(w, h);
+        for (at, cell) in out.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (col, row) = ((at % w) as f32, (at / w) as f32);
+            *cell = paint(col, row);
         }
-        img
+        out
     }
 
-    /// Mean absolute difference over the pixels at least `margin` from every edge.
-    fn interior_diff(a: &Image, b: &Image, margin: usize) -> f32 {
-        let (mut s, mut n) = (0.0f32, 0usize);
-        for y in margin..a.h - margin {
-            for x in margin..a.w - margin {
-                let (p, q) = (a.get(x, y), b.get(x, y));
-                s += (0..3).map(|k| (p[k] - q[k]).abs()).sum::<f32>();
-                n += 3;
+    /// Soft interfering waves, shifted right by `shift_x` and down by `shift_y`.
+    fn waves(w: usize, h: usize, shift_x: f32, shift_y: f32) -> Image {
+        painted(w, h, |col, row| {
+            let (s, t) = (col + 0.5 - shift_x, row + 0.5 - shift_y);
+            let grey = 0.35
+                + 0.15 * (s * 0.21).sin() * (t * 0.17).cos()
+                + 0.1 * ((s + t) * 0.11).sin()
+                + 0.05 * (s * 0.53 - t * 0.31).cos();
+            [grey, grey * 0.9, grey * 0.8, 1.0]
+        })
+    }
+
+    /// The mean per-channel colour difference, leaving out a border `inset` pixels wide.
+    fn mean_gap_inside(one: &Image, other: &Image, inset: usize) -> f32 {
+        let mut gaps = Vec::new();
+        for row in inset..one.h - inset {
+            for col in inset..one.w - inset {
+                let (p, q) = (one.get(col, row), other.get(col, row));
+                gaps.extend((0..3).map(|c| (p[c] - q[c]).abs()));
             }
         }
-        s / n as f32
+        gaps.iter().sum::<f32>() / gaps.len() as f32
     }
 
     #[test]
     fn uniform_motion_lands_half_way() {
-        let (a, b) = (texture(160, 96, 0.0, 0.0), texture(160, 96, 6.0, -3.0));
-        let want = texture(160, 96, 3.0, -1.5);
-        let flow = interpolate(&a, &b, 0.5);
-        let blend = a.clone().lerp(&b, 0.5);
-        let (e_flow, e_blend) = (
-            interior_diff(&flow, &want, 12),
-            interior_diff(&blend, &want, 12),
-        );
+        let start = waves(160, 96, 0.0, 0.0);
+        let end = waves(160, 96, 6.0, -3.0);
+        let midway = waves(160, 96, 3.0, -1.5);
+        let by_flow = mean_gap_inside(&interpolate(&start, &end, 0.5), &midway, 12);
+        let by_mix = mean_gap_inside(&start.clone().lerp(&end, 0.5), &midway, 12);
+        assert!(by_flow < 0.006, "the flow frame is {by_flow} off half way");
         assert!(
-            e_flow < 0.006,
-            "optical flow off the half-way picture: {e_flow}"
-        );
-        assert!(
-            e_flow * 5.0 < e_blend,
-            "optical flow {e_flow} should beat frame blending {e_blend}"
+            by_flow * 5.0 < by_mix,
+            "flow ({by_flow}) should beat a cross-fade ({by_mix})"
         );
     }
 
     #[test]
     fn hostile_inputs_do_not_panic() {
-        let a = texture(32, 24, 0.0, 0.0);
-        // size mismatch and empty frames fall back to the cross-fade
-        let small = texture(16, 24, 0.0, 0.0);
-        assert_eq!(interpolate(&a, &small, 0.5), a.clone().lerp(&small, 0.5));
-        let empty = Image::new(0, 0);
-        assert_eq!(interpolate(&empty, &empty, 0.5).px.len(), 0);
-        // a pixel buffer that does not match its size
-        let broken = Image {
+        let base = waves(32, 24, 0.0, 0.0);
+        let narrow = waves(16, 24, 0.0, 0.0);
+        // Frames of different sizes, or none at all, cross-fade instead.
+        assert_eq!(
+            interpolate(&base, &narrow, 0.5),
+            base.clone().lerp(&narrow, 0.5)
+        );
+        assert!(interpolate(&Image::new(0, 0), &Image::new(0, 0), 0.5)
+            .px
+            .is_empty());
+        // A buffer shorter than its size says.
+        let short = Image {
             w: 32,
             h: 24,
             px: vec![0.0; 7],
             encoding: crate::ColorEncoding::Linear,
         };
-        assert_eq!(interpolate(&broken, &a, 0.5).w, 32);
-        // end points and non-finite weights
-        assert_eq!(interpolate(&a, &small.clone(), f32::NAN).w, 32);
-        let b = texture(32, 24, 2.0, 1.0);
-        assert_eq!(interpolate(&a, &b, 0.0), a);
-        assert_eq!(interpolate(&a, &b, 7.0), b);
-        assert_eq!(interpolate(&a, &b, f32::NAN), a);
-        // NaN / infinite pixels and tiny frames
-        let mut nan = b.clone();
-        nan.px[40] = f32::NAN;
-        nan.px[41] = f32::INFINITY;
-        nan.px[45] = -f32::INFINITY;
-        assert_eq!(interpolate(&a, &nan, 0.5).px.len(), a.px.len());
+        assert_eq!(interpolate(&short, &base, 0.5).w, 32);
+        // The ends, past them, and a weight that is not a number.
+        assert_eq!(interpolate(&base, &narrow.clone(), f32::NAN).w, 32);
+        let moved = waves(32, 24, 2.0, 1.0);
+        for (weight, expect) in [(0.0, &base), (7.0, &moved), (f32::NAN, &base)] {
+            assert_eq!(
+                &interpolate(&base, &moved, weight),
+                expect,
+                "weight {weight}"
+            );
+        }
+        // Pixels that are not finite, and frames of a pixel or a few.
+        let mut spoiled = moved.clone();
+        for (at, value) in [(40, f32::NAN), (41, f32::INFINITY), (45, f32::NEG_INFINITY)] {
+            spoiled.px[at] = value;
+        }
+        assert_eq!(interpolate(&base, &spoiled, 0.5).px.len(), base.px.len());
         for (w, h) in [(1, 1), (2, 1), (1, 3), (3, 2)] {
-            let (p, q) = (texture(w, h, 0.0, 0.0), texture(w, h, 1.0, 0.0));
-            assert_eq!(interpolate(&p, &q, 0.5).px.len(), w * h * 4);
+            let tiny = interpolate(&waves(w, h, 0.0, 0.0), &waves(w, h, 1.0, 0.0), 0.5);
+            assert_eq!(tiny.px.len(), w * h * 4);
         }
     }
 
-    /// A picture of hashed blobs moved by `(dx, dy)`, its light and coverage from `seed`.
-    fn blobs(w: usize, h: usize, dx: f32, dy: f32, seed: u32) -> Image {
-        let mut img = Image::new(w, h);
-        for y in 0..h {
-            for x in 0..w {
-                let (u, v) = (x as f32 - dx, y as f32 - dy);
-                let cell = |s: u32| {
-                    crate::hash_noise(
-                        (u.floor() as i64).div_euclid(5) as u32,
-                        (v.floor() as i64).div_euclid(4) as u32,
-                        seed * 4 + s,
-                    )
-                };
-                let a = 0.3 + 0.7 * cell(3);
-                let i = (y * w + x) * 4;
-                img.px[i..i + 4].copy_from_slice(&[2.0 * cell(0) * a, cell(1) * a, cell(2) * a, a]);
-            }
-        }
-        img
+    /// Hashed rectangles of colour, five pixels wide and four high, shifted by `(shift_x, shift_y)`;
+    /// `seed` picks their colour and coverage.
+    fn blobs(w: usize, h: usize, shift_x: f32, shift_y: f32, seed: u32) -> Image {
+        painted(w, h, |col, row| {
+            let tile_x = ((col - shift_x).floor() as i64).div_euclid(5) as u32;
+            let tile_y = ((row - shift_y).floor() as i64).div_euclid(4) as u32;
+            let pick = |k: u32| crate::hash_noise(tile_x, tile_y, seed * 4 + k);
+            let cover = 0.3 + 0.7 * pick(3);
+            [
+                2.0 * pick(0) * cover,
+                pick(1) * cover,
+                pick(2) * cover,
+                cover,
+            ]
+        })
     }
 
-    /// The in-between frames are, bit for bit, the ones kerf-draw's copy drew before it moved
-    /// here (retime=flow footage, and the frames the GPU flow is checked against, stay as they
-    /// were). The frames are wider than [`WORK_W`], so the flow runs on a reduced picture.
+    /// FNV-1a over the bits of every channel.
+    fn fingerprint(img: &Image) -> u64 {
+        let bytes = img.px.iter().flat_map(|v| v.to_bits().to_le_bytes());
+        bytes.fold(0xcbf2_9ce4_8422_2325, |acc, byte| {
+            (acc ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// The in-between frames are, bit for bit, the ones drawn before this moved here from
+    /// kerf-draw (retime=flow footage, and the frames the GPU flow is checked against, stay as
+    /// they were). The frames are wider than [`WORK_W`], so the flow runs on a reduced picture.
     #[test]
     fn in_between_frames_are_the_ones_drawn_before() {
-        let digest = |img: &Image| {
-            let mut h = 0xcbf2_9ce4_8422_2325u64;
-            for v in &img.px {
-                for b in v.to_bits().to_le_bytes() {
-                    h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-                }
-            }
-            h
-        };
-        let (a, b) = (blobs(700, 260, 0.0, 0.0, 6), blobs(700, 260, 4.5, -2.0, 6));
-        assert_eq!(digest(&interpolate(&a, &b, 0.25)), 0x5a6b_1667_31e1_eab1);
-        assert_eq!(digest(&interpolate(&a, &b, 0.5)), 0x7bb0_852f_5512_8dd8);
+        let (first, second) = (blobs(700, 260, 0.0, 0.0, 6), blobs(700, 260, 4.5, -2.0, 6));
+        assert_eq!(
+            fingerprint(&interpolate(&first, &second, 0.25)),
+            0x5a6b_1667_31e1_eab1
+        );
+        assert_eq!(
+            fingerprint(&interpolate(&first, &second, 0.5)),
+            0x7bb0_852f_5512_8dd8
+        );
     }
 }
