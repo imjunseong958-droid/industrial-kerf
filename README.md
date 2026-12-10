@@ -482,6 +482,8 @@ the generation API:
 { "providers": { "live": { "url": "http://127.0.0.1:8190", "protocol": "posterior-v2" } } }
 ```
 
+The editor writes the same entry: Settings ▸ Generation, with **Render model** on.
+
 ```bash
 kerf posterior contract           # the protocol as this kerf speaks it, as JSON
 kerf posterior check              # what the server serves, and where it reads a tensor differently
