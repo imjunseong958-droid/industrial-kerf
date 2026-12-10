@@ -389,6 +389,25 @@ pub fn parse_time_seconds(time_str: &str) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
+/// A time as FFmpeg reads one: exact seconds with nine decimals and no trailing zeros.
+pub fn secs(time: kerf_model::Time) -> String {
+    let flicks = i128::from(time.flicks());
+    let per = i128::from(kerf_model::time::FLICKS_PER_SECOND);
+    let nanos = (flicks.abs() * 1_000_000_000 + per / 2) / per;
+    let sign = if flicks < 0 && nanos != 0 { "-" } else { "" };
+    let text = format!(
+        "{sign}{}.{:09}",
+        nanos / 1_000_000_000,
+        nanos % 1_000_000_000
+    );
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// A frame rate as FFmpeg reads one, `num/den`.
+pub fn rate_arg(rate: kerf_model::Rate) -> String {
+    format!("{}/{}", rate.num(), rate.den())
+}
+
 /// The last `max` bytes of `value`, starting at a character boundary.
 pub fn tail(value: &str, max: usize) -> &str {
     let mut start = value.len().saturating_sub(max);
@@ -413,6 +432,17 @@ fn decode_prefix_with_threads(threads: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::chosen_hwaccel;
+
+    #[test]
+    fn seconds_are_exact() {
+        use super::secs;
+        use kerf_model::{Rate, Time};
+        let ntsc = Rate::FPS_23_976;
+        assert_eq!(secs(ntsc.time_of(1)), "0.041708333");
+        assert_eq!(secs(ntsc.time_of(24_000)), "1001");
+        assert_eq!(secs(Time::ZERO), "0");
+        assert_eq!(secs(-Rate::FPS_24.time_of(12)), "-0.5");
+    }
 
     /// What Kerf picks by itself on `os`, with every hwaccel listed.
     fn chosen_by_itself(os: &str, in_a_guest: bool, opens: bool) -> Option<String> {

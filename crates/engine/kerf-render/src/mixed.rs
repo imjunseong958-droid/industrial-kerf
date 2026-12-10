@@ -18,9 +18,9 @@
 
 use crate::sections::{self, Kept};
 use kerf_audio::{Library, Mixer, Program, Reader, CHANNELS, RATE};
-use kerf_core::program::secs;
 use kerf_media::error::{EngineError, Result};
 use kerf_media::ffmpeg_encode::{ffmpeg_version, finished_well};
+use kerf_media::process::ffmpeg::secs;
 use kerf_media::process::ffmpeg::{
     hidden_command, probe_timeout, resolve_ffmpeg_bin, resolve_ffprobe_bin,
     run_allow_failure_timeout,

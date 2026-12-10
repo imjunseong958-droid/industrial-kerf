@@ -31,9 +31,9 @@
 
 use crate::sections::{self, Kept};
 use crate::{ffmpeg_version, finished_well};
-use kerf_core::program::{secs, SAMPLE_RATE};
+use kerf_audio::RATE as SAMPLE_RATE;
 use kerf_media::error::{EngineError, Result};
-use kerf_media::process::ffmpeg::{hidden_command, resolve_ffmpeg_bin};
+use kerf_media::process::ffmpeg::{hidden_command, resolve_ffmpeg_bin, secs};
 use kerf_media::process::sidecar::{self, CancellationToken};
 use kerf_model::Time;
 use sha2::{Digest, Sha256};
@@ -201,7 +201,7 @@ pub fn make(
     cancellation: &CancellationToken,
 ) -> Result<Made> {
     let mut scratch = Scratch::default();
-    let samples = kerf_core::program::samples(mix.duration).max(0) as u64;
+    let samples = kerf_audio::sample_of(mix.duration).max(0) as u64;
     // The mixer writes the samples first, which FFmpeg then reads.
     let pcm = scratch.file(kept, "f32");
     crate::mixed::write(

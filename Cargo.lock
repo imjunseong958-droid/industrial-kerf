@@ -3591,7 +3591,6 @@ dependencies = [
  "kerf-collab",
  "kerf-color",
  "kerf-compose",
- "kerf-core",
  "kerf-engine",
  "kerf-generate",
  "kerf-lang",
@@ -3682,7 +3681,6 @@ dependencies = [
  "ffmpeg-next",
  "kerf-audio",
  "kerf-color",
- "kerf-core",
  "kerf-decode",
  "kerf-draw",
  "kerf-geom",
@@ -3701,15 +3699,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "kerf-core"
-version = "0.1.8"
-dependencies = [
- "kerf-model",
- "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3773,7 +3762,6 @@ dependencies = [
  "clap",
  "kerf-color",
  "kerf-compose",
- "kerf-core",
  "kerf-lang",
  "kerf-media",
  "kerf-model",
@@ -3952,7 +3940,6 @@ name = "kerf-media"
 version = "0.1.8"
 dependencies = [
  "hex",
- "kerf-core",
  "kerf-generate-api",
  "kerf-lang",
  "kerf-model",
@@ -4014,11 +4001,11 @@ dependencies = [
  "ffmpeg-next",
  "kerf-audio",
  "kerf-compose",
- "kerf-core",
  "kerf-draw",
  "kerf-lang",
  "kerf-model",
  "log",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -4083,7 +4070,6 @@ version = "0.1.8"
 dependencies = [
  "hex",
  "kerf-compose",
- "kerf-core",
  "kerf-generate-api",
  "kerf-lang",
  "kerf-media",
@@ -4104,7 +4090,6 @@ dependencies = [
  "kerf-audio",
  "kerf-color",
  "kerf-compose",
- "kerf-core",
  "kerf-generate-api",
  "kerf-geom",
  "kerf-lang",
@@ -4210,7 +4195,6 @@ version = "0.1.8"
 dependencies = [
  "kerf-color",
  "kerf-compose",
- "kerf-core",
  "kerf-geom",
  "kerf-lang",
  "kerf-media",

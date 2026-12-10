@@ -7,7 +7,6 @@
 //! stays in `kerf-playback` so headless CLI/MCP builds never pull audio drivers.)
 
 pub use kerf_compose as compose;
-pub use kerf_core::program;
 pub use kerf_media::{error, media, process};
 pub use kerf_oracle as oracle;
 pub use kerf_recipe as recipe;

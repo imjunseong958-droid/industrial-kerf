@@ -1298,7 +1298,7 @@ impl Making<'_> {
                         {
                             *seq_mut = seq_mut.only_filmed();
                         }
-                        let seq = kerf_core::program::program_sequence(&resolved, Some(sequence))?;
+                        let seq = kerf_model::program::program_sequence(&resolved, Some(sequence))?;
                         let out_size = size.unwrap_or((seq.width, seq.height));
                         let fps = rate
                             .map(|r| r.fps())

@@ -2404,7 +2404,7 @@ fn sequence_camera_and_size(
     sequence: Option<&str>,
     at: kerf_model::Time,
 ) -> Result<(AdjointCamera, u32, u32, u32)> {
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let fps = crate::proxy::sequence_fps(seq.rate);
     let fit_h = 120u32;
     let fit_w = ((f64::from(seq.width.max(1)) * f64::from(fit_h) / f64::from(seq.height.max(1)))
@@ -2775,7 +2775,7 @@ fn extract_zero_model_targets(
         exclude_clip,
         whole_frames,
     } = *spec;
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let fps = crate::proxy::sequence_fps(seq.rate);
     let dur = seq.duration();
     let frame_dur = seq.rate.frame_duration();
@@ -3272,7 +3272,7 @@ fn solve_clip_rigid_4d<'p>(
     spec: &ClipRigid4dSpec<'_>,
     want_cage: bool,
 ) -> Result<ClipRigid4dSolve<'p>> {
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let clip = seq
         .tracks
         .iter()

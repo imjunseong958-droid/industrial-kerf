@@ -668,7 +668,7 @@ fn locate_peak(
     let sound =
         kerf_engine::render::program_sound(&project, catalog, Some(sequence.id.as_str()), cancel)?;
     // The program mixes its sound at one rate whatever the media's.
-    let rate = kerf_engine::program::SAMPLE_RATE * PEAK_OVERSAMPLE;
+    let rate = kerf_engine::render::MIX_RATE * PEAK_OVERSAMPLE;
     let block = (f64::from(rate) * PEAK_BLOCK_SECONDS).round() as u32;
     let args = peak_args(&sound.input, rate, block);
     sound.ready(cancel)?;

@@ -1491,7 +1491,7 @@ pub fn track_sequence_camera(
     spec: &CameraTrackSpec,
 ) -> Result<CameraTrackResult> {
     let started = Instant::now();
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let seq_id = seq.id.as_str();
     let fps = seq.rate.fps().max(1.0);
     let seq_dur = seq.duration().seconds().max(0.0);

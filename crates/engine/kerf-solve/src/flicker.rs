@@ -818,7 +818,7 @@ pub fn analyze_sequence(
     to: Time,
     opts: &FlickerOptions,
 ) -> Result<FlickerReport> {
-    let target = kerf_core::program::program_sequence(project, sequence)?;
+    let target = kerf_model::program::program_sequence(project, sequence)?;
     let duration = target.duration();
     if !duration.is_positive() {
         return Err(EngineError::msg(format!(

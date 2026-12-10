@@ -402,7 +402,7 @@ impl<'a> Builder<'a> {
                 map: own_time_map(clip),
                 angle: clip.angle.clone(),
             },
-            kerf_core::program::canvas(inner),
+            kerf_model::program::canvas(inner),
             true,
             true,
         ))

@@ -24,6 +24,8 @@ pub use kerf_media::ffmpeg_encode::{
 mod kept_sound;
 pub mod kpb2;
 mod mixed;
+/// The rate a render's sound is mixed at, whatever the media's.
+pub use kerf_audio::RATE as MIX_RATE;
 #[doc(hidden)]
 pub use mixed::set_decode_ceiling;
 pub mod sections;
@@ -911,9 +913,9 @@ fn plan_to_mix(
 /// What the mixer refuses, as a render's error: about the clip, transition or bus it names.
 fn unmixable(error: kerf_audio::PlanError) -> EngineError {
     EngineError::Program(match error {
-        kerf_audio::PlanError::Invalid(what) => kerf_core::program::ProgramError::Invalid(what),
+        kerf_audio::PlanError::Invalid(what) => kerf_model::program::ProgramError::Invalid(what),
         kerf_audio::PlanError::Unsupported { entity, what } => {
-            kerf_core::program::ProgramError::Unsupported { entity, what }
+            kerf_model::program::ProgramError::Unsupported { entity, what }
         }
     })
 }
@@ -1028,7 +1030,7 @@ pub fn render_sound_with_catalog(
         "-c:a",
         "pcm_s16le",
         "-t",
-        &kerf_core::program::secs(duration),
+        &kerf_media::process::ffmpeg::secs(duration),
     ]);
     command.args(["-f", "wav"]).arg(output);
     let finished = sidecar::run(command, cancellation, |_| {})?;
@@ -1058,10 +1060,10 @@ pub fn mix_sound(
     let plan = plan_to_mix(project, catalog, sequence)?;
     let program = plan.sound().map_err(|error| unmixable(error.clone()))?;
     let (duration, _) = picture_span(&plan, range)?;
-    let from = range.map_or(0, |(from, _)| kerf_core::program::samples(from));
+    let from = range.map_or(0, |(from, _)| kerf_audio::sample_of(from));
     let (scratch, decodes) = decodes_for(section_cache, false, cancellation);
     let file = sound_scratch(scratch.as_deref())?;
-    let frames = kerf_core::program::samples(duration).max(0) as u64;
+    let frames = kerf_audio::sample_of(duration).max(0) as u64;
     crate::mixed::write(program, &decodes, from, frames, file.path(), cancellation)?;
     Ok((file, duration))
 }
@@ -1097,7 +1099,7 @@ pub fn program_sound(
     let plan = plan_to_mix(project, catalog, sequence)?;
     let program = plan.sound().map_err(|error| unmixable(error.clone()))?;
     let (duration, _) = picture_span(&plan, None)?;
-    let frames = kerf_core::program::samples(duration).max(0) as u64;
+    let frames = kerf_audio::sample_of(duration).max(0) as u64;
     let (scratch, decodes) = decodes_for(&CacheFolder::Default, false, cancellation);
     let file = sound_scratch(scratch.as_deref())?;
     let name = crate::mixed::name(program, 0, frames, &[]).map_err(EngineError::msg)?;
@@ -1277,7 +1279,7 @@ fn composited_render(
             .map_err(|error| unmixable(error.clone()))?
             .clone();
         let (duration, rate) = picture_span(plan, range)?;
-        let from = range.map_or(0, |(from, _)| kerf_core::program::samples(from));
+        let from = range.map_or(0, |(from, _)| kerf_audio::sample_of(from));
         let (scratch, decodes) = decodes_for(&opts.section_cache, true, cancellation);
         let file = sound_scratch(scratch.as_deref())?;
         let mut args = vec!["-y".to_owned()];
@@ -1286,7 +1288,7 @@ fn composited_render(
         whole = Some(WholeSound {
             program,
             from,
-            frames: kerf_core::program::samples(duration).max(0) as u64,
+            frames: kerf_audio::sample_of(duration).max(0) as u64,
             decodes,
             file,
             mixed: Mutex::new(None),
@@ -1330,7 +1332,7 @@ fn composited_render(
         "-s".to_owned(),
         format!("{}x{}", size.0, size.1),
         "-framerate".to_owned(),
-        kerf_core::program::rate_arg(rate),
+        kerf_media::process::ffmpeg::rate_arg(rate),
         "-i".to_owned(),
         "pipe:0".to_owned(),
     ];
@@ -1351,7 +1353,7 @@ fn composited_render(
             }
         }
     }
-    let lasts = ["-t".to_owned(), kerf_core::program::secs(duration)];
+    let lasts = ["-t".to_owned(), kerf_media::process::ffmpeg::secs(duration)];
     let sound = opts.sound.then(|| {
         let mut sound = args.clone();
         sound.push("-vn".to_owned());
@@ -1432,14 +1434,14 @@ fn composited_render(
     let encoded = ["-pix_fmt".to_owned(), encoding.pix_fmt.to_owned()];
     encode.extend(encoded.iter().cloned());
     encode.extend(encoding.output.iter().cloned());
-    encode.extend(["-r".to_owned(), kerf_core::program::rate_arg(rate)]);
+    encode.extend(["-r".to_owned(), kerf_media::process::ffmpeg::rate_arg(rate)]);
     args.extend(encoded);
     args.extend(encoding.output);
     args.extend([
         "-r".to_owned(),
-        kerf_core::program::rate_arg(rate),
+        kerf_media::process::ffmpeg::rate_arg(rate),
         "-t".to_owned(),
-        kerf_core::program::secs(duration),
+        kerf_media::process::ffmpeg::secs(duration),
         opts.output.clone(),
     ]);
     // HDR10 says how bright the whole picture is in every stretch of it, so a stretch would be
