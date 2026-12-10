@@ -884,10 +884,7 @@ sequence s1 name="Hero Template" rate=24 size=1920x1080
         printed.contains("align=left"),
         "enum substituted:\n{printed}"
     );
-    assert!(
-        printed.contains("p0=1.5"),
-        "number substituted:\n{printed}"
-    );
+    assert!(printed.contains("p0=1.5"), "number substituted:\n{printed}");
     assert!(printed.contains("fn shade("), "kernel inlined:\n{printed}");
     assert!(
         printed.contains("file=assets/hero.glb") || printed.contains("file=\"assets/hero.glb\""),
