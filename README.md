@@ -265,7 +265,7 @@ tools cover the work:
 | `edit` | Run an edit script. It becomes a proposal, returned with the document diff, check findings, and a before/after preview: the frames either side of each cut it made or moved, the middle of a clip it changed in place, and the frame that shows most of a title, shape, particles or solid it added or changed. `extend` runs the script on top of a pending proposal and makes the two one proposal; `revise` replaces it; `forward`, alone, brings a proposal the project changed under onto the project as it is, as its next version, or is refused by the name of the clip that changed. |
 | `render` | Render the sequence (or another `sequence`), or `from`–`to`, as a draft or full-quality file — of the project, or of a pending `proposal`; `job` reads progress, `cancel` stops it; `handoff` exports `.otio`/`.fcpxml`; `bundle` writes a lossless `.kpb` multi-pass G-buffer bundle. |
 | `make` | Run the recipe steps (`render`, `generate`, `join`) under a media to produce a new take; `wait` blocks until finished, `job`/`cancel` inspect or stop it; `preview` (`auto` mode) runs a synchronous neural lookdev preview (`POST /v1/preview`). |
-| `run` | Run a Python authoring script with the `kerf` SDK (`sdk/python/kerf`: `Scene3D` for procedural `.glb` scenes, `World` for authored 4D scenes, `Project.stage_proposal()` for timeline changes as a proposal). The source is kept as `scripts/<name>.py` and run in the project folder; the answer has its exit status, the end of what it printed, and the files it wrote. A script is a program run as the person, so it runs only in `auto`; otherwise it is saved and the person is asked. `kerf run <script.py>` runs one from a terminal. The SDK is carried in the program, so an installed Kerf needs only Python 3 (with NumPy and Pillow for textures made from images and for frame masks and crops, and NumPy for a video's motion layers); `KERF_PYTHON_SDK` names another copy. The SDK asks its commands of one `kerf` that stays for as long as the script runs (`kerf worker`) and ends with it, in place of starting one for each; `KERF_WORKER=0` starts one for each. |
+| `run` | Run a Python authoring script with the `kerf` SDK (`sdk/python/kerf`: `Scene3D` for procedural `.glb` scenes, `World` for authored 4D scenes, `Project.stage_proposal()` for timeline changes as a proposal, `Project.submit()` for one `tx` transaction of them and `tx` ops, `Project.observe()` to read the project as kerfd holds it). The source is kept as `scripts/<name>.py` and run in the project folder; the answer has its exit status, the end of what it printed, and the files it wrote. A script is a program run as the person, so it runs only in `auto`; otherwise it is saved and the person is asked. `kerf run <script.py>` runs one from a terminal. The SDK is carried in the program, so an installed Kerf needs only Python 3 (with NumPy and Pillow for textures made from images and for frame masks and crops, and NumPy for a video's motion layers); `KERF_PYTHON_SDK` names another copy. The SDK asks its commands of one `kerf` that stays for as long as the script runs (`kerf worker`) and ends with it, in place of starting one for each; `KERF_WORKER=0` starts one for each. |
 
 An edit's check findings include what an editor would catch, as warnings:
 black stretches with nothing on screen, picture that leaves the frame's
@@ -501,6 +501,11 @@ it dropped. Bytes repeated across frames are sent inline until they have cost
 a round trip (64 KiB), then uploaded once as a slab and named after. Every
 frame asked for comes back in its place, made or dropped with the reason; the
 frames made are written to `-o`.
+
+An agent asks the same of `produce`: `export_kpb2` writes what `pack` writes, with
+the same settings and checks, to a `.kpb2` path inside the project; `posterior_stream`
+streams at most 33 frames, as a preview does, only in `auto` and counted against its
+`previews`.
 
 `--provider <name>` picks one where there are several. `services/kerf-gen`
 serves Posterior v2 under `/v2` beside its generation API, with a reference
