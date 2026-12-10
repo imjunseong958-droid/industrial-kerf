@@ -1,14 +1,13 @@
 <!-- BEGIN lim_agent [automerge,theory]: managed by lim.sh (replaced on update). Put repo-specific rules below the END line. -->
 ## Verification
 
-1. Done means you ran the change once the way a user would (the CLI with real arguments, the changed endpoint, the changed page, a library called from a scratch program) and saw it do what the task asked. Passing unit tests alone is not done.
-2. Keep test runs light: while iterating, run only the narrow tests directly affected, and do not re-run tests after every small edit. Let CI run the full suite, build, and linter; without CI, run them once at the end.
+1. Verify the changed behavior once through the lightest path that exercises it (targeted unit/in-process test, direct function/handler call, or a quick CLI run). Do not boot full stacks, servers, databases, or browsers for routine changes; reserve end-to-end checks for tasks that specifically touch that layer.
+2. Keep test runs fast: while iterating, run only the narrow, fast tests directly affected, and do not re-run tests after every small edit. Skip slow E2E, browser, and heavy integration suites locally unless the task specifically edits them—let CI run E2E, the full suite, build, and linter (without CI, run the fast suite once at the end).
 3. Never weaken a check to get a pass: no changing tests, snapshots, golden files, lint settings, or CI config, and no rerunning, skipping, or loosening a flaky test. Change a test or regenerate a snapshot only when the task changes the behavior it checks, and list those files in your reply or PR. If a check still fails after 3 fix attempts, stop and report what fails, what you tried, and your best guess why.
-4. Final check: for non-trivial changes, have a subagent (or parallel subagents split by area on large changes) review the diff against the task for concrete mistakes (bugs, missed requirements, regressions) without running tests or builds. Fix only real in-scope defects; ignore style nits, speculative edge cases, and scope creep.
 
 ## Tests
 
-1. Add a test only for behavior the task adds or changes, or to reproduce a bug you fixed. Not for coverage or to show work. Test through the public interface (CLI, endpoint, public API) and extend existing test files.
+1. Add a test only for behavior the task adds or changes, or to reproduce a bug you fixed. Not for coverage or to show work. Prefer fast in-process tests at the module or handler boundary and extend existing test files; do not add slow E2E, browser, or full-stack tests unless the task specifically requires one.
 2. A test states what the task asked so breaking that behavior makes it fail. No tests that mirror the implementation or check only mocks, getters, constructors, or the framework.
 3. One-off checks are scratch commands, deleted afterwards, not tests.
 4. Where a property exists (round-trip, old versus new output, an invariant that must never break), check the property instead of adding examples.
@@ -52,7 +51,7 @@
 
 1. Once verified, commit, push, and open or update the PR without asking, then move on without waiting on CI (stack or branch next work per Git 1). For PRs targeting the default branch, enable auto-merge (`gh pr merge --auto` with the repo's merge method) or merge once CI passes (immediately without CI); retarget stacked PRs once their base merges.
 2. Merge only your task's PRs or ones the user asks to merge. Never bypass branch protection or required checks; stop and tell the user if a human requested changes or left unresolved comments.
-3. Ignore default-branch drift unless there is a conflict or the host requires an update. On a conflict, merge the default branch in (no rebase), keep both sides' intent (ask if ambiguous), run only tests for the conflicting files, and push. On CI failure, fix on the PR branch (Verification 3).
+3. Ignore default-branch drift unless there is a conflict or the host requires an update. On a conflict, merge the default branch in (no rebase), keep both sides' intent (ask if ambiguous), run only fast tests for the conflicting files, and push. On CI failure, fix on the PR branch (Verification 3).
 <!-- END lim_agent -->
 
 ## Editor
