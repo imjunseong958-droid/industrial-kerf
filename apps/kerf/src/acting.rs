@@ -196,8 +196,10 @@ fn class(command: Option<&Command>, requested: Option<&Path>) -> Class {
                 }
             }
         },
-        // Through the agent's own tools.
-        Command::Look { .. } => Gated,
+        // Through the agent's own tools: `look`, `observe` and `tx` are that agent's calls of
+        // them, with their gates. What `tx` stages is the agent's proposal, and it accepts,
+        // rejects, revises or undoes only what the agent's own `tx` would, in its mode.
+        Command::Look { .. } | Command::Observe { .. } | Command::Tx { .. } => Gated,
         // The script it starts inherits the variables.
         Command::Run(_) => Gated,
         Command::Contract { part } => match part {

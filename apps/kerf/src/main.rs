@@ -66,7 +66,7 @@ const CLI_CONTRACT: u32 = 2;
 /// back within a contract's version. Version 2 took back what made a world out of a video
 /// (`world-build`, `world-observe`, `world-frames`, `world-build-sizes`, `world-cage`): Kerf
 /// authors its scenes and measures its references, and makes no 3D of footage.
-const FEATURES: [&str; 15] = [
+const FEATURES: [&str; 16] = [
     // `--errors json`: a failure as one last line of stderr, with its code.
     "errors-json",
     // `--json` on `proposals`, `accept` and `reject`.
@@ -108,6 +108,10 @@ const FEATURES: [&str; 15] = [
     // `kerf check --view` and `kerf edit --view` each sequence's `world`, a clip's `role`, and
     // the anchor clip of a world of before (`legacyAnchor`), read as the world it says.
     "world-block",
+    // `kerf observe [json|-]` and `kerf tx <json|->`: the project read as an agent's `observe`
+    // reads it, and one `TransactionEnvelope` submitted as its `tx` takes it, each answered as
+    // that tool answers; as the agent a script acts for, where one does.
+    "tx-observe",
 ];
 
 /// What `kerf contract` prints.
@@ -381,6 +385,25 @@ enum Command {
         /// Keep inline base64 PNG `imageBase64` fields in the JSON output (omitted by default).
         #[arg(long)]
         images: bool,
+    },
+    /// Read the project as an agent's `observe` tool reads it, and print its answer as JSON:
+    /// what it is now, frames, measures or the catalog. Where an agent's script runs it, it
+    /// reads as that agent.
+    Observe {
+        /// JSON object of `observe` arguments, `-` to read JSON from stdin, or omit for
+        /// `{"op": "state"}`.
+        query: Option<String>,
+        /// Keep inline base64 PNG `imageBase64` fields in the JSON output (omitted by default).
+        #[arg(long)]
+        images: bool,
+    },
+    /// Submit one transaction, a `TransactionEnvelope` as an agent's `tx` tool takes it
+    /// (`baseRevision`, `mode`, `ops`, `attachments`, `verify`), and print its answer as JSON.
+    /// Where an agent's script runs it, it is that agent's: staged as its proposal, and
+    /// decided only as its own `tx` would decide it.
+    Tx {
+        /// The envelope as JSON, or `-` to read it from stdin.
+        envelope: String,
     },
     /// Measure a reference video and read an authored world: camera tracking (`track`), motion layers (`segment`), and a world's matrix sheet (`sheet`).
     World(direct::WorldArgs),
@@ -712,7 +735,27 @@ fn run() -> Result<()> {
         Some(Command::Catalog(catalog)) => return direct::run_catalog(catalog),
         Some(Command::Look { query, images }) => {
             let directory = resolve_directory(&requested.unwrap_or_else(current))?;
-            return run_look(&directory, args.kerfd.as_deref(), query.as_deref(), *images);
+            return run_tool(
+                "look",
+                &directory,
+                args.kerfd.as_deref(),
+                query.as_deref().unwrap_or("{}"),
+                *images,
+            );
+        }
+        Some(Command::Observe { query, images }) => {
+            let directory = resolve_directory(&requested.unwrap_or_else(current))?;
+            return run_tool(
+                "observe",
+                &directory,
+                args.kerfd.as_deref(),
+                query.as_deref().unwrap_or(r#"{"op": "state"}"#),
+                *images,
+            );
+        }
+        Some(Command::Tx { envelope }) => {
+            let directory = resolve_directory(&requested.unwrap_or_else(current))?;
+            return run_tool("tx", &directory, args.kerfd.as_deref(), envelope, false);
         }
         Some(Command::World(world)) => return direct::run_world(world, requested.as_deref()),
         Some(Command::Run(run_args)) => {
@@ -977,38 +1020,45 @@ fn agent_router(directory: &Path, kerfd: Option<&Path>) -> Result<KerfMcpRouter>
     KerfMcpRouter::new(directory, kerfd.as_deref()).map_err(|error| anyhow!(error))
 }
 
-fn run_look(
+/// `kerf look`, `kerf observe` and `kerf tx`: the agent tool `tool` asked `said` (JSON, or `-`
+/// for stdin, `{}` where stdin is empty) through [`open_router`], so that where an agent's
+/// script runs it, it is that agent's call with that agent's gates; its answer printed as JSON.
+fn run_tool(
+    tool: &str,
     directory: &Path,
     kerfd: Option<&Path>,
-    query: Option<&str>,
+    said: &str,
     include_images: bool,
 ) -> Result<()> {
-    let raw = match query {
-        None => "{}".to_owned(),
-        Some("-") => {
+    let raw = match said {
+        "-" => {
             let mut buf = String::new();
             std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
-                .context("reading `kerf look` JSON from stdin")?;
+                .with_context(|| format!("reading `kerf {tool}` JSON from stdin"))?;
             if buf.trim().is_empty() {
                 "{}".to_owned()
             } else {
                 buf
             }
         }
-        Some(text) => text.to_owned(),
+        text => text.to_owned(),
     };
-    let arguments: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|err| coded(USAGE, format!("`kerf look` query is not valid JSON: {err}")))?;
+    let arguments: serde_json::Value = serde_json::from_str(&raw).map_err(|err| {
+        coded(
+            USAGE,
+            format!("`kerf {tool}` query is not valid JSON: {err}"),
+        )
+    })?;
     if !arguments.is_object() {
-        return Err(coded(USAGE, "`kerf look` expects a JSON object"));
+        return Err(coded(USAGE, format!("`kerf {tool}` expects a JSON object")));
     }
     let router = open_router(directory, kerfd)?;
-    let mut response = router.call("look", arguments);
+    let mut response = router.call(tool, arguments);
     if response["ok"] != true {
         let code = response["error"]["code"].as_str().unwrap_or("LOOK_ERROR");
         let message = response["error"]["message"]
             .as_str()
-            .unwrap_or("look operation failed");
+            .unwrap_or("the tool failed");
         if let Some(details) = response["error"].get("details")
             && let Some(rc_val) = details.get("runtimeCode")
             && let Ok(runtime_code) =

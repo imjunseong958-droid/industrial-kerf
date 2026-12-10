@@ -1897,6 +1897,137 @@ class Project:
             **kwargs,
         )
 
+    def _tool(
+        self,
+        command: str,
+        arguments: dict[str, Any],
+        *,
+        include_images: bool = False,
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """`kerf <command> -` on `self.dir`, given `arguments` as JSON: an agent tool's answer."""
+        cmd: list[str] = ["--dir", str(self.dir)]
+        kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
+        if kerfd_bin:
+            cmd.extend(["--kerfd", kerfd_bin])
+        cmd.extend([command, "-"])
+        if include_images:
+            cmd.append("--images")
+        res = self._run_kerf(cmd, input_text=json.dumps(arguments), kerf_bin=kerf_bin)
+        return json.loads(res.stdout)
+
+    def observe(
+        self,
+        op: str = "state",
+        *,
+        include_images: bool = False,
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+        **query: Any,
+    ) -> dict[str, Any]:
+        """Read the project in `self.dir` as an agent's `observe` tool reads it (`kerf observe`):
+        `op` `state` (its revision, sequences, pending proposals, clips on screen `at` positions,
+        and the slices `include` asks for), `frame`, `measure` or `catalog`, with the rest of
+        that op's arguments as keywords. Where an agent's script runs, it reads as that agent.
+
+        This is what kerfd holds, not the file: read `revision` here and pass it to `submit()`.
+        """
+        return self._tool(
+            "observe",
+            {"op": op, **{k: v for k, v in query.items() if v is not None}},
+            include_images=include_images,
+            kerfd=kerfd,
+            kerf_bin=kerf_bin,
+        )
+
+    def submit(
+        self,
+        ops: Iterable[dict[str, Any]] = (),
+        *,
+        mode: str = "stage",
+        base_revision: int | None = None,
+        proposal: str | None = None,
+        attachments: Iterable[dict[str, Any]] = (),
+        scopes: Iterable[str] = (),
+        compile_project: bool = True,
+        replace_clips: bool = True,
+        exact: bool | Iterable[str] = False,
+        delete_clips: Iterable[str] = (),
+        disable_clips: Iterable[str] = (),
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Commit this script's work as ONE transaction (`kerf tx`): one `TransactionEnvelope`
+        of the agent's `tx` tool, so all of it is one proposal, accepted, rejected and undone
+        as one.
+
+        `mode` is `stage` (a new proposal, the default) or `apply`; or, of the open `proposal`,
+        `revise` (it is replaced by what this sends, written on the project), `extend` (this is
+        added after what it does), `forward`, `accept`, `reject`, `undo` or `redo`.
+
+        Where `mode` writes (`stage`, `apply`, `revise`, `extend`), its operations are, in
+        order: this project compiled into one `script` op of `to_edit_script()` (with
+        `replace_clips`, `exact`, `delete_clips` and `disable_clips`), then `ops`, each a `tx`
+        op as `observe(op="catalog", help="tx")` lists them. The project is compiled against
+        the document the transaction is written on: for `extend`, the proposal's, so what the
+        proposal already does is not done twice; otherwise the project's. It is left out with
+        `compile_project=False`, or where it changes nothing. The other modes take no
+        operations: nothing is compiled for them, and `ops` or `attachments` given to them are
+        sent, and refused.
+
+        `attachments` are files written on accept, each `{"path": <project-relative place>}`
+        with exactly one of `sha256` (a blob `solve` kept, in its `casArtifacts`), `from` (a
+        project file to copy) or `base64` (the bytes). `base_revision` is the revision it is
+        written on, read with `observe()` when not given; a project that moved on since refuses
+        it (`REVISION_CONFLICT`).
+
+        Where an agent's script runs, the transaction is that agent's: staged as its proposal
+        and decided only as the agent's own `tx` would decide it. Returns `tx`'s answer.
+        """
+        writes = mode in ("stage", "apply", "revise", "extend")
+        compiles = compile_project and writes
+        state: dict[str, Any] | None = None
+        if base_revision is None or compiles:
+            # `extend` lowers its ops on the proposal's document, the others on the project's.
+            on = proposal if mode == "extend" else None
+            state = self.observe(
+                "state",
+                include=["document"] if compiles else None,
+                proposal=on,
+                kerfd=kerfd,
+                kerf_bin=kerf_bin,
+            )
+        if base_revision is None:
+            assert state is not None
+            base_revision = int(state["revision"])
+        all_ops: list[dict[str, Any]] = []
+        if compiles:
+            assert state is not None
+            script = self.to_edit_script(
+                existing_doc=str(state.get("document", "")),
+                folder=self.dir,
+                replace_clips=replace_clips,
+                exact=exact,
+                delete_clips=delete_clips,
+                disable_clips=disable_clips,
+            )
+            if script.strip():
+                all_ops.append({"op": "script", "script": script})
+        all_ops.extend(dict(op) for op in ops)
+        envelope: dict[str, Any] = {"baseRevision": base_revision, "mode": mode}
+        if all_ops:
+            envelope["ops"] = all_ops
+        if proposal is not None:
+            envelope["proposal"] = proposal
+        attached = [dict(file) for file in attachments]
+        if attached:
+            envelope["attachments"] = attached
+        verify = list(scopes)
+        if verify:
+            envelope["verify"] = {"scopes": verify}
+        return self._tool("tx", envelope, kerfd=kerfd, kerf_bin=kerf_bin)
+
     def inspect(
         self,
         *,

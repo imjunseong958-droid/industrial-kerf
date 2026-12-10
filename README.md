@@ -252,6 +252,12 @@ kerf posterior stream shot.kerf --frames 0..48,12..24 --chunk 4 -o made.kpb2
 generates cross-time reprojection training targets). Pass `--provider <name>`
 when multiple Posterior v2 providers are configured.
 
+An agent asks the same of `produce`: `export_kpb` with `kpb2` writes what `pack`
+writes, with the same settings and checks, to a `.kpb2` path inside the project;
+with `kpb2.live` it streams, as `stream` does, at most 33 frames, only in `auto`
+and counted against its `previews`. A script sends one transaction with
+`Project.submit()` and reads with `Project.observe()` (`kerf tx`, `kerf observe`).
+
 ### Reference server (`services/kerf-gen`)
 
 `services/kerf-gen` is Kerf's Python reference server (Python 3.10+, serving
