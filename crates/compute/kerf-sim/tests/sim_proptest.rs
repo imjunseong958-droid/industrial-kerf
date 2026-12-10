@@ -1128,13 +1128,13 @@ fn cloth_a_standing_sphere_starts_inside_is_put_out_and_not_thrown() {
         let out = [0, 1, 2].map(|k| p[k] - ball.trans[k]);
         let far = out.iter().map(|c| c * c).sum::<f64>().sqrt();
         let away = (0..3).map(|k| v[k] * out[k] / far).sum::<f64>();
-        assert!(
-            away <= 1e-9,
-            "a vertex leaves the ball at {away} a second"
-        );
+        assert!(away <= 1e-9, "a vertex leaves the ball at {away} a second");
         assert!(ball.clearance(*p).unwrap() >= CLOTH_CONTACT_MARGIN - CLOTH_CONTACT_TOLERANCE);
     }
-    assert!(deepest > 0.05, "the sheet started {deepest} inside the ball");
+    assert!(
+        deepest > 0.05,
+        "the sheet started {deepest} inside the ball"
+    );
 }
 
 #[test]

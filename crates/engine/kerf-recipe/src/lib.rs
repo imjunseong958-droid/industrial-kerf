@@ -2178,12 +2178,23 @@ mod kpb_tests {
         let own_made =
             make(&project, directory, &p, &generator, &token, |_| {}).expect("make succeeds");
         let own_bytes = std::fs::read(directory.join(&own_made.stored)).expect("read the packets");
-        assert!(own_bytes == bytes, "`{{out}}` packs what `{{packets.kpb2}}` does");
+        assert!(
+            own_bytes == bytes,
+            "`{{out}}` packs what `{{packets.kpb2}}` does"
+        );
         // And each is still held to what its file is.
         for (path, more, why) in [
             ("shots/own.mp4", "", "which is not packets"),
-            ("shots/own.kpb2", " pass=depth", "`pass=` is not of Posterior v2 packets"),
-            ("shots/own.kpb2", " rate=16", "`rate=` is not of Posterior v2 packets"),
+            (
+                "shots/own.kpb2",
+                " pass=depth",
+                "`pass=` is not of Posterior v2 packets",
+            ),
+            (
+                "shots/own.kpb2",
+                " rate=16",
+                "`rate=` is not of Posterior v2 packets",
+            ),
         ] {
             let refused = planned(&own(path, more)).map(|_| ()).expect_err(why);
             assert!(refused.contains(why), "{refused}");
