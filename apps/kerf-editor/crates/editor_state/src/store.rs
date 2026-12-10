@@ -9,10 +9,9 @@ use crate::model::{
 };
 use kerf_bridge::event::{
     self, AgentUpdate, ConnectionStatus, Event, Export, ExportStatus, NeuralPreviewStatus,
-    PresetInspection, ToolState,
+    ToolState,
 };
 use kerf_bridge::CommandName;
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -340,12 +339,7 @@ pub enum MediaActivity {
     Offline,
 }
 
-impl MediaActivity {
-    /// With no file to show: a hole in its lane, a dashed tile.
-    pub fn absent(&self) -> bool {
-        matches!(self, MediaActivity::NotMade | MediaActivity::Offline)
-    }
-}
+impl MediaActivity {}
 
 /// How full Kerf's context is, as a turn last said it (`agent_context`):
 /// of which conversation (None while the turn's conversation has no id
@@ -465,101 +459,6 @@ pub struct Preview {
     /// Of a proposal previewed live: which of its sides the viewer shows, the program as it
     /// is or what the proposal makes of it. None for a rendered preview.
     pub side: Option<kerf_bridge::event::PreviewSide>,
-}
-
-/// Interactive zero-model drag-box 4D fit state (`fit_3d` events).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Fit3dState {
-    pub running: bool,
-    pub clip: Option<String>,
-    pub mesh_clip: Option<String>,
-    pub mean_iou: Option<f64>,
-    pub message: Option<String>,
-}
-
-/// Interactive zero-model visual odometry camera tracking state (`track_camera` events).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TrackCameraState {
-    pub running: bool,
-    /// All emitted shot camera clip ids in chronological order.
-    pub camera_clips: Vec<String>,
-    pub regime: Option<String>,
-    pub fov_deg: Option<f64>,
-    pub keyframes: Option<usize>,
-    pub mean_reproj_px: Option<f64>,
-    pub shots: Option<usize>,
-    /// Distinct visual-location `shot_group` count across emitted shots.
-    pub shot_groups: Option<usize>,
-    pub message: Option<String>,
-}
-
-/// The cage of a skinned mesh clip as the bridge last answered (`mesh_handles` events): the
-/// question it answers (the clip, the document's revision, the moment in seconds), and each
-/// joint the clip's `handles` move, where it is then.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CageState {
-    pub clip: String,
-    pub revision: Option<u64>,
-    pub at: f64,
-    pub handles: Vec<event::MeshHandle>,
-}
-
-/// Live Neural Viewport preview state (`neural_preview` events).
-#[derive(Clone, Debug, PartialEq)]
-pub struct NeuralPreview {
-    pub active: bool,
-    /// `"off"`, `"rendering"`, `"ready"`, `"error"`, or an unknown wire status.
-    pub status: String,
-    pub elapsed_ms: Option<f64>,
-    pub warm_started: bool,
-    /// `"vae"` (Crisp) or `"surrogate"` (Fast).
-    pub decode_mode: String,
-    /// `true` for 1-frame playhead Still Lookdev, `false` for short preview Clip.
-    pub still: bool,
-    /// `true` to preserve untouched real footage background via 3D-masked dual-stream VACE.
-    pub bg_preserve: bool,
-    /// Optional live lookdev prompt override (overrides the shot/default prompt).
-    pub prompt: Option<String>,
-    /// Optional live lookdev reference image path.
-    pub reference: Option<String>,
-    pub model: Option<String>,
-    pub message: Option<String>,
-}
-
-impl Default for NeuralPreview {
-    fn default() -> Self {
-        Self {
-            active: false,
-            status: "off".to_owned(),
-            elapsed_ms: None,
-            warm_started: false,
-            decode_mode: "vae".to_owned(),
-            still: false,
-            bg_preserve: true,
-            prompt: None,
-            reference: None,
-            model: None,
-            message: None,
-        }
-    }
-}
-
-impl NeuralPreview {
-    pub fn rendering(&self) -> bool {
-        self.status == "rendering"
-    }
-
-    pub fn fast(&self) -> bool {
-        self.decode_mode == "surrogate"
-    }
-
-    pub fn has_custom_look(&self) -> bool {
-        self.prompt.as_deref().is_some_and(|p| !p.trim().is_empty())
-            || self
-                .reference
-                .as_deref()
-                .is_some_and(|r| !r.trim().is_empty())
-    }
 }
 
 /// What a preview needing a render says when the bridge gives no reason.
@@ -702,16 +601,6 @@ pub struct EditorState {
     pub dropped: u64,
     pub playing: bool,
     pub preview: Preview,
-    pub neural: NeuralPreview,
-    /// Active live stage G-buffer pass (`""` / `"picture"`, `"clay"`, `"depth"`, `"normals"`, `"ids"`, `"motion"`).
-    pub viewer_pass: String,
-    /// Interactive zero-model drag-box 4D fit progress and latest result (`fit_3d` events).
-    pub fit_3d: Fit3dState,
-    /// Interactive zero-model visual odometry camera tracking state (`track_camera` events).
-    pub track_camera: TrackCameraState,
-    /// The cage last answered, whichever clip, revision and moment it is of: the stage
-    /// draws it only while it is of what the stage shows.
-    pub cage: Option<CageState>,
     pub renders: Vec<RenderJob>,
     pub makings: BTreeMap<String, Making>,
     pub notices: Vec<Notice>,
@@ -729,34 +618,8 @@ pub struct EditorState {
     pub settled: Vec<String>,
     /// The project's Git standing, as the last `collab` event said it.
     pub collab: Option<event::CollabStatus>,
-    /// The name Save Current as Preset sent, until the bridge answers: a
-    /// refusal for a preset of that name already there is then asked
-    /// about (`editor_launcher::presets::SavePreset`), not said.
-    pub saving_preset: Option<String>,
-    /// The preset that refusal named (`presets/Intro.kerfpreset`).
-    pub preset_exists: Option<String>,
-    /// The preset file last read (`preset_inspect`): its path, and what it
-    /// holds.
-    pub inspected_preset: Option<(String, PresetInspection)>,
-    /// Latest HDR/SDR scope signal status (`scope_signal`).
-    pub scope_status: Option<event::SignalStatus>,
     /// The last `media_status`.
     pub media_status: MediaStatus,
-    /// What `media_info` said of each media (`pixFmt`, `codec`…), merged
-    /// as it comes, and the media it has been asked about since connecting.
-    pub media_info: BTreeMap<String, Value>,
-    pub info_asked: BTreeSet<String>,
-    /// Each media's `media_index` (its shots, silences and loudest
-    /// moments), what refused one, and those asked for and not come yet.
-    /// One goes when its media's file changes.
-    pub media_indexes: BTreeMap<String, Value>,
-    pub media_index_errors: BTreeMap<String, String>,
-    pub index_asked: BTreeSet<String>,
-    /// The shots the last `cast` event said want making as the cast
-    /// stands, each with why; one made since is taken off.
-    pub wants_making: BTreeMap<String, String>,
-    /// The last `cast` event: the project's cast and styles.
-    pub cast: Option<event::Cast>,
     /// Whether the picture waits on a rendered preview: from the moment
     /// one is needed (`required`, `unavailable`) or runs (`running`) until
     /// it plays again (`ready`, `live`); a render that ends unshown
@@ -801,7 +664,6 @@ fn answered_in_place(command: Option<&CommandName>) -> bool {
                 | CommandName::MediaCarry
                 | CommandName::TakesRead
                 | CommandName::MediaIndex
-                | CommandName::MediaInfo
                 | CommandName::Cast
                 | CommandName::Recipe
                 | CommandName::RecipeGet
@@ -889,7 +751,6 @@ impl EditorState {
             Event::State { snapshot } => {
                 let mut snapshot = Snapshot::clone(snapshot);
                 snapshot.name_clips();
-                self.forget_relinked(&snapshot);
                 self.snapshot = snapshot;
                 self.has_snapshot = true;
                 if self.duration <= 0.0 {
@@ -908,41 +769,21 @@ impl EditorState {
                     }),
                     ConnectionStatus::Connecting => Connection::Connecting,
                 };
-                // A new connection knows nothing of what was asked before.
-                self.info_asked.clear();
-                self.index_asked.clear();
                 // Not connected, nothing plays and the caption goes with the
                 // picture (the session drops the frame).
                 if self.connection != Connection::Connected {
                     self.playing = false;
                     self.caption.clear();
-                    self.neural.active = false;
-                    self.neural.status = "off".to_owned();
-                    self.fit_3d.running = false;
-                    self.track_camera.running = false;
-                    self.cage = None;
                 }
                 Change::Connection
             }
             Event::Error(error) => {
                 let command = error.command.as_ref();
-                if command == Some(&CommandName::Fit3d) {
-                    self.fit_3d.running = false;
-                }
-                if command == Some(&CommandName::TrackCamera) {
-                    self.track_camera.running = false;
-                }
                 // A making that failed is over: its stripes and its Stop go.
                 if command == Some(&CommandName::MediaMake)
                     && let Some(media) = &error.media
                 {
                     self.makings.remove(media);
-                }
-                // The Index page says why its media could not be indexed.
-                if command == Some(&CommandName::MediaIndex) {
-                    let media = error.media.clone().unwrap_or_default();
-                    self.index_asked.remove(&media);
-                    self.media_index_errors.insert(media, error.message.clone());
                 }
                 // What a shot's graph or a making's plan asked for is answered
                 // where it was asked, not again over the conversation.
@@ -1175,32 +1016,9 @@ impl EditorState {
                 Change::Other
             }
             Event::ViewerReset => Change::ViewerReset,
-            Event::ViewerPass { pass } => {
-                self.viewer_pass = pass.clone();
-                Change::Preview
-            }
-            Event::PickedClip { .. } => Change::Other,
-            Event::MeshHandles {
-                clip,
-                at,
-                revision,
-                handles,
-            } => {
-                self.cage = Some(CageState {
-                    clip: clip.clone(),
-                    revision: *revision,
-                    at: *at,
-                    handles: handles.clone(),
-                });
-                Change::Other
-            }
+            Event::ViewerPass { .. } => Change::Preview,
             Event::Fit3d(fit) => {
                 use kerf_bridge::event::Fit3dStatus;
-                self.fit_3d.running = fit.status == Fit3dStatus::Running;
-                self.fit_3d.clip = Some(fit.clip.clone());
-                self.fit_3d.mesh_clip = fit.mesh_clip.clone();
-                self.fit_3d.mean_iou = fit.mean_iou;
-                self.fit_3d.message = fit.message.clone();
                 match fit.status {
                     Fit3dStatus::Ready => {
                         let id = fit.mesh_clip.as_deref().unwrap_or(fit.clip.as_str());
@@ -1221,34 +1039,6 @@ impl EditorState {
             }
             Event::TrackCamera(tc) => {
                 use kerf_bridge::event::TrackCameraStatus;
-                self.track_camera.running = tc.status == TrackCameraStatus::Running;
-                if !tc.camera_clips.is_empty() {
-                    self.track_camera.camera_clips = tc.camera_clips.clone();
-                }
-                if tc.regime.is_some() {
-                    self.track_camera.regime = tc.regime.clone();
-                }
-                if tc.fov_deg.is_some() {
-                    self.track_camera.fov_deg = tc.fov_deg;
-                }
-                if tc.keyframes.is_some() {
-                    self.track_camera.keyframes = tc.keyframes;
-                }
-                if tc.mean_reproj_px.is_some() {
-                    self.track_camera.mean_reproj_px = tc.mean_reproj_px;
-                }
-                if tc.status == TrackCameraStatus::Ready {
-                    self.track_camera.shots = tc.shots;
-                    self.track_camera.shot_groups = tc.shot_groups;
-                } else {
-                    if tc.shots.is_some() {
-                        self.track_camera.shots = tc.shots;
-                    }
-                    if tc.shot_groups.is_some() {
-                        self.track_camera.shot_groups = tc.shot_groups;
-                    }
-                }
-                self.track_camera.message = tc.message.clone();
                 match tc.status {
                     TrackCameraStatus::Ready => {
                         let id = tc.camera_clips.first().map_or("cam1", String::as_str);
@@ -1338,24 +1128,6 @@ impl EditorState {
                 Change::Preview
             }
             Event::NeuralPreview(neural) => {
-                let decode_mode = neural
-                    .decode_mode
-                    .clone()
-                    .filter(|mode| !mode.trim().is_empty())
-                    .unwrap_or_else(|| self.neural.decode_mode.clone());
-                self.neural = NeuralPreview {
-                    active: neural.active,
-                    status: neural.status.as_str().to_owned(),
-                    elapsed_ms: neural.elapsed_ms,
-                    warm_started: neural.warm_started,
-                    decode_mode,
-                    still: neural.still,
-                    bg_preserve: neural.bg_preserve,
-                    prompt: neural.prompt.clone(),
-                    reference: neural.reference.clone(),
-                    model: neural.model.clone().or_else(|| self.neural.model.clone()),
-                    message: neural.message.clone(),
-                };
                 if neural.status == NeuralPreviewStatus::Error {
                     let message = neural
                         .message
@@ -1453,8 +1225,6 @@ impl EditorState {
                 if media.is_empty() {
                     return Change::Making;
                 }
-                // Made again, it no longer wants making.
-                self.wants_making.remove(media);
                 let name = self.snapshot.timeline.media_name(media);
                 self.notify(&format!("Made take {take} of {name} from its steps"), false);
                 Change::Making
@@ -1471,32 +1241,7 @@ impl EditorState {
                 self.media_status = MediaStatus::from(status);
                 Change::Other
             }
-            Event::MediaInfo { media, .. } => {
-                for (id, info) in media {
-                    self.media_info
-                        .insert(id.clone(), serde_json::to_value(info).unwrap_or_default());
-                }
-                Change::Other
-            }
-            Event::MediaIndex(index) => {
-                let media = &index.media;
-                if !media.is_empty() {
-                    self.index_asked.remove(media);
-                    self.media_index_errors.remove(media);
-                    self.media_indexes.insert(
-                        media.clone(),
-                        serde_json::to_value(event).unwrap_or_default(),
-                    );
-                }
-                Change::Other
-            }
             Event::Cast(cast) => {
-                self.wants_making = cast
-                    .to_make
-                    .iter()
-                    .map(|shot| (shot.media.clone(), shot.why.clone()))
-                    .collect();
-                self.cast = Some(cast.clone());
                 if cast.saved {
                     let said = cast_saved(event);
                     self.notify_held(&said, false, Some(crate::tokens::motion::NOTICE_LONG_HOLD));
@@ -1505,49 +1250,16 @@ impl EditorState {
                     Change::Other
                 }
             }
-            Event::PresetInspect { path, preset } => {
-                self.inspected_preset = Some((path.clone(), preset.clone()));
-                Change::Other
-            }
             Event::PresetApplied { .. } => {
                 self.notify("Preset proposal ready for review", false);
                 Change::Notice
             }
             Event::PresetSaved { path } => {
-                self.saving_preset = None;
-                self.preset_exists = None;
                 self.notify(&format!("Saved preset {path}"), false);
                 self.log("preset", path);
                 Change::Notice
             }
-            Event::ScopeSignal { status } => {
-                self.scope_status = Some(*status);
-                Change::Other
-            }
             _ => Change::Other,
-        }
-    }
-
-    /// Lets go of what was learned of a media whose file another snapshot
-    /// names otherwise, or that it no longer has: an index belongs to the
-    /// file it was made of.
-    fn forget_relinked(&mut self, next: &Snapshot) {
-        let before = &self.snapshot.timeline.sources;
-        let gone: Vec<String> = before
-            .iter()
-            .filter(|old| {
-                next.timeline
-                    .source(&old.id)
-                    .is_none_or(|new| new.path != old.path)
-            })
-            .map(|old| old.id.clone())
-            .collect();
-        for id in gone {
-            self.media_indexes.remove(&id);
-            self.media_index_errors.remove(&id);
-            self.index_asked.remove(&id);
-            self.media_info.remove(&id);
-            self.info_asked.remove(&id);
         }
     }
 

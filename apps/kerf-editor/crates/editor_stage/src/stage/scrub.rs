@@ -64,10 +64,8 @@ impl StageView {
         self.scrub_hover = None;
     }
 
-    fn abandon_skim(&mut self, cx: &mut Context<Self>) {
-        if self.skim.take().is_some() {
-            super::skim::forget_skim(self.session.entity_id(), cx);
-        }
+    fn abandon_skim(&mut self) {
+        self.skim = None;
         self.kept = None;
     }
 
@@ -77,7 +75,7 @@ impl StageView {
         };
         // Abandon any hover-skim without seeking back to the old playhead so
         // late clock replies cannot snap the scrubbed playhead back.
-        self.abandon_skim(cx);
+        self.abandon_skim();
         self.scrubbing = true;
         self.scrub_hover = Some(time);
         window.prevent_default();
@@ -113,7 +111,7 @@ impl StageView {
             return;
         }
         self.scrubbing = false;
-        self.abandon_skim(cx);
+        self.abandon_skim();
         let time = x
             .and_then(|x| self.scrub_time_at(x, cx))
             .or(self.scrub_hover);

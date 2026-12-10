@@ -6,11 +6,8 @@
 
 use editor_session::commands::RunCommand;
 use editor_session::session::Session;
-use editor_state::delivery::{
-    export_of, export_request, master_makes, master_request, request, shown_folder, Quality,
-};
+use editor_state::delivery::{export_of, export_request, shown_folder, Quality};
 use editor_state::model::{RenderJob, RenderJobShow, RenderQuality, RenderStatus};
-use editor_state::prefs::MasterOutput;
 use editor_state::store::Change;
 use editor_ui::icons::Icon;
 use editor_ui::theme::{self, height, radius, text};
@@ -35,29 +32,18 @@ const ASIDE_MOST: f32 = 200.0;
 
 /// What Export's menu says beside its title: where one press of the
 /// toolbar's Export puts `quality` in `project` ("Into deliveries/").
-pub fn export_into(
-    quality: Quality,
-    project: Option<&Path>,
-    kept: Option<&MasterOutput>,
-) -> Option<String> {
-    let command = match quality {
-        Quality::Master => master_request(project, kept),
-        Quality::Draft => export_request(project, quality.wire()),
-    };
+pub fn export_into(quality: Quality, project: Option<&Path>) -> Option<String> {
+    let command = export_request(project, quality.wire());
     export_of(&command)
         .and_then(|request| request.output.as_deref())
         .filter(|folder| !folder.is_empty())
         .map(|folder| format!("Into {}", shown_folder(folder)))
 }
 
-/// Renders the project's master where it is kept to go ([`request`]),
+/// Renders the project's master into deliveries/ ([`export_request`]),
 /// leaving "Export started (Master)" in Activity.
 pub fn render_master(session: &mut Session) -> bool {
-    let command = request(
-        session.project.as_deref(),
-        &session.prefs,
-        Quality::Master.wire(),
-    );
+    let command = export_request(session.project.as_deref(), Quality::Master.wire());
     let sent = session.send(command);
     if sent {
         session.activity.push("export", "Export started (Master)");
@@ -176,7 +162,7 @@ impl ExportView {
             })
     }
 
-    fn qualities(&self, master: &str, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
+    fn qualities(&self, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let chosen = self.session.read(cx).export_quality;
         Quality::ALL
             .into_iter()
@@ -185,10 +171,7 @@ impl ExportView {
                 self.row(
                     ElementId::named_usize("export-quality", index),
                     quality.name(),
-                    match quality {
-                        Quality::Master => master.to_owned().into(),
-                        Quality::Draft => quality.makes().into(),
-                    },
+                    quality.makes().into(),
                     Some(quality == chosen),
                     true,
                     move |this, window, cx| {
@@ -339,13 +322,8 @@ impl Render for ExportView {
         let jobs: Vec<RenderJob> = session.state.renders.iter().rev().cloned().collect();
         let active = jobs.iter().filter(|job| job.is_active()).count();
         let project = session.project.clone();
-        let kept = project
-            .as_deref()
-            .and_then(|project| session.prefs.master_output(project))
-            .cloned();
-        let master = master_makes(kept.as_ref());
-        let into = export_into(session.export_quality, project.as_deref(), kept.as_ref());
-        let qualities = self.qualities(&master, cx);
+        let into = export_into(session.export_quality, project.as_deref());
+        let qualities = self.qualities(cx);
         div()
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
@@ -409,7 +387,7 @@ impl Render for ExportView {
                     "Render master",
                     master_reason
                         .clone()
-                        .unwrap_or_else(|| master.clone().into()),
+                        .unwrap_or_else(|| Quality::Master.makes().into()),
                     None,
                     master_reason.is_none(),
                     |this, _, cx| {

@@ -159,12 +159,6 @@ impl ChatView {
         Some((pinned, shown))
     }
 
-    /// The version id the pinned proposal's card shows: what its Accept, and
-    /// Accept from the keyboard, takes.
-    pub fn pinned_proposal(&self, cx: &App) -> Option<String> {
-        self.pinned(cx).map(|(_, shown)| shown)
-    }
-
     /// The proposal id the registry's `proposal.accept`, `proposal.reject`
     /// or `proposal.forward` acts on, as the pinned card's own buttons do:
     /// Accept takes the version the card shows, Reject and Bring forward the

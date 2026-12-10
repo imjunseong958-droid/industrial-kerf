@@ -9,8 +9,8 @@
 //! default, a snapshot's field of the wrong type too, and a timeline that
 //! does not read is empty.
 
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 pub use kerf_bridge::{EditKey, EditParam};
 
@@ -167,10 +167,6 @@ pub const STILL_SECONDS: f64 = 5.0;
 pub trait TrackShow {
     /// What the track is called: its name, else its id.
     fn label(&self) -> &str;
-
-    /// A track of room tone: its role holds "room", or its name says
-    /// "room tone". Its waveforms are drawn darker.
-    fn is_room_tone(&self) -> bool;
 }
 
 impl TrackShow for Track {
@@ -179,12 +175,6 @@ impl TrackShow for Track {
             .as_deref()
             .filter(|name| !name.is_empty())
             .unwrap_or(&self.id)
-    }
-
-    fn is_room_tone(&self) -> bool {
-        let role = self.role.as_deref().unwrap_or_default().to_lowercase();
-        let name = self.name.as_deref().unwrap_or_default().to_lowercase();
-        role.contains("room") || name.contains("room tone")
     }
 }
 
@@ -197,13 +187,6 @@ pub trait ClipShow {
     /// Property `key`'s one value (`gain` in dB, `opacity`…); null when it
     /// has none or has keyframes.
     fn prop(&self, key: &str) -> &Value;
-
-    /// Its gain in dB (`props.gain`), 0 when it has none.
-    fn gain_db(&self) -> f64;
-
-    /// Its gain as keys, in time order, and whether they are keys: a
-    /// keyed gain's own, else one key at its start holding its level.
-    fn gain_keys(&self) -> (Vec<GainKey>, bool);
 
     /// What its name bar says after its name: for a generated picture, its
     /// text when that is not its name, its blend when not normal and its
@@ -229,39 +212,6 @@ impl ClipShow for Clip {
             .get(key)
             .and_then(ViewParam::value)
             .unwrap_or(&Value::Null)
-    }
-
-    fn gain_db(&self) -> f64 {
-        self.prop("gain").as_f64().unwrap_or(0.0)
-    }
-
-    fn gain_keys(&self) -> (Vec<GainKey>, bool) {
-        let mut keys: Vec<GainKey> = self
-            .props
-            .get("gain")
-            .map(ViewParam::keys)
-            .unwrap_or_default()
-            .iter()
-            .map(|key| GainKey {
-                at: key.at,
-                frame: key.frame,
-                value: key.value.as_f64().unwrap_or(0.0),
-                interp: key.interp,
-            })
-            .collect();
-        keys.sort_by_key(|key| key.frame);
-        if keys.is_empty() {
-            return (
-                vec![GainKey {
-                    at: 0.0,
-                    frame: 0,
-                    value: self.gain_db(),
-                    interp: Interp::Linear,
-                }],
-                false,
-            );
-        }
-        (keys, true)
     }
 
     fn secondary(&self) -> String {
@@ -304,16 +254,6 @@ impl ClipShow for Clip {
     }
 }
 
-/// One key of a clip's gain: when (seconds and frames from its start),
-/// the level in dB, and how it eases to the next.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GainKey {
-    pub at: f64,
-    pub frame: i64,
-    pub value: f64,
-    pub interp: Interp,
-}
-
 /// How the editor names a media and places it.
 pub trait SourceShow {
     /// The file's name without its folder.
@@ -344,9 +284,6 @@ pub trait ProposalShow {
     /// What it does, in a line: the script's first line that says
     /// something (not blank, not a comment, not `use <sequence>`).
     fn summary(&self) -> String;
-
-    /// Who staged it, as the runtime names them.
-    fn author_name(&self) -> String;
 }
 
 impl ProposalShow for Proposal {
@@ -362,10 +299,6 @@ impl ProposalShow for Proposal {
             })
             .map(str::to_owned)
             .unwrap_or_else(|| "Proposal".to_owned())
-    }
-
-    fn author_name(&self) -> String {
-        self.author.name.clone()
     }
 }
 
@@ -539,173 +472,6 @@ pub fn changed_span(
     Some((start, end.min(start + most).max(start)))
 }
 
-/// What a proposal does to one clip of the program: where it was and
-/// where it would be, in seconds, on which track.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ClipChange {
-    pub clip: String,
-    /// The track it is on in the proposal (its old one when removed).
-    pub track: String,
-    /// The track it was on, when it was in the program.
-    pub old_track: Option<String>,
-    pub old: Option<(f64, f64)>,
-    pub new: Option<(f64, f64)>,
-    pub moved: bool,
-    pub trimmed: bool,
-    pub retracked: bool,
-}
-
-impl ClipChange {
-    pub fn added(&self) -> bool {
-        self.old.is_none()
-    }
-
-    pub fn removed(&self) -> bool {
-        self.new.is_none()
-    }
-
-    /// Where the change reaches, from its earliest edge to its latest.
-    pub fn span(&self) -> (f64, f64) {
-        let edges = [self.old, self.new];
-        let mut spans = edges.iter().flatten();
-        let first = spans.next().copied().unwrap_or((0.0, 0.0));
-        spans.fold(first, |(low, high), (start, end)| {
-            (low.min(*start), high.max(*end))
-        })
-    }
-
-    /// Whether the clip it changes stands somewhere else, or no longer
-    /// stands, in the program: where it is now shows as a ghost while the
-    /// proposal plays.
-    pub fn leaves_ghost(&self) -> bool {
-        !self.added() && (self.moved || self.trimmed || self.removed() || self.retracked)
-    }
-}
-
-/// The clips `proposed` adds, takes out or changes against `current`, in
-/// the proposal's track order with the clips it takes out after.
-pub fn proposal_changes(current: &Timeline, proposed: &Timeline) -> Vec<ClipChange> {
-    let mut changes = Vec::new();
-    for track in &proposed.tracks {
-        for clip in &track.clips {
-            let new = Some((clip.timeline_start, clip.end()));
-            match current.clip(&clip.id) {
-                None => changes.push(ClipChange {
-                    clip: clip.id.clone(),
-                    track: track.id.clone(),
-                    old_track: None,
-                    old: None,
-                    new,
-                    moved: false,
-                    trimmed: false,
-                    retracked: false,
-                }),
-                Some((was_on, was)) => {
-                    let moved = was.start_frame != clip.start_frame;
-                    let trimmed = was.duration_frames != clip.duration_frames
-                        || was.source_in != clip.source_in
-                        || was.source_out != clip.source_out;
-                    let retracked = was_on.id != track.id;
-                    let other = was.speed != clip.speed
-                        || was.reverse != clip.reverse
-                        || was.enabled != clip.enabled
-                        || was.source_id != clip.source_id
-                        || was.fx != clip.fx
-                        || was.name != clip.name
-                        || was.text != clip.text
-                        || was.effects != clip.effects
-                        || was.props != clip.props;
-                    if moved || trimmed || retracked || other {
-                        changes.push(ClipChange {
-                            clip: clip.id.clone(),
-                            track: track.id.clone(),
-                            old_track: Some(was_on.id.clone()),
-                            old: Some((was.timeline_start, was.end())),
-                            new,
-                            moved,
-                            trimmed,
-                            retracked,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    for track in &current.tracks {
-        for clip in &track.clips {
-            if proposed.clip(&clip.id).is_none() {
-                changes.push(ClipChange {
-                    clip: clip.id.clone(),
-                    track: track.id.clone(),
-                    old_track: Some(track.id.clone()),
-                    old: Some((clip.timeline_start, clip.end())),
-                    new: None,
-                    moved: false,
-                    trimmed: false,
-                    retracked: false,
-                });
-            }
-        }
-    }
-    changes
-}
-
-/// An open proposal as the timeline shows it over the program: a band on
-/// the ruler from its earliest change to its latest, a veil over the
-/// tracks it changes, its clips outlined, and the ghosts a preview of it
-/// leaves where the clips it moves, trims or takes out are now.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ProposalBand {
-    pub id: String,
-    pub author: String,
-    pub start: f64,
-    pub end: f64,
-    pub tracks: Vec<String>,
-    pub clips: Vec<String>,
-    /// Track, start and end of where each clip it changes is now.
-    pub ghosts: Vec<(String, f64, f64)>,
-}
-
-impl ProposalBand {
-    /// The band of proposal `id` by `author` that would turn `current`
-    /// into `proposed`; None when it changes no clip.
-    pub fn of(id: &str, author: &str, current: &Timeline, proposed: &Timeline) -> Option<Self> {
-        let changes = proposal_changes(current, proposed);
-        let mut band = ProposalBand {
-            id: id.to_owned(),
-            author: author.to_owned(),
-            ..Default::default()
-        };
-        let mut ranged = false;
-        for change in &changes {
-            let (start, end) = change.span();
-            if ranged {
-                band.start = band.start.min(start);
-                band.end = band.end.max(end);
-            } else {
-                (band.start, band.end) = (start, end);
-                ranged = true;
-            }
-            for track in std::iter::once(&change.track).chain(change.old_track.as_ref()) {
-                if !band.tracks.contains(track) {
-                    band.tracks.push(track.clone());
-                }
-            }
-            band.clips.push(change.clip.clone());
-            if change.leaves_ghost()
-                && let Some((start, end)) = change.old
-            {
-                let track = change
-                    .old_track
-                    .clone()
-                    .unwrap_or_else(|| change.track.clone());
-                band.ghosts.push((track, start, end));
-            }
-        }
-        ranged.then_some(band)
-    }
-}
-
 /// A time Kerf names, in seconds of the program:
 /// a number of seconds, "4.5s" or "4.5", "12f" in frames at `fps`, or a
 /// timecode "HH:MM:SS:FF" (or "MM:SS:FF") less the sequence's `start`.
@@ -754,41 +520,6 @@ pub fn focus_time(text: &str, fps: f64, start: f64) -> Option<f64> {
     (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
 }
 
-/// Keys for a number drawn by hand, a value 0..1 at each frame: the first
-/// frame, the last, and between them only the frames where the line from
-/// the last key kept would pass a frame between by more than `within`.
-/// Each linear, its value to three places.
-pub fn signal_keys(drawn: &BTreeMap<i64, f64>, within: f64) -> Vec<EditKey> {
-    let frames: Vec<i64> = drawn.keys().copied().collect();
-    let Some(&first) = frames.first() else {
-        return Vec::new();
-    };
-    let value = |frame: i64| drawn.get(&frame).copied().unwrap_or(0.0);
-    let key = |frame: i64| EditKey {
-        at: frame,
-        value: json!((value(frame) * 1000.0).round() / 1000.0),
-        interp: Interp::Linear,
-    };
-    let mut keys = vec![key(first)];
-    let mut kept = 0;
-    for next in 2..frames.len() {
-        let (a, b) = (value(frames[kept]), value(frames[next]));
-        let span = (frames[next] - frames[kept]) as f64;
-        let misses = (kept + 1..next).any(|between| {
-            let on = a + (b - a) * (frames[between] - frames[kept]) as f64 / span;
-            (on - value(frames[between])).abs() > within
-        });
-        if misses {
-            kept = next - 1;
-            keys.push(key(frames[kept]));
-        }
-    }
-    if frames.len() > 1 {
-        keys.push(key(*frames.last().unwrap_or(&first)));
-    }
-    keys
-}
-
 /// Where a source's picture and sound land when it is put in (Insert,
 /// Overwrite): of each kind the source has, one track, never a locked one.
 /// When the person has chosen targets it is the first of that kind they
@@ -816,50 +547,6 @@ pub fn source_targets(
         targets.extend(first.map(|track| track.id.clone()));
     }
     targets
-}
-
-/// The tracks targeted before the person chooses any: the first unlocked
-/// picture track and the first unlocked sound track.
-pub fn default_targets(timeline: &Timeline) -> Vec<String> {
-    [TrackKind::Video, TrackKind::Audio]
-        .into_iter()
-        .filter_map(|kind| {
-            timeline
-                .tracks
-                .iter()
-                .find(|track| track.kind == kind && !track.locked)
-                .map(|track| track.id.clone())
-        })
-        .collect()
-}
-
-/// `targets` with track `id`'s target chip pressed. A source's picture
-/// and sound each go on one track, so targeting a track takes its kind's
-/// target from whichever track of that kind had it; pressing a targeted
-/// track lets it go, and nothing of its kind is put in.
-pub fn toggle_target(timeline: &Timeline, targets: &[String], id: &str) -> Vec<String> {
-    if targets.iter().any(|known| known == id) {
-        return targets
-            .iter()
-            .filter(|known| *known != id)
-            .cloned()
-            .collect();
-    }
-    let kind_of = |track: &str| {
-        timeline
-            .tracks
-            .iter()
-            .find(|known| known.id == track)
-            .map(|known| known.kind)
-    };
-    let kind = kind_of(id);
-    let mut toggled: Vec<String> = targets
-        .iter()
-        .filter(|known| kind.is_none() || kind_of(known) != kind)
-        .cloned()
-        .collect();
-    toggled.push(id.to_owned());
-    toggled
 }
 
 /// `h:mm:ss:ff` at `fps`, the way the editor writes a time.

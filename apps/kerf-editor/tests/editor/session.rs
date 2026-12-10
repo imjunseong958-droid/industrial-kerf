@@ -4,7 +4,7 @@ use crate::support::{
     apply, clip, command, event, preview, snapshot, snapshot_timeline, source, texts,
     timeline_value,
 };
-use kerf_bridge::event::{PresetInspection, PreviewSide};
+use kerf_bridge::event::PreviewSide;
 use kerf_bridge::CommandName;
 use kerf_editor::changes::clip_changes;
 use kerf_editor::chat::try_asking;
@@ -257,50 +257,11 @@ fn a_making_waiting_its_turn_is_queued_until_it_runs() {
 }
 
 #[test]
-fn media_info_and_indexes_are_kept_and_go_with_a_relink() {
-    let mut state = state_with_media();
-    state.apply(&event(
-        json!({"type": "media_info", "media": {"a": {"pixFmt": "yuva420p"}}}),
-    ));
-    state.apply(&event(
-        json!({"type": "media_info", "media": {"t": {"codec": "pcm"}}}),
-    ));
-    assert_eq!(state.media_info["a"]["pixFmt"], "yuva420p");
-    assert_eq!(state.media_info.len(), 2);
-    state.index_asked.insert("a".into());
-    state.apply(&event(
-        json!({"type": "media_index", "media": "a", "cuts": [1.0]}),
-    ));
-    assert!(state.media_indexes.contains_key("a") && state.index_asked.is_empty());
-    // A refusal is said on the Index page, not over the window.
-    let notices = state.notices.len();
-    state.apply(&event(
-        json!({"type": "error", "command": "media_index", "media": "t", "message": "No sound"}),
-    ));
-    assert_eq!(state.media_index_errors["t"], "No sound");
-    assert_eq!(state.notices.len(), notices);
-    // The same file again keeps them; another file lets them go.
-    let mut timeline = snapshot_timeline();
-    state.apply(&event(
-        json!({"type": "state", "snapshot": {"timeline": timeline.clone()}}),
-    ));
-    assert!(state.media_indexes.contains_key("a"));
-    timeline["sources"][0]["path"] = json!("media/other.mov");
-    state.apply(&event(
-        json!({"type": "state", "snapshot": {"timeline": timeline}}),
-    ));
-    assert!(!state.media_indexes.contains_key("a"));
-    assert!(!state.media_info.contains_key("a"));
-    assert!(state.media_index_errors.contains_key("t"));
-}
-
-#[test]
 fn a_cast_says_what_wants_making_and_saving_says_so() {
     let mut state = state_with_media();
     let cast = json!({"type": "cast", "saved": false, "entries": [],
                       "toMake": [{"media": "shot", "why": "cast Maya changed"}]});
     state.apply(&event(cast.clone()));
-    assert_eq!(state.wants_making["shot"], "cast Maya changed");
     assert!(state.notices.is_empty());
     let saved = json!({"type": "cast", "saved": true, "entries": [],
                        "toMake": [{"media": "shot", "why": "x"}, {"media": "m9", "why": "y"}]});
@@ -309,10 +270,6 @@ fn a_cast_says_what_wants_making_and_saving_says_so() {
         state.notices.last().unwrap().text,
         "Saved the cast; shot, m9 want making again"
     );
-    state.apply(&event(
-        json!({"type": "media_made", "media": "shot", "take": 2}),
-    ));
-    assert!(!state.wants_making.contains_key("shot"));
     let none = json!({"type": "cast", "saved": true, "toMake": []});
     assert_eq!(
         kerf_editor::store::cast_saved(&event(none.clone())),
@@ -324,15 +281,6 @@ fn a_cast_says_what_wants_making_and_saving_says_so() {
         json!({"type": "error", "command": "cast", "message": "line 2: no name"}),
     ));
     assert_eq!(state.notices.len(), notices);
-}
-
-#[test]
-fn a_new_connection_asks_again() {
-    let mut state = state_with_media();
-    state.info_asked.insert("a".into());
-    state.index_asked.insert("a".into());
-    state.apply(&event(json!({"type": "connection", "status": "connected"})));
-    assert!(state.info_asked.is_empty() && state.index_asked.is_empty());
 }
 
 // --------------------------------------------------------------- activity
@@ -559,18 +507,18 @@ fn a_first_cut_renders_again_once_a_reel_over_it_ends() {
     let settle = CUT_SETTLE.as_millis() as u64;
     let mut cut = CutRender::default();
     // Kerf stages a first cut; once its edits are quiet it renders.
-    cut.follow(Some("p1"), true, false, at(0));
+    cut.follow(Some("p1"), false, at(0));
     assert_eq!(cut.take_due(Some("p1"), false, at(settle - 1)), None);
     assert_eq!(
         cut.take_due(Some("p1"), false, at(settle)),
         Some("p1".to_owned())
     );
     cut.set_rendering(true);
-    cut.rendered(Some("p1"), false, true, at(settle + 100));
+    cut.rendered(Some("p1"), false, at(settle + 100));
     assert!(!cut.rendering());
     assert_eq!(cut.due(), None);
     // The same cut again: it was rendered, nothing is due.
-    cut.follow(Some("p1"), true, false, at(settle + 200));
+    cut.follow(Some("p1"), false, at(settle + 200));
     assert_eq!(cut.due(), None);
     // Watch what changed, then Exit: the program came back under the
     // reel's picture, so the cut renders again once settled.
@@ -590,22 +538,20 @@ fn a_first_cut_renders_again_once_a_reel_over_it_ends() {
 
 #[derive(Clone, Debug)]
 enum CutStep {
-    Follow(Option<u8>, bool, bool),
+    Follow(Option<u8>, bool),
     TakeDue(Option<u8>, bool),
     Asked(bool),
-    Rendered(Option<u8>, bool, bool),
+    Rendered(Option<u8>, bool),
     ReelEnded(Option<u8>),
 }
 
 fn cut_step() -> impl Strategy<Value = CutStep> {
     let id = proptest::option::of(0u8..3);
     prop_oneof![
-        (id.clone(), any::<bool>(), any::<bool>())
-            .prop_map(|(id, follow, reel)| CutStep::Follow(id, follow, reel)),
+        (id.clone(), any::<bool>()).prop_map(|(id, reel)| CutStep::Follow(id, reel)),
         (id.clone(), any::<bool>()).prop_map(|(id, reel)| CutStep::TakeDue(id, reel)),
         any::<bool>().prop_map(CutStep::Asked),
-        (id.clone(), any::<bool>(), any::<bool>())
-            .prop_map(|(id, still, follow)| CutStep::Rendered(id, still, follow)),
+        (id.clone(), any::<bool>()).prop_map(|(id, still)| CutStep::Rendered(id, still)),
         id.prop_map(CutStep::ReelEnded),
     ]
 }
@@ -630,9 +576,9 @@ proptest! {
             let due_before = cut.due();
             let rendering_before = cut.rendering();
             match step {
-                CutStep::Follow(id, follow, reel) => {
+                CutStep::Follow(id, reel) => {
                     let id = name(id);
-                    cut.follow(id.as_deref(), follow, reel, now);
+                    cut.follow(id.as_deref(), reel, now);
                     if id.is_none() {
                         prop_assert_eq!(cut.due(), None);
                         prop_assert_eq!(cut.previewed(), None);
@@ -650,9 +596,9 @@ proptest! {
                     }
                 }
                 CutStep::Asked(taken) => cut.set_rendering(taken),
-                CutStep::Rendered(id, still, follow) => {
+                CutStep::Rendered(id, still) => {
                     let id = name(id);
-                    cut.rendered(id.as_deref(), still, follow, now);
+                    cut.rendered(id.as_deref(), still, now);
                     if still {
                         prop_assert_eq!(cut.rendering(), rendering_before);
                     }
@@ -1187,29 +1133,17 @@ fn the_store_routes_preset_answers() {
         Change::Other
     );
     assert_eq!(
-        state.inspected_preset,
-        Some((
-            "/p/a.kerfpreset".to_owned(),
-            PresetInspection {
-                name: "Intro".into(),
-                ..PresetInspection::default()
-            }
-        ))
-    );
-    assert_eq!(
         state.apply(&event(
             json!({"type": "preset_applied", "path": "/p/a.kerfpreset", "proposal": "p1"})
         )),
         Change::Notice
     );
-    state.saving_preset = Some("Intro".into());
     assert_eq!(
         state.apply(&event(
             json!({"type": "preset_saved", "path": "presets/Intro.kerfpreset"})
         )),
         Change::Notice
     );
-    assert_eq!(state.saving_preset, None);
     assert_eq!(
         notices(&state),
         [
@@ -2473,23 +2407,4 @@ fn activity_says_what_an_export_made_and_keeps_nothing_empty() {
         activity_of(&event(json!({"type": "clock", "position": 2.0}))),
         None
     );
-}
-
-#[test]
-fn state_tracks_scope_signal_status() {
-    use kerf_bridge::event::SignalStatus;
-
-    let mut state = EditorState::default();
-    assert_eq!(state.scope_status, None);
-
-    state.apply(&event(json!({
-        "type": "preset_library",
-        "directory": "presets",
-        "presets": []
-    })));
-
-    state.apply(&event(json!({"type": "scope_signal", "status": "hdr"})));
-    assert_eq!(state.scope_status, Some(SignalStatus::Hdr));
-    state.apply(&event(json!({"type": "scope_signal", "status": "sdr"})));
-    assert_eq!(state.scope_status, Some(SignalStatus::Sdr));
 }

@@ -12,10 +12,6 @@ use gpui::{rgb, rgba, FontWeight, Rgba};
 pub fn surround() -> Rgba {
     rgb(0x0e0e0e)
 }
-/// The window's background.
-pub fn surround_dim() -> Rgba {
-    rgb(0x050505)
-}
 /// Bin grid, timeline lanes, scope plots.
 pub fn well() -> Rgba {
     rgb(0x121212)
@@ -72,10 +68,6 @@ pub fn dis() -> Rgba {
 /// Slider/progress track, minor ruler ticks.
 pub fn track() -> Rgba {
     rgb(0x3a3a3a)
-}
-/// Slider fill, major ticks, played bar.
-pub fn track2() -> Rgba {
-    rgb(0x6a6a6a)
 }
 
 /// Hairlines.
@@ -216,67 +208,9 @@ pub mod activity {
     pub fn gpu() -> Rgba {
         rgb(0xe0a448)
     }
-    pub fn gpu_stripe() -> Rgba {
-        rgba(0xe0a4484d)
-    }
     /// A chip's ground over the picture.
     pub fn chip() -> Rgba {
         rgba(0x0000008c)
-    }
-    /// A conversation where something waits for you to look at it.
-    pub fn review() -> Rgba {
-        super::accent_ink()
-    }
-    /// A conversation that stopped on an error.
-    pub fn failed() -> Rgba {
-        super::neg()
-    }
-}
-
-/// A sound's waveform: its peaks light, its loudness (RMS)
-/// stronger; darker on a room-tone track.
-pub mod waveform {
-    use gpui::{rgba, Rgba};
-    pub fn peak() -> Rgba {
-        rgba(0x90909069)
-    }
-    pub fn rms() -> Rgba {
-        rgba(0x909090bf)
-    }
-    pub fn room_peak() -> Rgba {
-        rgba(0x6a6a6a69)
-    }
-    pub fn room_rms() -> Rgba {
-        rgba(0x6a6a6abf)
-    }
-}
-
-/// What the timeline's lanes draw over their clips.
-pub mod lane {
-    use gpui::{rgb, rgba, Rgba};
-    /// A sound clip's level, drawn across it.
-    pub fn rubber_band() -> Rgba {
-        rgb(0xa8a8a8)
-    }
-    /// A key on the rubber band.
-    pub fn keyframe() -> Rgba {
-        rgb(0xededed)
-    }
-    /// The dark bar a name stands on over a filmstrip (black, 55%).
-    pub fn name_bar() -> Rgba {
-        rgba(0x0000008c)
-    }
-    /// While a change reel plays: the soft glow under a clip it watches
-    /// (its ring is the accent's ink), and what covers every other clip.
-    pub fn watch_glow() -> Rgba {
-        rgba(0x3366e646)
-    }
-    pub fn watch_dim() -> Rgba {
-        rgba(0x0c0c0caa)
-    }
-    /// What shades a waveform's name, so it reads over the wave.
-    pub fn name_shadow() -> Rgba {
-        rgba(0x000000b3)
     }
 }
 
@@ -284,11 +218,6 @@ pub mod lane {
 /// scene's `SCRIM` is how much.
 pub fn scrim() -> Rgba {
     rgb(0x000000)
-}
-
-/// The dark plate under a picture's name while it flies over the window.
-pub fn flight_name_plate() -> Rgba {
-    rgba(0x00000099)
 }
 
 /// A cut's picture in the conversation, and what is drawn over it.
@@ -332,19 +261,6 @@ pub mod cut {
     }
     pub fn foot_line_to() -> Rgba {
         rgba(0x8fb0ffcc)
-    }
-}
-
-/// The shot graph's first frame of a clip, to point on.
-pub mod pointing {
-    use gpui::{rgba, Rgba};
-    /// Over the frame while what it follows is shown on it.
-    pub fn following_dim() -> Rgba {
-        rgba(0x00000060)
-    }
-    /// Under a ring or a cross, so it reads on any picture.
-    pub fn mark_shadow() -> Rgba {
-        rgba(0x000000a0)
     }
 }
 
@@ -408,9 +324,7 @@ pub mod text {
     pub const TIMECODE: TypeStyle = style(12.0, 16.0, false, true);
     pub const TIMECODE_STRONG: TypeStyle = style(12.0, 16.0, true, true);
     pub const MONO_SMALL: TypeStyle = style(11.0, 16.0, false, true);
-    pub const MONO_LARGE: TypeStyle = style(13.0, 20.0, true, true);
     pub const CAPTION: TypeStyle = style(15.0, 20.0, false, false);
-    pub const BADGE: TypeStyle = style(11.0, 12.0, false, true);
     pub const MENU_ITEM: TypeStyle = style(14.0, 20.0, false, false);
     pub const MENU_QUIET: TypeStyle = style(13.0, 18.0, false, false);
 }
@@ -492,8 +406,6 @@ pub mod motion {
     pub const EDGE_TURN: Duration = ms(3200);
     /// The light and its chip coming and going.
     pub const EDGE_FADE: Duration = ms(420);
-    /// The stripes over a clip or a tile being made, moving one stripe on.
-    pub const STRIPE_CYCLE: Duration = ms(1600);
     /// A making's clock, and all that moves under Reduce Motion.
     pub const CLOCK_FRAME: Duration = ms(1000);
     /// The working chip's dot, once.
@@ -504,19 +416,12 @@ pub mod motion {
     pub const FLIGHT: Duration = ms(720);
     /// Its fade once landed, over what it became.
     pub const FLIGHT_LAND: Duration = ms(240);
-    /// Between tiles flying one after another.
-    pub const FLIGHT_STAGGER: Duration = ms(160);
-    /// How long before the picture has grown the timeline starts to come in.
-    pub const TIMELINE_LEAD: Duration = ms(150);
     /// How long what stood in for the picture takes to fade once the picture
     /// has grown.
     pub const STAND_IN_RELEASE: Duration = ms(260);
     /// The most the picture's stand-in holds where it landed while its
     /// picture is coming.
     pub const STAND_IN_MOST: Duration = ms(6000);
-    /// How long a clip a cut placed waits for the timeline to draw it
-    /// before it is let go without flying.
-    pub const FLIGHT_WAIT: Duration = ms(6000);
     /// How long a press waits to learn it was the first of a double-click
     /// (the sidebar's edge: one press puts it away, two reset its width).
     pub const DOUBLE_CLICK: Duration = ms(400);
@@ -544,10 +449,6 @@ pub mod motion {
     /// How long the pointer rests, skimming the picture or the lanes or
     /// dragging the playhead, before the frame under it is asked for exactly.
     pub const SCRUB_SETTLE: Duration = ms(50);
-    /// The timeline's − or + held down zooms again after this (so a press
-    /// alone zooms once), then every `ZOOM_REPEAT`.
-    pub const ZOOM_REPEAT_DELAY: Duration = ms(300);
-    pub const ZOOM_REPEAT: Duration = ms(100);
 
     /// Where a flight lands in a row: in from the row's
     /// left and top (and as far up from its bottom), and how wide.
@@ -567,8 +468,6 @@ pub mod motion {
     pub const EDGE_REST: f32 = 0.28;
     /// The ring under Reduce Motion, whole and steady, with no light running.
     pub const EDGE_STILL: f32 = 0.85;
-    /// Points from one stripe to the next.
-    pub const STRIPE_SPACE: f32 = 10.0;
     /// The conversation while a modal covers it.
     pub const SCRIM: f32 = 0.55;
     /// Points a menu or a popover rises as it fades in over `FADE`.
@@ -586,11 +485,6 @@ pub mod motion {
     pub const MENU_REOPEN_GUARD: Duration = ms(500);
     /// How often a running project task is polled for progress.
     pub const TASK_POLL: Duration = ms(100);
-    /// How long a dropped timeline clip, mask, or motion path waits in place
-    /// for kerfd's updated snapshot.
-    pub const DROP_HOLD: Duration = ms(1500);
-    /// How long a skinned-mesh cage request waits before retrying the bridge.
-    pub const CAGE_RETRY: Duration = ms(2000);
 
     /// The light once round a cut's card while Kerf makes it, and its
     /// tail, a share of the way round.
@@ -634,8 +528,6 @@ pub mod motion {
     pub const COMPARE_GLOW: f32 = 8.0;
     /// Points the stage reaches over the conversation while a change reel plays.
     pub const REEL_REACH: f32 = 120.0;
-    /// Points a clip a change reel watches rises off its lane, over `STAGE`.
-    pub const CLIP_LIFT: f32 = 8.0;
     /// How many times a pass of the light over a working conversation's
     /// title is drawn: it moves in steps, not every frame.
     pub const TITLE_SHIMMER_STEPS: u32 = 66;
@@ -684,8 +576,6 @@ pub mod layout {
     /// The widest why a rendered preview is needed is said before the
     /// stage's Render preview button; the rest in its tip.
     pub const PREVIEW_REASON_MOST: f32 = 320.0;
-    /// A bar under the toolbar (kerfd gone, the file changed, an error).
-    pub const BAR: f32 = 40.0;
     /// Points a press on an edge or a handle moves before it is a drag.
     pub const DRAG_START: f32 = 4.0;
     /// The widest a notice is, at the conversation's foot; longer words wrap.
@@ -730,12 +620,6 @@ pub mod layout {
     /// groups takes.
     pub const MENU_PAD: f32 = 4.0;
     pub const MENU_SEPARATOR: f32 = 9.0;
-    /// What a menu takes beside a row's words: its padding and edge, the
-    /// row's own padding, the room for an icon and for a tick, and the
-    /// gaps between its pieces (the icon, the words, the room before the
-    /// tick, the tick). A menu as wide as its longest words and this cuts
-    /// none of them.
-    pub const MENU_ROW_ROOM: f32 = 2.0 * MENU_PAD + 2.0 + 2.0 * 10.0 + 14.0 + 3.0 * 8.0 + 14.0;
     /// A cut's picture on its card: at most this wide, an upright one at
     /// most this tall; the room round it for the light; the play mark.
     pub const CARD_PICTURE_WIDEST: f32 = 440.0;
@@ -941,10 +825,6 @@ pub mod over_picture {
     /// A divider line or guide drawn over the picture.
     pub fn line() -> Rgba {
         rgb(0xffffff)
-    }
-    /// The dark rule under a line, so that it reads on a light picture (black, 55%).
-    pub fn rule() -> Rgba {
-        rgba(0x0000008c)
     }
     /// A pill or badge over the picture (black, 60%).
     pub fn tag() -> Rgba {
