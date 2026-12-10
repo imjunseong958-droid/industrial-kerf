@@ -12852,7 +12852,7 @@ fn a_tool_never_writes_its_output_through_a_second_name_of_a_kept_file() {
 /// over a file of its media, or over a file that is not a `.kpb2` file.
 #[test]
 fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
-    use kerf_engine::render::kpb2::{pack, HoldoutOptions, PackOptions, PacketOptions};
+    use kerf_engine::render::kpb2::{pack, parse_holdout, PackOptions, PacketOptions};
     use kerf_generate::api::kpb2::{verify_cross_time_holdout, Container, Kind, Kpb2Manifest};
     use kerf_generate::api::posterior::{Mode, PosteriorPolicy};
 
@@ -12919,7 +12919,7 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
                 ..PacketOptions::default()
             },
             frames: Some(0..5),
-            holdout: Some(holdout.parse::<HoldoutOptions>().unwrap()),
+            holdout: Some(parse_holdout(holdout, "holdout").unwrap()),
         },
         &packed,
     )
@@ -12945,6 +12945,11 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
         ),
         (
             json!({"out": "assets/a.kpb2", "frames": "0..100"}),
+            "its frames are 0..6",
+        ),
+        // Refused by the packer itself: the folders made for the file are taken away.
+        (
+            json!({"out": "new/deep/a.kpb2", "frames": "0..100"}),
             "its frames are 0..6",
         ),
         (
@@ -12985,6 +12990,7 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
         );
     }
     assert!(!dir.path().join("assets/a.kpb2").exists());
+    assert!(!dir.path().join("new").exists());
     assert_eq!(std::fs::read(dir.path().join("plate.kpb2")).unwrap(), b"");
     assert_eq!(
         std::fs::read(dir.path().join("notes.kpb2")).unwrap(),

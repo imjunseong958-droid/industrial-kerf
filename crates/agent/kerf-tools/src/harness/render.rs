@@ -5,7 +5,7 @@ use super::tools::{input, BundleInput, Kpb2Input, LiveInput, RenderInput};
 use super::{program, program_position};
 use crate::{engine_error, Begins, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::render::kpb2::{
-    pack, parse_frames, parse_policy, HoldoutOptions, PackOptions, PacketOptions,
+    pack, parse_frames, parse_holdout, parse_policy, PackOptions, PacketOptions,
 };
 use kerf_engine::render::still::{write_multipass_bundle_with_catalog, MultipassBundleSpec};
 use kerf_generate::api::posterior::PosteriorPolicy;
@@ -22,13 +22,41 @@ const MAX_KPB2_FRAMES: i64 = 4096;
 /// makes (4k + 1 frames of up to 2 s at 16 fps).
 const MAX_STREAM_FRAMES: usize = 33;
 
-/// The folder `out` is written in, made where it is not there yet.
-fn make_parent(out: &Path) -> Result<(), McpError> {
-    match out.parent() {
-        Some(parent) => std::fs::create_dir_all(parent)
-            .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string())),
-        None => Ok(()),
+/// The folders made for a file a call writes: taken away again, where empty, unless the call
+/// [`kept`](Self::kept) them, so a refused call leaves no folder behind.
+struct MadeFolders(Vec<PathBuf>);
+
+impl MadeFolders {
+    fn kept(mut self) {
+        self.0.clear();
     }
+}
+
+impl Drop for MadeFolders {
+    fn drop(&mut self) {
+        // The deepest first; a folder something was written into stays.
+        for folder in self.0.iter().rev() {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+}
+
+/// The folder `out` is written in, made where it is not there yet.
+fn make_parent(out: &Path) -> Result<MadeFolders, McpError> {
+    let mut missing = Vec::new();
+    let mut at = out.parent();
+    while let Some(folder) = at.filter(|folder| !folder.as_os_str().is_empty() && !folder.exists())
+    {
+        missing.push(folder.to_path_buf());
+        at = folder.parent();
+    }
+    missing.reverse();
+    let made = MadeFolders(missing);
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    }
+    Ok(made)
 }
 
 /// `why`, of a file `out` at `rel` in the project, naming it as the agent did.
@@ -39,17 +67,22 @@ fn as_named(why: String, out: &Path, rel: &str) -> String {
 /// The policy `said` as `field.policy`: a mode or a whole policy, read as `kerf posterior pack`
 /// reads `--policy`; the default where none is said.
 fn policy_of(field: &str, said: Option<&Value>) -> Result<PosteriorPolicy, McpError> {
-    let refused = |why: String| {
-        McpError::new(
-            McpCode::InvalidArguments,
-            format!("`{field}.policy`: {why}"),
-        )
-    };
+    let named = format!("{field}.policy");
+    let refused = |why: String| McpError::new(McpCode::InvalidArguments, why);
     match said {
         None => Ok(PosteriorPolicy::default()),
-        Some(Value::String(said)) => parse_policy(said).map_err(refused),
-        Some(said @ Value::Object(_)) => parse_policy(&said.to_string()).map_err(refused),
-        Some(_) => Err(refused("a policy is a mode or a policy object".to_owned())),
+        Some(Value::String(said)) => parse_policy(said, &named).map_err(refused),
+        Some(said @ Value::Object(_)) => parse_policy(&said.to_string(), &named).map_err(refused),
+        Some(_) => Err(refused(format!("`{named}` is a mode or a policy object"))),
+    }
+}
+
+/// `why` the person's generation settings refused, naming their file without its folder.
+fn settings_said(why: String) -> String {
+    let file = kerf_generate::Generator::default_file();
+    match file.file_name() {
+        Some(name) => why.replace(&file.display().to_string(), &name.to_string_lossy()),
+        None => why,
     }
 }
 
@@ -374,18 +407,19 @@ impl KerfMcpRouter {
         };
         let (rel, out_path) = self.kpb2_out("kpb2", &asked.out)?;
         let policy = policy_of("kpb2", asked.policy.as_ref())?;
+        let refused = |why: String| McpError::new(McpCode::InvalidArguments, why);
         let frames = asked
             .frames
             .as_deref()
-            .map(parse_frames)
+            .map(|said| parse_frames(said, "kpb2.frames"))
             .transpose()
-            .map_err(|why| invalid("frames", why))?;
+            .map_err(refused)?;
         let holdout = asked
             .holdout
             .as_deref()
-            .map(str::parse::<HoldoutOptions>)
+            .map(|said| parse_holdout(said, "kpb2.holdout"))
             .transpose()
-            .map_err(|why| invalid("holdout", why))?;
+            .map_err(refused)?;
         let catalog = self.catalog();
         let (revision, project) = self.project_at(proposal)?;
         let mut resolved = project;
@@ -414,10 +448,12 @@ impl KerfMcpRouter {
             frames,
             holdout,
         };
-        make_parent(&out_path)?;
+        // Made for the file, and taken away again where the packer refuses.
+        let folders = make_parent(&out_path)?;
         let report = pack(&resolved, &catalog, &options, &out_path).map_err(|why| {
             McpError::new(McpCode::InvalidArguments, as_named(why, &out_path, rel))
         })?;
+        folders.kept();
         let mut kpb2 = serde_json::to_value(&report)
             .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
         kpb2["path"] = json!(rel);
@@ -483,10 +519,12 @@ impl KerfMcpRouter {
         kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
         let seq = program(&resolved, sequence)?;
         let seq_id = seq.id.to_string();
+        // Refused in a mode that keeps previews for the person, before anything is drawn.
+        self.authorize_preview(false)?;
         let whole = 0..seq.rate.frames_floor(seq.duration()).max(1);
         let count = match asked.frames.as_deref() {
-            Some(frames) => crate::posterior::asks(frames, &whole)
-                .map_err(|why| invalid("frames", why))?
+            Some(frames) => crate::posterior::asks(frames, &whole, "kpb2.frames")
+                .map_err(|why| McpError::new(McpCode::InvalidArguments, why))?
                 .len(),
             None => whole.clone().count(),
         };
@@ -499,13 +537,9 @@ impl KerfMcpRouter {
                 ),
             ));
         }
-        // Refused before the provider is looked for, and a slot taken just before it is asked.
-        self.authorize_preview(false)?;
-        let client = kerf_generate::posterior::client(live.provider.as_deref())
-            .map_err(|why| McpError::new(McpCode::HandlerFailed, why))?;
-        self.authorize_preview(true)?;
-        make_parent(&out_path)?;
-        let streamed = crate::posterior::stream(
+        // All that needs no provider, checked: the sequence, scale, frame height, frames and
+        // the file written over.
+        let prepared = crate::posterior::prepare(
             &resolved,
             &catalog,
             &PacketOptions {
@@ -516,6 +550,18 @@ impl KerfMcpRouter {
                 accel: kerf_engine::compose::Accel::Settled,
             },
             asked.frames.as_deref(),
+            "kpb2.frames",
+            &out_path,
+        )
+        .map_err(|why| McpError::new(McpCode::InvalidArguments, as_named(why, &out_path, rel)))?;
+        let client = kerf_generate::posterior::client(live.provider.as_deref())
+            .map_err(|why| McpError::new(McpCode::HandlerFailed, settings_said(why)))?;
+        let folders = make_parent(&out_path)?;
+        // The slot is taken last, just before the provider is asked, as `preview` takes it.
+        self.authorize_preview(true)?;
+        let streamed = crate::posterior::stream(
+            prepared,
+            &resolved,
             &client,
             &LiveOptions {
                 model: live.model.clone(),
@@ -526,6 +572,7 @@ impl KerfMcpRouter {
             &out_path,
         )
         .map_err(|not| McpError::new(McpCode::HandlerFailed, as_named(not.why, &out_path, rel)))?;
+        folders.kept();
         let mut streamed = streamed;
         streamed["out"] = json!(rel);
         let mut result = json!({

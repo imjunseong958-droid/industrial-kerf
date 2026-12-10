@@ -1,6 +1,6 @@
 //! A document's frames streamed live through a Posterior v2 provider's render model, as a
 //! playhead asks for them, and the frames the model made written as one `.kpb2` file: what
-//! `kerf posterior stream` does for the person, and `produce` `posterior_stream` for an agent.
+//! `kerf posterior stream` does for the person, and `produce` `kpb2.live` for an agent.
 //!
 //! Each frame is drawn as `kerf posterior pack` packs it ([`Packets::request`]) and sent in one
 //! session a chunk at a time ([`live::drive`]). The provider is spoken to with the person's key,
@@ -30,14 +30,15 @@ impl From<String> for NotStreamed {
 
 /// `a..b` (from frame a up to, not with, b) or `a..=b`, several joined by commas, as the frames
 /// of `whole` a playhead asks for in turn: `0..8,24..32` plays 8 frames, seeks and plays 8 more.
-pub fn asks(said: &str, whole: &std::ops::Range<i64>) -> Result<Vec<i64>, String> {
+/// A refusal names what was asked as `named` (`--frames`, `kpb2.frames`).
+pub fn asks(said: &str, whole: &std::ops::Range<i64>, named: &str) -> Result<Vec<i64>, String> {
     let mut asked = Vec::new();
     for part in said
         .split(',')
         .map(str::trim)
         .filter(|part| !part.is_empty())
     {
-        let range = kerf_engine::render::kpb2::parse_frames(part)?;
+        let range = kerf_engine::render::kpb2::parse_frames(part, named)?;
         if !range.is_empty() && (range.start < whole.start || range.end > whole.end) {
             return Err(format!(
                 "frames {part} are not all of the sequence: its frames are {}..{}",
@@ -47,31 +48,39 @@ pub fn asks(said: &str, whole: &std::ops::Range<i64>) -> Result<Vec<i64>, String
         asked.extend(range);
     }
     if asked.is_empty() {
-        return Err(format!("`{said}` asks for no frame"));
+        return Err(format!("`{named} {said}` asks for no frame"));
     }
     Ok(asked)
 }
 
-/// The frames `asked` of `project` (each frame of its sequence when none), drawn as
-/// `packet_options` says and streamed through `client`'s model as `options` says; those it made
-/// written to `out` as a `.kpb2` file, in the order asked. Answers what happened to each frame,
-/// the session's slabs and `out`, as JSON.
-///
-/// Refused, writing nothing, where `out` is something other than a `.kpb2` file or an empty
-/// file, where the model made no frame, or where the provider could not be spoken to. `out` is
-/// written beside itself under another name and takes its name when whole: a stream that fails
-/// leaves what was there.
-pub fn stream(
+/// A stream checked as far as it can be without the provider: its frames drawn as asked, and
+/// where they go.
+pub struct Prepared {
+    packets: Packets,
+    sequence: kerf_model::Id,
+    asked: Vec<i64>,
+}
+
+impl Prepared {
+    /// How many frames it asks for.
+    pub fn frames(&self) -> usize {
+        self.asked.len()
+    }
+}
+
+/// The frames `asked` of `project` (each frame of its sequence when none, `named` in a refusal),
+/// to be drawn as `packet_options` says and written to `out`: refused, before any provider is
+/// looked for, where the sequence, scale, size of a frame height or frames are not of the
+/// document, or where `out` is something other than a `.kpb2` file or an empty file.
+pub fn prepare(
     project: &Project,
     catalog: &Catalog,
     packet_options: &PacketOptions,
     asked: Option<&str>,
-    client: &PosteriorClient,
-    options: &LiveOptions,
+    named: &str,
     out: &Path,
-) -> Result<Value, NotStreamed> {
-    let name = out
-        .file_name()
+) -> Result<Prepared, String> {
+    out.file_name()
         .ok_or_else(|| format!("{} names no file", out.display()))?;
     if let Ok(there) = std::fs::metadata(out) {
         let mut magic = [0u8; 4];
@@ -84,14 +93,13 @@ pub fn stream(
             return Err(format!(
                 "{} is there and is not a .kpb2 file: the frames are written over a .kpb2 file alone",
                 out.display()
-            )
-            .into());
+            ));
         }
     }
-    let mut packets = Packets::new(project, catalog, packet_options)?;
+    let packets = Packets::new(project, catalog, packet_options)?;
     let whole = packets.frames();
     let asked = match asked {
-        Some(said) => asks(said, &whole)?,
+        Some(said) => asks(said, &whole, named)?,
         None => whole.clone().collect(),
     };
     let sequence = match packet_options.sequence.as_deref() {
@@ -100,6 +108,35 @@ pub fn stream(
     }
     .map(|sequence| sequence.id.clone())
     .ok_or("the project has no such sequence".to_owned())?;
+    Ok(Prepared {
+        packets,
+        sequence,
+        asked,
+    })
+}
+
+/// The frames `prepared` streamed through `client`'s model as `options` says; those it made
+/// written to `out` as a `.kpb2` file, in the order asked. Answers what happened to each frame,
+/// the session's slabs and `out`, as JSON.
+///
+/// Refused, writing nothing, where the model made no frame or the provider could not be spoken
+/// to. `out` is written beside itself under another name and takes its name when whole: a
+/// stream that fails leaves what was there.
+pub fn stream(
+    prepared: Prepared,
+    project: &Project,
+    client: &PosteriorClient,
+    options: &LiveOptions,
+    out: &Path,
+) -> Result<Value, NotStreamed> {
+    let Prepared {
+        mut packets,
+        sequence,
+        asked,
+    } = prepared;
+    let name = out
+        .file_name()
+        .ok_or_else(|| format!("{} names no file", out.display()))?;
     let size = packets.size();
     let asks: Vec<Ask> = asked.iter().copied().map(Ask::play).collect();
     let mut made = Vec::new();

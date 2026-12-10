@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use kerf_engine::compose::Accel;
 use kerf_engine::render::kpb2::{
-    pack, parse_frames, parse_policy, HoldoutOptions, PackOptions, PacketOptions,
+    pack, parse_frames, parse_holdout, parse_policy, HoldoutOptions, PackOptions, PacketOptions,
 };
 use kerf_generate::api::kpb2::{self, Container, Kind, Kpb2Manifest, TensorView};
 use kerf_generate::api::posterior::{tensor_spec, PosteriorPolicy};
@@ -144,7 +144,7 @@ pub enum PosteriorAction {
 
 /// `--frames`, as [`parse_frames`] reads it.
 fn frames(said: &str) -> Result<std::ops::Range<i64>> {
-    parse_frames(said).map_err(|why| anyhow::anyhow!("`--frames`: {why}"))
+    parse_frames(said, "--frames").map_err(anyhow::Error::msg)
 }
 
 /// Where `path` is, however it is spelled: the part of it that exists resolved (links, `..`),
@@ -222,13 +222,12 @@ fn refuse_clash(
 
 /// `--policy`, as [`parse_policy`] reads it.
 fn policy(said: &str) -> Result<PosteriorPolicy> {
-    parse_policy(said).map_err(|why| anyhow::anyhow!("`--policy`: {why}"))
+    parse_policy(said, "--policy").map_err(anyhow::Error::msg)
 }
 
-/// `--holdout`, as [`HoldoutOptions`] reads it.
+/// `--holdout`, as [`parse_holdout`] reads it.
 fn holdout(said: &str) -> Result<HoldoutOptions> {
-    said.parse()
-        .map_err(|why| anyhow::anyhow!("`--holdout`: {why}"))
+    parse_holdout(said, "--holdout").map_err(anyhow::Error::msg)
 }
 
 /// Frame `k` of a tensor of a file of `frames` frames.
@@ -307,16 +306,18 @@ fn stream(
     let (project, catalog, _) =
         kerf_engine::render::still::load_project_document_with_catalog(&document)?;
     refuse_clash(&document, &project, out)?;
-    let client = client(provider).map_err(anyhow::Error::msg)?;
-    match kerf_tools::posterior::stream(
+    // Everything that needs no provider is checked before its settings and key are read.
+    let prepared = kerf_tools::posterior::prepare(
         &project,
         &catalog,
         packet_options,
         said_frames,
-        &client,
-        options,
+        "--frames",
         out,
-    ) {
+    )
+    .map_err(anyhow::Error::msg)?;
+    let client = client(provider).map_err(anyhow::Error::msg)?;
+    match kerf_tools::posterior::stream(prepared, &project, &client, options, out) {
         Ok(said) => {
             crate::say!("{}", serde_json::to_string_pretty(&said)?);
             Ok(())

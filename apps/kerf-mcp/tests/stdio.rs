@@ -365,4 +365,53 @@ fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
     assert_eq!(streamed["out"], "assets/live.kpb2", "{printed}");
     let written = std::fs::read(&out).unwrap();
     assert_eq!(&written[..4], b"KPB2");
+
+    // What is refused without the provider spends no preview and makes no folder: with one
+    // preview allowed, the stream after a refused one still runs.
+    let one = folder.path().join("one-preview.json");
+    std::fs::write(&one, r#"{"permissions": "auto", "previews": 1}"#).unwrap();
+    let (said, printed) = answers(
+        &directory,
+        &[
+            ("KERF_GENERATION", settings.as_str()),
+            ("KERF_GENERATION_CACHE", cache.as_str()),
+            ("KERF_GENERATION_KEY", server.key.as_str()),
+            ("KERF_SECRETS", "off"),
+            ("KERF_AGENT", one.to_str().unwrap()),
+        ],
+        &[
+            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+                "kpb2": {"out": "never/made/x.kpb2", "scale": 2.0, "live": {}}}}),
+            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+                "kpb2": {"out": "assets/once.kpb2", "frames": "0..2", "live": {"chunk": 1}}}}),
+        ],
+    );
+    assert_eq!(said[0]["error"]["code"], "INVALID_ARGUMENTS", "{printed}");
+    assert!(!directory.join("never").exists(), "{printed}");
+    assert_eq!(said[1]["ok"], true, "{printed}");
+    assert_eq!(said[1]["result"]["live"]["made"], 2, "{printed}");
+
+    // Settings with no Posterior v2 server: said by the file's name, not where it is.
+    let bare = folder.path().join("bare").join("generation.json");
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    std::fs::write(&bare, r#"{"providers": {}}"#).unwrap();
+    let (said, printed) = answers(
+        &directory,
+        &[
+            ("KERF_GENERATION", bare.to_str().unwrap()),
+            ("KERF_SECRETS", "off"),
+            ("KERF_AGENT_PERMISSIONS", "auto"),
+        ],
+        &[
+            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+            "kpb2": {"out": "assets/none.kpb2", "frames": "0..2", "live": {}}}}),
+        ],
+    );
+    let message = said[0]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("generation.json"), "{printed}");
+    assert!(
+        !printed.contains(folder.path().join("bare").to_str().unwrap()),
+        "{printed}"
+    );
+    assert!(!directory.join("assets/none.kpb2").exists());
 }
