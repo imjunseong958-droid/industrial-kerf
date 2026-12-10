@@ -1242,12 +1242,15 @@ impl CpalAudioOutput {
         let supported = device
             .default_output_config()
             .map_err(|error| format!("no output format: {error}"))?;
-        let sample_rate = supported.sample_rate().0.max(1);
+        let sample_rate = supported.sample_rate().max(1);
         let channels = supported.channels().max(1) as usize;
         let config = supported.config();
         let opened = format!(
             "device {:?} of {:?}, {:?} {sample_rate} Hz {channels} ch, buffer {:?}",
-            device.name().unwrap_or_default(),
+            device
+                .description()
+                .map(|description| description.name().to_owned())
+                .unwrap_or_default(),
             host.id(),
             supported.sample_format(),
             supported.buffer_size(),
@@ -1257,16 +1260,19 @@ impl CpalAudioOutput {
         let callback_clock = clock.clone();
         let lost = Arc::new(AtomicBool::new(false));
         let callback_lost = Arc::clone(&lost);
-        let error_callback = move |error| {
+        let error_callback = move |error: cpal::Error| {
             eprintln!("kerf playback audio stream: {error}");
-            if matches!(error, cpal::StreamError::DeviceNotAvailable) {
+            if matches!(
+                error.kind(),
+                cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+            ) {
                 callback_lost.store(true, Ordering::Release);
             }
         };
         let stream = match supported.sample_format() {
             cpal::SampleFormat::F32 => device
                 .build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [f32], _| {
                         write_output(data, channels, &callback_buffer, &callback_clock)
                     },
@@ -1276,7 +1282,7 @@ impl CpalAudioOutput {
                 .map_err(|error| format!("{opened} did not open: {error}"))?,
             cpal::SampleFormat::I16 => device
                 .build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [i16], _| {
                         write_output(data, channels, &callback_buffer, &callback_clock)
                     },
@@ -1286,7 +1292,7 @@ impl CpalAudioOutput {
                 .map_err(|error| format!("{opened} did not open: {error}"))?,
             cpal::SampleFormat::U16 => device
                 .build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [u16], _| {
                         write_output(data, channels, &callback_buffer, &callback_clock)
                     },

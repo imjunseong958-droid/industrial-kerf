@@ -405,7 +405,14 @@ fn copy_hashing(input: &mut File, mut output: File) -> io::Result<(String, u64)>
 fn hash_file(path: &Path) -> io::Result<String> {
     let mut input = File::open(path)?;
     let mut hasher = Sha256::new();
-    io::copy(&mut input, &mut hasher)?;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
     Ok(hex(&hasher.finalize()))
 }
 
