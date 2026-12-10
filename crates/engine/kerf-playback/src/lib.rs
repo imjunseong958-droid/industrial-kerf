@@ -12,7 +12,7 @@
 //!
 //! While it plays, a session meters the program it mixes
 //! ([`PlaybackSession::levels`]), can monitor a few audio tracks alone
-//! ([`PlaybackSession::set_solo`]), and counts the frames it could not show
+//! ([`PlaybackHandle::set_solo`]), and counts the frames it could not show
 //! in time ([`PlaybackClock::dropped`]).
 
 mod audio;
@@ -29,7 +29,7 @@ pub use mix::live_mix;
 
 pub use timeline::{
     preview_plan, preview_plan_for, preview_plan_for_with_catalog, preview_plan_of, CaptionCue,
-    ClipKind, PlaybackClip, PlaybackSource, PlaybackTimeline, ResolvedClip,
+    ClipKind, PlaybackClip, PlaybackSource, PlaybackTimeline,
 };
 
 use audio::{AudioRuntime, LevelTap};
@@ -187,7 +187,6 @@ enum WorkerCommand {
     Seek(SeekRequest),
     SeekWake,
     SetVolume(f32),
-    SetMuted(bool),
     SetSolo(Vec<kerf_model::Id>),
     Shutdown,
 }
@@ -359,10 +358,6 @@ impl PlaybackHandle {
         self.send(WorkerCommand::SetVolume(volume))
     }
 
-    pub fn set_muted(&self, muted: bool) -> Result<(), PlaybackError> {
-        self.send(WorkerCommand::SetMuted(muted))
-    }
-
     /// Hear only these audio tracks of the program sequence, as a mix of
     /// them alone would sound; an empty list, or one naming no audio track
     /// of the program sequence, hears the whole mix. This is monitoring
@@ -465,7 +460,6 @@ impl PlaybackSession {
             preview_requested: true,
             last_clock_event: Instant::now(),
             volume: 1.0,
-            muted: false,
             pending_events: VecDeque::new(),
             pending_event_capacity: event_queue_capacity,
             control: Arc::clone(&control),
@@ -517,19 +511,6 @@ impl PlaybackSession {
 
     pub fn scrub(&self, position: f64) -> Result<(), PlaybackError> {
         self.handle.scrub(position)
-    }
-
-    pub fn set_volume(&self, volume: f32) -> Result<(), PlaybackError> {
-        self.handle.set_volume(volume)
-    }
-
-    pub fn set_muted(&self, muted: bool) -> Result<(), PlaybackError> {
-        self.handle.set_muted(muted)
-    }
-
-    /// See [`PlaybackHandle::set_solo`].
-    pub fn set_solo(&self, tracks: Vec<kerf_model::Id>) -> Result<(), PlaybackError> {
-        self.handle.set_solo(tracks)
     }
 
     /// The program's level now, a reading meant to be polled (about 20
@@ -708,7 +689,6 @@ struct Worker {
     preview_requested: bool,
     last_clock_event: Instant,
     volume: f32,
-    muted: bool,
     pending_events: VecDeque<QueuedEvent>,
     pending_event_capacity: usize,
     control: Arc<Mutex<ControlState>>,
@@ -917,10 +897,6 @@ impl Worker {
             WorkerCommand::SetVolume(volume) => {
                 self.volume = volume;
                 self.audio.set_volume(volume);
-            }
-            WorkerCommand::SetMuted(muted) => {
-                self.muted = muted;
-                self.audio.set_muted(muted);
             }
             WorkerCommand::SetSolo(tracks) => self.audio.set_solo(tracks),
             WorkerCommand::Shutdown => return false,
@@ -1768,7 +1744,6 @@ mod tests {
             preview_requested: false,
             last_clock_event: Instant::now(),
             volume: 1.0,
-            muted: false,
             pending_events: VecDeque::new(),
             pending_event_capacity: 16,
             control: Arc::clone(&control),

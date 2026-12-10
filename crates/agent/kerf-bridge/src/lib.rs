@@ -51,7 +51,6 @@
 //!
 //! - The command registry (`registry`), pure: [`commands_catalog`], [`commands_states`],
 //!   [`commands_run`].
-//! - The catalog: [`fx_catalog_all`], [`clip_properties`].
 //! - [`about`]; [`update_check`], which asks the network: call it off the UI thread.
 //! - [`ffmpeg_bin`]: the FFmpeg kerfd runs, for the editor's own pictures (found once, by
 //!   running the candidates: call it off the UI thread the first time).
@@ -156,9 +155,9 @@ pub use queue::ExportRequest;
 pub use recipes::Edit as RecipeEdit;
 pub use serve::{hello, serve, serve_stdio, Ended};
 pub use standalone::{
-    about, clip_properties, commands_catalog, commands_resolve, commands_resolve_typed,
+    about, commands_catalog, commands_resolve_typed,
     commands_run, commands_states, commands_states_typed, crash_install, crash_reports, ffmpeg_bin,
-    forward_termination_signals, fx_catalog_all, keychain_off, mask_properties, preset_inspect,
+    forward_termination_signals, keychain_off, preset_inspect,
     project_inspect, secret, secret_delete, secret_get, secret_set, serve_mcp,
     update_can_self_update, update_check, update_check_with_etag, update_download_and_verify,
     update_install_kind, update_stage_and_install, About, CheckOutcome, CommandCollabState,

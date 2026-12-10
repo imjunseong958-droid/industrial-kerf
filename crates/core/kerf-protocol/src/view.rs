@@ -7,10 +7,9 @@
 //! back as typed operations ([`EditOp`](crate::EditOp)), never by patching this.
 //!
 //! Every type reads leniently: a key that is absent reads as its default.
-//! A parameter's definition is a [`ViewParamDef`], and the effects,
-//! transitions and generators of the catalog are [`ViewFxDef`]s; a
-//! timeline's definitions that do not read as one (a newer kerfd's) are
-//! left out, and the rest of it still reads. A parameter's value is a
+//! A parameter's definition is a [`ViewParamDef`]; a timeline's
+//! definitions that do not read as one (a newer kerfd's) are left out, and
+//! the rest of it still reads. A parameter's value is a
 //! [`ViewParam`]: a static value, or [`ViewKey`]s when animated. Each key has
 //! its clip-relative `at` in seconds, the same offset as a whole `frame` on
 //! the sequence rate (what an [`EditKey`](crate::EditKey)'s `at` takes back),
@@ -441,7 +440,7 @@ pub struct ViewEffect {
     /// process that made the view does not have it.
     pub doc: Option<String>,
     /// The parameters it sets, each a parameter value, as the effect catalog
-    /// (`kerf_runtime::fx_catalog_all`) defines them.
+    /// defines them.
     pub params: BTreeMap<String, ViewParam>,
 }
 
@@ -668,27 +667,6 @@ pub struct ViewParamDef {
     /// The extensions a `file` takes; absent for every other type.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<String>>,
-}
-
-/// An effect, a transition or a generator of the catalog.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ViewFxDef {
-    /// The fx id documents name it by, without its version.
-    pub id: String,
-    /// `effect`, `transition`, or `generator`.
-    pub kind: String,
-    /// Where it is listed, such as `Color Correction`.
-    pub category: String,
-    /// What it is called: its doc up to the first `: `, or without one, its
-    /// doc less the periods it ends with.
-    pub name: String,
-    pub doc: String,
-    /// What draws it: `graph` or `kerf`.
-    pub engine: String,
-    pub params: Vec<ViewParamDef>,
-    /// What it works on: `video` or `audio`.
-    pub domain: String,
 }
 
 /// A transition across the cut at the end of its `from` clip.

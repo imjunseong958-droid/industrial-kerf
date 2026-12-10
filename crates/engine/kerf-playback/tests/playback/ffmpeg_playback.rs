@@ -1126,3 +1126,28 @@ fn a_moving_eq_on_a_sound_plays_exactly() {
         plan.reasons
     );
 }
+
+/// A nested sequence's sound at another speed plays as a render mixes it: playback and a render
+/// pull it from the same mixer, so the plan has nothing to say of it. The plan reads no media.
+#[test]
+fn a_nested_sequence_sound_at_another_speed_plays_exactly() {
+    let text = "kerf 1\nproject name=\"Nested speed\"\n\
+         media m path=\"/nowhere/tone.wav\" rate=24 dur=4s audio=2ch@48000\n\
+         sequence s1 rate=24 size=64x36 audio=48000\n\
+         \x20 track A1 audio\n\
+         \x20   clip n1 seq=inner src=0s at=0s dur=2s speed=1.5\n\
+         sequence inner rate=24 size=64x36 audio=48000\n\
+         \x20 track B1 audio\n\
+         \x20   clip i1 media=m src=0s at=0s dur=3s\n";
+    let project = kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project;
+    let plan = kerf_playback::preview_plan(&project);
+    assert_eq!(
+        plan.mode,
+        kerf_core::preview::PreviewMode::NativeExact,
+        "{:#?}",
+        plan.reasons
+    );
+    assert!(plan.reasons.is_empty(), "{:#?}", plan.reasons);
+}
