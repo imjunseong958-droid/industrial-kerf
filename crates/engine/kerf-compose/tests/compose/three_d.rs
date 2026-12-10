@@ -2258,6 +2258,8 @@ fn cloth_lies_on_the_rigid_bodies_under_it_and_a_thrown_ball_pushes_it() {
     let scene = project_of(&format!("{floor}{}{sheet}", ball(0.0)));
     let draped = read(&scene, 48);
     assert_eq!(draped.obstacles, 2);
+    // Before its first tick the sheet says what is in its way all the same.
+    assert_eq!(read(&scene, 0).obstacles, 2);
     assert!(draped.touching > 0, "{draped:?}");
     assert!(
         draped.min[1] < 0.05 - 0.12 && draped.min[1] > -0.15,
@@ -2290,6 +2292,7 @@ fn cloth_lies_on_the_rigid_bodies_under_it_and_a_thrown_ball_pushes_it() {
          \x20\x20\x20\x20clip sheet gen=mesh@1 at=0f dur=48f\n\
          \x20\x20\x20\x20\x20\x20set kind=sheet width=0.6 height=0.5 color=#e05533 z=0.3 physics=cloth cloth_pin=top stretch=10 bending=0.002 world_gravity=0.5 linear_drag=0.4\n",
     );
+    assert_eq!(read(&thrown, 0).obstacles, 1);
     let hanging = read(&thrown, 6);
     let pushed = read(&thrown, 20);
     assert!(

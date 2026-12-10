@@ -254,11 +254,11 @@ impl SurfaceClipRuntime {
         let rest = spec.rest_positions();
         let mass = spec.operator().mass();
         let free = |i: usize| !spec.pinned[i] && mass[i] > 0.0;
-        let obstacles: Vec<&SurfaceObstacle> = state
-            .step
-            .checked_sub(1)
-            .map(|tick| self.timeline.obstacles_at(tick))
-            .unwrap_or_default()
+        // The obstacles the tick that ended in this state met; before any tick has run, the
+        // ones its first tick meets, so a cloth that has not moved yet says what is in its way.
+        let obstacles: Vec<&SurfaceObstacle> = self
+            .timeline
+            .obstacles_at(state.step.saturating_sub(1))
             .iter()
             .filter(|obstacle| obstacle.active)
             .collect();
@@ -413,7 +413,9 @@ impl PhysicsWorld {
             .iter_mut()
             .find_map(|(id, rt)| (id.as_str() == clip).then_some(rt))?;
         if let Some((_, world)) = self.rigid.as_mut() {
-            rt.meet(world, at);
+            // At least its first tick's bodies, which a reading before any tick counts.
+            let first = Time::from_flicks(rt.timeline.spawn_flicks().saturating_add(1));
+            rt.meet(world, at.max(first));
         }
         Some(rt.reading(at))
     }
