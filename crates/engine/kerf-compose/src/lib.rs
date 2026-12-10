@@ -105,7 +105,10 @@ pub struct ComposeOptions {
 pub const DRAW_STAMP: &str = env!("KERF_DRAW_STAMP");
 
 pub use alone::{draws_effect, effects_on_picture, Alone};
-pub use disk::{default_frame_folder, frame_cache_stats, FrameCacheStats};
+pub use disk::{
+    default_frame_folder, frame_cache_stats, is_kept_file, is_making_file, is_stamp,
+    remove_stamped, FrameCacheStats,
+};
 pub use draw::{
     gpu_settled, sequence_world_spec, Form, InDepth, SequenceWorldSpec, World, ID_COLORS,
 };

@@ -64,7 +64,7 @@ impl KerfMcpRouter {
 
     /// Who and what the project's shots show and how they look, as its cast file has them, by
     /// the name a `generate` line gives as `cast=` or `style=`; or why the file does not read.
-    fn cast_listed(&self, result: &mut Value) {
+    pub(super) fn cast_listed(&self, result: &mut Value) {
         match kerf_engine::recipe::cast::Cast::read(&self.dir) {
             Ok(cast) => {
                 use kerf_engine::recipe::cast::Kind;
@@ -218,13 +218,13 @@ impl KerfMcpRouter {
                             entry["notes"] = json!(notes);
                         }
                         entry["make"] = json!(format!(
-                            "{first}make it with `make`: it runs where the person lets an agent make on its own, and else they are asked and run `kerf make {id}`"
+                            "{first}make it with `produce` `make`: it runs where the person lets an agent make on its own, and else they are asked and run `kerf make {id}`"
                         ));
                     }
                     Err(cannot) => {
                         entry["cannot"] = json!(cannot);
                         entry["make"] = json!(format!(
-                            "it cannot be made as it is: mend what `cannot` says first; then, {first}make it with `make`"
+                            "it cannot be made as it is: mend what `cannot` says first; then, {first}make it with `produce` `make`"
                         ));
                     }
                 }
@@ -284,7 +284,7 @@ impl KerfMcpRouter {
                 })
                 .collect::<Vec<_>>(),
             "choose": format!(
-                "a take's `use` is the line that, in an edit, has the media be that take; its `steps` are what it was made from where the document has others now, to go back to with `edit` `restoreTake` or to copy a word from; make a new one with `make` (`kerf make {}` where the person is asked)",
+                "a take's `use` is the line that, in an edit, has the media be that take; its `steps` are what it was made from where the document has others now, to go back to with a `tx` `restore-take` op or to copy a word from; make a new one with `produce` `make` (`kerf make {}` where the person is asked)",
                 media.id
             ),
         }))

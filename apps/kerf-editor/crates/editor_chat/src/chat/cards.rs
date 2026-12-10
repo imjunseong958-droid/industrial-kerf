@@ -7,7 +7,7 @@
 
 use super::menus::Menu;
 use super::picture::cut_frames;
-use super::script::{colour_change, describe_script_line, script_summary};
+use super::script::{self, colour_change, describe_script_line, script_summary};
 use super::turns::link;
 use super::ChatView;
 use editor_session::commands::RevealPicture;
@@ -389,9 +389,16 @@ impl ChatView {
                     let (said, detail) = describe_script_line(line, session.timeline(), timeline);
                     (said, detail, String::new())
                 })
+                // Every file it writes or deletes is a row of its own, and counted.
+                .chain(script::file_rows(&version.document_diff))
                 .collect()
         } else {
-            changes.iter().map(|change| change.row(fps)).collect()
+            // What no clip shows, from the diff, each a row of its own and counted: the review
+            // shows each effect it has. The script's own lines say it otherwise.
+            script::change_rows(
+                changes.iter().map(|change| change.row(fps)).collect(),
+                &version.document_diff,
+            )
         };
         // The changed lines of the document, else the script.
         let mut script: Vec<String> = version

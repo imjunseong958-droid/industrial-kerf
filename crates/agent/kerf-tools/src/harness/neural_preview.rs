@@ -23,7 +23,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static PREVIEW_RUN_ID: AtomicU64 = AtomicU64::new(0);
 
-fn safe_project_output(dir: &Path, field: &str, rel: &str) -> Result<PathBuf, McpError> {
+/// Where a source named by a relative path is read: inside the project folder.
+fn safe_project_input(dir: &Path, field: &str, rel: &str) -> Result<PathBuf, McpError> {
     let path = Path::new(rel);
     if path.is_absolute()
         || path
@@ -63,7 +64,7 @@ fn resolve_preview_source(
     let path = if let Some(media) = project.media(file_part) {
         resolve_project_source_path(dir, &media.path)
     } else {
-        safe_project_output(dir, field, file_part)?
+        safe_project_input(dir, field, file_part)?
     };
     if !path.is_file() {
         return Err(McpError::new(
@@ -193,7 +194,7 @@ impl KerfMcpRouter {
                         ),
                     ));
                 }
-                let _ = safe_project_output(&self.dir, "preview.out", rel)?;
+                let _ = super::safe_project_output(&self.dir, "preview.out", rel)?;
                 Some(rel.to_owned())
             }
             None => None,
@@ -310,7 +311,7 @@ impl KerfMcpRouter {
             .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
         let out_path = match saved_rel.as_deref() {
             Some(rel) => {
-                let p = safe_project_output(&self.dir, "preview.out", rel)?;
+                let p = super::safe_project_output(&self.dir, "preview.out", rel)?;
                 if let Some(parent) = p.parent() {
                     std::fs::create_dir_all(parent).map_err(|error| {
                         McpError::new(McpCode::HandlerFailed, error.to_string())

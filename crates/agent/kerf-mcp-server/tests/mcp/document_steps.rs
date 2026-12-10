@@ -179,7 +179,7 @@ fn an_agent_writes_a_makings_steps_in_the_document_and_makes_it() {
         wants["make"]
             .as_str()
             .unwrap()
-            .starts_with("make it with `make`"),
+            .starts_with("make it with `produce` `make`"),
         "{wants}"
     );
     assert_eq!(

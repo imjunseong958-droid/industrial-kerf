@@ -149,14 +149,9 @@ impl Cl {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let tmp = path.with_extension(format!(
-                "tmp.{}.{}",
-                std::process::id(),
-                self.programs.len()
-            ));
-            if fs::write(&tmp, first).is_ok() && fs::rename(&tmp, path).is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
+            // Made new beside and renamed: a link at its name is replaced, never written
+            // through. The cache is best effort.
+            let _ = kerf_paths::write_replacing(path, first);
         }
         self.programs.insert(source.to_owned(), built.clone());
         Ok(built)

@@ -5,9 +5,9 @@ description: Block a shot in Kerf and have a video model film it, from a guide s
 
 # A shot a model films
 
-- Start from the model. `look` lists `models` with what each takes: make the
+- Start from the model. `observe` lists `models` with what each takes: make the
   guide a sequence of its own, in the model's shape (`size`) and no longer
-  than its `seconds`, and write the `render` step `look` gives as `guide`, so
+  than its `seconds`, and write the `render` step `observe` gives as `guide`, so
   it is drawn at the model's size and rate.
 - Which kind of guide a model follows is the model's, and its `about`
   says: the picture, for a model that covers a render, or a pass of it
@@ -36,7 +36,7 @@ description: Block a shot in Kerf and have a video model film it, from a guide s
   `animation="Walk"` plays one of its animations, by name or number,
   looping; `seconds={0f:0 48f:1}` retimes it.
 - A set authored to follow a filmed shot is seen through that shot's
-  camera: `look` with `trackCamera` measures it and returns the lines that
+  camera: `solve` with `trackCamera` measures it and returns the lines that
   key a `gen=camera@1`. A `.glb` set that holds its own camera gives it
   with `mesh: {"clip": "set", "camera": "shot"}`, or with `from` one a
   model wrote. What is added stands in the set, before or behind its
@@ -46,7 +46,7 @@ description: Block a shot in Kerf and have a video model film it, from a guide s
   heights (x in frame widths); `depth` gives a flat clip sides. What is
   nearer is drawn over what is farther. Make a floor a large clip tipped
   back, below the middle (`rotate_x=-84 y=0.75 z=4 scale=16`). Put a thing
-  near its place: `look` with `stands` gives the `script` that sets it
+  near its place: `observe` `measure` with `stands` gives the `script` that sets it
   down. What of a clip is under the floor is hidden, and a model leaves
   out what is hidden.
 - Leave a far backdrop, a sky, out of depth: a plain clip on the lowest
@@ -62,11 +62,11 @@ description: Block a shot in Kerf and have a video model film it, from a guide s
   `at=0f` for the shot's length, with `value` keyed 0 to 1, and
   `signal=<clip>` on the `generate` step. The prompt says what the number is
   of. Where the moments are a sound's, music's beats or what was recorded,
-  `look` with `signal` writes the keys from the clip that plays it. Hold a
+  `solve` with `signal` writes the keys from the clip that plays it. Hold a
   peak for two of the model's frames, or it arrives lower. A model that
   reads none says so in `notes`: leave it off the step.
 - Read the guide before writing the steps, at its first, middle, and last
-  frame: `look` with `shows`, `stands`, and `at`. `shows` says where each
+  frame: `observe` `measure` with `shows`, `stands`, and `at`. `shows` says where each
   clip is (`box`), what hides it (`hidden`, `by`), and the `edges` it
   reaches; `stands`, what `floats`, is `sunk`, or goes `through` another.
   Mend those, and a subject with a floor in its `by`, no `box`, or a wrong
@@ -78,18 +78,18 @@ description: Block a shot in Kerf and have a video model film it, from a guide s
   replaces them with what was made. A picture is fit inside the frame
   before its `scale`, so a shot of another shape leaves edges: the check
   says the `scale` that fills it.
-- A shot cut beside another: `look` with `eye`. Before making, `guide`
+- A shot cut beside another: `observe` `measure` with `eye`. Before making, `guide`
   has each subject (the step's `moves=`, or `eye`'s `subjects`) either
   side of the cut, its `jump`, `size`, and `reversed`; the eye holds under
   0.1, and the guide mends it. After, where `guide` holds and `take`
   jumps, roll again.
-- `look` lists the project's `cast` and `styles`: name them,
+- `observe` lists the project's `cast` and `styles`: name them,
   `cast=Ada style=film`, and have the prompt say what they do, not how
-  they look; `edit`'s `cast` adds one.
-- Mend what `toMake`'s `cannot` and `notes` say, then `make` once (`why`) after
-  accepting; `wait` when allowed. Never `make` just to inspect the guide (`look`
+  they look; `tx`'s `set-cast` op adds one.
+- Mend what `toMake`'s `cannot` and `notes` say, then `produce` `make` once (`why`) after
+  accepting; `wait` when allowed. Never `produce` `make` just to inspect the guide (`observe`
   shows it).
-- After a making, inspect the take (`media` + `sheet`, plus `look(flicker=true)`
+- After a making, inspect the take (`media` + `sheet`, plus `observe(op="measure", flicker=true)`
   for exposure flicker, texture shimmer, or pop frames), not the guide. Change
   one thing per roll: guide for layout/motion, words for look, `seed` for a
   roll (`step <id> set 2 seed=8`). Leave the guide alone to keep a take's

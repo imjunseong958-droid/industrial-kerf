@@ -7,8 +7,8 @@ use crate::author::timestamp;
 use crate::kernel::{self, Edit, Edited};
 use crate::store::{JournalAction, ProposalMeta, ProposalReceipt, ProposalRecord};
 use crate::{
-    unique_id, Author, ErrorCode, PendingProposal, ProposalEntry, ProposalFreshness,
-    ProposalStatus, ProposalVersion, RuntimeError, StateSnapshot, MAX_PROPOSALS,
+    cas, unique_id, Author, ErrorCode, FileChange, PendingProposal, ProposalEntry,
+    ProposalFreshness, ProposalStatus, ProposalVersion, RuntimeError, StateSnapshot, MAX_PROPOSALS,
 };
 use kerf_lang::NoFacts;
 use kerf_model::Project;
@@ -49,12 +49,19 @@ impl Runtime {
             source,
             &Author::kerf(),
             None,
+            &[],
+            None,
         )
     }
 
-    /// Stage `script` as a proposal by `author`, beside any already open.
-    /// With `revises`, it replaces that open proposal as its next version,
-    /// which keeps the versions before it.
+    /// Stage `script` as a proposal by `author`, beside any already open, that writes
+    /// `files` besides the document when it is accepted. With `revises`, it replaces that
+    /// open proposal as its next version, which keeps the versions before it: where the agent
+    /// of the session `by` asks, only a proposal that session staged, by its newest version.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of one staging request"
+    )]
     pub fn stage_script_proposal_by(
         &mut self,
         request_key: &str,
@@ -63,6 +70,8 @@ impl Runtime {
         source: Option<&str>,
         author: &Author,
         revises: Option<&str>,
+        files: &[FileChange],
+        by: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
         if request_key.trim().is_empty() {
             return Err(RuntimeError::new(
@@ -81,6 +90,14 @@ impl Runtime {
                 .map(|id| format!(":revises:{id}"))
                 .unwrap_or_default()
         );
+        let fingerprint = if files.is_empty() {
+            fingerprint
+        } else {
+            format!(
+                "{fingerprint}:files:{}",
+                serde_json::to_string(files).unwrap_or_default()
+            )
+        };
 
         if let Some(existing) = self
             .state
@@ -110,6 +127,7 @@ impl Runtime {
                         format!("only an open proposal can be revised: {id}"),
                     ));
                 }
+                check_decider(&self.state.proposals[index], id, by, Decision::Revise)?;
                 Some(index)
             }
             None => {
@@ -131,8 +149,24 @@ impl Runtime {
             }
         };
 
+        cas::check_changes(self.directory(), files)?;
+        cas::check_not_media(self.directory(), &self.state.project, files)?;
+        // A proposal's author is said by who asks, but its session is the one that asked: an
+        // agent's own proposals are told by it, and no client names it.
+        let author = &Author {
+            session: by.map(str::to_owned).or_else(|| author.session.clone()),
+            ..author.clone()
+        };
         let catalog = self.catalog();
         let edited = edit.run(&self.state.project, &catalog, &self.facts())?;
+        // What each file holds now is kerfd's to record, not the asker's.
+        let files = files
+            .iter()
+            .map(|change| FileChange {
+                before: None,
+                ..change.clone()
+            })
+            .collect();
         self.stage_edited(
             request_key,
             fingerprint,
@@ -140,12 +174,21 @@ impl Runtime {
             source.unwrap_or(script),
             author,
             revised,
+            files,
+            false,
         )
     }
 
-    /// Keep `edited`, an edit of the project as it is, as an open proposal
-    /// by `author`: the next version of the open proposal at `revised`, or
-    /// a new one.
+    /// Keep `edited`, an edit of the project as it is that writes `files` besides the
+    /// document, as an open proposal by `author`: the next version of the open proposal at
+    /// `revised`, or a new one; `forwarded` where it is an earlier version brought onto the
+    /// project as it is. Each file it writes is recorded with what it holds now, unless it is
+    /// already (a version brought forward keeps what its files held when it was made), and
+    /// said in its diff, which is what a person reviews.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields of one staging request"
+    )]
     fn stage_edited(
         &mut self,
         request_key: &str,
@@ -154,13 +197,22 @@ impl Runtime {
         source: &str,
         author: &Author,
         revised: Option<usize>,
+        files: Vec<FileChange>,
+        forwarded: bool,
     ) -> Result<StateSnapshot, RuntimeError> {
         let base_revision = self.state.revision;
         let catalog = self.catalog();
-        let document_diff = kerf_lang::diff_text(
+        let mut files = files;
+        for change in &mut files {
+            if change.before.is_none() && change.lines.is_empty() {
+                change.before = Some(cas::preimage(self.directory(), &change.path)?);
+            }
+        }
+        let mut document_diff = kerf_lang::diff_text(
             &kernel::print(&self.state.project, &catalog),
             &kernel::print(&edited.project, &catalog),
         );
+        document_diff.push_str(&files_said(self.directory(), &files));
         let proposal_id = format!("proposal-{}", unique_id());
         let source = source.to_owned();
         let previous = revised.map(|index| proposal_meta(&self.state.proposals[index]));
@@ -176,6 +228,8 @@ impl Runtime {
             script: edited.script.clone(),
             source: source.clone(),
             document_diff: document_diff.clone(),
+            files,
+            forwarded,
         });
         let supersedes = revised.and_then(|index| {
             let PendingProposal::Pending { proposal_id, .. } =
@@ -225,11 +279,24 @@ impl Runtime {
     /// Refused, leaving the proposal as it was, where a line would not be
     /// the edit it was, with the clip that stopped it; and for a proposal
     /// whose project is no longer kept, which is revised instead.
+    #[cfg(test)]
     pub fn forward_proposal(
         &mut self,
         request_key: &str,
         base_revision: u64,
         proposal_id: &str,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        self.forward_proposal_by(request_key, base_revision, proposal_id, None)
+    }
+
+    /// [`Runtime::forward_proposal`], as the agent of the session `by` where one asks: only a
+    /// proposal that session staged.
+    pub fn forward_proposal_by(
+        &mut self,
+        request_key: &str,
+        base_revision: u64,
+        proposal_id: &str,
+        by: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
         if request_key.trim().is_empty() || proposal_id.trim().is_empty() {
             return Err(RuntimeError::new(
@@ -256,6 +323,7 @@ impl Runtime {
         let index = find_proposal(&self.state.proposals, proposal_id)
             .ok_or_else(|| proposal_not_found(proposal_id))?;
         let record = &self.state.proposals[index];
+        check_decider(record, proposal_id, by, Decision::Forward)?;
         let PendingProposal::Pending {
             proposal_id: newest,
             base_revision: made,
@@ -295,6 +363,10 @@ impl Runtime {
         let catalog = self.catalog();
         let edited = kernel::forward(base, &self.state.project, &catalog, script)?;
         let author = proposal_meta(record).author;
+        let files = proposal_version(record, proposal_id)
+            .map(|version| version.files)
+            .unwrap_or_default();
+        cas::check_not_media(self.directory(), &self.state.project, &files)?;
         let source = edited.script.clone();
         self.stage_edited(
             request_key,
@@ -303,17 +375,35 @@ impl Runtime {
             &source,
             &author,
             Some(index),
+            files,
+            true,
         )
     }
 
     /// Apply a previously staged proposal, or one of its earlier versions,
     /// as exactly one canonical request. The other open proposals go stale.
+    #[cfg(test)]
     pub fn accept_proposal(
         &mut self,
         proposal_id: &str,
         actor: &str,
         key: &str,
         base_revision: u64,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        self.accept_proposal_by(proposal_id, actor, key, base_revision, None)
+    }
+
+    /// [`Runtime::accept_proposal`], as the agent of the session `by` where one asks: only a
+    /// proposal that session staged, by its newest version, and none brought forward, which
+    /// makes on the project as it is what no one reviewed. The step is that session's in the
+    /// history, for it to undo.
+    pub fn accept_proposal_by(
+        &mut self,
+        proposal_id: &str,
+        actor: &str,
+        key: &str,
+        base_revision: u64,
+        by: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
         validate_request_identity(actor, key)?;
         if proposal_id.trim().is_empty() {
@@ -327,6 +417,7 @@ impl Runtime {
         let record = self.state.proposals[index].clone();
         match &record.lifecycle {
             PendingProposal::Pending { .. } => {
+                check_decider(&record, proposal_id, by, Decision::Accept)?;
                 let version = proposal_version(&record, proposal_id)
                     .ok_or_else(|| proposal_not_found(proposal_id))?;
                 let checked = self.check_revision(Some(base_revision)).and_then(|()| {
@@ -356,6 +447,7 @@ impl Runtime {
                     }
                     return Err(error);
                 }
+                let files = self.files_now(proposal_id, version.files)?;
                 let mut proposals = self.state.proposals.clone();
                 proposals[index] = ProposalRecord {
                     lifecycle: PendingProposal::Accepted {
@@ -377,6 +469,8 @@ impl Runtime {
                     base_revision,
                     proposals,
                     Some(index),
+                    files,
+                    by,
                 )
             }
             PendingProposal::Accepted {
@@ -414,6 +508,55 @@ impl Runtime {
                 "proposal has already been rejected",
             )),
         }
+    }
+
+    /// The files the proposal `proposal_id` writes, as accepting it now writes them: refused as
+    /// stale where a file holds other than it did when the proposal was staged, and the cast
+    /// file as the lines it adds merged with the file as it is.
+    fn files_now(
+        &self,
+        proposal_id: &str,
+        files: Vec<FileChange>,
+    ) -> Result<Vec<FileChange>, RuntimeError> {
+        files
+            .into_iter()
+            .map(|change| {
+                if !change.lines.is_empty() {
+                    let (text, _) = kerf_engine::recipe::cast::Cast::with_added(
+                        self.directory(),
+                        &change.lines,
+                    )
+                    .map_err(|error| {
+                        RuntimeError::new(
+                            ErrorCode::ProposalStale,
+                            format!(
+                                "proposal {proposal_id} adds to `{}`, which cannot take it now: {error}; revise it",
+                                change.path
+                            ),
+                        )
+                    })?;
+                    let sha256 = cas::put(self.directory(), text.as_bytes())?;
+                    return Ok(FileChange {
+                        path: change.path,
+                        sha256: Some(sha256),
+                        lines: change.lines,
+                        ..FileChange::default()
+                    });
+                }
+                if let Some(before) = &change.before
+                    && cas::preimage(self.directory(), &change.path)? != *before
+                {
+                    return Err(RuntimeError::new(
+                        ErrorCode::ProposalStale,
+                        format!(
+                            "`{}` has changed since proposal {proposal_id} was staged, and accepting it would write over that; revise the proposal",
+                            change.path
+                        ),
+                    ));
+                }
+                Ok(change)
+            })
+            .collect()
     }
 
     /// Reject a proposal, every version of it, without changing canonical
@@ -467,12 +610,27 @@ impl Runtime {
     /// It need not be the one the proposal was made on. Rejecting changes
     /// nothing in the project, so a stale proposal is rejected as a current
     /// one is.
+    #[cfg(test)]
     pub fn reject_proposal_request(
         &mut self,
         proposal_id: &str,
         actor: &str,
         key: &str,
         base_revision: u64,
+    ) -> Result<StateSnapshot, RuntimeError> {
+        self.reject_proposal_request_by(proposal_id, actor, key, base_revision, None)
+    }
+
+    /// [`Runtime::reject_proposal_request`], as the agent of the session `by` where one asks:
+    /// only a proposal that session staged, by its newest version, so that it never takes
+    /// away a version someone made since it looked.
+    pub fn reject_proposal_request_by(
+        &mut self,
+        proposal_id: &str,
+        actor: &str,
+        key: &str,
+        base_revision: u64,
+        by: Option<&str>,
     ) -> Result<StateSnapshot, RuntimeError> {
         validate_request_identity(actor, key)?;
         if proposal_id.trim().is_empty() {
@@ -496,6 +654,9 @@ impl Runtime {
         let index = find_proposal(&self.state.proposals, proposal_id)
             .ok_or_else(|| proposal_not_found(proposal_id))?;
         let record = self.state.proposals[index].clone();
+        if matches!(record.lifecycle, PendingProposal::Pending { .. }) {
+            check_decider(&record, proposal_id, by, Decision::Reject)?;
+        }
         match record.lifecycle {
             PendingProposal::Pending {
                 proposal_id: current_id,
@@ -624,10 +785,10 @@ pub(super) fn freshness_at(base_revision: u64, revision: u64) -> ProposalFreshne
 }
 
 /// Who made `record` and its versions; a proposal staged before they were
-/// kept reads as Kerf's v1.
+/// kept reads as the person's v1, which no agent decides.
 fn proposal_meta(record: &ProposalRecord) -> ProposalMeta {
     let mut meta = record.meta.clone().unwrap_or_else(|| ProposalMeta {
-        author: Author::kerf(),
+        author: Author::person(),
         version: 1,
         supersedes: None,
         versions: Vec::new(),
@@ -650,6 +811,8 @@ fn proposal_meta(record: &ProposalRecord) -> ProposalMeta {
             script: script.clone(),
             source: source.clone(),
             document_diff: document_diff.clone(),
+            files: Vec::new(),
+            forwarded: false,
         });
     }
     meta
@@ -677,6 +840,71 @@ fn proposal_version(record: &ProposalRecord, proposal_id: &str) -> Option<Propos
         .versions
         .into_iter()
         .find(|version| version.proposal_id == proposal_id)
+}
+
+/// What an agent asks kerfd to do to a proposal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Revise,
+    Forward,
+    Accept,
+    Reject,
+}
+
+/// Refuse the agent of the session `by`, where one asks, `decision` on `record` by its version
+/// `proposal_id`, unless that session staged it and `proposal_id` is its newest version; and
+/// an accept of one any version of which was brought forward, which makes on the project as
+/// it is what no one reviewed. Checked here, under kerfd's lock, so that nothing comes between
+/// the check and the decision. The person (no session) decides any.
+fn check_decider(
+    record: &ProposalRecord,
+    proposal_id: &str,
+    by: Option<&str>,
+    decision: Decision,
+) -> Result<(), RuntimeError> {
+    let Some(session) = by else {
+        return Ok(());
+    };
+    let meta = proposal_meta(record);
+    let what = match decision {
+        Decision::Revise => "revising",
+        Decision::Forward => "bringing forward",
+        Decision::Accept => "accepting",
+        Decision::Reject => "rejecting",
+    };
+    if meta.author.session.as_deref() != Some(session) {
+        return Err(RuntimeError::new(
+            ErrorCode::ProposalNotYours,
+            format!(
+                "{what} proposal {proposal_id} is the person's to decide: it is {}'s, not this agent's",
+                meta.author.name
+            ),
+        ));
+    }
+    if let PendingProposal::Pending {
+        proposal_id: newest,
+        ..
+    } = &record.lifecycle
+        && newest != proposal_id
+    {
+        return Err(RuntimeError::new(
+            ErrorCode::ProposalSuperseded,
+            format!(
+                "{proposal_id} is an earlier version of a proposal now at {newest}: {what} it would \
+                 pass over what came since; look again"
+            ),
+        ));
+    }
+    if decision == Decision::Accept && meta.versions.iter().any(|version| version.forwarded) {
+        return Err(RuntimeError::new(
+            ErrorCode::ProposalNotYours,
+            format!(
+                "proposal {proposal_id} was brought forward onto a later project, where what it \
+                 makes is the person's to review"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The proposal that `proposal_id` names, by any of its versions' ids.
@@ -767,6 +995,9 @@ pub(super) fn proposal_entry(record: &ProposalRecord, revision: u64) -> Proposal
         author: meta.author.clone(),
         version: shown.map_or(meta.version, |version| version.version),
         supersedes: meta.supersedes.clone(),
+        files: shown
+            .map(|version| version.files.clone())
+            .unwrap_or_default(),
         versions: meta.versions.clone(),
         staged: meta.staged.clone(),
     }
@@ -777,4 +1008,85 @@ fn proposal_not_found(proposal_id: &str) -> RuntimeError {
         ErrorCode::ProposalNotFound,
         format!("proposal not found: {proposal_id}"),
     )
+}
+
+/// The files `files` writes, as the rows a person reviews under a proposal's diff: each its
+/// path, whether it is new, written over, or removed, its size, and the start of its SHA-256.
+/// Each row starts with `+` or `-`, as a diff's changed lines do. A path with a space or a
+/// quote in it is quoted ([`path_said`]), so a reader never guesses where it ends.
+fn files_said(directory: &std::path::Path, files: &[FileChange]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("--- files\n");
+    for change in files {
+        let there = match &change.before {
+            Some(before) => before.sha256.is_some(),
+            None => directory.join(&change.path).is_file(),
+        };
+        match &change.sha256 {
+            Some(_) if !change.lines.is_empty() => out.push_str(&format!(
+                "+file {} {} (adds: {})\n",
+                path_said(&change.path),
+                if there { "overwrite" } else { "new" },
+                change.lines.join("; ")
+            )),
+            Some(name) => out.push_str(&format!(
+                "+file {} {} {} bytes sha256 {}{}\n",
+                path_said(&change.path),
+                if there { "overwrite" } else { "new" },
+                cas::blob_len(directory, name).unwrap_or_default(),
+                &name[..name.len().min(12)],
+                if there {
+                    was(directory, change)
+                } else {
+                    String::new()
+                }
+            )),
+            None => out.push_str(&format!(
+                "-file {} delete{}\n",
+                path_said(&change.path),
+                was(directory, change)
+            )),
+        }
+    }
+    out
+}
+
+/// `path` as a row of [`files_said`] names it: as it is, or, where it has a space or a quote,
+/// between quotes, with `\"` and `\\` inside.
+fn path_said(path: &str) -> String {
+    if path.contains([' ', '"']) {
+        format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        path.to_owned()
+    }
+}
+
+/// What a file a change overwrites or deletes holds, by its size and the start of its hash,
+/// so that a reviewer sees which file goes, not only its name.
+fn was(directory: &std::path::Path, change: &FileChange) -> String {
+    let sha256 = change
+        .before
+        .as_ref()
+        .and_then(|before| before.sha256.clone())
+        .or_else(|| {
+            cas::preimage(directory, &change.path)
+                .ok()
+                .and_then(|now| now.sha256)
+        });
+    let size = std::fs::symlink_metadata(directory.join(&change.path))
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|meta| meta.len());
+    match (size, sha256) {
+        (Some(size), Some(sha256)) => {
+            format!(
+                " (was {size} bytes sha256 {})",
+                &sha256[..sha256.len().min(12)]
+            )
+        }
+        (None, Some(sha256)) => format!(" (was sha256 {})", &sha256[..sha256.len().min(12)]),
+        _ => String::new(),
+    }
 }

@@ -24,6 +24,29 @@ pub fn timestamp() -> String {
     rfc3339_micros(micros)
 }
 
+/// 32 hex digits no one else can work out or choose: the process's random hash keys, a count
+/// of the ids this process made, the time and the process. A session an agent's proposals are
+/// told by, and the name of a file kerfd writes on its way, are each one.
+pub fn random_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let made = MADE.fetch_add(1, Ordering::Relaxed);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or(0);
+    let half = |salt: u64| {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(salt);
+        hasher.write_u64(made);
+        hasher.write_u128(now);
+        hasher.write_u32(std::process::id());
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", half(1), half(2))
+}
+
 /// `micros` since the Unix epoch as RFC 3339 in UTC.
 pub fn rfc3339_micros(micros: u64) -> String {
     let seconds = micros / 1_000_000;

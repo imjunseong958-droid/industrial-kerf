@@ -78,7 +78,17 @@ fn write(file: &Path, prefix: &str, bytes: &[u8]) {
         return;
     }
     let partial = file.with_extension(format!("{}.partial", std::process::id()));
-    if fs::write(&partial, bytes).is_err() || fs::rename(&partial, file).is_err() {
+    // Made new, so never through a link at its name; the rename replaces one at `file`.
+    let _ = fs::remove_file(&partial);
+    let made_new = || -> std::io::Result<()> {
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)?
+            .write_all(bytes)
+    };
+    if made_new().is_err() || fs::rename(&partial, file).is_err() {
         // There may be no partial to take away; nothing reads one that stays.
         let _ = fs::remove_file(&partial);
         return;

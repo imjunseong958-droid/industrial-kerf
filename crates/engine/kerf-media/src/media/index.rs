@@ -192,7 +192,10 @@ pub fn media_index(
     let mut index = MediaIndex::default();
     if !graph.is_empty() {
         // FFmpeg writes the scratch files into the entry, named plainly so
-        // no path needs escaping inside the filter graph.
+        // no path needs escaping inside the filter graph. It opens them by name, through a
+        // link there: one left at either name goes first.
+        let _ = fs::remove_file(&scenes);
+        let _ = fs::remove_file(&audio_pcm);
         let mut command = crate::process::ffmpeg::hidden_command(resolve_ffmpeg_bin());
         command
             .current_dir(&entry.directory)
@@ -228,7 +231,7 @@ pub fn media_index(
             // whoever reads them later finds the same ones.
             let stored: Vec<u8> = analysis.levels.iter().copied().map(kept).collect();
             index.pauses = sound(&stored).quiet(PAUSE_SECONDS);
-            fs::write(entry.path(LEVELS), &stored)?;
+            entry.write(LEVELS, &stored)?;
             index.peaks = peaks(&analysis.levels);
             index.onsets = analysis.onsets;
             index.tempo = analysis.tempo;

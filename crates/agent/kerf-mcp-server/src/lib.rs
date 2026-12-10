@@ -10,8 +10,14 @@ pub use kerf_qc::{
 pub use kerf_tools::*;
 
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The longest message a client sends, on its one line: a longer one is answered with an
+/// error and not read. A transaction's file attached as `base64` fits in it up to about
+/// 48 MiB; a bigger one is attached by the `sha256` `solve` gave, or `from` a project file.
+pub const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 const DOCUMENT_URI: &str = "kerf://document";
 const REFERENCE_URI: &str = "kerf://reference";
@@ -43,6 +49,8 @@ pub struct McpServer {
     name: String,
     version: String,
     instructions: String,
+    /// Whether the client has named itself: it does so once, in its first `initialize`.
+    named: AtomicBool,
 }
 
 impl McpServer {
@@ -54,11 +62,12 @@ impl McpServer {
             name: "kerf-mcp".into(),
             version: env!("CARGO_PKG_VERSION").into(),
             instructions: format!(
-                "{}\n\nRead the current document with `look` and no arguments, or the \
-                 resource {DOCUMENT_URI}.",
+                "{}\n\nRead the project with `observe` `op: \"state\"` (`include: [\"document\"]` for the \
+                 annotated document), or the resource {DOCUMENT_URI}.",
                 router.agent_system_prompt()
             ),
             router,
+            named: AtomicBool::new(false),
         }
     }
 
@@ -85,7 +94,12 @@ impl McpServer {
                     .and_then(|params| params.get("clientInfo"))
                     .and_then(|info| info.get("name"))
                     .and_then(Value::as_str);
-                self.router.set_author(client_author(client));
+                // A client names itself once. What its proposals are held to is the session
+                // the router was made with, which no name changes; a later `initialize` does
+                // not change the name either.
+                if !self.named.swap(true, Ordering::SeqCst) {
+                    self.router.set_author(client_author(client));
+                }
                 Some(json_rpc_result(
                     id,
                     json!({
@@ -115,7 +129,7 @@ impl McpServer {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let mut structured = self.router.call(name, arguments);
+                let mut structured = self.router.call_listed(name, arguments);
                 let is_error = structured.get("ok").and_then(Value::as_bool) == Some(false);
                 // Images travel as image content, the index of each left
                 // where its data was; each comes after a line that says
@@ -230,19 +244,39 @@ impl McpServer {
         }
     }
 
-    pub fn serve<R: BufRead, W: Write>(&self, input: R, mut output: W) -> io::Result<()> {
-        for line in input.lines() {
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
+    pub fn serve<R: BufRead, W: Write>(&self, mut input: R, mut output: W) -> io::Result<()> {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let read = (&mut input)
+                .take(MAX_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)?;
+            if read == 0 {
+                break;
             }
-            let response = match serde_json::from_str::<Value>(&line) {
-                Ok(request) => self.handle(&request),
-                Err(error) => Some(json_rpc_error(
+            let response = if line.len() > MAX_LINE_BYTES && line.last() != Some(&b'\n') {
+                skip_line(&mut input)?;
+                Some(json_rpc_error(
                     Value::Null,
-                    -32700,
-                    format!("invalid JSON: {error}"),
-                )),
+                    -32600,
+                    format!(
+                        "a message is at most {} MiB, on one line: this one was not read. Attach \
+                         a big file by the `sha256` `solve` gave or `from` a project file, not \
+                         as `base64`",
+                        MAX_LINE_BYTES / (1024 * 1024)
+                    ),
+                ))
+            } else if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            } else {
+                match serde_json::from_slice::<Value>(&line) {
+                    Ok(request) => self.handle(&request),
+                    Err(error) => Some(json_rpc_error(
+                        Value::Null,
+                        -32700,
+                        format!("invalid JSON: {error}"),
+                    )),
+                }
             };
             if let Some(response) = response {
                 serde_json::to_writer(&mut output, &response)?;
@@ -251,6 +285,22 @@ impl McpServer {
             }
         }
         Ok(())
+    }
+}
+
+/// Read on to the end of the line `input` is in, keeping none of it.
+fn skip_line<R: BufRead>(input: &mut R) -> io::Result<()> {
+    loop {
+        let buffer = input.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        if let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+            input.consume(end + 1);
+            return Ok(());
+        }
+        let length = buffer.len();
+        input.consume(length);
     }
 }
 

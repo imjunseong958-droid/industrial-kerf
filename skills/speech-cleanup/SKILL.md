@@ -7,11 +7,11 @@ description: Tidy what someone talking says by taking out a phrase said and take
 
 - Take out only what the speaker would not miss: a start taken again, a
   doubled word, a filler, dead air. No meaning changes.
-- Read first. `look` with `media` and `transcript` for each media the
+- Read first. `observe` `measure` with `media` and `transcript` for each media the
   sequence speaks from, 15 minutes a call with `from` and `to`: `said=`,
   `pause=`, and the lists below all read that transcript. Read it through
   before cutting. `unheard` is sound like speech with no words, not silence.
-- Then `look` with `cuts`, as `{"pauses": 0.5}` for ordinary talk, since
+- Then `observe` `measure` with `cuts`, as `{"pauses": 0.5}` for ordinary talk, since
   it lists them from 0.75 s otherwise: `restarts`, `repeats`, and `pauses`,
   each with its `clip` and where it is `at`. Each lists eight of its
   `count`; `from` and `to` take a long sequence a part at a time.
@@ -51,7 +51,7 @@ description: Tidy what someone talking says by taking out a phrase said and take
 - Read `snapped` after each edit: what went, from where to where, and the
   pause left between which words. A word there that was not meant to go is
   a wrong edit: put it right before going on.
-- Then read it as it will be heard. `look` with `cuts` again, with
+- Then read it as it will be heard. `observe` `measure` with `cuts` again, with
   `proposal` while the edit waits for review. Each of the `joins` reads as
   a sentence in `plays`, beside what it `took`: a cut that takes a word the
   sentence needs still measures clean. `summary` has no `inWords` and no
@@ -61,7 +61,7 @@ description: Tidy what someone talking says by taking out a phrase said and take
 - The edit's check findings have no `cut.in_word`, `cut.in_sound`, or
   `cut.fade_in_sound`. `phrase.restarted`, `word.repeated`, and
   `pause.kept` are information: each one left is one you chose to leave.
-- `look` with `transcript` and no `media` hears the sequence as it plays.
+- `observe` `measure` with `transcript` and no `media` hears the sequence as it plays.
   Read it top to bottom once.
 - Say what went, how long the sequence was and is (`# duration` on its
   line of the document), what was left on purpose, and what was refused.
