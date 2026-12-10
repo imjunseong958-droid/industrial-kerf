@@ -14,8 +14,7 @@
 //! when it is first read, so nothing the mix needs (a grain reaching back, a nested sequence
 //! mixed from before where it is heard) can be missed.
 //!
-//! The sound is the file's first sound stream, as it was when FFmpeg's graph mixed a render's
-//! sound (it binds `[N:a]` to the first) and as playback plays it.
+//! The sound is the file's first sound stream, as playback plays it.
 
 use crate::sections::{self, Kept};
 use kerf_audio::{Library, Mixer, Program, Reader, CHANNELS, RATE};
@@ -74,14 +73,14 @@ const MARGIN: i64 = 48_000;
 const WATCH: Duration = Duration::from_millis(20);
 /// How long FFprobe is given to say what a media file holds, unless `KERF_MEDIA_PROBE_TIMEOUT_MS`
 /// says: ten minutes. Not the seconds a capability probe gets ([`probe_timeout`]): a disk that
-/// spins up, a network share or a file a cloud folder fetches first is slow to open, and FFmpeg's
-/// graph, which mixed a render's sound before, waited for it. A cancel stops it sooner.
+/// spins up, a network share or a file a cloud folder fetches first is slow to open. A cancel
+/// stops it sooner.
 const MEDIA_PROBE: Duration = Duration::from_secs(600);
 /// Frames mixed at a time.
 const CHUNK: usize = 1 << 16;
 /// What changes whenever the mixer would mix the same program otherwise; part of the name the
 /// sound of a render is kept by.
-pub(crate) const MIXER: &str = "kerf-audio 1";
+pub(crate) const MIXER: &str = "kerf-audio 2";
 /// What changes whenever a file would be decoded into other samples; part of the names blocks
 /// and a render's sound are kept by.
 pub(crate) const DECODE: &str = "decode 4";
@@ -304,8 +303,7 @@ impl Decodes {
                 return Some(block);
             }
         }
-        // Counted as the clips the graph decodes are, where they are kept: kept, or decoded
-        // (or tried) now.
+        // Counted where they are kept: kept, or decoded (or tried) now.
         let counted = |kept, decoded| {
             if self.kept.is_some() {
                 sections::count_sound_clips(kept, decoded);

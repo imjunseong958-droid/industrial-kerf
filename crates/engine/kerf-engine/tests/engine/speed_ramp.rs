@@ -220,27 +220,22 @@ fn a_ramp_through_a_crossfade_still_fades_across_the_cut() {
         &path,
         "  track A1 audio\n    clip a media=m src=0f at=0f dur=48f speed={0f:1 24f:1/2}\n    clip b media=m src=40f at=48f dur=48f speed={0f:1 24f:1/2}\n    transition x from=a to=b fx=crossfade@1 dur=12f\n",
     );
-    let out = dir.path().join("out.wav");
-    let silent = kerf_compose::ramps::with_sound(&project, |_, _, _| None);
-    // Both clips became plain media, whose handles reach the fade.
-    assert!(silent
-        .sequences
-        .iter()
-        .flat_map(|sequence| &sequence.tracks)
-        .flat_map(|track| &track.clips)
-        .all(|clip| clip.speed().is_one()));
-    let compiled = kerf_engine::program::compile_program(
-        &silent,
+    let (out, _) = kerf_engine::render::mix_sound(
+        &project,
         Catalog::builtin(),
-        &kerf_engine::program::ProgramOptions {
-            ..Default::default()
-        },
+        None,
+        None,
+        &kerf_engine::render::CacheFolder::At(dir.path().join("sections")),
+        &kerf_engine::CancellationToken::new(),
     )
-    .expect("compiles");
-    let mut args: Vec<&str> = compiled.argv[1..].iter().map(String::as_str).collect();
-    args.extend(["-c:a", "pcm_f32le", out.to_str().expect("UTF-8 path")]);
-    run(&args);
-    let samples = sound(&out);
+    .expect("mixes");
+    let samples: Vec<f32> = std::fs::read(out.path())
+        .expect("the mix")
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect();
     assert_eq!(samples.len(), 96 * 2_000 * 2);
     assert!(samples.iter().any(|sample| sample.abs() > 0.1));
 }
