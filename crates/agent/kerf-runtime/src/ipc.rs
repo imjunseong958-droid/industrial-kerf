@@ -387,6 +387,21 @@ impl RuntimeClient {
         self.get_state_for(None)
     }
 
+    /// The change the project's state is at once it is other than `after` (the number kerfd
+    /// last answered), or once `timeout` has passed (at most [`crate::MAX_WAIT_CHANGE`]); with
+    /// no `after`, the one it is at now. It waits at most half the time this client gives an
+    /// answer. A kerfd too old to tell refuses it as `UNKNOWN_OPERATION`.
+    pub fn wait_change(&self, after: Option<u64>, timeout: Duration) -> Result<u64, RuntimeError> {
+        let timeout_ms = timeout
+            .min(crate::MAX_WAIT_CHANGE)
+            .min(self.inner.request_timeout / 2)
+            .as_millis() as u64;
+        match self.request(RuntimeRequest::WaitChange { after, timeout_ms })? {
+            RuntimeResponse::Change(change) => Ok(change),
+            _ => Err(unexpected_response("change")),
+        }
+    }
+
     /// Authoritative project state with `timeline` and `duration` projected for `sequence`
     /// (or the first sequence when `None`).
     pub fn get_state_for(&self, sequence: Option<&str>) -> Result<StateSnapshot, RuntimeError> {
@@ -1297,6 +1312,7 @@ fn request_is_read_only(request: &RuntimeRequest) -> bool {
             | RuntimeRequest::GetProposalDocuments { .. }
             | RuntimeRequest::GetRender { .. }
             | RuntimeRequest::ListRenders
+            | RuntimeRequest::WaitChange { .. }
     )
 }
 
@@ -1351,6 +1367,7 @@ fn request_has_stable_idempotency_key(request: &RuntimeRequest) -> bool {
         | RuntimeRequest::UpdateJob { .. }
         | RuntimeRequest::CancelRender { .. }
         | RuntimeRequest::RepairProjection
+        | RuntimeRequest::WaitChange { .. }
         | RuntimeRequest::RejectProposal {
             idempotency_key: None,
             ..
@@ -1427,6 +1444,9 @@ fn decode_response(value: &Value, expected_id: &str) -> Result<RuntimeResponse, 
             });
         }
         return Ok(RuntimeResponse::State(state));
+    }
+    if let Some(change) = object.get("change").and_then(Value::as_u64) {
+        return Ok(RuntimeResponse::Change(change));
     }
     if let Some(jobs) = object.get("jobs") {
         let jobs = serde_json::from_value::<Vec<RenderJob>>(jobs.clone()).map_err(|error| {
@@ -1624,6 +1644,12 @@ pub fn response_value(id: &str, result: Result<RuntimeResponse, RuntimeError>) -
             "ok": true,
             "state": state,
             "collab": report
+        }),
+        Ok(RuntimeResponse::Change(change)) => json!({
+            "protocolVersion": RequestEnvelope::PROTOCOL_VERSION,
+            "id": id,
+            "ok": true,
+            "change": change
         }),
         Ok(RuntimeResponse::Empty) => json!({
             "protocolVersion": RequestEnvelope::PROTOCOL_VERSION,
@@ -2464,6 +2490,59 @@ mod tests {
 
     fn remove_project(client: &RuntimeClient) {
         let _ = fs::remove_dir_all(client.directory());
+    }
+
+    /// A client waiting for a change is answered as a proposal is staged, not once its wait
+    /// runs out; one that reads, or waits with nothing changing, is answered with the change
+    /// as it was.
+    #[test]
+    fn a_wait_for_a_change_is_answered_as_a_proposal_is_staged() {
+        let daemon = Daemon::start("change", IpcOptions::default());
+        let client = daemon.client.clone();
+        let at = client.wait_change(None, crate::MAX_WAIT_CHANGE).unwrap();
+        client.get_state().unwrap();
+        let quiet = Instant::now();
+        assert_eq!(
+            client
+                .wait_change(Some(at), Duration::from_millis(300))
+                .unwrap(),
+            at,
+            "reading changes nothing"
+        );
+        assert!(quiet.elapsed() >= Duration::from_millis(300));
+
+        let waiting = {
+            let client = client.clone();
+            thread::spawn(move || {
+                let asked = Instant::now();
+                let change = client
+                    .wait_change(Some(at), crate::MAX_WAIT_CHANGE)
+                    .unwrap();
+                (change, asked)
+            })
+        };
+        // Long enough for the wait to have reached kerfd, well short of its end.
+        thread::sleep(Duration::from_millis(300));
+        let staged = Instant::now();
+        let revision = client.get_state().unwrap().revision;
+        client
+            .stage_script_proposal("agent-1", revision, "marker add at=0f as=one", None)
+            .unwrap();
+        let (change, asked) = waiting.join().unwrap();
+        assert_ne!(change, at);
+        let answered = asked.elapsed();
+        assert!(
+            answered < crate::MAX_WAIT_CHANGE - Duration::from_secs(1),
+            "answered after {answered:?}, {:?} after the proposal was staged",
+            staged.elapsed()
+        );
+        // Waiting from the change it was told of, the client is told of the next.
+        assert_eq!(
+            client.wait_change(None, crate::MAX_WAIT_CHANGE).unwrap(),
+            change
+        );
+        drop(daemon);
+        remove_project(&client);
     }
 
     #[test]

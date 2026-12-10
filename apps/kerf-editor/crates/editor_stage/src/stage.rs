@@ -24,7 +24,7 @@ mod transport;
 pub use activity::{kerf_cutting, pulse_level};
 pub use hud::{render_card_shows, render_stop_holds, RenderCard};
 pub use picture::{shown_aspect, snap_bounds, wide, zoom_words, zoomed, WIDE_FROM, ZOOMS};
-pub use preview::{preview_chip_words, previewed_version};
+pub use preview::{preview_chip_words, preview_offer, previewed_version, PreviewOffer};
 pub use reel::{base64_decode, compare_at};
 pub use scrub::{scrub_fraction, scrub_time, time_fraction};
 pub use skim::{skim, Heard, Kept};

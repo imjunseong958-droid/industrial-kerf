@@ -1,6 +1,8 @@
 {"type":"refresh"}
 {"type":"reconnect"}
 {"duration":4.0,"proposalId":"proposal-18eae86a5c33e398-0","start":1.5,"type":"preview"}
+{"proposalId":"proposal-18eae86a5c33e398-0","type":"preview_live"}
+{"side":"committed","type":"preview_side"}
 {"type":"preview_stop"}
 {"type":"preview_exit"}
 {"bgPreserve":false,"decode":"fast","enabled":true,"model":"shot","playhead":1.5,"prompt":"a rainy street at night","reference":"refs/street.png","seconds":2.0,"still":true,"type":"neural_preview"}

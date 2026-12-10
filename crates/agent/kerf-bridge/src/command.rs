@@ -85,7 +85,8 @@ pub enum Command {
     /// most 120 s), and play it in place of the program: `preview {status: running,
     /// progress}`, then `ready` once it plays. One viewer preview renders at a time; one
     /// sent meanwhile is an `error`, and so is a range with only one of its ends. It is not
-    /// an output and never shows in the render queue.
+    /// an output and never shows in the render queue. A proposal previewed live ends as it is
+    /// sent: `preview {status: exited, proposalId}`.
     Preview {
         #[serde(
             rename = "proposalId",
@@ -98,9 +99,38 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration: Option<f64>,
     },
+    /// Preview the open proposal version `proposalId` live, or leave the one previewed live
+    /// with none: what accepting it would make of the project, worked out in memory as kerfd
+    /// accepts it and played by the viewer's own compositor in place of the program at once,
+    /// with no render and nothing written to the project folder. It plays as the program does:
+    /// `preview {status: ready | live, proposalId, side: proposed}` (or `required` and why,
+    /// where the compositor cannot draw it yet); leaving it is `preview {status: exited,
+    /// proposalId}`, and so is its end once it is accepted, rejected or made out of date, once
+    /// the project no longer reads, once a rendered preview, `preview_stop` or the neural
+    /// preview is sent, and once another version replaces it. Only a version made on the
+    /// revision the project is at is previewed; another is refused with `error {command:
+    /// preview_live}`. Rendered previews sent before it stop and say nothing more (with none,
+    /// they answer `stopped`, as for `preview_stop`); the neural preview goes off, said with
+    /// `neural_preview {active: false}`; and a leave sent after it, before it starts, keeps it
+    /// from starting.
+    PreviewLive {
+        #[serde(
+            rename = "proposalId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        proposal_id: Option<String>,
+    },
+    /// Show `side` of the proposal previewed live: `committed`, the program as it is, or
+    /// `proposed`, what the proposal makes of it, swapped in place at the playhead, for the
+    /// person to see one against the other. `preview {status, proposalId, side}` follows.
+    /// Refused while no proposal is previewed live.
+    PreviewSide {
+        side: crate::event::PreviewSide,
+    },
     /// Stop every preview sent before it, the one rendering and one not begun alike: each
     /// answers `preview {status: stopped}`, and with none to stop the stop answers so at
-    /// once.
+    /// once. A proposal previewed live ends too: `preview {status: exited, proposalId}`.
     PreviewStop,
     /// Stop the previews as `preview_stop` does and play the program again: `preview
     /// {status: exited}`, then `viewer_reset` and the program's own preview status when a
@@ -549,6 +579,11 @@ pub enum Command {
     #[doc(hidden)]
     #[serde(skip)]
     Reload,
+    /// kerfd says the project changed: publish its state. Sent by the bridge's own workers
+    /// only, and never read from or written as JSON.
+    #[doc(hidden)]
+    #[serde(skip)]
+    Changed,
     /// How `effects` would look on `clip`, on its picture at sequence time `at`, or a
     /// generator alone on black: an `effect_preview` event per entry that has a picture,
     /// `width` pixels wide (at most 640, even). A newer request stops an older one.
@@ -589,6 +624,8 @@ impl Command {
             Self::Refresh => &CommandName::Refresh,
             Self::Reconnect => &CommandName::Reconnect,
             Self::Preview { .. } => &CommandName::Preview,
+            Self::PreviewLive { .. } => &CommandName::PreviewLive,
+            Self::PreviewSide { .. } => &CommandName::PreviewSide,
             Self::PreviewStop => &CommandName::PreviewStop,
             Self::PreviewExit => &CommandName::PreviewExit,
             Self::NeuralPreview { .. } => &CommandName::NeuralPreview,
@@ -649,6 +686,7 @@ impl Command {
             Self::CollabPublish { .. } => &CommandName::CollabPublish,
             Self::CollabConsolidate => &CommandName::CollabConsolidate,
             Self::Reload => &CommandName::Reload,
+            Self::Changed => &CommandName::Changed,
             Self::EffectPreviews(_) => &CommandName::EffectPreviews,
             Self::Conversations(_) => &CommandName::Conversations,
             Self::Check { .. } => &CommandName::Check,
@@ -697,6 +735,8 @@ kerf_runtime::named! {
         Refresh = "refresh",
         Reconnect = "reconnect",
         Preview = "preview",
+        PreviewLive = "preview_live",
+        PreviewSide = "preview_side",
         PreviewStop = "preview_stop",
         PreviewExit = "preview_exit",
         NeuralPreview = "neural_preview",
@@ -757,6 +797,7 @@ kerf_runtime::named! {
         CollabPublish = "collab_publish",
         CollabConsolidate = "collab_consolidate",
         Reload = "reload",
+        Changed = "changed",
         EffectPreviews = "effect_previews",
         Conversations = "conversations",
         Check = "check",

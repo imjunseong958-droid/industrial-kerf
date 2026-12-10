@@ -263,6 +263,18 @@ pub enum RuntimeRequest {
         #[serde(rename = "bySession", default, skip_serializing_if = "Option::is_none")]
         by_session: Option<String>,
     },
+    /// Wait until the project's state is other than the change `after` names, and answer
+    /// with the change it is at (`change`), or with it as it is once `timeoutMs` has passed;
+    /// with no `after`, answer at once. Each change kerfd commits (an edit, a step through
+    /// the history, a proposal staged, accepted, rejected or brought forward) is a new
+    /// number, and so is each start of kerfd, so a client that waits from the number it was
+    /// last answered misses none. Nothing waits in the runtime's own queue meanwhile.
+    WaitChange {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u64>,
+        #[serde(rename = "timeoutMs")]
+        timeout_ms: u64,
+    },
 }
 
 /// Transport envelope used by `kerfd`/`kerf-runtime` JSONL clients.  It keeps
@@ -449,6 +461,8 @@ pub enum RuntimeResponse {
         state: StateSnapshot,
         report: Value,
     },
+    /// The change the project's state is at (`wait_change`).
+    Change(u64),
     Empty,
 }
 

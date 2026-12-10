@@ -2,16 +2,19 @@
 //! the picture's top right (what renders, how far it has got, and Stop,
 //! which Esc is too while the card shows), and at the transport's end what
 //! the preview needs or plays (Render preview and why, or "Previewing
-//! proposal v2" with Exit preview).
+//! proposal v2" with Exit preview, and Before|After for a proposal
+//! previewed live).
 
 use super::hud::{self, render_card_shows, RenderCard};
 use super::picture::TITLE_SAFE;
 use super::StageView;
 use editor_state::model::{self, ProposalShow};
+use editor_state::store::{Preview, PREVIEW_REQUIRED};
 use editor_ui::icons::Icon;
 use editor_ui::theme::{self, layout, text};
 use editor_ui::ui;
 use gpui::{div, prelude::*, px, AnyElement, App, Bounds, ClickEvent, Context, Pixels, Window};
+use kerf_bridge::event::PreviewSide;
 use kerf_bridge::Command;
 
 /// The preview render's card: its widest and its height.
@@ -44,6 +47,65 @@ pub fn preview_chip_words(version: Option<u32>) -> String {
     match version {
         Some(version) => format!("Previewing proposal v{version}"),
         None => "Previewing proposal".to_owned(),
+    }
+}
+
+/// What the transport's end offers for the preview as the editor has it
+/// (`preview`), while the chip keeps quiet or not (`quiet`: a change reel
+/// plays, or Kerf cuts the first cut).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewOffer {
+    /// Why the picture must be rendered first, said before Render preview.
+    pub render: Option<String>,
+    /// What Render preview renders: the proposal previewed live while its
+    /// After side shows, else the program (None).
+    pub renders: Option<String>,
+    /// "Previewing proposal v2".
+    pub chip: bool,
+    /// Before|After, at the side shown: a proposal is previewed live.
+    pub sides: Option<PreviewSide>,
+    /// Exit preview.
+    pub exit: bool,
+    /// Why no preview can be made.
+    pub unavailable: Option<String>,
+}
+
+/// What the transport's end offers for `preview` ([`PreviewOffer`]). A
+/// proposal previewed live keeps Before|After and Exit preview while the side
+/// shown needs a render or cannot be shown, and Render preview renders that
+/// side: the program for Before, the proposal for After.
+pub fn preview_offer(preview: &Preview, quiet: bool) -> PreviewOffer {
+    let sides = preview
+        .side
+        .filter(|_| preview.proposal.is_some() && !quiet);
+    match preview.status.as_str() {
+        "required" => PreviewOffer {
+            render: Some(
+                preview
+                    .reason()
+                    .unwrap_or_else(|| PREVIEW_REQUIRED.to_owned()),
+            ),
+            renders: match preview.side {
+                Some(PreviewSide::Proposed) => preview.proposal.clone(),
+                _ => None,
+            },
+            sides,
+            exit: sides.is_some(),
+            ..PreviewOffer::default()
+        },
+        "ready" | "live" if preview.proposal.is_some() && !quiet => PreviewOffer {
+            chip: true,
+            sides,
+            exit: true,
+            ..PreviewOffer::default()
+        },
+        "unavailable" => PreviewOffer {
+            unavailable: preview.message.clone(),
+            sides,
+            exit: sides.is_some(),
+            ..PreviewOffer::default()
+        },
+        _ => PreviewOffer::default(),
     }
 }
 
@@ -120,28 +182,36 @@ impl StageView {
         Some((hud::title(version), detail, preview.progress.unwrap_or(0.0)))
     }
 
-    /// At the transport's end, what the preview needs or plays: why the
-    /// picture must be rendered first and Render preview; the version
-    /// previewing and Exit preview; or why no preview can be made.
+    /// At the transport's end, what the preview needs or plays
+    /// ([`preview_offer`]): why the picture must be rendered first and Render
+    /// preview; the version previewing, Before|After while it is previewed
+    /// live, and Exit preview; or why no preview can be made.
     pub(super) fn preview_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let session = self.session.read(cx);
-        let preview = session.state.preview.clone();
+        let preview = &session.state.preview;
         // The chip keeps quiet while a change reel plays (its strip says
         // what plays) or Kerf is cutting the first cut (its card says so).
-        let chip_quiet = session.reel().is_some() || session.cutting();
+        let quiet = session.reel().is_some() || session.cutting();
+        let offer = preview_offer(preview, quiet);
+        if offer == PreviewOffer::default() {
+            return None;
+        }
         // Which version of its proposal plays, as the chip says it.
         let previewing = preview
             .proposal
             .as_deref()
             .map(|id| preview_chip_words(previewed_version(&session.state.snapshot.proposals, id)));
-        match preview.status.as_str() {
+        let renders = offer.renders;
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(theme::space::S6))
+            .min_w_0()
+            .flex_shrink(1.0)
             // Why the picture needs it rendered (what the live picture cannot
             // show yet), cut short before the button and whole in the tips.
-            "required" => {
-                let reason = preview
-                    .reason()
-                    .unwrap_or_else(|| editor_state::store::PREVIEW_REQUIRED.to_owned());
-                Some(
+            .when_some(offer.render, |row, reason| {
+                row.child(
                     div()
                         .flex()
                         .items_center()
@@ -161,40 +231,56 @@ impl StageView {
                                 .small()
                                 .icon(Icon::Sparkle)
                                 .tooltip(reason)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.session.update(cx, |session, _| {
-                                        session.preview(None);
+                                        session.preview(renders.as_deref());
                                     })
                                 })),
-                        )
-                        .into_any_element(),
+                        ),
                 )
-            }
+            })
+            .when_some(offer.unavailable, |row, message| {
+                row.child(ui::chip(message, theme::ink3()))
+            })
             // While it renders, its card over the picture says so, with Stop.
-            "ready" | "live" if preview.proposal.is_some() && !chip_quiet => Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(theme::space::S6))
-                    .child(ui::chip(previewing.unwrap_or_default(), theme::pos()))
-                    .child(
-                        ui::button("exit-preview", "Exit preview")
-                            .small()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.session.update(cx, |session, _| {
-                                    session.send(Command::PreviewExit);
-                                })
-                            })),
+            .when(offer.chip, |row| {
+                row.child(ui::chip(previewing.unwrap_or_default(), theme::pos()))
+            })
+            // Previewed live, Before|After shows the program as it is or what
+            // the proposal makes, at once.
+            .when_some(offer.sides, |row, side| {
+                let session = self.session.clone();
+                row.child(
+                    ui::segmented(
+                        "preview-sides",
+                        &[
+                            (PreviewSide::Committed, "Before"),
+                            (PreviewSide::Proposed, "After"),
+                        ],
+                        side,
+                        move |side, _, cx| {
+                            session.update(cx, |session, cx| {
+                                session.preview_side(side);
+                                cx.notify();
+                            })
+                        },
                     )
-                    .into_any_element(),
-            ),
-            "unavailable" => preview
-                .message
-                .clone()
-                .map(|message| ui::chip(message, theme::ink3()).into_any_element()),
-            _ => None,
-        }
+                    .tips(&["The program as it is", "What the proposal makes"]),
+                )
+            })
+            .when(offer.exit, |row| {
+                row.child(
+                    ui::button("exit-preview", "Exit preview")
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.session.update(cx, |session, _| {
+                                session.send(Command::PreviewExit);
+                            })
+                        })),
+                )
+            });
+        Some(row.into_any_element())
     }
 }
 
