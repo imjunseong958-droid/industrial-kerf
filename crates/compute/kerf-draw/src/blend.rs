@@ -565,13 +565,16 @@ mod tests {
 
     #[test]
     fn all_modes_stay_in_range() {
-        for m in Blend::ALL {
-            let mut d = Image::filled(4, 4, [0.3, 0.1, 0.7, 1.0]);
-            let s = Image::filled(4, 4, [0.4, 0.4, 0.1, 0.8]);
-            composite(&mut d, &s, 0.9, m);
-            for v in &d.px {
-                assert!(v.is_finite() && *v >= -1e-5 && *v <= 1.0001, "{m:?} {v}");
-            }
+        let backdrop = [0.3, 0.1, 0.7, 1.0];
+        let layer = Image::filled(4, 4, [0.4, 0.4, 0.1, 0.8]);
+        for mode in Blend::ALL {
+            let mut out = Image::filled(4, 4, backdrop);
+            composite(&mut out, &layer, 0.9, mode);
+            let stray = out
+                .px
+                .iter()
+                .find(|v| !(v.is_finite() && (-1e-5..=1.0001).contains(*v)));
+            assert!(stray.is_none(), "{mode:?} gave {stray:?}");
         }
     }
 

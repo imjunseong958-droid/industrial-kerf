@@ -657,37 +657,44 @@ impl Mul for Mat3 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn inverse_roundtrip() {
-        let m = Affine::motion(
-            Vec2::new(960.0, 540.0),
-            Vec2::new(1.5, 0.75),
-            33.0,
-            Vec2::new(100.0, 50.0),
-        );
-        let inv = m.inverse().unwrap();
-        let p = Vec2::new(12.0, -7.0);
-        let q = inv.apply(m.apply(p));
-        assert!((p - q).length() < 1e-9);
+    /// How far `there` lands from `here` once `forward` and then `back` move it.
+    fn round_trip_error(
+        forward: impl Fn(Vec2) -> Vec2,
+        back: impl Fn(Vec2) -> Vec2,
+        here: Vec2,
+    ) -> f64 {
+        (back(forward(here)) - here).length()
     }
 
-    fn close(a: Vec2, b: Vec2) -> bool {
-        (a - b).length() < 1e-9
+    #[test]
+    fn inverse_roundtrip() {
+        let motion = Affine::motion(vec2(960.0, 540.0), vec2(1.5, 0.75), 33.0, vec2(100.0, 50.0));
+        let undo = motion
+            .inverse()
+            .expect("a motion with nonzero scale inverts");
+        let error = round_trip_error(|v| motion.apply(v), |v| undo.apply(v), vec2(12.0, -7.0));
+        assert!(error < 1e-9, "round trip is off by {error}");
     }
 
     #[test]
     fn rotation_is_clockwise_on_screen() {
-        let p = Mat3::rotate_deg(90.0).apply(vec2(1.0, 0.0));
-        assert!(close(p, vec2(0.0, 1.0)));
+        // With y pointing down, a quarter turn takes +x to +y.
+        let turned = Mat3::rotate_deg(90.0).apply(vec2(1.0, 0.0));
+        assert!((turned - vec2(0.0, 1.0)).length() < 1e-9, "{turned:?}");
     }
 
     proptest::proptest! {
         #[test]
-        fn mat3_inverse(ax in -100.0f64..100.0, ay in -100.0f64..100.0, s in 10.0f64..400.0, r in -720.0f64..720.0) {
-            let m = Mat3::layer_2d(vec2(ax, ay), vec2(3.0, 4.0), vec2(s, s * 0.7), r);
-            let i = m.inverse().unwrap();
-            let p = vec2(17.0, 23.0);
-            proptest::prop_assert!((i.apply(m.apply(p)) - p).length() < 1e-6);
+        fn mat3_inverse(
+            ax in -100.0f64..100.0,
+            ay in -100.0f64..100.0,
+            size in 10.0f64..400.0,
+            turn in -720.0f64..720.0,
+        ) {
+            let layer = Mat3::layer_2d(vec2(ax, ay), vec2(3.0, 4.0), vec2(size, size * 0.7), turn);
+            let undo = layer.inverse().expect("a scaled layer inverts");
+            let error = round_trip_error(|v| layer.apply(v), |v| undo.apply(v), vec2(17.0, 23.0));
+            proptest::prop_assert!(error < 1e-6);
         }
     }
 
