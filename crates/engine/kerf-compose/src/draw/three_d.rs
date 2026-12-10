@@ -3665,9 +3665,38 @@ fn cover(far: &Layer, near: &Layer, (x, y): (usize, usize), (w, h): (usize, usiz
 /// as those that hide cover of the pixel in front of it: all that one nearer covers, but for a
 /// pixel the line where the two meet goes through, which they share, on either side of the line.
 /// `hard`, one with any that hides nearer is not drawn at all.
-pub(super) fn composite_by_depth(canvas: &mut Image, layers: &[Layer], hard: bool) {
+///
+/// That is all of it where what hides is opaque. Where it covers part of a pixel, or is partly
+/// clear, what is behind it shows through it, and is to be seen over what was under them both,
+/// not over what hides it, which `canvas` already has in it. `without` is that: what `canvas`
+/// would be with none of those that hide ever laid (the film "holdout matte"), and with it a
+/// pixel becomes
+///
+/// ```text
+/// canvas + (layer ⊕ without − without) · behind,   then   layer · ahead ⊕ canvas
+/// ```
+///
+/// where `⊕` is the layer's own blend and opacity, `ahead` is how much of the pixel the layer
+/// is before all that hide there, and `ahead + behind` is how much is seen of it past them, as
+/// above ([`seen_past`]). Each layer laid so goes over `without` too, for the next one behind
+/// what hides. This is how the pixel is defined, whatever the flat layers between do: it is the
+/// mix of the picture with what hides and the picture without it, by how much it covers, where
+/// those layers each take a pixel to a pixel linearly in its premultiplied color, and it is not
+/// said to be that mix for one that does not, or that moves pixels about.
+///
+/// One `without` has none of those that hide, so it is right only where those of them at a
+/// pixel are all before the layer or none is. Where they are mixed (two that hide and the layer
+/// between them, or two that each share the pixel with it) the layer is drawn as it is with no
+/// `without`, by as much less as they cover.
+pub(super) fn composite_by_depth(
+    canvas: &mut Image,
+    layers: &[Layer],
+    hard: bool,
+    without: Option<&Image>,
+) {
     let (w, h) = (canvas.w, canvas.h);
     let hiding = layers.iter().any(|layer| layer.hides);
+    let without = without.filter(|_| hiding && !hard);
     canvas
         .px
         .par_chunks_mut(w.max(1) * 4)
@@ -3690,6 +3719,11 @@ pub(super) fn composite_by_depth(canvas: &mut Image, layers: &[Layer], hard: boo
                         .unwrap_or(here.len());
                     here.insert(place, index);
                 }
+                // What is under those that hide, and the layers laid so far over it.
+                let mut under: Option<[f32; 4]> = without.map(|without| {
+                    let px = &without.px[at * 4..at * 4 + 4];
+                    [px[0], px[1], px[2], px[3]]
+                });
                 // The one drawn before, which is the one the next shares a pixel with.
                 let mut before: Option<usize> = None;
                 for (place, index) in here.iter().enumerate() {
@@ -3702,34 +3736,96 @@ pub(super) fn composite_by_depth(canvas: &mut Image, layers: &[Layer], hard: boo
                         Some(before) => cover(&layers[before], layer, (x, y), (w, h)),
                     };
                     before = Some(*index);
-                    let seen = match hiding {
+                    let SeenPast { seen, ahead } = match hiding {
                         true => seen_past(layers, &here, place, (x, y), (w, h), hard),
-                        false => 1.0,
+                        false => SeenPast::ALL,
                     };
+                    let picture = &layer.picture.px[at * 4..at * 4 + 4];
+                    // The layer over `pixel`, by `by` of what it is.
+                    let lay = |pixel: &mut [f32], by: f32| {
+                        if layer.clears {
+                            let left = 1.0 - (picture[3] * by).clamp(0.0, 1.0);
+                            for channel in pixel {
+                                *channel *= left;
+                            }
+                            return;
+                        }
+                        let source = [
+                            picture[0] * by,
+                            picture[1] * by,
+                            picture[2] * by,
+                            picture[3] * by,
+                        ];
+                        kerf_draw::blend::mix(pixel, source, x, y, layer.blend);
+                    };
+                    // As much of it as goes over the canvas as it is.
+                    let mut over_canvas = seen;
+                    if let Some(under) = &mut under {
+                        let mut with = *under;
+                        lay(&mut with, layer.opacity * shared);
+                        let behind = seen - ahead;
+                        if behind > 0.0 {
+                            for (channel, (with, under)) in row[x * 4..x * 4 + 4]
+                                .iter_mut()
+                                .zip(with.iter().zip(under.iter()))
+                            {
+                                *channel += (with - under) * behind;
+                            }
+                            over_canvas = ahead;
+                        }
+                        *under = with;
+                    }
                     let shared = match hard {
                         true if shared < 0.5 || seen <= 0.0 => continue,
                         true => 1.0,
-                        false => shared * seen,
+                        false => shared * over_canvas,
                     };
-                    let picture = &layer.picture.px[at * 4..at * 4 + 4];
-                    let by = layer.opacity * shared;
-                    if layer.clears {
-                        let left = 1.0 - (picture[3] * by).clamp(0.0, 1.0);
-                        for channel in &mut row[x * 4..x * 4 + 4] {
-                            *channel *= left;
-                        }
-                        continue;
-                    }
-                    let source = [
-                        picture[0] * by,
-                        picture[1] * by,
-                        picture[2] * by,
-                        picture[3] * by,
-                    ];
-                    kerf_draw::blend::mix(&mut row[x * 4..x * 4 + 4], source, x, y, layer.blend);
+                    lay(&mut row[x * 4..x * 4 + 4], layer.opacity * shared);
                 }
             }
         });
+}
+
+/// Whether among `layers` one that hides ([`Layer::hides`]) covers part of a pixel and no more,
+/// by its picture or its opacity, where a layer that does not hide is, to be seen through it:
+/// there, and only there, [`composite_by_depth`] has need of the canvas without those that hide.
+pub(super) fn seen_through(layers: &[Layer], (w, h): (usize, usize)) -> bool {
+    /// Nearer to none or to all of a pixel than this is none or all of it.
+    const WHOLE: f32 = 1e-4;
+    let (hiding, drawn): (Vec<&Layer>, Vec<&Layer>) = layers
+        .iter()
+        .filter(|layer| layer.opacity > 0.0)
+        .partition(|layer| layer.hides);
+    if hiding.is_empty() || drawn.is_empty() {
+        return false;
+    }
+    (0..h).into_par_iter().any(|y| {
+        (0..w).any(|x| {
+            let at = (y * w + x) * 4 + 3;
+            let there = |layer: &&Layer| layer.within.holds(x, y) && layer.picture.px[at] > 0.0;
+            hiding.iter().filter(|layer| there(layer)).any(|layer| {
+                let covers = (layer.picture.px[at] * layer.opacity).clamp(0.0, 1.0);
+                covers > WHOLE && covers < 1.0 - WHOLE
+            }) && drawn.iter().any(there)
+        })
+    })
+}
+
+/// How much of a pixel is seen of a layer past those that hide.
+struct SeenPast {
+    /// All that is seen of it: what each of them leaves.
+    seen: f32,
+    /// As much of that as is before every one of them, and goes over them. The rest is behind
+    /// one and seen through it. All of it, where one canvas without them cannot say what is
+    /// behind it ([`composite_by_depth`]).
+    ahead: f32,
+}
+
+impl SeenPast {
+    const ALL: Self = Self {
+        seen: 1.0,
+        ahead: 1.0,
+    };
 }
 
 /// How much of a pixel is seen of the one at `place` among `here`, the layers there far to near,
@@ -3743,10 +3839,13 @@ fn seen_past(
     (x, y): (usize, usize),
     size: (usize, usize),
     hard: bool,
-) -> f32 {
+) -> SeenPast {
     let layer = &layers[here[place]];
     let at = (y * size.0 + x) * 4 + 3;
     let mut seen = 1.0;
+    // Of those that hide and cover any of the pixel: how many, how much of the pixel is before
+    // them all, and whether each is before all of the layer.
+    let (mut hiders, mut clear, mut all_before) = (0, 1.0, true);
     for (other, index) in here.iter().enumerate() {
         let hider = &layers[*index];
         if !hider.hides {
@@ -3755,7 +3854,10 @@ fn seen_past(
         let nearer = other > place;
         if hard {
             if nearer {
-                return 0.0;
+                return SeenPast {
+                    seen: 0.0,
+                    ahead: 0.0,
+                };
             }
             continue;
         }
@@ -3763,9 +3865,21 @@ fn seen_past(
             true => cover(layer, hider, (x, y), size),
             false => 1.0 - cover(hider, layer, (x, y), size),
         };
-        seen *= 1.0 - (hider.picture.px[at] * hider.opacity).clamp(0.0, 1.0) * before;
+        let covers = (hider.picture.px[at] * hider.opacity).clamp(0.0, 1.0);
+        seen *= 1.0 - covers * before;
+        if covers > 0.0 {
+            hiders += 1;
+            clear *= 1.0 - before;
+            all_before &= before >= 1.0;
+        }
     }
-    seen
+    // One canvas without those that hide says what is behind them where there is one of them,
+    // or where the layer is behind them all.
+    let told = hiders == 1 || all_before;
+    SeenPast {
+        seen,
+        ahead: if told { clear } else { seen },
+    }
 }
 
 #[cfg(test)]

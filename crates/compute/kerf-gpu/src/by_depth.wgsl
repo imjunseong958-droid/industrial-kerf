@@ -15,6 +15,10 @@ struct Layer {
 @group(0) @binding(4) var depths: texture_2d<f32>;
 @group(0) @binding(5) var<storage, read> layers: array<Layer>;
 @group(0) @binding(6) var depth_out: texture_storage_2d<r32float, write>;
+// `src` as it would be with none of the layers that hide ever laid, read where `u.a.w` says
+// there is one: what is behind one of them and shows through it is seen over this, not over the
+// layer that hides it, which `src` has in it already (`three_d::composite_by_depth`).
+@group(0) @binding(7) var without: texture_2d<f32>;
 
 const SAME_DEPTH: f32 = 0.01;
 const MOST_LAYERS: u32 = 32u;
@@ -105,6 +109,12 @@ fn by_depth(@builtin(global_invocation_id) id: vec3<u32>) {
         held += 1u;
     }
     var out = textureLoad(src, vec2(x, y), 0);
+    // What is under those that hide, and the layers laid so far over it.
+    let held_out = u.a.w != 0u && u.a.x == 0u;
+    var under = vec4(0.0);
+    if held_out {
+        under = textureLoad(without, vec2(x, y), 0);
+    }
     var top_d = 1e30;
     // The one drawn before, which is the one the next shares a pixel with.
     var before = MOST_LAYERS;
@@ -122,6 +132,11 @@ fn by_depth(@builtin(global_invocation_id) id: vec3<u32>) {
         // it covers of the pixel in front of it. Hard, none of it is seen past one that is
         // nearer, and all of it past one that is farther.
         var seen = 1.0;
+        // Of those that hide and cover any of the pixel: how many, how much of the pixel is
+        // before them all, and whether each is before all of this one.
+        var hiders = 0u;
+        var clear = 1.0;
+        var all_before = true;
         for (var other = 0u; other < held; other++) {
             let hider = here[other];
             if layers[hider].hides == 0u {
@@ -142,18 +157,43 @@ fn by_depth(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             let ho = tile_origin(hider, size, cols);
             let alpha = textureLoad(aux, vec2(x + ho.x, y + ho.y), 0).a;
-            seen *= 1.0 - clamp(alpha * layers[hider].opacity, 0.0, 1.0) * front;
+            let covers = clamp(alpha * layers[hider].opacity, 0.0, 1.0);
+            seen *= 1.0 - covers * front;
+            if covers > 0.0 {
+                hiders += 1u;
+                clear *= 1.0 - front;
+                all_before = all_before && front >= 1.0;
+            }
         }
         if u.a.x != 0u {
             if shared_by < 0.5 || seen <= 0.0 {
                 continue;
             }
             shared_by = 1.0;
-        } else {
-            shared_by *= seen;
         }
         let o = tile_origin(index, size, cols);
         let color = textureLoad(aux, vec2(x + o.x, y + o.y), 0);
+        // As much of it as goes over the canvas as it is. The rest of what is seen of it is
+        // behind what hides and seen through it, over what is under them both, where one canvas
+        // without those that hide says what that is: where there is one of them, or it is
+        // behind them all.
+        var over_canvas = seen;
+        if held_out {
+            let laid = mix(under, color * (layers[index].opacity * shared_by), id.xy, layers[index].blend);
+            var ahead = seen;
+            if hiders == 1u || all_before {
+                ahead = clear;
+            }
+            let behind = seen - ahead;
+            if behind > 0.0 {
+                out += (laid - under) * behind;
+                over_canvas = ahead;
+            }
+            under = laid;
+        }
+        if u.a.x == 0u {
+            shared_by *= over_canvas;
+        }
         out = mix(out, color * (layers[index].opacity * shared_by), id.xy, layers[index].blend);
         top_d = depth_of(index, x, y, size, cols);
     }
