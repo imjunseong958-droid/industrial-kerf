@@ -547,11 +547,18 @@ impl<'a> Builder<'a> {
                 }
             }
         };
+        let text = match get("text")? {
+            Value::Text(text) => text,
+            _ => String::new(),
+        };
+        let spans_raw = match get("spans")? {
+            Value::Text(raw) => raw,
+            _ => String::new(),
+        };
+        let spans = parse_title_spans(&text, &spans_raw)
+            .map_err(|msg| unsupported(&clip.id, format!("invalid title `spans`: {msg}")))?;
         Ok(TitlePlan {
-            text: match get("text")? {
-                Value::Text(text) => text,
-                _ => String::new(),
-            },
+            text,
             font: match get("font")? {
                 Value::Text(font) if !font.trim().is_empty() => font,
                 _ => "sans-serif".to_owned(),
@@ -588,6 +595,7 @@ impl<'a> Builder<'a> {
                 Value::Text(features) => kerf_model::parse_features(&features).unwrap_or_default(),
                 _ => Vec::new(),
             },
+            spans,
             reveal: title_reveal(def, params),
         })
     }

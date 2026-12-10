@@ -81,7 +81,7 @@ const UNSEEN: &[&str] = &[".git", "target", "node_modules", "__pycache__"];
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RunInput {
-    /// Python source to save as `scripts/<name>.py` and run. `import kpy` (`Scene3D`, `Material`, `Project`, `World`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`; `kerf` alias also works) is available (`observe(op="catalog", help="python")`).
+    /// Python source to save as `scripts/<name>.py` and run. `import kpy` (`Scene3D`, `Material`, `Project`, `World`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`) is available (`observe(op="catalog", help="python")`).
     script: Option<String>,
     /// Instead of `script`: a `.py` file already in the project (relative path) to run.
     file: Option<String>,
@@ -98,7 +98,7 @@ struct RunInput {
 
 pub(super) fn metadata() -> (&'static str, Value, ToolAnnotations) {
     (
-        "Run a Python authoring script with the `kpy` SDK (alias `kerf`) in the project folder: procedural 3D `.glb` scenes (`Scene3D`), authored 4D scenes (`World`), math-computed filters/transitions (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), and atomic `tx` proposals (`Project.submit()` / `World.submit()`). Returns exit status, the end of stdout/stderr, and the files it `wrote`. Runs in `auto` mode; otherwise nothing is written and the user is asked (`asked`). See `observe` `catalog` `help: \"python\"`.",
+        "Run a Python authoring script with the `kpy` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), authored 4D scenes (`World`), math-computed filters/transitions (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), and atomic `tx` proposals (`Project.submit()` / `World.submit()`). Returns exit status, the end of stdout/stderr, and the files it `wrote`. Runs in `auto` mode; otherwise nothing is written and the user is asked (`asked`). See `observe` `catalog` `help: \"python\"`.",
         input_schema::<RunInput>(),
         ToolAnnotations {
             read_only_hint: Some(false),
@@ -624,10 +624,9 @@ fn checkout() -> Option<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3)
 }
 
-/// The `kpy` Python package and its backward-compatible `kerf` alias, carried in the program:
-/// an installed Kerf has no checkout beside it, and a package no installer remembered to copy is
-/// one a script cannot import. A test holds this list to the files of `sdk/python/kpy` and
-/// `sdk/python/kerf`.
+/// The `kpy` Python package, carried in the program: an installed Kerf has no checkout beside
+/// it, and a package no installer remembered to copy is one a script cannot import. A test holds
+/// this list to the files of `sdk/python/kpy`.
 const SDK_FILES: &[(&str, &str)] = &[
     (
         "kpy/__init__.py",
@@ -669,51 +668,11 @@ const SDK_FILES: &[(&str, &str)] = &[
         "kpy/world.py",
         include_str!("../../../../sdk/python/kpy/world.py"),
     ),
-    (
-        "kerf/__init__.py",
-        include_str!("../../../../sdk/python/kerf/__init__.py"),
-    ),
-    (
-        "kerf/_kernel_catalog.py",
-        include_str!("../../../../sdk/python/kerf/_kernel_catalog.py"),
-    ),
-    (
-        "kerf/contract.py",
-        include_str!("../../../../sdk/python/kerf/contract.py"),
-    ),
-    (
-        "kerf/glb.py",
-        include_str!("../../../../sdk/python/kerf/glb.py"),
-    ),
-    (
-        "kerf/kernel.py",
-        include_str!("../../../../sdk/python/kerf/kernel.py"),
-    ),
-    (
-        "kerf/posterior.py",
-        include_str!("../../../../sdk/python/kerf/posterior.py"),
-    ),
-    (
-        "kerf/project.py",
-        include_str!("../../../../sdk/python/kerf/project.py"),
-    ),
-    (
-        "kerf/solve.py",
-        include_str!("../../../../sdk/python/kerf/solve.py"),
-    ),
-    (
-        "kerf/vision.py",
-        include_str!("../../../../sdk/python/kerf/vision.py"),
-    ),
-    (
-        "kerf/world.py",
-        include_str!("../../../../sdk/python/kerf/world.py"),
-    ),
 ];
 
-/// The folder in `cache` that holds the carried packages (`kpy` and `kerf`), written there once
-/// for each version of them: the folder is named by what the files hold, so a newer Kerf writes
-/// its own and an older one still running keeps the one it reads.
+/// The folder in `cache` that holds the carried `kpy` package, written there once for each
+/// version of it: the folder is named by what the files hold, so a newer Kerf writes its own
+/// and an older one still running keeps the one it reads.
 fn carried_sdk_in(cache: &Path) -> Option<PathBuf> {
     let mut hash = Sha256::new();
     for (rel, source) in SDK_FILES {
@@ -908,7 +867,7 @@ mod tests {
     use super::*;
 
     /// An installed Kerf has only what the program carries: it is the whole of
-    /// `sdk/python/kpy` and `sdk/python/kerf`, file for file, so a module added there is carried too.
+    /// `sdk/python/kpy`, file for file, so a module added there is carried too.
     #[test]
     fn the_program_carries_the_whole_python_package() {
         let cache = tempfile::tempdir().expect("a folder");
@@ -924,11 +883,8 @@ mod tests {
                 })
                 .collect()
         };
-        let sdk_root = checkout().expect("the checkout").join("sdk/python");
-        let source_kpy = sdk_root.join("kpy");
-        let source_kerf = sdk_root.join("kerf");
+        let source_kpy = checkout().expect("the checkout").join("sdk/python/kpy");
         assert_eq!(read(&carried.join("kpy")), read(&source_kpy));
-        assert_eq!(read(&carried.join("kerf")), read(&source_kerf));
         // A module changed in the cache is put back as carried, whoever asks and however
         // many at once, and nothing of the writing is left beside it.
         let module = carried.join("kpy/glb.py");
@@ -944,7 +900,6 @@ mod tests {
             assert_eq!(one.join().expect("it answers"), Some(carried.clone()));
         }
         assert_eq!(read(&carried.join("kpy")), read(&source_kpy));
-        assert_eq!(read(&carried.join("kerf")), read(&source_kerf));
         let beside: Vec<_> = fs::read_dir(cache.path().join("python-sdk"))
             .expect("the cache")
             .map(|entry| entry.expect("an entry").path())

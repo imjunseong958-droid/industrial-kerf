@@ -1185,6 +1185,8 @@ class Sequence:
         **props: Any,
     ) -> ClipRef:
         p = {"text": str(text), **props}
+        if "spans" in p and isinstance(p["spans"], (list, tuple)):
+            p["spans"] = json.dumps(list(p["spans"]), separators=(",", ":"))
         return self._place(id or self._next_id("txt"), "gen=title@1", at, dur, track, props=p)
 
     def pill_subtitle(

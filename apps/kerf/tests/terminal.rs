@@ -2518,7 +2518,7 @@ fn kerf_run_executes_python_sdk_pbr_scene() {
     std::fs::write(
         &script,
         r##"import json, os, sys
-import kerf
+import kpy
 
 out_png = sys.argv[1]
 proj_dir = sys.argv[2]
@@ -2531,18 +2531,18 @@ except ImportError:
     has_vision_deps = False
 
 # 1. Build procedural PBR .glb (pure Python stdlib + optional procedural wood texture).
-scene = kerf.Scene3D("demo")
-floor_tex = kerf.tex_wood(128, 128, planks=6) if has_vision_deps else None
-floor_mat = kerf.Material(color="#c99254" if floor_tex is None else "#ffffff", roughness=0.32, metallic=0.0, texture=floor_tex)
-chrome = kerf.Material(color="#d8e4f0", roughness=0.12, metallic=0.95)
-neon = kerf.Material(color="#101018", roughness=0.5, emissive="#00f0ff", emissive_strength=2.0)
+scene = kpy.Scene3D("demo")
+floor_tex = kpy.tex_wood(128, 128, planks=6) if has_vision_deps else None
+floor_mat = kpy.Material(color="#c99254" if floor_tex is None else "#ffffff", roughness=0.32, metallic=0.0, texture=floor_tex)
+chrome = kpy.Material(color="#d8e4f0", roughness=0.12, metallic=0.95)
+neon = kpy.Material(color="#101018", roughness=0.5, emissive="#00f0ff", emissive_strength=2.0)
 scene.plane(width=3.0, depth=3.0, pos=(0.0, -0.5, 0.0), mat=floor_mat, name="floor")
 scene.sphere(radius=0.35, pos=(0.0, -0.15, 0.0), mat=chrome, name="ball")
 scene.beveled_box(size=(1.6, 0.08, 0.08), bevel=0.015, pos=(0.0, 0.55, -0.4), mat=neon, name="bar")
 glb_path = scene.save(os.path.join(proj_dir, "scene.glb"))
 
 # 2. Compile canonical .kerf project (including transition & light rig), check, and render.
-proj = kerf.Project("PySdkTest", dir=proj_dir, rate=24, size=(320, 180))
+proj = kpy.Project("PySdkTest", dir=proj_dir, rate=24, size=(320, 180))
 seq = proj.sequence("main")
 bg1 = seq.shape("bg1", width=2.2, height=1.1, fill="#161b2a", track="V1", at="0f", dur="12f")
 bg2 = seq.shape("bg2", width=2.2, height=1.1, fill="#1e2438", track="V1", at="12f", dur="12f")
@@ -2955,27 +2955,27 @@ fn kerf_run_authored_world_poses_saves_and_reloads() {
         &script,
         r##"import json, math, os, sys
 from pathlib import Path
-import kerf
+import kpy
 
 out_dir = Path(sys.argv[1])
 
 # 1. Pure-Python SE(3) Lie group + CameraKey exact inverse + World persistence checks.
-pose = kerf.SE3.from_kerf_euler_deg(12.5, -24.0, 8.0, (0.3, -0.2, 0.45))
+pose = kpy.SE3.from_kerf_euler_deg(12.5, -24.0, 8.0, (0.3, -0.2, 0.45))
 omega, vel = pose.log()
-rebuilt = kerf.SE3.exp(omega, vel)
+rebuilt = kpy.SE3.exp(omega, vel)
 for r in range(3):
     for c in range(3):
         assert abs(pose.R[r][c] - rebuilt.R[r][c]) < 1e-9
 for a in range(3):
     assert abs(pose.t[a] - rebuilt.t[a]) < 1e-9
 
-cam = kerf.CameraKey(x=0.1, y=-0.05, z=0.2, pan=15.0, tilt=-8.0, roll=4.0, fov=46.0)
+cam = kpy.CameraKey(x=0.1, y=-0.05, z=0.2, pan=15.0, tilt=-8.0, roll=4.0, fov=46.0)
 p_w = cam.unproject(0.73, 0.29, 1.8, 16.0 / 9.0)
 u2, v2, d2 = cam.project(p_w, 16.0 / 9.0)
 assert abs(u2 - 0.73) < 1e-9 and abs(v2 - 0.29) < 1e-9 and abs(d2 - 1.8) < 1e-9
 
 # Verify off-origin `set_pose` matches `effective_pose_at` algebraically (no translation drift).
-off_obj = kerf.WorldObject(id="off_box", kind="python_3d", mid_world=(0.25, -0.1, 1.5))
+off_obj = kpy.WorldObject(id="off_box", kind="python_3d", mid_world=(0.25, -0.1, 1.5))
 off_obj.set_pose(0.0, 0.0, 1.5, ry=90.0)
 eff_p = off_obj.effective_pose_at(0.0)
 assert max(abs(eff_p.t[0] - 0.0), abs(eff_p.t[1] - 0.0), abs(eff_p.t[2] - 1.5)) < 1e-9, eff_p.t
@@ -2984,24 +2984,24 @@ assert abs(ry_e - 90.0) < 1e-6, (rx_e, ry_e, rz_e)
 
 # Verify unsafe path-traversal object IDs are rejected.
 try:
-    kerf.WorldObject(id="../escape", kind="python_3d")
+    kpy.WorldObject(id="../escape", kind="python_3d")
     raise AssertionError("expected ValueError for traversal id")
 except ValueError:
     pass
 
 metrics = {"ok": True}
-world = kerf.World(size=(320, 180), fps=30.0, duration_s=1.0, out_dir=out_dir / "w")
+world = kpy.World(size=(320, 180), fps=30.0, duration_s=1.0, out_dir=out_dir / "w")
 
 # Scene3D + Orbit + PBR Relight + Save/Load + <4KB Matrix Sheet.
-prop = kerf.Scene3D("prop")
-prop.box(size=(0.3, 0.6, 0.3), mat=kerf.Material(color="#dde6f2", roughness=0.3, metallic=0.5))
+prop = kpy.Scene3D("prop")
+prop.box(size=(0.3, 0.6, 0.3), mat=kpy.Material(color="#dde6f2", roughness=0.3, metallic=0.5))
 world.add_scene3d("prop_0", prop, pos=(-0.4, 0.0, 0.0), height=0.45)
 world.camera.compose_delta(orbit_yaw=12.0, dolly=-0.1)
 world.relight("neon", shadow=0.4)
 world.save(out_dir / "saved")
 sheet_bytes = len(json.dumps(world.matrix_sheet(), separators=(",", ":")).encode("utf-8"))
 assert sheet_bytes < 4096, f"matrix_sheet too large: {sheet_bytes}"
-reloaded = kerf.World.load(out_dir / "saved")
+reloaded = kpy.World.load(out_dir / "saved")
 assert reloaded.to_project("Reloaded").check()["ok"] is True
 metrics.update({"sheet_bytes": sheet_bytes})
 
@@ -3102,17 +3102,17 @@ fn python_sdk_stages_non_destructive_proposals_and_reconciles_live_clips_in_plac
         r##"
 import json, os, sys
 from pathlib import Path
-import kerf
+import kpy
 
 proj_dir = Path(sys.argv[1])
 assert os.environ.get("KERFD_BIN"), "kerf run --kerfd must forward KERFD_BIN"
 
-scene = kerf.Scene3D("cube")
-scene.box(size=(0.6, 0.6, 0.6), mat=kerf.Material(color="#e05030"))
+scene = kpy.Scene3D("cube")
+scene.box(size=(0.6, 0.6, 0.6), mat=kpy.Material(color="#e05030"))
 glb_path = proj_dir / "assets" / "cube.glb"
 scene.save(glb_path)
 
-proj = kerf.Project("UserEdit", dir=proj_dir, rate=24, size=(320, 180))
+proj = kpy.Project("UserEdit", dir=proj_dir, rate=24, size=(320, 180))
 seq = proj.sequence("s1", rate=24, size=(320, 180))
 cube = seq.mesh("cube1", file="assets/cube.glb", track="V_3d", at="0f", dur="48f", y=0.1, z=2.0)
 cube.fx("kernel.fx@1", mix=0.8)
@@ -3153,7 +3153,7 @@ assert "y=0.15" in doc_after_v2
 assert "clip user_bg" in doc_after_v2 and "Keep Me" in doc_after_v2
 
 # 6. 4D World.stage_proposal() onto existing sequence preserves user V1 via W* tracks.
-world = kerf.World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=proj_dir)
+world = kpy.World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=proj_dir)
 world.add_scene3d("wprop", scene, pos=(0.2, 0.0, 2.2), height=0.4)
 pw = world.stage_proposal(proj_dir, sequence="s1", author="python-world")
 assert pw["ok"] is True and pw["author"] == "python-world"

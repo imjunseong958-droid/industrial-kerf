@@ -1,5 +1,6 @@
-"""Tests for the canonical `kpy` Python SDK, backward-compatible `kerf` alias,
-5+2 Sequence/Project builders, `kpy.solve`, `kpy.posterior`, and atomic `World.submit()`.
+"""Tests for the unified `kpy` Python SDK:
+5+2 Sequence/Project builders, `kpy.solve`, `kpy.posterior`, `Kernel.lut`, rich title spans,
+and atomic `World.submit()`.
 """
 
 from __future__ import annotations
@@ -11,12 +12,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import kerf
-import kerf.kernel as kerf_kernel_mod
-import kerf.posterior as kerf_posterior_mod
-import kerf.project as kerf_project_mod
-import kerf.solve as kerf_solve_mod
-import kerf.world as kerf_world_mod
 import kpy
 from kpy import (
     BLEND_MODES,
@@ -43,24 +38,19 @@ def _find_repo_bin(name: str) -> Path | None:
     return None
 
 
-class KpyCompatAndSurfaceTests(unittest.TestCase):
-    def test_kpy_and_kerf_alias_share_exact_modules_and_types(self) -> None:
-        self.assertIs(kerf.Project, kpy.Project)
-        self.assertIs(kerf.World, kpy.World)
-        self.assertIs(kerf.Scene3D, kpy.Scene3D)
-        self.assertIs(kerf.Kernel, kpy.Kernel)
-        self.assertIs(kerf.KerfError, kpy.KerfError)
-        self.assertIs(kerf.BLEND_MODES, kpy.BLEND_MODES)
-        self.assertIs(kerf_project_mod, kpy.project)
-        self.assertIs(kerf_world_mod, kpy.world)
-        self.assertIs(kerf_kernel_mod, kpy.kernel)
-        self.assertIs(kerf_solve_mod, kpy.solve)
-        self.assertIs(kerf_posterior_mod, kpy.posterior)
+class KpySurfaceTests(unittest.TestCase):
+    def test_kpy_surface_exports_and_27_blend_modes(self) -> None:
+        self.assertIs(kpy.Project, Project)
+        self.assertIs(kpy.World, World)
+        self.assertIs(kpy.Scene3D, Scene3D)
+        self.assertIs(kpy.Kernel, Kernel)
+        self.assertTrue(hasattr(kpy, "solve"))
+        self.assertTrue(hasattr(kpy, "posterior"))
         self.assertEqual(len(BLEND_MODES), 27)
         self.assertIn("vivid-light", BLEND_MODES)
         self.assertIn("luminosity", BLEND_MODES)
 
-    def test_track_matte_kernel_constructors(self) -> None:
+    def test_track_matte_and_lut_kernel_constructors(self) -> None:
         k_luma = Kernel.track_luma("V4", low=0.1, high=0.9, invert=True)
         self.assertEqual(k_luma.params["stdlib"], "matte.track_luma")
         self.assertEqual(k_luma.params["aux"], "V4")
@@ -70,6 +60,12 @@ class KpyCompatAndSurfaceTests(unittest.TestCase):
         self.assertEqual(k_alpha.params["stdlib"], "matte.track_alpha")
         self.assertEqual(k_alpha.params["aux"], "V5")
         self.assertEqual(k_alpha.params["p2"], 0.0)
+
+        k_lut = Kernel.lut("looks/film.cube", mix=0.75, linear=True)
+        self.assertEqual(k_lut.params["op"], "lut")
+        self.assertEqual(k_lut.params["file"], "looks/film.cube")
+        self.assertEqual(k_lut.params["p0"], 1.0)
+        self.assertEqual(k_lut.params["mix"], 0.75)
 
 
 class KpyEngineIntegrationTests(unittest.TestCase):

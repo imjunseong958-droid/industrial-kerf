@@ -1,5 +1,5 @@
-# The `kpy` package (with backward-compatible `kerf` alias) as Python's tools know it.
-# A Kerf binary carries both packages itself and puts them on a script's PYTHONPATH, so
+# The `kpy` package as Python's tools know it.
+# A Kerf binary carries `kpy` itself and puts it on a script's PYTHONPATH, so
 # nothing need be installed to use `import kpy`; this is for editor completion and
 # `pip install -e sdk/python` in a checkout.
 [build-system]
@@ -17,7 +17,7 @@ dynamic = ["version"]
 world = ["numpy", "pillow"]
 
 [tool.setuptools]
-packages = ["kpy", "kerf"]
+packages = ["kpy"]
 
 [tool.setuptools.dynamic]
 version = { attr = "kpy.contract.__version__" }

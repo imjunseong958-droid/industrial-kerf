@@ -1,4 +1,4 @@
-"""`kerf.world`: a saved 4D World is `project.kerf` plus content-addressed `.glb` files.
+"""`kpy.world`: a saved 4D World is `project.kerf` plus content-addressed `.glb` files.
 
 Run with `python -m unittest discover -s python/tests -t python`. Tests that render, check or
 stage need the `kerf` binary (`KERF_BIN`, or the one the SDK finds) and for proposals `kerfd`
@@ -27,10 +27,10 @@ import warnings
 from pathlib import Path
 from unittest import mock
 
-import kerf
-import kerf.world as kw
-from kerf import SE3, CameraKey, Scene3D, World, WorldCamera, WorldObject
-from kerf.project import _find_kerf_bin
+import kpy
+import kpy.world as kw
+from kpy import SE3, CameraKey, Scene3D, World, WorldCamera, WorldObject
+from kpy.project import _find_kerf_bin
 
 try:
     import numpy as np
@@ -173,7 +173,7 @@ def skinned(joints: int = 3) -> Scene3D:
         weights=[(1.0, 0.0, 0.0, 0.0)] * len(positions),
         joint_anchors=anchors,
         joint_names=[f"handle_{k}_x" for k in range(joints)],
-        mat=kerf.Material(color="#d04030"),
+        mat=kpy.Material(color="#d04030"),
     )
     return scene
 
@@ -1606,7 +1606,7 @@ class WithKerf(WorldCase):
         )
         # What the engine keeps of the clip, it keeps in this test's folder.
         with mock.patch.dict(os.environ, {"KERF_PROJECT_DIR": str(self.tmp)}):
-            read = kerf.analyze_video_beats_and_cuts(clip, flash_luma=228.0)
+            read = kpy.analyze_video_beats_and_cuts(clip, flash_luma=228.0)
             said = json.loads(self.kerf("index", str(clip), "--flash-luma", "228"))
         for ours, theirs in (("cuts_s", "cuts"), ("flashes_s", "flashes"), ("onsets_s", "onsets"), ("beats_s", "beats")):
             self.assertEqual(read[ours], [round(t, 3) for t in said[theirs]], ours)
@@ -1628,7 +1628,7 @@ class WithKerf(WorldCase):
         self.need_kerf()
         if Image is None:
             self.skipTest("Pillow is not installed: a frame cannot be read")
-        from kerf import Material
+        from kpy import Material
 
         g = (0.9, 0.7, 0.3)
         red = Material(color="#ff0000", unlit=True)
@@ -1710,7 +1710,7 @@ class WithKerf(WorldCase):
         self.need_kerf()
         if Image is None:
             self.skipTest("Pillow is not installed: a frame cannot be read")
-        from kerf import Material, read_glb
+        from kpy import Material, read_glb
 
         g = (0.9, 0.7, 0.3)
         red = Material(color="#ff0000", unlit=True)
@@ -1813,7 +1813,7 @@ class WithKerf(WorldCase):
         self.need_kerf()
         if Image is None:
             self.skipTest("Pillow is not installed: a frame cannot be read")
-        from kerf import Material, read_glb
+        from kpy import Material, read_glb
 
         def strips_and_fans(path: Path) -> Path:
             m = RawGltf()
@@ -2089,7 +2089,7 @@ class WithKerf(WorldCase):
             for preset in ("studio", "dramatic", "sunset", "neon", "daylight"):
                 with self.subTest(size=size, preset=preset):
                     rig_dir = self.tmp / f"rig_{size[0]}_{preset}"
-                    proj = kerf.Project("rig", dir=rig_dir, size=size)
+                    proj = kpy.Project("rig", dir=rig_dir, size=size)
                     seq = proj.sequence("main")
                     seq.camera("cam")
                     seq.light_rig(preset, prefix="relight", shadow=0.4)
@@ -2194,8 +2194,8 @@ class WithKerf(WorldCase):
         and named `bg_shell...` is a shell either way, as before roles."""
         self.need_kerf()
 
-        def build(folder: Path) -> kerf.Project:
-            proj = kerf.Project("roles", dir=folder, size=(320, 180))
+        def build(folder: Path) -> kpy.Project:
+            proj = kpy.Project("roles", dir=folder, size=(320, 180))
             seq = proj.sequence("main")
             seq.mesh("bg_shell_room", kind="room", height=4.0, z=2.0, track="V1")
             seq.mesh("prop", kind="box", height=0.5, z=1.0, track="V2")
@@ -2204,7 +2204,7 @@ class WithKerf(WorldCase):
             return proj
 
         def roles(doc: Path) -> dict[str, str]:
-            view = kerf.read_project(doc)
+            view = kpy.read_project(doc)
             return {
                 clip["id"]: clip.get("role", "foreground")
                 for seq in view["sequences"]
@@ -2295,7 +2295,7 @@ class WithKerf(WorldCase):
         self.assertFalse((self.tmp / "w" / "project.kerf").exists())
 
         script.write_text("use main\nset cam x=9\nset nobody x=1\n", encoding="utf-8")
-        with self.assertRaisesRegex(kerf.KerfError, "nobody"):
+        with self.assertRaisesRegex(kpy.KerfError, "nobody"):
             w.sync_from_project(script)
         self.assertEqual([k.x for k in w.camera.keys], [0.0, 3.0])
 
@@ -2463,7 +2463,7 @@ class WithKerf(WorldCase):
             }
 
         def project(rate, times):
-            made = kerf.Project("p", rate=rate, size=(320, 180))
+            made = kpy.Project("p", rate=rate, size=(320, 180))
             seq = made.sequence("main")
             seq.track("V1")
             for n, (at, dur) in enumerate(times):
@@ -2588,7 +2588,7 @@ class WithKerf(WorldCase):
         kerf_bin = self.need_kerf()
         root = self.tmp / "bundle-flags"
         root.mkdir(parents=True, exist_ok=True)
-        proj = kerf.Project("BundleFlags", dir=root, rate=24, size=(160, 90))
+        proj = kpy.Project("BundleFlags", dir=root, rate=24, size=(160, 90))
         seq = proj.sequence("main", rate=24, size=(160, 90))
         seq.shape("bg1", track="V1", at=0.0, dur="12f", width=1.0, height=1.0, fill="#223344")
         seq.mesh("b1", kind="box", track="V2", at=0.0, dur="12f", z=2.0)
@@ -2621,12 +2621,12 @@ class WithKerf(WorldCase):
 
 class EngineContract(WorldCase):
     def test_the_kerf_found_speaks_what_this_package_was_written_against(self) -> None:
-        said = kerf.engine_contract(self.need_kerf())
-        self.assertEqual(said["kerf"], kerf.__version__)
-        self.assertEqual(said["cli"], kerf.CLI_CONTRACT)
-        for schema in kerf.contract.SCHEMAS:
+        said = kpy.engine_contract(self.need_kerf())
+        self.assertEqual(said["kerf"], kpy.__version__)
+        self.assertEqual(said["cli"], kpy.CLI_CONTRACT)
+        for schema in kpy.contract.SCHEMAS:
             self.assertIn(schema, said["schemas"])
-        for feature in kerf.contract.REQUIRES:
+        for feature in kpy.contract.REQUIRES:
             self.assertIn(feature, said["features"])
 
     @unittest.skipIf(os.name == "nt", "the stand-in `kerf` is a script with a `#!` line")
@@ -2638,17 +2638,17 @@ class EngineContract(WorldCase):
         (self.tmp / "project.kerf").write_text('kerf 1\nproject name="p"\n')
         theirs = {
             "kerf": "9.9.9",
-            "cli": kerf.CLI_CONTRACT,
+            "cli": kpy.CLI_CONTRACT,
             "ipc": 1,
             "mcp": "x",
-            "schemas": list(kerf.contract.SCHEMAS),
-            "features": list(kerf.contract.REQUIRES),
+            "schemas": list(kpy.contract.SCHEMAS),
+            "features": list(kpy.contract.REQUIRES),
         }
         for name, said, expected, refusal in (
-            ("newer", {**theirs, "cli": kerf.CLI_CONTRACT + 1}, "command contract", kerf.ContractMismatch),
-            ("lacking", {**theirs, "schemas": ["kerf.world.v2"]}, "kerf.world.sheet.v1", kerf.ContractMismatch),
-            ("early", {**theirs, "features": ["errors-json"]}, "proposals-json", kerf.ContractMismatch),
-            ("older", None, "older than this SDK", kerf.EngineUnavailable),
+            ("newer", {**theirs, "cli": kpy.CLI_CONTRACT + 1}, "command contract", kpy.ContractMismatch),
+            ("lacking", {**theirs, "schemas": ["kerf.world.v2"]}, "kerf.world.sheet.v1", kpy.ContractMismatch),
+            ("early", {**theirs, "features": ["errors-json"]}, "proposals-json", kpy.ContractMismatch),
+            ("older", None, "older than this SDK", kpy.EngineUnavailable),
         ):
             stand_in = self.tmp / f"kerf_{name}"
             answer = "sys.exit(2)" if said is None else f"print({json.dumps(json.dumps(said))})"
@@ -2660,7 +2660,7 @@ class EngineContract(WorldCase):
             stand_in.chmod(0o755)
             with mock.patch.dict(os.environ, {"KERF_BIN": str(stand_in)}):
                 with self.assertRaises(refusal) as refused:
-                    kerf.read_project(self.tmp)
+                    kpy.read_project(self.tmp)
             self.assertIn(expected, str(refused.exception), name)
             self.assertIn(str(stand_in), str(refused.exception), name)
         self.assertFalse(ran.exists())
@@ -2679,7 +2679,7 @@ class EngineContract(WorldCase):
         w = World(size=(320, 180), fps=24.0, duration_s=1.0, out_dir=self.tmp)
         before = [(k.t, k.x) for k in w.camera.keys]
         with mock.patch.dict(os.environ, {"KERF_BIN": str(stand_in)}):
-            with self.assertRaises(kerf.EngineUnavailable):
+            with self.assertRaises(kpy.EngineUnavailable):
                 w.sync_from_project(self.tmp)
         self.assertEqual([(k.t, k.x) for k in w.camera.keys], before)
 
@@ -2690,12 +2690,12 @@ class CodedFailures(WorldCase):
         goes by it: with no kerfd to start, the edit is applied to the document itself, and
         without the fallback that same failure is raised, said to be the engine out of reach."""
         self.need_kerf()
-        project = kerf.Project("coded", dir=self.tmp)
+        project = kpy.Project("coded", dir=self.tmp)
         sequence = project.sequence("s1", rate=24, size=(320, 180))
         sequence.shape("mark", dur="12f", width=0.2, height=0.2, fill="#30d060")
         no_kerfd = str(self.tmp / "no-kerfd")
 
-        with self.assertRaises(kerf.KerfError) as refused:
+        with self.assertRaises(kpy.KerfError) as refused:
             project.stage_proposal(kerfd=no_kerfd)
         self.assertEqual(refused.exception.code, "RUNTIME_UNAVAILABLE")
         self.assertTrue(refused.exception.engine_unreachable)
@@ -2706,7 +2706,7 @@ class CodedFailures(WorldCase):
         self.assertIn("clip mark", (self.tmp / "project.kerf").read_text(encoding="utf-8"))
 
         # A failure that is the document's own, not the engine being away: its code says so.
-        with self.assertRaises(kerf.KerfError) as failed:
+        with self.assertRaises(kpy.KerfError) as failed:
             project._run_kerf(["inspect", str(self.tmp / "none.kerf"), "--at", "0"])
         self.assertEqual(failed.exception.code, "FAILED")
         self.assertFalse(failed.exception.engine_unreachable)
@@ -2719,7 +2719,7 @@ class ReadProject(WorldCase):
         `read_project` gives back as data, in the engine's whole frames."""
         self.need_kerf()
         rnd = random.Random(7)
-        project = kerf.Project("read", dir=self.tmp)
+        project = kpy.Project("read", dir=self.tmp)
         seq = project.sequence("main", rate=24, size=(320, 180))
         wrote = {}
         at = 0
@@ -2730,15 +2730,15 @@ class ReadProject(WorldCase):
             at += dur
         project.save()
         for source in (self.tmp, self.tmp / "project.kerf"):
-            (main,) = kerf.read_project(source)["sequences"]
+            (main,) = kpy.read_project(source)["sequences"]
             self.assertEqual((main["width"], main["height"], main["fps"]), (320, 180, 24.0))
             read = {clip["id"]: (clip["startFrame"], clip["durationFrames"]) for track in main["tracks"] for clip in track["clips"]}
             self.assertEqual(read, wrote)
         (self.tmp / "project.kerf").write_text("kerf 1\nnot a document\n", encoding="utf-8")
-        with self.assertRaises(kerf.DocumentError):
-            kerf.read_project(self.tmp)
+        with self.assertRaises(kpy.DocumentError):
+            kpy.read_project(self.tmp)
         with self.assertRaises(FileNotFoundError):
-            kerf.read_project(self.tmp / "nowhere")
+            kpy.read_project(self.tmp / "nowhere")
 
 class SavedAsWritten(WorldCase):
     def test_saving_says_what_the_engine_would_refuse(self):
@@ -2746,7 +2746,7 @@ class SavedAsWritten(WorldCase):
         only found when the document is drawn. Saving says so then and there, and says nothing
         of a document the engine takes."""
         self.need_kerf()
-        project = kerf.Project("said", dir=self.tmp)
+        project = kpy.Project("said", dir=self.tmp)
         sequence = project.sequence("s1", rate=24, size=(320, 180))
         sequence.shape("mark", dur="12f", width=0.2, height=0.2, fill="#30d060")
         with warnings.catch_warnings():
@@ -2841,7 +2841,7 @@ class PoseNumbers(unittest.TestCase):
                 self.assertTrue(_pose_close(pose, back, self.TIGHT))
 
     def test_kernel_code_prop_is_always_quoted(self):
-        from kerf.project import _fmt_value
+        from kpy.project import _fmt_value
 
         self.assertEqual(_fmt_value("(color * 2.0)", key="code"), '"(color * 2.0)"')
         self.assertEqual(_fmt_value("optics.depth_fog", key="stdlib"), "optics.depth_fog")
@@ -2888,8 +2888,8 @@ class WorldUnits(unittest.TestCase):
                     self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(key.unproject(u, v, ahead, aspect), p)))
 
     def test_gltf_axes_turn_into_the_worlds_by_half_a_turn_that_is_its_own_inverse(self):
-        from kerf import gltf_to_world, world_to_gltf
-        from kerf.glb import gltf_quat_to_world, world_quat_to_gltf
+        from kpy import gltf_to_world, world_to_gltf
+        from kpy.glb import gltf_quat_to_world, world_quat_to_gltf
 
         x, y, z = (gltf_to_world(axis) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1)))
         # glTF's up is the world's up (`-Y`), its toward-the-viewer the world's toward (`-Z`), and
@@ -2928,7 +2928,7 @@ class WorldUnits(unittest.TestCase):
 
 class KernelAuthoringTests(unittest.TestCase):
     def test_stdlib_catalog_constants_cover_all_34_unique_ids(self):
-        from kerf import STDLIB_ALL, STDLIB_EFFECTS, STDLIB_FX, STDLIB_OPTICS, STDLIB_TRANSITIONS
+        from kpy import STDLIB_ALL, STDLIB_EFFECTS, STDLIB_FX, STDLIB_OPTICS, STDLIB_TRANSITIONS
 
         self.assertEqual(len(STDLIB_ALL), 34)
         self.assertEqual(len(set(STDLIB_ALL)), 34)
@@ -2936,7 +2936,7 @@ class KernelAuthoringTests(unittest.TestCase):
         self.assertEqual(STDLIB_ALL, STDLIB_FX + STDLIB_TRANSITIONS)
 
     def test_kernel_and_transition_builders_validate_inputs_and_emit_project(self):
-        from kerf import Kernel, Project, Transition
+        from kpy import Kernel, Project, Transition
 
         with self.assertRaises(ValueError):
             Kernel.stdlib("transition.dissolve")
@@ -2990,8 +2990,8 @@ class KernelAuthoringTests(unittest.TestCase):
         self.assertIn("transition set tr_1 dur=12f align=center reset=code,", script)
 
     def test_compile_check_verifies_python_generated_kernels_against_real_rust_compiler(self):
-        from kerf import DocumentError, Kernel, Transition, compile_check
-        from kerf.project import _locate_kerf_bin
+        from kpy import DocumentError, Kernel, Transition, compile_check
+        from kpy.project import _locate_kerf_bin
 
         try:
             kerf_bin = _locate_kerf_bin()
@@ -3021,12 +3021,12 @@ class KernelAuthoringTests(unittest.TestCase):
         self.assertIn("unknown_var", str(tr_err.exception))
 
     def test_the_kernel_surface_is_the_engines_catalog(self):
-        """`kerf.kernel` names every operator and standard-library kernel the engine's catalog
+        """`kpy.kernel` names every operator and standard-library kernel the engine's catalog
         has, and no other: `KERNEL_OPS` is its operators, and the kernels of each kind are its
         kernels of that kind. Where a `kerf` is found, its own `kerf contract kernel` says the
         same as the module the SDK carries."""
-        from kerf import KERNEL_OPS, STDLIB_EFFECTS, STDLIB_OPTICS, STDLIB_SURFACE, STDLIB_TRANSITIONS
-        from kerf import _kernel_catalog as catalog
+        from kpy import KERNEL_OPS, STDLIB_EFFECTS, STDLIB_OPTICS, STDLIB_SURFACE, STDLIB_TRANSITIONS
+        from kpy import _kernel_catalog as catalog
 
         self.assertEqual(KERNEL_OPS, catalog.OPS)
         by_kind = {"optics": STDLIB_OPTICS, "effect": STDLIB_EFFECTS, "transition": STDLIB_TRANSITIONS, "surface": STDLIB_SURFACE}
@@ -3050,10 +3050,10 @@ class KernelAuthoringTests(unittest.TestCase):
 
     def test_every_operator_and_kernel_of_the_catalog_is_written_as_the_engine_takes_it(self):
         """Each operator of the catalog, and each of its standard-library kernels, made through
-        `kerf.kernel` (`Kernel.op`, `Kernel.stdlib`, `Transition.stdlib`) is a document the
+        `kpy.kernel` (`Kernel.op`, `Kernel.stdlib`, `Transition.stdlib`) is a document the
         engine takes; a surface shader is written with `op=surface`, on a mesh."""
-        from kerf import Kernel, Transition, compile_check
-        from kerf import _kernel_catalog as catalog
+        from kpy import Kernel, Transition, compile_check
+        from kpy import _kernel_catalog as catalog
 
         made = [(f"op {op}", Kernel.op(op)) for op in catalog.OPS]
         for kernel_id, kind, _fx, op, _summary, _defaults in catalog.STDLIB:
@@ -3073,7 +3073,7 @@ class KernelAuthoringTests(unittest.TestCase):
         """A surface shader made in Python (inline DSL, or a `surface.*` kernel) is taken by
         `kerf check` and changes what `kerf frame` draws of a mesh: the inline one paints the
         ball red, and a red Fresnel rim reddens its edge and leaves its middle."""
-        from kerf import DocumentError, Kernel, Project, compile_check
+        from kpy import DocumentError, Kernel, Project, compile_check
 
         with self.assertRaises(ValueError):
             Kernel.surface()
@@ -3119,8 +3119,8 @@ class KernelAuthoringTests(unittest.TestCase):
 
     def test_look_bridge_feeds_rust_solver_results_into_python_kernel(self):
         import socket
-        from kerf import Kernel, Project, look
-        from kerf.project import _locate_kerf_bin
+        from kpy import Kernel, Project, look
+        from kpy.project import _locate_kerf_bin
 
         with self.assertRaises(TypeError):
             look(["not-a-dict"])  # type: ignore[arg-type]
@@ -3185,7 +3185,7 @@ class KernelAuthoringTests(unittest.TestCase):
                 os.environ["KERFD_IDLE_TIMEOUT"] = prev_idle
 
     def test_cloth_physics_sdk_emits_enum_and_round_trips_world(self):
-        from kerf import Project, Scene3D, World
+        from kpy import Project, Scene3D, World
 
         with tempfile.TemporaryDirectory() as td:
             proj = Project("cloth_sdk", dir=td)
@@ -3269,7 +3269,7 @@ class OneTransaction(WorldCase):
     def test_a_scripts_work_is_one_proposal_of_its_agent_and_the_project_is_read_as_kerfd_holds_it(self):
         _, kerfd_bin = self.started()
         self.as_agent("ask")
-        proj = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        proj = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         before = proj.observe(kerfd=kerfd_bin)
         self.assertEqual(before["schema"], "kerf.state.v1")
         self.assertEqual(before["proposals"], [])
@@ -3291,11 +3291,11 @@ class OneTransaction(WorldCase):
         self.assertIn("opacity=0.5", staged)
 
         # Decided only as the agent's own `tx` would: not accepted in `ask`.
-        with self.assertRaises(kerf.KerfError) as refused:
+        with self.assertRaises(kpy.KerfError) as refused:
             proj.submit(mode="accept", proposal=proposal, compile_project=False, kerfd=kerfd_bin)
         self.assertEqual(refused.exception.code, "PERMISSIONS", refused.exception.message)
         # Written on a revision the project has left: refused, nothing staged.
-        with self.assertRaises(kerf.KerfError) as stale:
+        with self.assertRaises(kpy.KerfError) as stale:
             proj.submit([{"op": "script", "script": "set bg opacity=0.7"}], base_revision=after["revision"] + 7,
                         compile_project=False, kerfd=kerfd_bin)
         self.assertEqual(stale.exception.code, "REVISION_CONFLICT", stale.exception.message)
@@ -3303,26 +3303,26 @@ class OneTransaction(WorldCase):
 
     def test_an_agent_scripts_transaction_neither_revises_nor_decides_the_persons_proposal(self):
         _, kerfd_bin = self.started()
-        person = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        person = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         mine = person.submit([{"op": "script", "script": "set bg opacity=0.25"}], compile_project=False,
                              kerfd=kerfd_bin)["proposal"]
         self.as_agent("auto")
-        agent = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        agent = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         for mode in ("revise", "extend", "reject", "accept"):
             ops = [{"op": "script", "script": "set bg opacity=0.75"}] if mode in ("revise", "extend") else []
-            with self.assertRaises(kerf.KerfError) as refused:
+            with self.assertRaises(kpy.KerfError) as refused:
                 agent.submit(ops, mode=mode, proposal=mine, compile_project=False, kerfd=kerfd_bin)
             self.assertEqual(refused.exception.code, "PERMISSIONS", f"{mode}: {refused.exception.message}")
         [waiting] = agent.observe(kerfd=kerfd_bin)["proposals"]
         self.assertEqual(waiting["id"], mine)
 
-    def staged_document(self, proj: "kerf.Project", proposal: str, kerfd_bin: str) -> str:
+    def staged_document(self, proj: "kpy.Project", proposal: str, kerfd_bin: str) -> str:
         return proj.observe(include=["document"], proposal=proposal, kerfd=kerfd_bin)["document"]
 
     def test_extending_a_proposal_adds_only_what_the_script_added_since(self):
         _, kerfd_bin = self.started()
         self.as_agent("ask")
-        proj = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        proj = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         seq = proj.sequence("s1", rate=24, size=(160, 90))
         seq.mesh("crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0)
         first = proj.submit(kerfd=kerfd_bin)["proposal"]
@@ -3334,7 +3334,7 @@ class OneTransaction(WorldCase):
         self.assertEqual(staged.count("clip lamp "), 1, staged)
         self.assertEqual(staged.count("track V2 "), 1, staged)
         # `revise` replaces the proposal with what is sent, written on the project.
-        again = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        again = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         again.sequence("s1", rate=24, size=(160, 90)).mesh(
             "crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0
         )
@@ -3346,7 +3346,7 @@ class OneTransaction(WorldCase):
     def test_a_decision_sends_no_operations_of_the_project(self):
         _, kerfd_bin = self.started()
         self.as_agent("auto")
-        proj = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        proj = kpy.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
         proj.sequence("s1", rate=24, size=(160, 90)).mesh(
             "crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0
         )
@@ -3360,7 +3360,7 @@ class OneTransaction(WorldCase):
         self.assertEqual(after["proposals"], [])
         self.assertEqual(after["document"].count("clip crate "), 1, after["document"])
         # Operations given to a decision are still sent, and refused.
-        with self.assertRaises(kerf.KerfError) as refused:
+        with self.assertRaises(kpy.KerfError) as refused:
             proj.submit([{"op": "script", "script": "set bg opacity=0.5"}], mode="undo", kerfd=kerfd_bin)
         self.assertEqual(refused.exception.code, "INVALID_ARGUMENTS", refused.exception.message)
         proj.submit(mode="undo", kerfd=kerfd_bin)
@@ -3372,7 +3372,7 @@ class DocumentsReadByWorkerOrAlone(unittest.TestCase):
         engine says of it is what a `kerf` started for it says, one it refuses too."""
         import subprocess
 
-        from kerf import project
+        from kpy import project
 
         taken = (
             'kerf 1\nproject name="t"\nsequence s rate=30000/1001 size=64x36 audio=48000\n'

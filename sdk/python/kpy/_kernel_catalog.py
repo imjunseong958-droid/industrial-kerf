@@ -25,17 +25,19 @@ OPS = (
     "bokeh",
     "sdf_outline",
     "surface",
+    "lut",
 )
 """Each `op` of `kernel.fx`, in the engine's order."""
 
-OPS_DOC = "Operator: `map` (2D DSL + `aux` + camera AOVs), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, or `surface` (3D mesh DSL + DEC `curvature`)."
+OPS_DOC = "Operator: `map` (2D DSL + `aux` + AOVs), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, `surface` (3D mesh DSL), or `lut` (`.cube`/`.3dl`)."
 """What the engine says of the operators."""
 
 FX_PARAMS = (
-    ("op", "enum", "map", "Operator: `map` (2D DSL + `aux` + camera AOVs), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, or `surface` (3D mesh DSL + DEC `curvature`)."),
+    ("op", "enum", "map", "Operator: `map` (2D DSL + `aux` + AOVs), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, `surface` (3D mesh DSL), or `lut` (`.cube`/`.3dl`)."),
     ("stdlib", "text", "", "Stdlib kernel id (ignored when `code` is non-empty)."),
     ("code", "text", "", "Inline Kernel DSL expression returning `vec4` or `vec3`."),
-    ("aux", "track", "", "Optional video track bound as `aux`/`b` for `op=map` (track mattes, displacement)."),
+    ("aux", "track", "", "Optional video track bound as `aux`/`b` for `op=map`."),
+    ("file", "file", "", "LUT file for `op=lut` (`.cube` or `.3dl`)."),
     ("p0", "number", 0.0, "User parameter 0 (animatable)."),
     ("p1", "number", 0.0, "User parameter 1 (animatable)."),
     ("p2", "number", 0.0, "User parameter 2 (animatable)."),

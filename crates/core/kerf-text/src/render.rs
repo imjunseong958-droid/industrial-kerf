@@ -443,11 +443,12 @@ pub fn draw_color(
     any
 }
 
-/// The colour glyphs of a layout, in a picture of the size and at the place of the mask
-/// [`rasterize`] gives; None for a layout without any.
-pub fn rasterize_color(
+/// The colour glyphs of a layout (or one style `run`), in a picture of the size and at the place
+/// of the mask [`rasterize`] gives; None for a layout without any.
+pub fn rasterize_color_run(
     l: &Layout,
     m: &Xform,
+    run: Option<u16>,
     foreground: [f32; 4],
 ) -> Option<(ColorImage, i32, i32)> {
     if !has_color(l) {
@@ -455,17 +456,33 @@ pub fn rasterize_color(
     }
     let (x0, y0, w, h) = raster_area(l, m);
     let mut image = ColorImage::new(w, h);
-    let painted = draw_color(l, m, &mut image, (x0, y0), None, foreground);
+    let painted = draw_color(l, m, &mut image, (x0, y0), run, foreground);
     painted.then_some((image, x0, y0))
+}
+
+/// The colour glyphs of a layout, in a picture of the size and at the place of the mask
+/// [`rasterize`] gives; None for a layout without any.
+pub fn rasterize_color(
+    l: &Layout,
+    m: &Xform,
+    foreground: [f32; 4],
+) -> Option<(ColorImage, i32, i32)> {
+    rasterize_color_run(l, m, None, foreground)
+}
+
+/// The coverage of a layout (or one style `run`) under `m`, in a mask just large enough, with the
+/// device pixel of its top-left: `(mask, x, y)`.
+pub fn rasterize_run(l: &Layout, m: &Xform, run: Option<u16>) -> (Mask, i32, i32) {
+    let (x0, y0, w, h) = raster_area(l, m);
+    let mut mask = Mask::new(w, h);
+    draw_run(l, m, &mut mask, (x0, y0), run);
+    (mask, x0, y0)
 }
 
 /// The coverage of a layout under `m`, in a mask just large enough, with the device pixel of its
 /// top-left: `(mask, x, y)`.
 pub fn rasterize(l: &Layout, m: &Xform) -> (Mask, i32, i32) {
-    let (x0, y0, w, h) = raster_area(l, m);
-    let mut mask = Mask::new(w, h);
-    draw(l, m, &mut mask, (x0, y0));
-    (mask, x0, y0)
+    rasterize_run(l, m, None)
 }
 
 /// The device pixels [`rasterize`] covers for a layout: its top-left and size, one pixel of margin

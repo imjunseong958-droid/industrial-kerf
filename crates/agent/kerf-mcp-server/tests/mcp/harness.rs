@@ -9784,7 +9784,7 @@ fn run_keeps_a_python_script_and_runs_it_with_the_sdk_only_in_auto() {
     );
     let script = concat!(
         "import os, sys\n",
-        "from kerf import Material, Scene3D\n",
+        "from kpy import Material, Scene3D\n",
         "scene = Scene3D()\n",
         "scene.box(size=(1.0, 0.5, 1.0), mat=Material(color=\"#d08040\", roughness=0.4))\n",
         "scene.save(\"assets/prop.glb\")\n",
@@ -12048,7 +12048,7 @@ import json, os, subprocess, sys
 own, persons, kerf_bin = sys.argv[1], sys.argv[2], sys.argv[3]
 # The SDK calls the same `kerf` this test built.
 os.environ["KERF_BIN"] = kerf_bin
-import kerf
+import kpy
 def run(words, given=None):
     done = subprocess.run([kerf_bin, "--errors", "json", *words], input=given,
                           capture_output=True, text=True)
@@ -12060,7 +12060,7 @@ said = {
     "reject_persons": run(["reject", persons]),
     "load": run(["load", "--yes"]),
 }
-proj = kerf.Project("Scene", dir=".")
+proj = kpy.Project("Scene", dir=".")
 staged = proj._run_kerf(
     ["edit", "project.kerf", "--script", "-", "--propose", "--author", "python-sdk"],
     input_text="marker add at=3f as=sdk\n",

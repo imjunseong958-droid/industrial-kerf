@@ -10,8 +10,10 @@ use kerf_model::Rgba;
 use kerf_text::color::ColorImage;
 use kerf_text::mask::{stroke, StrokeKind};
 use kerf_text::raster::Mask;
-use kerf_text::{layout, render, Align, ParagraphStyle, TextStyle};
+pub use kerf_text::Caps;
+use kerf_text::{layout, layout_rich, render, Align, ParagraphStyle, StyleRun, TextStyle};
 use rayon::prelude::*;
+use std::ops::Range;
 
 /// The families generic font names stand for, all bundled.
 const GENERIC: &[(&str, &str)] = &[
@@ -30,6 +32,24 @@ pub enum Justify {
     Center,
     /// Lines end at it.
     Right,
+}
+
+/// A styled sub-range of [`Text::text`] laid out with `kerf_text::layout_rich`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichSpan<'a> {
+    /// UTF-8 byte range in [`Text::text`].
+    pub range: Range<usize>,
+    pub font: Option<&'a str>,
+    pub style: Option<&'a str>,
+    /// Font size in pixels (overrides [`Text::size`]).
+    pub size: Option<f32>,
+    pub color: Option<Rgba>,
+    pub tracking: Option<f32>,
+    pub baseline_shift: Option<f32>,
+    pub underline: Option<bool>,
+    pub caps: Option<Caps>,
+    pub faux_bold: Option<bool>,
+    pub faux_italic: Option<bool>,
 }
 
 /// Text to draw.
@@ -54,6 +74,8 @@ pub struct Text<'a> {
     pub axes: &'a [kerf_text::fonts::Axis],
     /// The font's OpenType features to turn on or off, over what it has on by itself.
     pub features: &'a [kerf_text::fonts::Feature],
+    /// Optional rich style spans over byte ranges of `text`.
+    pub spans: &'a [RichSpan<'a>],
 }
 
 /// Draw `text` over `image`, its lines placed against `at`'s x by its
@@ -66,11 +88,41 @@ pub fn draw(image: &mut Image, text: &Text, at: [f32; 2], place: f32) {
     let [_, top, _, bottom] = laid.bounds;
     let baseline = at[1] - (top + (bottom - top) * place);
     let m = render::at(at[0], baseline);
-    let (glyphs, x, y) = render::rasterize(&laid, &m);
-    if let Some((edge, width)) = text.outline.filter(|(_, width)| *width > 0.0) {
-        outline(image, &glyphs, (x, y), edge, width);
+    if text.spans.is_empty() {
+        let (glyphs, x, y) = render::rasterize(&laid, &m);
+        if let Some((edge, width)) = text.outline.filter(|(_, width)| *width > 0.0) {
+            outline(image, &glyphs, (x, y), edge, width);
+        }
+        fill(image, &laid, &m, None, glyphs, (x, y), text.color, 1.0);
+        return;
     }
-    fill(image, &laid, &m, glyphs, (x, y), text.color, 1.0);
+    if let Some((edge, width)) = text.outline.filter(|(_, width)| *width > 0.0) {
+        let (all, x, y) = render::rasterize(&laid, &m);
+        outline(image, &all, (x, y), edge, width);
+    }
+    let run_count = text.spans.len() + 1;
+    for run_idx in 0..run_count {
+        let run = run_idx as u16;
+        let has_glyph = laid.glyphs.iter().any(|g| g.run == run);
+        let has_underline = laid.underline_runs.contains(&run);
+        if !has_glyph && !has_underline {
+            continue;
+        }
+        let color = run_color(text, run);
+        let (glyphs, x, y) = render::rasterize_run(&laid, &m, Some(run));
+        fill(image, &laid, &m, Some(run), glyphs, (x, y), color, 1.0);
+    }
+}
+
+fn run_color(text: &Text, run: u16) -> Rgba {
+    if run == 0 {
+        text.color
+    } else {
+        text.spans
+            .get(usize::from(run) - 1)
+            .and_then(|span| span.color)
+            .unwrap_or(text.color)
+    }
 }
 
 /// Draw `edge` around what `glyphs`, placed at `x`, `y`, covers, reaching `width` pixels past it.
@@ -85,23 +137,73 @@ fn outline(image: &mut Image, glyphs: &Mask, (x, y): (i32, i32), edge: Rgba, wid
     cover(image, &around, x - margin, y - margin, edge);
 }
 
+fn resolve_family(font: &str) -> &str {
+    let trimmed = font.trim();
+    let mapped = GENERIC
+        .iter()
+        .find(|(generic, _)| generic.eq_ignore_ascii_case(trimmed))
+        .map_or(trimmed, |(_, family)| *family);
+    if mapped.is_empty() {
+        "Inter"
+    } else {
+        mapped
+    }
+}
+
 /// The lines of `text` laid out, or none for text that draws nothing.
 fn laid(text: &Text) -> Option<std::sync::Arc<kerf_text::layout::Layout>> {
     if text.text.trim().is_empty() || text.size <= 0.0 {
         return None;
     }
     let (style, paragraph) = styles(text);
-    Some(layout(text.text, &style, &paragraph))
+    if text.spans.is_empty() {
+        return Some(layout(text.text, &style, &paragraph));
+    }
+    let runs: Vec<StyleRun> = text
+        .spans
+        .iter()
+        .map(|span| {
+            let mut s = style.clone();
+            if let Some(font) = span.font.filter(|f| !f.trim().is_empty()) {
+                s.family = resolve_family(font).to_owned();
+            }
+            if let Some(face) = span.style {
+                s.style = face.trim().to_owned();
+            }
+            if let Some(size) = span.size.filter(|&sz| sz.is_finite() && sz > 0.0) {
+                s.size = size;
+            }
+            if let Some(tracking) = span.tracking.filter(|t| t.is_finite()) {
+                s.tracking = tracking;
+            }
+            if let Some(shift) = span.baseline_shift.filter(|b| b.is_finite()) {
+                s.baseline_shift = shift;
+            }
+            if let Some(underline) = span.underline {
+                s.underline = underline;
+            }
+            if let Some(caps) = span.caps {
+                s.caps = caps;
+            }
+            if let Some(faux_bold) = span.faux_bold {
+                s.faux_bold = faux_bold;
+            }
+            if let Some(faux_italic) = span.faux_italic {
+                s.faux_italic = faux_italic;
+            }
+            StyleRun {
+                range: span.range.clone(),
+                style: s,
+            }
+        })
+        .collect();
+    Some(layout_rich(text.text, &style, &runs, &paragraph))
 }
 
 /// The character and paragraph styles `text` is laid out in.
 fn styles(text: &Text) -> (TextStyle, ParagraphStyle) {
-    let family = GENERIC
-        .iter()
-        .find(|(generic, _)| generic.eq_ignore_ascii_case(text.font.trim()))
-        .map_or(text.font.trim(), |(_, family)| family);
     let style = TextStyle {
-        family: if family.is_empty() { "Inter" } else { family }.to_owned(),
+        family: resolve_family(text.font).to_owned(),
         style: text.style.trim().to_owned(),
         size: text.size,
         axes: text.axes.to_vec(),
@@ -136,10 +238,15 @@ pub fn extent(text: &Text, at: [f32; 2], place: f32) -> Option<[f32; 4]> {
 
 /// Fill the glyphs of `laid`, whose coverage `glyphs` is placed at `at`, in `color`, and draw
 /// its colour glyphs (emoji) over that in their own colours, all at `opacity`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal glyph fill helper takes layout, transform, optional run, mask, origin, color, and opacity"
+)]
 fn fill(
     image: &mut Image,
     laid: &kerf_text::Layout,
     m: &kerf_text::Xform,
+    run: Option<u16>,
     mut glyphs: Mask,
     (x, y): (i32, i32),
     color: Rgba,
@@ -152,7 +259,7 @@ fn fill(
         f32::from(color.b) / 255.0,
         1.0,
     ];
-    let colors = render::rasterize_color(laid, m, foreground);
+    let colors = render::rasterize_color_run(laid, m, run, foreground);
     if let Some((colors, _, _)) = &colors {
         // The fill shows only where no colour glyph covers.
         for (covered, painted) in glyphs.a.iter_mut().zip(&colors.px) {
@@ -285,10 +392,17 @@ pub fn draw_pieces(
             baseline + piece.offset[1] + cy - (b * cx + d * cy),
         ];
         let (mask, x, y) = render::rasterize(&single, &m);
-        placed.push((single, m, mask, (x, y), piece.opacity));
+        placed.push((
+            single,
+            m,
+            mask,
+            (x, y),
+            piece.opacity,
+            run_color(text, glyph.run),
+        ));
     }
     if let Some((edge, width)) = text.outline.filter(|(_, width)| *width > 0.0) {
-        for (_, _, mask, at, opacity) in &placed {
+        for (_, _, mask, at, opacity, _) in &placed {
             let alpha = f32::from(edge.a) * opacity.clamp(0.0, 1.0);
             let shown = Rgba {
                 a: alpha.round() as u8,
@@ -297,8 +411,39 @@ pub fn draw_pieces(
             outline(image, mask, *at, shown, width);
         }
     }
-    for (single, m, mask, at, opacity) in placed {
-        fill(image, &single, &m, mask, at, text.color, opacity);
+    for (single, m, mask, at, opacity, glyph_color) in placed {
+        fill(image, &single, &m, None, mask, at, glyph_color, opacity);
+    }
+    if !laid.underlines.is_empty() {
+        let m_base = render::at(at[0], baseline);
+        for (&ul, &run) in laid.underlines.iter().zip(&laid.underline_runs) {
+            let run_opacity = laid
+                .glyphs
+                .iter()
+                .filter(|g| g.run == run)
+                .map(|g| look(piece_of(g.cluster), pieces).opacity)
+                .fold(0.0f32, f32::max);
+            if run_opacity <= 0.0 {
+                continue;
+            }
+            let ul_layout = kerf_text::layout::Layout {
+                underlines: vec![ul],
+                underline_runs: vec![run],
+                bounds: [ul[0] - 1.0, ul[1] - 1.0, ul[2] + 1.0, ul[3] + 1.0],
+                ..Default::default()
+            };
+            let (mask, ux, uy) = render::rasterize_run(&ul_layout, &m_base, Some(run));
+            fill(
+                image,
+                &ul_layout,
+                &m_base,
+                Some(run),
+                mask,
+                (ux, uy),
+                run_color(text, run),
+                run_opacity,
+            );
+        }
     }
 }
 
@@ -362,6 +507,7 @@ mod tests {
             outline: None,
             axes: &[],
             features: &[],
+            spans: &[],
         }
     }
 
@@ -388,5 +534,39 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .sum();
         assert!(off < ink(&plain) * 0.02, "{off} of {}", ink(&plain));
+    }
+
+    #[test]
+    fn rich_spans_paint_distinct_colors_via_layout_rich() {
+        let spans = [RichSpan {
+            range: 5..10,
+            font: None,
+            style: Some("Bold"),
+            size: Some(48.0),
+            color: Some(Rgba::rgb(255, 40, 20)),
+            tracking: None,
+            baseline_shift: None,
+            underline: Some(true),
+            caps: None,
+            faux_bold: None,
+            faux_italic: None,
+        }];
+        let mut t = sample();
+        t.text = "KERF RICH!";
+        t.color = Rgba::rgb(20, 80, 255);
+        t.spans = &spans;
+        let mut img = Image::new(400, 120);
+        draw(&mut img, &t, [200.0, 60.0], 0.5);
+        let (mut blue_px, mut red_px) = (0usize, 0usize);
+        for px in img.px.as_chunks::<4>().0 {
+            if px[3] > 0.5 {
+                if px[2] > px[0] * 2.0 {
+                    blue_px += 1;
+                } else if px[0] > px[2] * 2.0 {
+                    red_px += 1;
+                }
+            }
+        }
+        assert!(blue_px > 50 && red_px > 50, "blue={blue_px} red={red_px}");
     }
 }
