@@ -3491,8 +3491,13 @@ fn kerf_worker_answers_commands_as_they_answer_by_themselves() {
         .expect("kerf runs");
     let mut to_worker = worker.stdin.take().unwrap();
     let mut from_worker = std::io::BufReader::new(worker.stdout.take().unwrap());
+    // What the next request gives its command to read as its input.
+    let piped = std::cell::Cell::new(None::<&str>);
     let mut ask = |args: &[&str], cwd: Option<&Path>| -> serde_json::Value {
         let mut request = serde_json::json!({ "args": args });
+        if let Some(input) = piped.take() {
+            request["stdin"] = input.into();
+        }
         if let Some(cwd) = cwd {
             request["cwd"] = cwd.to_str().unwrap().into();
         }
@@ -3540,6 +3545,40 @@ fn kerf_worker_answers_commands_as_they_answer_by_themselves() {
         assert_eq!(
             ask(words, Some(&dir.path().join("no-such-folder"))),
             serde_json::json!({ "unsupported": true })
+        );
+    }
+
+    // A command that reads its input is run where the request gives that input, and answers
+    // as it does by itself read from a pipe.
+    let document = "kerf 1\nproject name=\"piped\"\nsequence s rate=24 size=64x36 audio=48000\n\
+                    \x20 track V1 video\n    clip c1 gen=solid@1 at=1s dur=2s\n";
+    let there = path("");
+    for (words, input) in [
+        (&["check", "-", "--view", "--dir", &there][..], document),
+        (&["check", "-", "--dir", &there], "kerf 1\nnot a document\n"),
+    ] {
+        let alone = Command::new(env!("CARGO_BIN_EXE_kerf"))
+            .args(["--errors", "json"])
+            .args(words)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut alone| {
+                std::io::Write::write_all(&mut alone.stdin.take().unwrap(), input.as_bytes())?;
+                alone.wait_with_output()
+            })
+            .expect("kerf runs");
+        piped.set(Some(input));
+        let request = ask(words, None);
+        assert_eq!(request["code"], alone.status.code().unwrap(), "{request}");
+        assert_eq!(
+            request["stdout"].as_str().unwrap(),
+            String::from_utf8(alone.stdout).unwrap()
+        );
+        assert_eq!(
+            request["stderr"].as_str().unwrap_or_default(),
+            String::from_utf8(alone.stderr).unwrap().trim()
         );
     }
 

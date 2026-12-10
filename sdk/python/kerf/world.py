@@ -95,6 +95,7 @@ from .project import (
     DocumentError,
     _find_kerf_bin,
     _kerf_ran,
+    _light_rigs,
     _spoken_for,
     KerfError,
     _fmt_num,
@@ -1667,39 +1668,20 @@ class World:
         )
 
     def relight(self, preset: str = "studio", *, shadow: float = 0.45, intensity: float = 1.0) -> World:
-        """Put a studio, neon, dramatic or sunset light rig in place of the world's lights.
+        """Put a light rig (`studio`, `dramatic`, `sunset`, `neon`, `daylight`) in place of the
+        world's lights.
 
-        Each light stands where `Sequence.light_rig` puts the light of the same rig: the
-        places below are numbers a light clip writes (`x` in widths of the frame), so they
+        Each light is the light of the same rig that `Sequence.light_rig` places: the places
+        the rig gives are numbers a light clip writes (`x` in widths of the frame), so they
         are put in the world for its frame's shape.
         """
         self.clear_lights()
         key = preset.lower()
-        rigs = {
-            "studio": [
-                ("key", "point", (-0.75, -0.65, -0.60), "#fff6eb", 1.35, shadow, 0.14),
-                ("fill", "ambient", (0.0, 0.0, 0.0), "#d6e6ff", 0.38, 0.0, None),
-                ("rim", "point", (0.55, -0.55, 1.15), "#d8ecff", 0.90, 0.0, None),
-            ],
-            "neon": [
-                ("key", "point", (-0.70, -0.35, -0.55), "#30f0ff", 1.45, shadow, 0.12),
-                ("fill", "point", (0.75, -0.25, -0.45), "#ff30b8", 1.10, 0.0, 0.12),
-                ("amb", "ambient", (0.0, 0.0, 0.0), "#3a2860", 0.35, 0.0, None),
-            ],
-            "dramatic": [
-                ("key", "point", (-0.85, -0.60, -0.45), "#ffe2bd", 1.65, max(shadow, 0.6), 0.10),
-                ("fill", "ambient", (0.0, 0.0, 0.0), "#263656", 0.28, 0.0, None),
-                ("rim", "point", (0.70, -0.50, 1.20), "#7cc4ff", 1.25, 0.0, None),
-            ],
-            "sunset": [
-                ("key", "directional", (-0.75, 0.30, 0.45), "#ff9a52", 1.50, shadow, 4.0),
-                ("fill", "ambient", (0.0, 0.0, 0.0), "#6a5aa0", 0.42, 0.0, None),
-                ("rim", "point", (0.40, -0.45, 1.15), "#ffd488", 0.95, 0.0, None),
-            ],
-        }
+        rigs = _light_rigs(shadow)
         if key not in rigs:
             raise ValueError(f"unknown relight preset `{preset}` (expected {sorted(rigs)})")
-        for suffix, lkind, pos, col, base_i, sh, sz in rigs[key]:
+        for suffix, lkind, col, base_i, x, y, z, sh, sz in rigs[key]:
+            pos = (x, y, z)
             self.add_light(
                 f"relight_{suffix}",
                 kind=lkind,
