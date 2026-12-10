@@ -101,6 +101,12 @@ const PRODUCE: &[(&str, &str, &[&str], &[&str])] = &[
         &["kpb2"],
     ),
     (
+        "posterior_stream",
+        "render",
+        &["stream", "sequence", "proposal"],
+        &["stream"],
+    ),
+    (
         "make",
         "make",
         &["media", "why", "rolls", "wait"],
@@ -260,7 +266,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
                 })
                 .collect();
             (
-                "Make a deliverable or a media: `op` `render` (draft/full video job), `handoff` (`.otio`/`.fcpxml`), `export_kpb` (lossless G-buffer bundle), `export_kpb2` (Posterior v2 `.kpb2` training/packet file, as `kerf posterior pack`), `make` (run a media's generation steps), `preview` (neural lookdev), `job` (poll or cancel), `scene` (proxy `project`/`vdtm` projections), `save_preset` (the sequence as a new `.kerfpreset`). Makings ask the person unless they allow them.",
+                "Make a deliverable or a media: `op` `render` (draft/full video job), `handoff` (`.otio`/`.fcpxml`), `export_kpb` (lossless G-buffer bundle), `export_kpb2` (Posterior v2 `.kpb2` training/packet file, as `kerf posterior pack`), `posterior_stream` (frames streamed live through the person's Posterior v2 render model, as `kerf posterior stream`, to a `.kpb2`), `make` (run a media's generation steps), `preview` (neural lookdev), `job` (poll or cancel), `scene` (proxy `project`/`vdtm` projections), `save_preset` (the sequence as a new `.kerfpreset`). Makings ask the person unless they allow them; `preview` and `posterior_stream` call the person's model and run only in `auto`.",
                 ops_schema(&sources),
                 writes,
             )

@@ -630,9 +630,11 @@ impl std::str::FromStr for HoldoutOptions {
                 "seed" => options.seed = value.parse().map_err(|_| number())?,
                 "exposure" => options.keep_ratio = value.parse().map_err(|_| number())?,
                 "patch" => options.patch = value.parse().map_err(|_| number())?,
-                _ => return Err(format!(
+                _ => {
+                    return Err(format!(
                     "a holdout has no `{key}`: it takes anchors, nearest, seed, exposure and patch"
-                )),
+                ))
+                }
             }
         }
         if nearest_said && matches!(options.anchors, Anchors::Near(_)) {

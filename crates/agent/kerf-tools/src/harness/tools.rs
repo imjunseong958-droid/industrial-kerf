@@ -893,6 +893,33 @@ pub(super) struct RenderInput {
     pub(super) bundle: Option<BundleInput>,
     /// Posterior v2 `.kpb2` file of the sequence's frames, as `kerf posterior pack` writes it (`out`, `frames`, `scale`, `policy`, `holdout`, `metresPerFrameHeight`).
     pub(super) kpb2: Option<Kpb2Input>,
+    /// Frames streamed live through a Posterior v2 render model of the person's generation settings, those made written as a `.kpb2` file (`out`, `frames`, `chunk`, `provider`, `model`, `scale`, `policy`, `prompt`); `auto` permissions.
+    pub(super) stream: Option<StreamInput>,
+}
+
+/// Frames of a sequence streamed live through a Posterior v2 provider's render model, as
+/// `kerf posterior stream` streams them.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct StreamInput {
+    /// Project-relative `.kpb2` file the frames the model made are written to.
+    pub(crate) out: String,
+    /// Frames a playhead asks for, in order: `a..b` or `a..=b`, several joined by commas (`0..8,24..32`, a seek between); at most 33 in all.
+    pub(crate) frames: String,
+    /// Frames one request carries, one the model takes (default: the most it takes, up to 8).
+    pub(crate) chunk: Option<u32>,
+    /// The provider, by its name in the person's generation settings (default: the only Posterior v2 one).
+    pub(crate) provider: Option<String>,
+    /// The model (default: the first that does `forward`).
+    pub(crate) model: Option<String>,
+    /// Share of the sequence's size the frames are drawn at, from 1/16 to 1 (default 1).
+    pub(crate) scale: Option<f64>,
+    /// What every frame asks of the model: a mode or a whole `PosteriorPolicy` object, as `kpb2.policy`.
+    #[schemars(extend("type" = ["string", "object"]))]
+    pub(crate) policy: Option<Value>,
+    /// Words that hold for the whole session.
+    pub(crate) prompt: Option<String>,
 }
 
 /// A Posterior v2 `.kpb2` file of a sequence's frames: each frame's picture as linear light,
