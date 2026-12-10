@@ -2,7 +2,8 @@
 //!
 //! After a tick's elastic solve, every free vertex found inside an obstacle (or nearer to it
 //! than the obstacle's `margin`) is moved to the nearest point of the obstacle's offset surface,
-//! and its velocity is taken from where it ended. This is the position projection of a
+//! and its velocity is taken from where it ended, without the outward speed the correction of
+//! its depth alone would give it ([`project_obstacles`]). This is the position projection of a
 //! unilateral contact constraint (Müller et al. 2007, *Position Based Dynamics*; the collision
 //! constraint of Bouaziz et al. 2014, *Projective Dynamics*, applied after the global step in
 //! place of inside it). Friction is the position-level Coulomb rule of Macklin et al. 2014
@@ -78,6 +79,15 @@ struct Exit {
     point: V3,
     normal: V3,
     depth: f64,
+}
+
+/// A vertex taken out of an obstacle, in the surface's space: where it was put, the unit
+/// normal of the obstacle there, and how far along that normal the obstacle's own motion over
+/// the tick carried the point of it the vertex met.
+struct Contact {
+    point: V3,
+    normal: V3,
+    carried: f64,
 }
 
 impl SurfaceObstacle {
@@ -215,14 +225,14 @@ impl SurfaceObstacle {
     /// The vertex the tick found at `old` and the solve left at `x`, moved out of the obstacle
     /// and held by friction against it. `before` is the obstacle one tick earlier. `None` when
     /// the vertex is clear.
-    fn resolve(&self, before: &Self, old: V3, x: V3) -> Option<V3> {
+    fn resolve(&self, before: &Self, old: V3, x: V3) -> Option<Contact> {
         let from = before.to_shape(old);
         let exit = self.exit(from, self.to_shape(x))?;
         let mut out = self.to_surface(exit.point);
+        // Where the obstacle would have carried the vertex had it been stuck to it.
+        let carried = self.to_surface(from);
+        let normal = self.turned(exit.normal);
         if self.friction > 0.0 {
-            // Where the obstacle would have carried the vertex had it been stuck to it.
-            let carried = self.to_surface(from);
-            let normal = self.turned(exit.normal);
             let slide = sub(out, carried);
             let along = sub(slide, scaled(normal, dot(slide, normal)));
             let length = dot(along, along).sqrt();
@@ -233,7 +243,11 @@ impl SurfaceObstacle {
                 out = sub(out, scaled(along, held / length));
             }
         }
-        out.iter().all(|v| v.is_finite()).then_some(out)
+        out.iter().all(|v| v.is_finite()).then_some(Contact {
+            point: out,
+            normal,
+            carried: dot(sub(carried, old), normal),
+        })
     }
 }
 
@@ -288,7 +302,12 @@ fn mesh_exit(mesh: &TriangleMeshCollider, margin: f64, from: V3, to: V3) -> Opti
 
 /// Move the free vertices of `state` out of `now`, the obstacles at the end of the tick that
 /// took them from `old`, where `before` are the same obstacles one tick earlier. A vertex that
-/// is moved takes the velocity of its whole move over the tick.
+/// is moved takes the velocity of its whole move over the tick, less what of it along each
+/// obstacle's normal is faster outward than the obstacle itself moves there: the move holds
+/// the whole of how deep the vertex was, which is a correction of where it is and no speed it
+/// has. So a vertex at rest put out of a body that stands still ends at rest along the normal,
+/// and one a moving body pushes goes with the body; what it has along the surface is what
+/// friction left it.
 pub(crate) fn project_obstacles(
     spec: &SurfaceMeshSpec,
     old: &[[f64; 3]],
@@ -301,12 +320,14 @@ pub(crate) fn project_obstacles(
     }
     let dt = spec.dt_seconds();
     let mass = spec.operator().mass();
+    // The last contact of the vertex with each obstacle that moved it, by the obstacle's place.
+    let mut met: Vec<(usize, Contact)> = Vec::new();
     for i in 0..state.positions.len() {
         if spec.pinned[i] || mass[i] <= 0.0 {
             continue;
         }
         let mut x = state.positions[i];
-        let mut moved = false;
+        met.clear();
         for _ in 0..MAX_SWEEPS {
             let mut hit = false;
             for (at, obstacle) in now.iter().enumerate() {
@@ -315,19 +336,30 @@ pub(crate) fn project_obstacles(
                 }
                 // An obstacle with no earlier placement is taken to have stood still.
                 let earlier = before.get(at).filter(|b| b.active).unwrap_or(obstacle);
-                if let Some(out) = obstacle.resolve(earlier, old[i], x) {
-                    x = out;
+                if let Some(contact) = obstacle.resolve(earlier, old[i], x) {
+                    x = contact.point;
                     hit = true;
+                    match met.iter_mut().find(|(which, _)| *which == at) {
+                        Some((_, last)) => *last = contact,
+                        None => met.push((at, contact)),
+                    }
                 }
             }
             if !hit {
                 break;
             }
-            moved = true;
         }
-        if moved {
+        if !met.is_empty() {
+            let mut moved = sub(x, old[i]);
+            for (_, contact) in &met {
+                // Outward no faster than the obstacle carries its own surface.
+                let along = dot(moved, contact.normal);
+                if along > contact.carried {
+                    moved = sub(moved, scaled(contact.normal, along - contact.carried));
+                }
+            }
             state.positions[i] = x;
-            state.velocities[i] = scaled(sub(x, old[i]), 1.0 / dt);
+            state.velocities[i] = scaled(moved, 1.0 / dt);
         }
     }
 }

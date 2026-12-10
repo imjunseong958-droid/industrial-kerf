@@ -1103,6 +1103,40 @@ proptest! {
     }
 }
 
+/// A sheet at rest that a standing ball is put into is moved out of it and not thrown: the
+/// tick that takes a vertex out leaves it no speed away from the ball, however deep it was.
+#[test]
+fn cloth_a_standing_sphere_starts_inside_is_put_out_and_not_thrown() {
+    let spec = falling_sheet(9, false);
+    let (mut ball, _) = shape_under_sheet(0, 0.15, 0.1, 0.0);
+    // The top of the ball is 0.05 past the sheet, which lies at `z = 0`.
+    ball.trans = [0.0, 0.0, 0.10];
+    let start = spec.initial_state();
+    let mut met = SurfaceTimeline::try_new(spec.clone(), start.clone(), 0, 6, 8)
+        .unwrap()
+        .with_obstacles(vec![vec![ball.clone()]])
+        .unwrap();
+    let after = met.state_at_step(1);
+    let mut deepest = 0.0f64;
+    for ((p, v), was) in after
+        .positions
+        .iter()
+        .zip(&after.velocities)
+        .zip(&start.positions)
+    {
+        deepest = deepest.max(CLOTH_CONTACT_MARGIN - ball.clearance(*was).unwrap());
+        let out = [0, 1, 2].map(|k| p[k] - ball.trans[k]);
+        let far = out.iter().map(|c| c * c).sum::<f64>().sqrt();
+        let away = (0..3).map(|k| v[k] * out[k] / far).sum::<f64>();
+        assert!(
+            away <= 1e-9,
+            "a vertex leaves the ball at {away} a second"
+        );
+        assert!(ball.clearance(*p).unwrap() >= CLOTH_CONTACT_MARGIN - CLOTH_CONTACT_TOLERANCE);
+    }
+    assert!(deepest > 0.05, "the sheet started {deepest} inside the ball");
+}
+
 #[test]
 fn cloth_comes_to_rest_on_a_sphere_it_would_fall_through_and_waits_for_streamed_obstacles() {
     let spec = falling_sheet(9, false);
