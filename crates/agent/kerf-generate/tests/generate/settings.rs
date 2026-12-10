@@ -82,6 +82,42 @@ fn a_server_given_a_new_address_keeps_what_else_it_says() {
     ));
 }
 
+/// A server is made a render model's and a generation server again, keeping what else it says;
+/// a program is neither.
+#[test]
+fn a_server_is_said_to_be_a_render_model_s_and_then_not() {
+    use kerf_generate::settings::Protocol;
+    let mut settings = Settings::parse(
+        r#"{"providers": {
+            "live": {"url": "http://127.0.0.1:8391", "note": "mine"},
+            "previs": {"run": ["vork", "{out}"]}
+        }}"#,
+    )
+    .unwrap();
+    settings
+        .set_protocol("live", Protocol::PosteriorV2)
+        .unwrap();
+    let read = Settings::parse(&settings.text()).unwrap();
+    assert_eq!(
+        read.posterior_providers().collect::<Vec<_>>(),
+        [("live", "http://127.0.0.1:8391")]
+    );
+    assert!(settings.text().contains("\"note\": \"mine\""));
+    settings.set_protocol("live", Protocol::Generation).unwrap();
+    let read = Settings::parse(&settings.text()).unwrap();
+    assert_eq!(read.protocol("live"), Protocol::Generation);
+    assert_eq!(read.posterior_providers().count(), 0);
+    assert!(!settings.text().contains("protocol"));
+    assert!(settings.text().contains("\"note\": \"mine\""));
+    for name in ["previs", "nobody"] {
+        assert!(
+            settings.set_protocol(name, Protocol::PosteriorV2).is_err(),
+            "{name}"
+        );
+    }
+    assert_eq!(settings.text(), read.text());
+}
+
 #[test]
 fn a_provider_that_is_neither_a_server_nor_a_program_is_refused_by_its_name() {
     for (written, why) in [

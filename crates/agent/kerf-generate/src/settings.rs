@@ -149,6 +149,31 @@ impl Settings {
         Ok(())
     }
 
+    /// Server `name` said to speak `protocol`: a render model's server says so, and one of the
+    /// generation API says nothing. What else it says is kept.
+    pub fn set_protocol(&mut self, name: &str, protocol: Protocol) -> Result<(), String> {
+        let said = self
+            .written
+            .get_mut("providers")
+            .and_then(|named| named.get_mut(name))
+            .and_then(Value::as_object_mut)
+            .filter(|said| said.contains_key("url") && !said.contains_key("run"))
+            .ok_or_else(|| format!("`{name}` is no server: a `protocol` is said of a server"))?;
+        match protocol {
+            Protocol::Generation => {
+                said.remove("protocol");
+            }
+            Protocol::PosteriorV2 => {
+                said.insert(
+                    "protocol".to_owned(),
+                    Value::String(PROVIDER_PROTOCOL.to_owned()),
+                );
+            }
+        }
+        *self = Self::parse(&Value::Object(self.written.clone()).to_string())?;
+        Ok(())
+    }
+
     /// Provider `name` taken away; taking one that is not there leaves the file as it is.
     pub fn remove(&mut self, name: &str) {
         if let Some(Value::Object(named)) = self.written.get_mut("providers") {
