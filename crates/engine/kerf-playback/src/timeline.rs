@@ -1,7 +1,7 @@
+use crate::preview::{FindingSeverity, PreviewMode, PreviewPlan, PreviewRange, PreviewReason};
 use crate::PlaybackError;
 use kerf_compose::CompiledWorldsheet;
-use kerf_core::preview::{FindingSeverity, PreviewMode, PreviewPlan, PreviewRange, PreviewReason};
-use kerf_core::program::ProgramError;
+use kerf_model::program::ProgramError;
 use kerf_model::{
     Catalog, Clip, Content, Domain, Effect, Id, Mask, Param, Project, Rate, Sequence, Time,
     TimeChain, TimeMap, TrackKind, Value,
@@ -120,21 +120,12 @@ impl PlaybackClip {
     }
 }
 
-/// A clip together with its resolved source.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ResolvedClip {
-    pub clip: PlaybackClip,
-    pub source: PlaybackSource,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ClipIndexEntry {
     clip_index: usize,
     start: f64,
     end: f64,
 }
-
-impl ResolvedClip {}
 
 /// Immutable playback plan derived from a `kerf-model` project.
 ///
@@ -373,28 +364,6 @@ impl PlaybackTimeline {
         }
     }
 
-    pub fn audio_at(&self, timeline_time: f64) -> Vec<ResolvedClip> {
-        self.clips
-            .iter()
-            .filter(|clip| {
-                clip.track_kind == ClipKind::Audio
-                    && !clip.track_muted
-                    && clip.contains(timeline_time)
-            })
-            .filter_map(|clip| {
-                self.source_indices
-                    .get(&clip.source_id)
-                    .and_then(|index| self.sources.get(*index))
-                    .cloned()
-                    .map(|source| ResolvedClip {
-                        clip: clip.clone(),
-                        source,
-                    })
-            })
-            .filter(|resolved| resolved.source.has_audio)
-            .collect()
-    }
-
     /// Resolve the active video clip without cloning media metadata. Decoder
     /// workers use this on every frame.
     pub(crate) fn video_at_ref(
@@ -560,7 +529,7 @@ impl Flattener<'_> {
                             effects: Vec::new(),
                             masks,
                             layer: video.map_or((0, 0), |video| (video.width, video.height)),
-                            seed: kerf_core::raster::seed(clip.id.as_str()),
+                            seed: kerf_model::program::seed(clip.id.as_str()),
                             span: (place(lo), place(hi)),
                             plays: TimeChain::new(self.holders.clone(), map.into_owned()),
                         });
@@ -588,10 +557,9 @@ impl Flattener<'_> {
 
 /// How the viewer plays the first sequence: natively when that shows it
 /// exactly as a render would, otherwise with the compositor drawing the
-/// picture live. Its reasons then say what playback or an export does not
-/// match yet: sound live playback leaves out, and sound an export cannot
-/// mix. Nothing plays when the compositor cannot draw the program, which no
-/// render can then either.
+/// picture live. Its reasons then say what neither playback nor an export
+/// does yet: sound the mixer cannot mix. Nothing plays when the compositor
+/// cannot draw the program, which no render can then either.
 pub fn preview_plan(project: &Project) -> PreviewPlan {
     preview_plan_for(project, None)
 }
@@ -650,27 +618,24 @@ pub fn preview_plan_of(compiled: &CompiledWorldsheet) -> PreviewPlan {
     let mut check = NativeCheck {
         project,
         picture: Vec::new(),
-        sound: Vec::new(),
         shown: Vec::new(),
         depth: 0,
     };
     check.sequence(sequence, Time::ZERO, (Time::ZERO, sequence.duration()));
-    let NativeCheck { picture, sound, .. } = check;
+    let NativeCheck { picture, .. } = check;
     match drawn {
-        Ok(()) if unmixed.is_none() && picture.is_empty() && sound.is_empty() => {
+        Ok(()) if unmixed.is_none() && picture.is_empty() => {
             plan(PreviewMode::NativeExact, Vec::new())
         }
         Ok(()) => {
-            let mut reasons = sound;
-            reasons.extend(unmixed.map(|reason| PreviewReason {
+            let reasons = unmixed.map(|reason| PreviewReason {
                 severity: FindingSeverity::Warning,
                 ..reason
-            }));
-            plan(PreviewMode::Composited, reasons)
+            });
+            plan(PreviewMode::Composited, reasons.into_iter().collect())
         }
         Err(error) => {
             let mut reasons = picture;
-            reasons.extend(sound);
             reasons.push(reason(
                 "compositor_rejected_feature",
                 error.entity(),
@@ -685,8 +650,8 @@ pub fn preview_plan_of(compiled: &CompiledWorldsheet) -> PreviewPlan {
 }
 
 fn plan(mode: PreviewMode, mut reasons: Vec<PreviewReason>) -> PreviewPlan {
-    let reasons_truncated = reasons.len() > kerf_core::preview::MAX_PREVIEW_REASONS;
-    reasons.truncate(kerf_core::preview::MAX_PREVIEW_REASONS);
+    let reasons_truncated = reasons.len() > crate::preview::MAX_PREVIEW_REASONS;
+    reasons.truncate(crate::preview::MAX_PREVIEW_REASONS);
     PreviewPlan {
         mode,
         range: None,
@@ -712,12 +677,10 @@ fn reason(
     }
 }
 
-/// What native playback does not show of a sequence, picture and sound
-/// apart.
+/// What native playback does not show of a sequence's picture.
 struct NativeCheck<'a> {
     project: &'a Project,
     picture: Vec<PreviewReason>,
-    sound: Vec<PreviewReason>,
     /// When the pictures checked so far show, in program time: what shows
     /// beneath the clips of later tracks.
     shown: Vec<(Time, Time)>,
@@ -732,11 +695,10 @@ impl NativeCheck<'_> {
             return;
         }
         for track in sequence.tracks.iter().filter(|track| track.enabled) {
-            let sound = track.kind == TrackKind::Audio;
             // Sound, crossfades too, plays as a render mixes it.
-            if !sound {
+            if track.kind != TrackKind::Audio {
                 for transition in &track.transitions {
-                    self.push(&transition.id, None, "a transition", false);
+                    self.push(&transition.id, None, "a transition");
                 }
             }
             for clip in track.clips.iter().filter(|clip| clip.enabled) {
@@ -747,14 +709,14 @@ impl NativeCheck<'_> {
                     (clip.end() + at).min(window.1),
                 );
                 if let Some(what) = self.unsupported(track.kind, clip) {
-                    self.push(&clip.id, range, what, sound);
+                    self.push(&clip.id, range, what);
                 } else if track.kind == TrackKind::Video
                     && !clip.masks.is_empty()
                     && self.covers(shows)
                 {
                     // Native playback shows one picture at a time: black,
                     // not the tracks below, where masks leave it clear.
-                    self.push(&clip.id, range, "a mask over another picture", false);
+                    self.push(&clip.id, range, "a mask over another picture");
                 }
                 if track.kind == TrackKind::Video && shows.0 < shows.1 && self.has_picture(clip) {
                     self.shown.push(shows);
@@ -793,12 +755,10 @@ impl NativeCheck<'_> {
     }
 
     fn unsupported(&self, kind: TrackKind, clip: &Clip) -> Option<&'static str> {
-        // Sound plays as a render mixes it, but for a nested sequence at
-        // another speed: a render changes the speed of its mix as a whole.
+        // Sound plays as a render mixes it, a nested sequence at another
+        // speed too: both pull it from the same mixer.
         if kind == TrackKind::Audio {
-            let nested = matches!(clip.content, Content::Sequence { .. });
-            return (nested && !clip.speed().is_one())
-                .then_some("a speed change on a nested sequence");
+            return None;
         }
         if clip.effects.iter().any(|effect| effect.enabled) {
             return Some("effects");
@@ -855,25 +815,9 @@ impl NativeCheck<'_> {
         })
     }
 
-    fn push(
-        &mut self,
-        entity: &kerf_model::Id,
-        range: Option<PreviewRange>,
-        what: &str,
-        sound: bool,
-    ) {
-        let (reasons, message) = if sound {
-            (
-                &mut self.sound,
-                format!("`{entity}` uses {what}, whose sound only a render plays exactly"),
-            )
-        } else {
-            (
-                &mut self.picture,
-                format!("`{entity}` uses {what}, which native playback does not show"),
-            )
-        };
-        reasons.push(reason(
+    fn push(&mut self, entity: &kerf_model::Id, range: Option<PreviewRange>, what: &str) {
+        let message = format!("`{entity}` uses {what}, which native playback does not show");
+        self.picture.push(reason(
             "live_offline_capability_mismatch",
             Some(entity.as_str()),
             range,

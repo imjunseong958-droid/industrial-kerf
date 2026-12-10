@@ -355,7 +355,7 @@ struct Drawn<'a> {
 
 impl<'a> Drawn<'a> {
     fn new(project: &'a Project, catalog: &'a Catalog, sequence: Option<&str>) -> Result<Self> {
-        let seq = kerf_core::program::program_sequence(project, sequence)?;
+        let seq = kerf_model::program::program_sequence(project, sequence)?;
         let scale = (MATCH_HEIGHT / f64::from(seq.height.max(1))).min(1.0);
         Ok(Self {
             project,
@@ -646,7 +646,7 @@ pub fn overlay(
     video: &Path,
     at: Time,
 ) -> Result<Frame> {
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let scale = (540.0 / f64::from(seq.height.max(1))).min(1.0);
     let compositor = Compositor::new(
         project,
@@ -1084,7 +1084,7 @@ fn fisher_weighing(
     evaluations: Option<&std::cell::Cell<usize>>,
 ) -> Result<(Vec<Sensitivity>, Vec<FlatDirection>, GaugeConnection)> {
     let (width, _) = drawn.size()?;
-    let seq = kerf_core::program::program_sequence(project, Some(drawn.sequence.as_str()))?;
+    let seq = kerf_model::program::program_sequence(project, Some(drawn.sequence.as_str()))?;
     let frames = times.len().max(1) as f64;
     let n = numbers.len();
     let mut columns: Vec<Vec<f64>> = Vec::with_capacity(n);
@@ -1229,7 +1229,7 @@ pub fn unconstrained(
     times: &[Time],
 ) -> Result<Weighing> {
     let drawn = Drawn::new(project, catalog, sequence)?;
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
     for number in numbers {
         if !seen.insert((number.clip.as_str(), number.param.as_str())) {
@@ -1930,7 +1930,7 @@ pub fn fit_scene_with_options(
     let max_evals = options.max_evals;
     let fine_budget = max_evals.saturating_add(max_evals / 2);
     let drawn = Drawn::new(project, catalog, sequence)?;
-    let seq = kerf_core::program::program_sequence(project, sequence)?;
+    let seq = kerf_model::program::program_sequence(project, sequence)?;
     check_numbers(numbers, seq).map_err(EngineError::msg)?;
     let standing: Vec<Stance> = standing
         .iter()

@@ -1,5 +1,5 @@
 //! Inverse Director Solver, Frame-0-anchored $SE(3)$ camera-path planner, and CBF multi-actor
-//! collision avoidance for `look` with `direct`.
+//! collision avoidance for `look` with `direct`, and its reading of a simulated cloth.
 //!
 //! Uses the exact [`kerf_compose::sequence_world_spec`] executed by the compositor so solved
 //! launch velocities and camera tracking trajectories match rendered frames identically.
@@ -8,7 +8,7 @@ use super::tools::DirectInput;
 use super::{program, program_position};
 use crate::{KerfMcpRouter, McpCode, McpError};
 use kerf_compose::sequence_world_spec;
-use kerf_model::{Clip, Content, Project, Sequence, Time, TrackKind};
+use kerf_model::{Clip, Content, Param, Project, Sequence, Time, TrackKind, Value as ParamValue};
 use kerf_sim::{
     plan_tracking_camera, solve_cbf_avoidance, solve_launch_velocity, ActorTrack, CbfConfig,
     TrajectoryGoal, WorldTimeline,
@@ -111,6 +111,32 @@ impl KerfMcpRouter {
             return separate_actors(seq, revision, req);
         }
 
+        // A cloth has no launch to solve: its `clip` alone reads it as it is simulated.
+        let cloth = req.clip.as_deref().and_then(|id| {
+            seq.tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .find(|clip| clip.id.as_str() == id)
+                .filter(|clip| {
+                    matches!(
+                        clip.props.get("physics"),
+                        Some(Param::Static(ParamValue::Enum(kind))) if kind == "cloth"
+                    )
+                })
+        });
+        if let Some(cloth) = cloth {
+            if req.target.is_some() || req.follow.is_some() {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    format!(
+                        "clip `{}` is `physics=cloth`: give `clip` alone (with optional `at`, `every`) to read its drape",
+                        cloth.id
+                    ),
+                ));
+            }
+            return self.drape_cloth(project, seq, revision, cloth, req);
+        }
+
         let catalog = self.catalog();
         let Some(world) = sequence_world_spec(project, &catalog, Some(seq.id.as_str()))
             .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?
@@ -134,13 +160,13 @@ impl KerfMcpRouter {
         let Some(clip_id) = &req.clip else {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "`direct` requires one of `clip`+`target`+`at`, `follow`, `cameraPath`, or `separate`",
+                "`direct` requires one of `clip`+`target`+`at`, a `physics=cloth` `clip`, `follow`, `cameraPath`, or `separate`",
             ));
         };
         let Some(target) = req.target else {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "`direct` with `clip` requires `target` as `[x, y, z]`",
+                "`direct` with `clip` requires `target` as `[x, y, z]` (only a `physics=cloth` clip is read without one)",
             ));
         };
         let Some(at_str) = &req.at else {
@@ -204,6 +230,111 @@ impl KerfMcpRouter {
             "error": round4(sol.error),
             "iterations": sol.iterations,
             "script": script,
+        }))
+    }
+}
+
+/// Samples of a cloth one answer holds at most.
+const MAX_DRAPE_SAMPLES: i64 = 16;
+
+/// Root mean square vertex speed, in frame heights a second, under which a cloth is at rest.
+const DRAPE_REST_SPEED: f64 = 0.01;
+
+impl KerfMcpRouter {
+    /// `direct` with a `physics=cloth` `clip`: the compositor's own simulation of it, with the
+    /// sequence's rigid bodies in its way, read at up to [`MAX_DRAPE_SAMPLES`] frames from the
+    /// clip's start to `at` (its end when unsaid). It measures and writes no script.
+    fn drape_cloth(
+        &self,
+        project: &Project,
+        seq: &Sequence,
+        revision: u64,
+        clip: &Clip,
+        req: &DirectInput,
+    ) -> Result<Value, McpError> {
+        let cloth = clip.id.as_str();
+        let frame_of = |time: Time| (time.seconds() * seq.rate.fps()).round() as i64;
+        let first = frame_of(clip.start).max(0);
+        let until = match &req.at {
+            Some(at) => program_position(project, seq, at)?,
+            None => clip.end(),
+        };
+        let last = frame_of(until).min(frame_of(clip.end()));
+        if last <= first {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!("`at` must be after clip `{cloth}` starts ({first}f)"),
+            ));
+        }
+        // No more samples than the answer holds, whatever `every` asks.
+        let span = last - first;
+        let every = i64::from(req.every.unwrap_or(1).max(1))
+            .max((span + MAX_DRAPE_SAMPLES - 2) / (MAX_DRAPE_SAMPLES - 1));
+        let mut frames: Vec<i64> = (first..=last).step_by(every as usize).collect();
+        if frames.last().copied() != Some(last) {
+            frames.push(last);
+        }
+        let times: Vec<Time> = frames.iter().map(|&f| seq.rate.time_of(f)).collect();
+        let catalog = self.catalog();
+        let Some(readings) = kerf_compose::sequence_cloth_readings(
+            project,
+            &catalog,
+            Some(seq.id.as_str()),
+            cloth,
+            &times,
+        )
+        .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?
+        else {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!(
+                    "cloth `{cloth}` is not simulated in sequence `{}`: `physics=cloth` needs a shown `gen=mesh@1` clip of at most 16384 vertices",
+                    seq.id
+                ),
+            ));
+        };
+        let Some(end) = readings.last() else {
+            return Err(McpError::new(
+                McpCode::HandlerFailed,
+                format!("cloth `{cloth}` gave no reading"),
+            ));
+        };
+        // As `target` is given: `x` in frame widths, `y` and `z` in frame heights.
+        let aspect = f64::from(seq.width.max(1)) / f64::from(seq.height.max(1));
+        let point = |p: [f64; 3]| json!([round4(p[0] / aspect), round4(p[1]), round4(p[2])]);
+        let samples: Vec<Value> = frames
+            .iter()
+            .zip(&readings)
+            .map(|(frame, reading)| {
+                json!({
+                    "at": format!("{frame}f"),
+                    "box": [point(reading.min), point(reading.max)],
+                    "center": point(reading.center),
+                    "drop": round4(reading.drop),
+                    "speed": round4(reading.speed),
+                    "stretch": round4(reading.stretch),
+                    "touching": reading.touching,
+                })
+            })
+            .collect();
+        // At rest from the first sample after which no later one moves.
+        let moving = readings
+            .iter()
+            .rposition(|reading| reading.speed >= DRAPE_REST_SPEED);
+        let settled_at = match moving {
+            None => frames.first(),
+            Some(at) => frames.get(at + 1),
+        };
+        Ok(json!({
+            "sequence": seq.id.to_string(),
+            "revision": revision,
+            "clip": cloth,
+            "vertices": end.vertices,
+            "pinned": end.pinned,
+            "obstacles": end.obstacles,
+            "settled": settled_at.is_some(),
+            "settledAt": settled_at.map(|frame| format!("{frame}f")),
+            "samples": samples,
         }))
     }
 }

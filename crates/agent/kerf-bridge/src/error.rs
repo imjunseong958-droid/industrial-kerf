@@ -4,10 +4,9 @@
 use crate::event::ErrorCode;
 use kerf_engine::EngineError;
 use kerf_runtime::RuntimeError;
-use kerf_shots::ShotError;
 
 /// Why the bridge could not do what a command asked. kerfd's refusal keeps its code on the
-/// way to the editor, and a shot's or the engine's keeps its kind; the rest is only said.
+/// way to the editor, and the engine's keeps its kind; the rest is only said.
 ///
 /// Nothing turns this back into a `String`: whatever says it says it as an `error` event,
 /// by [`BridgeError::code`] as well.
@@ -17,9 +16,6 @@ pub(crate) enum BridgeError {
     /// are its message alone.
     #[error("{}", .0.message)]
     Runtime(RuntimeError),
-    /// A shot that could not be read or changed.
-    #[error(transparent)]
-    Shot(#[from] ShotError),
     /// What the engine refused.
     #[error(transparent)]
     Engine(#[from] EngineError),
@@ -34,8 +30,7 @@ impl BridgeError {
     pub(crate) fn code(&self) -> Option<ErrorCode> {
         match self {
             Self::Runtime(error) => Some(error.code.clone()),
-            Self::Shot(ShotError::NotCarried { .. })
-            | Self::Engine(EngineError::NotCarried { .. }) => Some(ErrorCode::StepsNotCarried),
+            Self::Engine(EngineError::NotCarried { .. }) => Some(ErrorCode::StepsNotCarried),
             _ => None,
         }
     }

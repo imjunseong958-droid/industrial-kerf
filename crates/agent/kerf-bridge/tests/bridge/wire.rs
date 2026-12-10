@@ -4,19 +4,14 @@
 //! was written as, writes back the text it was read from.
 
 use kerf_bridge::event::{
-    AgentState, AgentUpdate, CaptionsExport, Check, CheckSummary, ClipReading, CloudAccess,
-    CloudAccount, CloudStatus, CollabSync, ConnectionStatus, ConversationSummary, ErrorCode,
-    ErrorEvent, Export, ExportStatus, InspectedMade, InspectedSlot, Kept, ListedModel,
-    LoudnessEvent, MeshHandle, MeterReading, PresetInspection, Preview, PreviewSide, PreviewStatus,
-    QueuedRender, RenderCodec, RenderExport, RenderQuality, RenderStatus, SlotClip, SlotFit,
-    Snapshot, SyncCommit, SyncConflict, SyncReport, TakeRead, TimelineView, ToolState,
-    TrackCameraEvent, TrackCameraStatus, ViewParamDef,
+    AgentState, AgentUpdate, CaptionsExport, CloudAccess, CloudAccount, CloudStatus,
+    ConnectionStatus, ConversationSummary, ErrorCode, ErrorEvent, Export, ExportStatus,
+    ListedModel, MeterReading, Preview, PreviewSide, PreviewStatus, QueuedRender, RenderCodec,
+    RenderExport, RenderQuality, RenderStatus, Snapshot, TimelineView, ToolState, ViewParamDef,
 };
-use kerf_bridge::{
-    AgentSettings, Command, EditKey, EditOp, EditParam, Event, GeneratorSpec, MaskOutline, Mode,
-    ShotOf, TrimSide,
-};
+use kerf_bridge::{AgentSettings, Command, Event, Mode};
 use kerf_model::{Content, Interp, Param, Rgba, Time, Value};
+use kerf_runtime::EditParam;
 use proptest::collection::{btree_map, vec};
 use proptest::option;
 use proptest::prelude::*;
@@ -26,23 +21,15 @@ use std::collections::BTreeSet;
 
 /// One event of each kind (and of each status the session gave) the editor was sent in a
 /// recorded session, as it got them, with the recording machine's paths and names made
-/// neutral. The last two are of a shot that session had none of: its `recipe` and a take
-/// held to its guide (`take_read`), as the bridge wrote them when their payloads were JSON it passed on
-/// unread, so that the types they now are write the same text. The four after those are
-/// finished syncs (`collab_sync`, `done`) of two people sharing a project, written the same
-/// way before their report was a type: one that brought a commit in, a new branch, a commit
-/// with nothing to commit, and a first sync that committed and pushed with nothing to merge,
-/// so no commit to go back to (`"previous": null`); the commits' ids are made up. The two
-/// after those were written the same way: the person's models as `look` lists them (one with
+/// neutral, less the kinds this version of the wire no longer has. The two
+/// after the session's own were written by the bridge when they were JSON it passed on
+/// unread, so that the types they now are write the same text: the person's models as `look` lists them (one with
 /// what its file says under names of its own), and a signed-in Kerf account out of requests.
-/// The one after those is what a preset file holds (`preset_inspect`), with a slot that a
-/// made media reads and texts, written the same way before it was a type; its folder is made
-/// neutral. The recorded `state`'s timeline carries the catalog's definitions as kerfd writes
+/// The recorded `state`'s timeline carries the catalog's definitions as kerfd writes
 /// them (`properties`, `maskProperties`, `generators`), which were JSON passed on unread too
-/// and are `ViewParamDef`s now. The one before the last is a `state` with a proposal open, its
+/// and are `ViewParamDef`s now. The last is a `state` with a proposal open, its
 /// timeline and the proposal's (which the bridge makes itself) as the bridge wrote them while
-/// those definitions were JSON. The last is the cage of a skinned mesh clip (`mesh_handles`),
-/// as the bridge answered a session that asked for one.
+/// those definitions were JSON.
 const SAMPLES: &str = include_str!("wire_samples.jsonl");
 
 #[test]
@@ -80,29 +67,6 @@ fn a_snapshot_reads_past_what_an_older_kerfd_wrote_that_nothing_here_reads() {
     let read: Event = serde_json::from_value(older).unwrap();
     assert_eq!(read, serde_json::from_value::<Event>(plain).unwrap());
     assert!(matches!(&read, Event::State { snapshot } if snapshot.revision == 4));
-}
-
-#[test]
-fn a_camera_track_reads_as_older_bridges_wrote_it_and_says_its_clips_once() {
-    // `cameraClip` beside `cameraClips`, their first again: as a bridge that made a clip for
-    // each shot wrote it.
-    let both = json!({"type": "track_camera", "status": "ready", "cameraClip": "cam1",
-        "cameraClips": ["cam1", "cam2"]});
-    assert_eq!(
-        serde_json::from_value::<Event>(both).unwrap(),
-        Event::TrackCamera(TrackCameraEvent {
-            status: TrackCameraStatus::Ready,
-            camera_clips: vec!["cam1".to_owned(), "cam2".to_owned()],
-            ..TrackCameraEvent::default()
-        })
-    );
-    // `cameraClip` alone, as a bridge that made one clip wrote it: read, it writes as its clips.
-    let one = json!({"type": "track_camera", "status": "ready", "cameraClip": "cam1"});
-    let read: Event = serde_json::from_value(one).unwrap();
-    assert_eq!(
-        serde_json::to_value(&read).unwrap(),
-        json!({"type": "track_camera", "status": "ready", "cameraClips": ["cam1"]})
-    );
 }
 
 #[test]
@@ -178,27 +142,6 @@ proptest! {
         prop_assert_eq!(read(json!({"type": "agent", "text": "cut it"})), None);
         prop_assume!(!["ask", "accept-edits", "auto"].contains(&name.as_str()));
         prop_assert_eq!(turn(json!(name)), Some(Mode::Ask));
-    }
-
-    /// `track_camera` names its fields as the other commands name theirs (`maxFrames`,
-    /// `excludeBox`), and one that says `max_frames`, as it was written before, reads as the
-    /// same command.
-    #[test]
-    fn a_camera_track_reads_under_its_older_name_and_writes_the_one(command in track_camera()) {
-        let written = serde_json::to_value(&command).unwrap();
-        let Command::TrackCamera { max_frames, exclude_bbox, .. } = &command else {
-            unreachable!("not a camera track");
-        };
-        prop_assert_eq!(written.get("maxFrames").is_some(), max_frames.is_some());
-        prop_assert_eq!(written.get("excludeBox").is_some(), exclude_bbox.is_some());
-        let names = written.as_object().unwrap().keys();
-        prop_assert!(names.clone().all(|name| !name.contains('_')), "{:?}", names);
-        let mut older = written.clone();
-        if let Some(frames) = older.as_object_mut().unwrap().remove("maxFrames") {
-            older["max_frames"] = frames;
-        }
-        prop_assert_eq!(&serde_json::from_value::<Command>(older).unwrap(), &command);
-        prop_assert_eq!(&serde_json::from_value::<Command>(written).unwrap(), &command);
     }
 
     /// kerfd journals a typed edit by its text and checks a retried request against it, so a
@@ -341,56 +284,18 @@ fn event() -> impl Strategy<Value = Event> {
             .prop_map(|(status, message)| Event::Connection { status, message }),
         preview(),
         export(),
-        check(),
         vec(conversation(), 0..4).prop_map(|items| Event::Conversations { items }),
         agent(),
-        loudness(),
         vec(queued_render(), 0..4).prop_map(|jobs| Event::RenderQueue { jobs }),
         (text(), any::<u32>(), text()).prop_map(|(media, take, line)| Event::MediaMaking {
             media,
             take,
             line,
         }),
-        collab_sync(),
-        take_read(),
-        preset_inspect(),
         state(),
         cloud(),
         models(),
-        mesh_handles(),
     ]
-}
-
-/// A mesh clip's cage: the question given back, a revision said or not, and any joints.
-fn mesh_handles() -> impl Strategy<Value = Event> {
-    let handle = (
-        any::<usize>(),
-        text(),
-        [number(), number(), number()],
-        [
-            [number(), number(), number()],
-            [number(), number(), number()],
-            [number(), number(), number()],
-        ],
-    )
-        .prop_map(|(index, name, world, axes)| MeshHandle {
-            index,
-            name,
-            world,
-            axes,
-        });
-    (
-        text(),
-        number(),
-        option::of(any::<u64>()),
-        vec(handle, 0..4),
-    )
-        .prop_map(|(clip, at, revision, handles)| Event::MeshHandles {
-            clip,
-            at,
-            revision,
-            handles,
-        })
 }
 
 /// A parameter's definition: a type this build may not know, a default of each kind a
@@ -426,82 +331,6 @@ fn param_def() -> impl Strategy<Value = ViewParamDef> {
                     unit,
                     options,
                     extensions,
-                }
-            },
-        )
-}
-
-/// A clip of a preset's pattern that plays a slot.
-fn slot_clip() -> impl Strategy<Value = SlotClip> {
-    (text(), some_text(), text(), text(), text()).prop_map(|(id, name, sequence, track, at)| {
-        SlotClip {
-            id,
-            name,
-            sequence,
-            track,
-            at,
-        }
-    })
-}
-
-/// What a preset file holds, as kerf-mcp's `look` says it: its slots with the clips that
-/// play them, the media it makes, its texts and its looks.
-fn preset_inspect() -> impl Strategy<Value = Event> {
-    let fit = (text(), any::<i64>()).prop_map(|(media, latest_frame)| SlotFit {
-        media,
-        latest_frame,
-    });
-    let slot = (
-        (text(), any::<bool>(), any::<bool>(), text(), number()),
-        (vec(slot_clip(), 0..3), vec(text(), 0..3), vec(fit, 0..3)),
-    )
-        .prop_map(
-            |((id, video, audio, minimum_duration, seconds), (clips, read_by, fits))| {
-                InspectedSlot {
-                    id,
-                    video,
-                    audio,
-                    minimum_duration,
-                    seconds,
-                    clips,
-                    read_by,
-                    fits,
-                }
-            },
-        );
-    let made = (
-        text(),
-        text(),
-        some_text(),
-        vec(text(), 0..3),
-        vec(slot_clip(), 0..3),
-    )
-        .prop_map(|(id, path, of, steps, clips)| InspectedMade {
-            id,
-            path,
-            of,
-            steps,
-            clips,
-        });
-    (
-        text(),
-        (text(), text(), text(), text()),
-        (vec(slot, 0..3), vec(made, 0..3)),
-        btree_map(text(), text(), 0..3),
-    )
-        .prop_map(
-            |(path, (preset, name, document, sequence), (slots, made), text_slots)| {
-                Event::PresetInspect {
-                    path,
-                    preset: PresetInspection {
-                        preset,
-                        name,
-                        document,
-                        sequence,
-                        slots,
-                        made,
-                        text_slots,
-                    },
                 }
             },
         )
@@ -608,58 +437,6 @@ fn models() -> impl Strategy<Value = Event> {
     )
 }
 
-/// One subject of a take's reading: followed, with where and on how many frames, or not,
-/// with why.
-fn clip_reading() -> impl Strategy<Value = ClipReading> {
-    prop_oneof![
-        (
-            text(),
-            number(),
-            number(),
-            number(),
-            any::<usize>(),
-            any::<usize>()
-        )
-            .prop_map(|(clip, overlap, off, size, frames, shown)| ClipReading {
-                clip,
-                overlap,
-                off: Some(off),
-                size: Some(size),
-                frames: Some(frames),
-                shown: Some(shown),
-                note: None,
-            }),
-        (text(), text()).prop_map(|(clip, note)| ClipReading {
-            clip,
-            note: Some(note),
-            ..ClipReading::default()
-        }),
-    ]
-}
-
-fn take_read() -> impl Strategy<Value = Event> {
-    (
-        any::<u32>(),
-        text(),
-        any::<bool>(),
-        number(),
-        vec(clip_reading(), 0..3),
-        text(),
-        any::<u64>(),
-    )
-        .prop_map(|(take, path, chosen, overlap, clips, media, revision)| {
-            Event::TakeRead(TakeRead {
-                take,
-                path,
-                chosen,
-                overlap,
-                clips,
-                media,
-                revision,
-            })
-        })
-}
-
 fn meter() -> impl Strategy<Value = Event> {
     (
         option::of([number(), number()]),
@@ -700,25 +477,19 @@ fn error() -> impl Strategy<Value = Event> {
         some_text(),
         some_text(),
         some_text(),
-        option::of(select(vec![ShotOf::Moves, ShotOf::Matte])),
-        some_text(),
         some_text(),
     )
-        .prop_map(
-            |(message, code, command, job_id, media, clip, of, format, why)| {
-                Event::Error(ErrorEvent {
-                    message,
-                    why,
-                    code,
-                    command: command.map(|name| kerf_bridge::CommandName::from_name(&name)),
-                    job_id,
-                    media,
-                    clip,
-                    of,
-                    format,
-                })
-            },
-        )
+        .prop_map(|(message, code, command, job_id, media, format, why)| {
+            Event::Error(ErrorEvent {
+                message,
+                why,
+                code,
+                command: command.map(|name| kerf_bridge::CommandName::from_name(&name)),
+                job_id,
+                media,
+                format,
+            })
+        })
 }
 
 fn preview() -> impl Strategy<Value = Event> {
@@ -827,21 +598,6 @@ fn export() -> impl Strategy<Value = Event> {
     prop_oneof![render, captions].prop_map(Event::Export)
 }
 
-fn check() -> impl Strategy<Value = Event> {
-    prop_oneof![
-        (number(), some_text())
-            .prop_map(|(progress, sequence)| Check::Running { progress, sequence }),
-        (any::<bool>(), some_text()).prop_map(|(valid, sequence)| Check::Done {
-            valid,
-            findings: Vec::new(),
-            summary: CheckSummary::default(),
-            sequence,
-        }),
-        (text(), some_text()).prop_map(|(message, sequence)| Check::Failed { message, sequence }),
-    ]
-    .prop_map(Event::Check)
-}
-
 fn conversation() -> impl Strategy<Value = ConversationSummary> {
     (
         text(),
@@ -894,26 +650,6 @@ fn agent() -> impl Strategy<Value = Event> {
     ]
 }
 
-fn loudness() -> impl Strategy<Value = Event> {
-    prop_oneof![
-        (number(), any::<u64>(), some_text()).prop_map(|(progress, revision, sequence)| {
-            LoudnessEvent::Running {
-                progress,
-                revision,
-                sequence,
-            }
-        }),
-        (text(), option::of(any::<u64>()), some_text()).prop_map(
-            |(message, revision, sequence)| LoudnessEvent::Failed {
-                message,
-                revision,
-                sequence,
-            }
-        ),
-    ]
-    .prop_map(Event::Loudness)
-}
-
 /// Where a render job stands: as kerfd names it, or any other name (a newer kerfd's).
 fn render_status() -> impl Strategy<Value = RenderStatus> {
     prop_oneof![
@@ -958,77 +694,6 @@ fn queued_render() -> impl Strategy<Value = QueuedRender> {
         )
 }
 
-fn collab_sync() -> impl Strategy<Value = Event> {
-    prop_oneof![
-        select(vec![
-            CollabSync::Committing,
-            CollabSync::Fetching,
-            CollabSync::Merging,
-            CollabSync::Pushing,
-            CollabSync::Downloading,
-        ]),
-        text().prop_map(|message| CollabSync::Failed { message }),
-        sync_report().prop_map(|report| CollabSync::Done { report }),
-    ]
-    .prop_map(Event::CollabSync)
-}
-
-fn sync_report() -> impl Strategy<Value = SyncReport> {
-    let commits = vec(
-        (text(), text(), text()).prop_map(|(commit, author, subject)| SyncCommit {
-            commit,
-            author,
-            subject,
-        }),
-        0..3,
-    );
-    let conflicts = vec(
-        (text(), text(), select(vec![Kept::Ours, Kept::Theirs]))
-            .prop_map(|(path, what, kept)| SyncConflict { path, what, kept }),
-        0..3,
-    );
-    // What the command adds under names of its own, each said or not, and when said a
-    // text or `null`: kerfd's `projectChanged` and `previous`, and the `remote` a publish
-    // pushed to.
-    let said = || option::of(option::of(text()));
-    let rest =
-        (option::of(any::<bool>()), said(), said()).prop_map(|(changed, previous, remote)| {
-            let mut rest = serde_json::Map::new();
-            if let Some(changed) = changed {
-                rest.insert("projectChanged".to_owned(), json!(changed));
-            }
-            if let Some(previous) = previous {
-                rest.insert("previous".to_owned(), json!(previous));
-            }
-            if let Some(remote) = remote {
-                rest.insert("remote".to_owned(), json!(remote));
-            }
-            rest
-        });
-    (
-        (option::of(text()), commits, any::<bool>(), any::<bool>()),
-        (conflicts, vec((text(), text()), 0..3), vec(text(), 0..3)),
-        (option::of(text()), rest),
-    )
-        .prop_map(
-            |(
-                (committed, incoming, fast_forward, pushed),
-                (conflicts, renamed, summary),
-                (branch, rest),
-            )| SyncReport {
-                committed,
-                incoming,
-                fast_forward,
-                pushed,
-                conflicts,
-                renamed,
-                summary,
-                branch,
-                rest,
-            },
-        )
-}
-
 fn command() -> impl Strategy<Value = Command> {
     prop_oneof![
         (number(), any::<bool>()).prop_map(|(position, scrub)| Command::Seek { position, scrub }),
@@ -1036,9 +701,6 @@ fn command() -> impl Strategy<Value = Command> {
         Just(Command::Pause),
         (proptest::num::f32::NORMAL | proptest::num::f32::ZERO)
             .prop_map(|value| Command::Volume { value }),
-        vec(text(), 0..4).prop_map(|tracks| Command::Solo { tracks }),
-        (vec(edit_op(), 0..4), any::<u64>())
-            .prop_map(|(ops, revision)| Command::Edit { ops, revision }),
         any::<u64>().prop_map(|revision| Command::Undo { revision }),
         any::<u64>().prop_map(|revision| Command::Redo { revision }),
         (text(), any::<u64>()).prop_map(|(proposal_id, revision)| Command::Accept {
@@ -1049,135 +711,7 @@ fn command() -> impl Strategy<Value = Command> {
             proposal_id,
             revision,
         }),
-        (text(), number(), option::of(any::<u64>()))
-            .prop_map(|(clip, at, revision)| { Command::MeshHandles { clip, at, revision } }),
     ]
-}
-
-/// A camera track, each of its fields said or not.
-fn track_camera() -> impl Strategy<Value = Command> {
-    (
-        option::of(number()),
-        option::of(number()),
-        option::of(any::<usize>()),
-        option::of(number()),
-        option::of([number(), number(), number(), number()]),
-        any::<u64>(),
-    )
-        .prop_map(
-            |(from, to, max_frames, fov, exclude_bbox, revision)| Command::TrackCamera {
-                from,
-                to,
-                max_frames,
-                fov,
-                exclude_bbox,
-                revision,
-            },
-        )
-}
-
-fn edit_op() -> impl Strategy<Value = EditOp> {
-    prop_oneof![
-        (
-            text(),
-            select(vec![TrimSide::In, TrimSide::Out]),
-            any::<i64>(),
-            any::<bool>(),
-        )
-            .prop_map(|(clip, edge, frames, ripple)| EditOp::Trim {
-                clip,
-                edge,
-                frames,
-                ripple,
-            }),
-        (text(), any::<i64>(), any::<bool>()).prop_map(|(clip, frames, alone)| EditOp::Roll {
-            clip,
-            frames,
-            alone,
-        }),
-        (text(), any::<i64>()).prop_map(|(clip, frames)| EditOp::Slip { clip, frames }),
-        (text(), any::<i64>()).prop_map(|(clip, frames)| EditOp::Slide { clip, frames }),
-        (text(), any::<i64>(), some_text()).prop_map(|(clip, frames, track)| EditOp::Move {
-            clip,
-            frames,
-            track
-        }),
-        (text(), any::<i64>(), some_text()).prop_map(|(clip, at, tail)| EditOp::Split {
-            clip,
-            at,
-            tail
-        }),
-        vec(text(), 0..4).prop_map(|clips| EditOp::Delete { clips }),
-        vec(text(), 0..4).prop_map(|clips| EditOp::RippleDelete { clips }),
-        (vec(text(), 0..4), text()).prop_map(|(clips, to)| EditOp::Attach { clips, to }),
-        vec(text(), 0..4).prop_map(|clips| EditOp::Detach { clips }),
-        (text(), edit_params(), some_text()).prop_map(|(clip, props, name)| EditOp::Set {
-            clip,
-            props,
-            name,
-            enabled: None,
-            parent: None,
-            retime: None,
-            angle: None,
-            caption: None,
-        }),
-        (
-            text(),
-            any::<usize>(),
-            option::of(any::<bool>()),
-            edit_params()
-        )
-            .prop_map(|(clip, index, enabled, params)| EditOp::FxSet {
-                clip,
-                index,
-                enabled,
-                params
-            }),
-        (text(), text(), edit_params()).prop_map(|(clip, name, params)| EditOp::MaskSet {
-            clip,
-            name,
-            outline: MaskOutline::default(),
-            mode: None,
-            inverted: None,
-            params,
-        }),
-        (text(), edit_params(), any::<i64>(), any::<i64>()).prop_map(|(fx, params, frames, at)| {
-            EditOp::Insert {
-                media: None,
-                source_in: 0,
-                generator: Some(GeneratorSpec { fx, params }),
-                frames,
-                at,
-                tracks: Vec::new(),
-                ids: Vec::new(),
-                sequence: None,
-                mode: None,
-            }
-        }),
-    ]
-}
-
-/// Parameter values by name, as a typed op sets them.
-fn edit_params() -> impl Strategy<Value = std::collections::BTreeMap<String, EditParam>> {
-    btree_map(text(), edit_param(), 0..4)
-}
-
-/// A parameter's value as a client gives one: back to its default, one value, or keys.
-fn edit_param() -> impl Strategy<Value = EditParam> {
-    prop_oneof![
-        Just(EditParam::Default),
-        one_value().prop_map(EditParam::Value),
-        vec(edit_key(), 0..5).prop_map(EditParam::Keyed),
-    ]
-}
-
-fn edit_key() -> impl Strategy<Value = EditKey> {
-    (
-        any::<i64>(),
-        one_value(),
-        interp().prop_filter_map("a curve", |name| Interp::parse(&name)),
-    )
-        .prop_map(|(at, value, interp)| EditKey { at, value, interp })
 }
 
 /// A number (whole, or a float), a bool, or a text.
@@ -1248,61 +782,20 @@ fn param_json() -> impl Strategy<Value = Json> {
     ]
 }
 
-#[test]
-fn select_sequence_and_media_index_drum_fields_round_trip() {
-    let cmd = Command::SelectSequence {
-        sequence: Some("s2".into()),
-    };
-    let wire = serde_json::to_value(&cmd).unwrap();
-    assert_eq!(wire["type"], "select_sequence");
-    assert_eq!(wire["sequence"], "s2");
-    assert_eq!(serde_json::from_value::<Command>(wire).unwrap(), cmd);
-
-    let event = Event::MediaIndex(kerf_bridge::event::MediaIndexEvent {
-        media: "m1".into(),
-        duration: 8.0,
-        beats: vec![0.5, 1.0, 1.5],
-        kicks: vec![0.5, 1.5],
-        snares: vec![1.0],
-        ..kerf_bridge::event::MediaIndexEvent::default()
-    });
-    let encoded = serde_json::to_value(&event).unwrap();
-    assert_eq!(encoded["beats"], json!([0.5, 1.0, 1.5]));
-    assert_eq!(encoded["kicks"], json!([0.5, 1.5]));
-    assert_eq!(encoded["snares"], json!([1.0]));
-    assert_eq!(serde_json::from_value::<Event>(encoded).unwrap(), event);
-
-    // Backward compatibility: older index JSON without beats/kicks/snares still deserializes cleanly.
-    let legacy: Event = serde_json::from_value(json!({
-        "type": "media_index",
-        "media": "m1",
-        "duration": 4.0,
-        "onsets": [0.25, 0.75]
-    }))
-    .unwrap();
-    match legacy {
-        Event::MediaIndex(idx) => {
-            assert!(idx.beats.is_empty() && idx.kicks.is_empty() && idx.snares.is_empty());
-            assert_eq!(idx.onsets, vec![0.25, 0.75]);
-        }
-        other => panic!("expected MediaIndex, got {other:?}"),
-    }
-}
-
 /// The wire as files, for an editor written in any language to be built against: one command
 /// of each kind as the bridge reads it, every field said and none at its default, and then
 /// more of a kind that holds something said in more ways than one (an edit's `op`, a
 /// conversation's `action`, who answers a request), so that each way is in a line. A wire that
 /// is no longer read as these files say is another version, whose files go in a `bridge-vN`
 /// folder of their own beside this one.
-const COMMANDS: &str = include_str!("../../../../../fixtures/protocol/bridge-v1/commands.jsonl");
+const COMMANDS: &str = include_str!("../../../../../fixtures/protocol/bridge-v2/commands.jsonl");
 
 /// One event of each kind as the bridge writes it, and then more of a kind for each status,
 /// stage or shape it comes in, beside [`COMMANDS`] and kept as they are.
-const EVENTS: &str = include_str!("../../../../../fixtures/protocol/bridge-v1/events.jsonl");
+const EVENTS: &str = include_str!("../../../../../fixtures/protocol/bridge-v2/events.jsonl");
 
 /// What an `error` may say it is about that is no command: nothing sends one.
-const NOT_COMMANDS: [&str; 3] = ["conversation", "recipe", "cast"];
+const NOT_COMMANDS: [&str; 2] = ["conversation", "media_make"];
 
 /// Commands the files have no line for, each with why.
 const NEVER_ON_THE_WIRE: [(&str, &str); 2] = [
@@ -1336,8 +829,8 @@ fn repeated(lines: &str) -> Vec<&str> {
 /// reads as or writes back, and a command added or renamed is one the file has no line for.
 #[test]
 fn each_command_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text() {
-    // A bump means a new `bridge-vN` folder: these files stay as version 1 was.
-    assert_eq!(kerf_bridge::WIRE_VERSION, 1);
+    // A bump means a new `bridge-vN` folder: these files stay as version 2 was.
+    assert_eq!(kerf_bridge::WIRE_VERSION, 2);
     let mut kinds = Vec::new();
     let mut differ = Vec::new();
     for line in COMMANDS.lines() {
@@ -1381,8 +874,8 @@ fn each_command_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text(
 /// reads as or writes back, and an event added or renamed is one the file has no line for.
 #[test]
 fn each_event_of_the_wire_as_filed_reads_as_its_kind_and_writes_the_same_text() {
-    // A bump means a new `bridge-vN` folder: these files stay as version 1 was.
-    assert_eq!(kerf_bridge::WIRE_VERSION, 1);
+    // A bump means a new `bridge-vN` folder: these files stay as version 2 was.
+    assert_eq!(kerf_bridge::WIRE_VERSION, 2);
     let mut kinds = Vec::new();
     let mut differ = Vec::new();
     for line in EVENTS.lines() {
@@ -1428,8 +921,6 @@ fn event_kind(event: &Event) -> Option<&'static str> {
         Event::AgentNext { .. } => "agent_next",
         Event::AgentFocus { .. } => "agent_focus",
         Event::AgentContext { .. } => "agent_context",
-        Event::AgentAsk { .. } => "agent_ask",
-        Event::AgentVersion(_) => "agent_version",
         Event::Models { .. } => "models",
         Event::Conversations { .. } => "conversations",
         Event::Conversation(_) => "conversation",
@@ -1438,43 +929,15 @@ fn event_kind(event: &Event) -> Option<&'static str> {
         Event::Caption { .. } => "caption",
         Event::Meter(_) => "meter",
         Event::ViewerReset => "viewer_reset",
-        Event::ViewerPass { .. } => "viewer_pass",
-        Event::PickedClip { .. } => "picked_clip",
-        Event::MeshHandles { .. } => "mesh_handles",
-        Event::Fit3d(_) => "fit_3d",
-        Event::TrackCamera(_) => "track_camera",
         Event::Preview(_) => "preview",
-        Event::NeuralPreview(_) => "neural_preview",
         Event::EffectPreview(_) => "effect_preview",
-        Event::Check(_) => "check",
         Event::Export(_) => "export",
         Event::RenderQueue { .. } => "render_queue",
-        Event::Loudness(_) => "loudness",
-        Event::MediaInfo { .. } => "media_info",
-        Event::MediaIndex(_) => "media_index",
-        Event::ScopeSignal { .. } => "scope_signal",
         Event::Cloud(_) => "cloud",
-        Event::PresetExport { .. } => "preset_export",
-        Event::PresetInspect { .. } => "preset_inspect",
-        Event::PresetApplied { .. } => "preset_applied",
-        Event::PresetLibrary(_) => "preset_library",
-        Event::PresetSaved { .. } => "preset_saved",
         Event::MediaStatus(_) => "media_status",
-        Event::MediaMakePlan(_) => "media_make_plan",
         Event::MediaMaking { .. } => "media_making",
         Event::MediaMade { .. } => "media_made",
         Event::MediaMakeCancelled { .. } => "media_make_cancelled",
-        Event::MediaCarryPlan { .. } => "media_carry_plan",
-        Event::MediaCarried { .. } => "media_carried",
-        Event::Recipe(_) => "recipe",
-        Event::ShotPicture { .. } => "shot_picture",
-        Event::ShotFollowed { .. } => "shot_followed",
-        Event::TakeRead(_) => "take_read",
-        Event::TakesRead(_) => "takes_read",
-        Event::Cast(_) => "cast",
-        Event::Collab { .. } => "collab",
-        Event::CollabSync(_) => "collab_sync",
-        Event::CollabPullRequest { .. } => "collab_pull_request",
         Event::Unknown => return None,
     })
 }
@@ -1490,8 +953,6 @@ const EVENT_KINDS: &[&str] = &[
     "agent_next",
     "agent_focus",
     "agent_context",
-    "agent_ask",
-    "agent_version",
     "models",
     "conversations",
     "conversation",
@@ -1500,43 +961,15 @@ const EVENT_KINDS: &[&str] = &[
     "caption",
     "meter",
     "viewer_reset",
-    "viewer_pass",
-    "picked_clip",
-    "mesh_handles",
-    "fit_3d",
-    "track_camera",
     "preview",
-    "neural_preview",
     "effect_preview",
-    "check",
     "export",
     "render_queue",
-    "loudness",
-    "media_info",
-    "media_index",
-    "scope_signal",
     "cloud",
-    "preset_export",
-    "preset_inspect",
-    "preset_applied",
-    "preset_library",
-    "preset_saved",
     "media_status",
-    "media_make_plan",
     "media_making",
     "media_made",
     "media_make_cancelled",
-    "media_carry_plan",
-    "media_carried",
-    "recipe",
-    "shot_picture",
-    "shot_followed",
-    "take_read",
-    "takes_read",
-    "cast",
-    "collab",
-    "collab_sync",
-    "collab_pull_request",
 ];
 
 // ------------------------------------------------- what a command or an event holds
@@ -1709,88 +1142,6 @@ wire_names! {
 }
 
 wire_names! {
-    fn shot_of_name(ShotOf) in SHOT_OFS {
-        ShotOf::Moves => "moves",
-        ShotOf::Matte => "matte",
-    }
-}
-
-wire_names! {
-    fn edit_op_name(EditOp) in EDIT_OPS {
-        EditOp::Trim { .. } => "trim",
-        EditOp::Roll { .. } => "roll",
-        EditOp::Slip { .. } => "slip",
-        EditOp::Slide { .. } => "slide",
-        EditOp::Move { .. } => "move",
-        EditOp::Split { .. } => "split",
-        EditOp::Blade { .. } => "blade",
-        EditOp::Delete { .. } => "delete",
-        EditOp::RippleDelete { .. } => "ripple-delete",
-        EditOp::Extract { .. } => "extract",
-        EditOp::Lift { .. } => "lift",
-        EditOp::Set { .. } => "set",
-        EditOp::Speed { .. } => "speed",
-        EditOp::FxAdd { .. } => "fx-add",
-        EditOp::FxSet { .. } => "fx-set",
-        EditOp::FxRemove { .. } => "fx-remove",
-        EditOp::FxMove { .. } => "fx-move",
-        EditOp::TransitionAdd { .. } => "transition-add",
-        EditOp::TransitionSet { .. } => "transition-set",
-        EditOp::TransitionRemove { .. } => "transition-remove",
-        EditOp::BusAdd { .. } => "bus-add",
-        EditOp::BusSet { .. } => "bus-set",
-        EditOp::BusRemove { .. } => "bus-remove",
-        EditOp::BusFxAdd { .. } => "bus-fx-add",
-        EditOp::BusFxSet { .. } => "bus-fx-set",
-        EditOp::BusFxRemove { .. } => "bus-fx-remove",
-        EditOp::MaskAdd { .. } => "mask-add",
-        EditOp::MaskSet { .. } => "mask-set",
-        EditOp::MaskRemove { .. } => "mask-remove",
-        EditOp::Insert { .. } => "insert",
-        EditOp::Overwrite { .. } => "overwrite",
-        EditOp::AddMarker { .. } => "add-marker",
-        EditOp::SetMarker { .. } => "set-marker",
-        EditOp::RemoveMarker { .. } => "remove-marker",
-        EditOp::Link { .. } => "link",
-        EditOp::Unlink { .. } => "unlink",
-        EditOp::Attach { .. } => "attach",
-        EditOp::Detach { .. } => "detach",
-        EditOp::SetTrack { .. } => "set-track",
-        EditOp::AddTrack { .. } => "add-track",
-        EditOp::RemoveTrack { .. } => "remove-track",
-        EditOp::AddSequence { .. } => "add-sequence",
-        EditOp::SetSequence { .. } => "set-sequence",
-        EditOp::RemoveSequence { .. } => "remove-sequence",
-    }
-}
-
-wire_names! {
-    fn trim_side_name(TrimSide) in TRIM_SIDES {
-        TrimSide::In => "in",
-        TrimSide::Out => "out",
-    }
-}
-
-wire_names! {
-    /// What an edit sets a parameter to, which nothing names: `null`, `{"keys": [...]}`, or
-    /// the value itself.
-    fn edit_param_name(EditParam) in EDIT_PARAMS {
-        EditParam::Default => "default",
-        EditParam::Keyed(_) => "keyed",
-        EditParam::Value(_) => "value",
-    }
-}
-
-wire_names! {
-    /// A frame rate, which nothing names: `{"num", "den"}`, text, or a number.
-    fn rate_spec_name(kerf_bridge::RateSpec) in RATE_SPECS {
-        kerf_bridge::RateSpec::Fraction { .. } => "fraction",
-        kerf_bridge::RateSpec::Text(_) => "text",
-        kerf_bridge::RateSpec::Fps(_) => "fps",
-    }
-}
-
-wire_names! {
     /// A curve has no name: it is said as its four numbers.
     fn interp_name(Interp) in INTERPS {
         Interp::Linear => "linear",
@@ -1842,15 +1193,9 @@ wire_names! {
     }
 }
 
-/// The passes the viewer draws, which the wire keeps as text: each is filed, and is the name
-/// the bridge has for it.
-const VIEWER_PASSES: &[&str] = &["picture", "clay", "depth", "normals", "ids", "motion"];
-
 /// What the wire keeps as text and the bridge reads as one of a few words, with no type for
 /// the compiler to count: the lines are held to these lists, and the lists to nothing.
 const CAPTION_FORMATS: &[&str] = &["srt", "vtt"];
-const CAST_KINDS: &[&str] = &["cast", "style"];
-const RECIPE_STEPS: &[&str] = &["guide", "model", "join"];
 const CONTEXT_UNITS: &[&str] = &["units", "tokens"];
 
 /// A value renamed inside a command, or one added to what a command holds, is one the file has
@@ -1866,77 +1211,10 @@ fn each_value_a_command_of_the_wire_holds_is_filed() {
         conversations_action_name,
         CONVERSATIONS_ACTIONS,
     );
-    // Both commands that read a clip from footage say what for, and each says both.
-    for place in [("shot_picture", "of"), ("shot_follow", "of")] {
-        every_value_is_filed(
-            "of",
-            COMMANDS,
-            &[place],
-            Said::Itself,
-            as_read,
-            shot_of_name,
-            SHOT_OFS,
-        );
-    }
-    every_value_is_filed(
-        "an edit's op",
-        COMMANDS,
-        &[("edit", "ops.*")],
-        Said::Under("op"),
-        as_read,
-        edit_op_name,
-        EDIT_OPS,
-    );
-    every_value_is_filed(
-        "a trim's edge",
-        COMMANDS,
-        &[("edit", "ops.*.edge")],
-        Said::Itself,
-        as_read,
-        trim_side_name,
-        TRIM_SIDES,
-    );
-    every_value_is_filed(
-        "an edit's parameter",
-        COMMANDS,
-        &[
-            ("edit", "ops.*.params.*"),
-            ("edit", "ops.*.props.*"),
-            ("edit", "ops.*.generator.params.*"),
-        ],
-        Said::Shape,
-        as_read,
-        |param: &EditParam| {
-            if param.keys().is_some() {
-                "keyed"
-            } else {
-                edit_param_name(param)
-            }
-        },
-        EDIT_PARAMS,
-    );
-    every_value_is_filed(
-        "a sequence's rate",
-        COMMANDS,
-        &[("edit", "ops.*.rate")],
-        Said::Shape,
-        as_read,
-        rate_spec_name,
-        RATE_SPECS,
-    );
-    every_value_is_filed(
-        "a key's interp",
-        COMMANDS,
-        &[("edit", "ops.**.interp")],
-        Said::Shape,
-        interp_read,
-        interp_name,
-        INTERPS,
-    );
     every_value_is_filed(
         "a provider",
         COMMANDS,
-        &[("agent", "provider"), ("agent_versions", "provider")],
+        &[("agent", "provider")],
         Said::Itself,
         as_read,
         chat_provider_name,
@@ -1945,7 +1223,7 @@ fn each_value_a_command_of_the_wire_holds_is_filed() {
     every_value_is_filed(
         "an apiMode",
         COMMANDS,
-        &[("agent", "apiMode"), ("agent_versions", "apiMode")],
+        &[("agent", "apiMode")],
         Said::Itself,
         as_read,
         api_mode_name,
@@ -1990,29 +1268,11 @@ fn each_value_a_command_of_the_wire_holds_is_filed() {
         &[("export", "codec")],
         RenderCodec::NAMES,
     );
-
-    let passes = [("viewer_pass", "pass")];
-    every_name_is_filed("the pass", COMMANDS, &passes, VIEWER_PASSES);
-    for pass in texts_at(COMMANDS, &passes) {
-        assert_eq!(kerf_bridge::parse_viewer_pass(&pass).0, pass);
-    }
     every_name_is_filed(
         "the captions format",
         COMMANDS,
         &[("export_captions", "format")],
         CAPTION_FORMATS,
-    );
-    every_name_is_filed(
-        "the cast kind",
-        COMMANDS,
-        &[("cast_set", "entries.*.kind")],
-        CAST_KINDS,
-    );
-    every_name_is_filed(
-        "the step to add",
-        COMMANDS,
-        &[("recipe_edit", "add")],
-        RECIPE_STEPS,
     );
 }
 
@@ -2057,15 +1317,6 @@ wire_names! {
 }
 
 wire_names! {
-    fn version_state_name(kerf_bridge::event::VersionState) in VERSION_STATES {
-        kerf_bridge::event::VersionState::Running { .. } => "running",
-        kerf_bridge::event::VersionState::Done { .. } => "done",
-        kerf_bridge::event::VersionState::Failed { .. } => "failed",
-        kerf_bridge::event::VersionState::Stopped { .. } => "stopped",
-    }
-}
-
-wire_names! {
     fn preview_status_name(PreviewStatus) in PREVIEW_STATUSES {
         PreviewStatus::Ready => "ready",
         PreviewStatus::Live => "live",
@@ -2079,52 +1330,6 @@ wire_names! {
     }
     never {
         PreviewStatus::Other => "",
-    }
-}
-
-wire_names! {
-    fn neural_preview_status_name(kerf_bridge::event::NeuralPreviewStatus) in NEURAL_PREVIEW_STATUSES {
-        kerf_bridge::event::NeuralPreviewStatus::Off => "off",
-        kerf_bridge::event::NeuralPreviewStatus::Rendering => "rendering",
-        kerf_bridge::event::NeuralPreviewStatus::Ready => "ready",
-        kerf_bridge::event::NeuralPreviewStatus::Error => "error",
-    }
-    never {
-        kerf_bridge::event::NeuralPreviewStatus::Other => "",
-    }
-}
-
-wire_names! {
-    fn fit_3d_status_name(kerf_bridge::event::Fit3dStatus) in FIT_3D_STATUSES {
-        kerf_bridge::event::Fit3dStatus::Idle => "idle",
-        kerf_bridge::event::Fit3dStatus::Running => "running",
-        kerf_bridge::event::Fit3dStatus::Ready => "ready",
-        kerf_bridge::event::Fit3dStatus::Error => "error",
-    }
-}
-
-wire_names! {
-    fn track_camera_status_name(TrackCameraStatus) in TRACK_CAMERA_STATUSES {
-        TrackCameraStatus::Idle => "idle",
-        TrackCameraStatus::Running => "running",
-        TrackCameraStatus::Ready => "ready",
-        TrackCameraStatus::Error => "error",
-    }
-}
-
-wire_names! {
-    fn check_status_name(Check) in CHECK_STATUSES {
-        Check::Running { .. } => "running",
-        Check::Done { .. } => "done",
-        Check::Failed { .. } => "failed",
-    }
-}
-
-wire_names! {
-    fn severity_name(kerf_bridge::event::Severity) in SEVERITIES {
-        kerf_bridge::event::Severity::Error => "error",
-        kerf_bridge::event::Severity::Warning => "warning",
-        kerf_bridge::event::Severity::Info => "info",
     }
 }
 
@@ -2147,21 +1352,6 @@ wire_names! {
 }
 
 wire_names! {
-    fn loudness_status_name(LoudnessEvent) in LOUDNESS_STATUSES {
-        LoudnessEvent::Running { .. } => "running",
-        LoudnessEvent::Ready(_) => "ready",
-        LoudnessEvent::Failed { .. } => "failed",
-    }
-}
-
-wire_names! {
-    fn signal_status_name(kerf_bridge::event::SignalStatus) in SIGNAL_STATUSES {
-        kerf_bridge::event::SignalStatus::Hdr => "hdr",
-        kerf_bridge::event::SignalStatus::Sdr => "sdr",
-    }
-}
-
-wire_names! {
     fn cloud_access_name(CloudAccess) in CLOUD_ACCESSES {
         CloudAccess::Ready => "ready",
         CloudAccess::Unavailable => "unavailable",
@@ -2169,51 +1359,6 @@ wire_names! {
         CloudAccess::Unreachable => "unreachable",
         CloudAccess::NotIncluded => "notIncluded",
         CloudAccess::OutOfCredits => "outOfCredits",
-    }
-}
-
-wire_names! {
-    fn collab_stage_name(CollabSync) in COLLAB_STAGES {
-        CollabSync::Committing => "committing",
-        CollabSync::Fetching => "fetching",
-        CollabSync::Merging => "merging",
-        CollabSync::Pushing => "pushing",
-        CollabSync::Downloading => "downloading",
-        CollabSync::Done { .. } => "done",
-        CollabSync::Failed { .. } => "failed",
-    }
-}
-
-wire_names! {
-    fn kept_name(Kept) in KEPTS {
-        Kept::Ours => "ours",
-        Kept::Theirs => "theirs",
-    }
-}
-
-wire_names! {
-    fn node_kind_name(kerf_bridge::event::graph::What) in NODE_KINDS {
-        kerf_bridge::event::graph::What::Sequence(_) => "sequence",
-        kerf_bridge::event::graph::What::Render(_) => "render",
-        kerf_bridge::event::graph::What::Model(_) => "model",
-        kerf_bridge::event::graph::What::Join(_) => "join",
-        kerf_bridge::event::graph::What::File(_) => "file",
-        kerf_bridge::event::graph::What::Signal(_) => "signal",
-        kerf_bridge::event::graph::What::Moves(_) => "moves",
-        kerf_bridge::event::graph::What::Cast(_) => "cast",
-        kerf_bridge::event::graph::What::Style(_) => "style",
-        kerf_bridge::event::graph::What::Takes(_) => "takes",
-    }
-}
-
-wire_names! {
-    fn gives_name(kerf_bridge::event::graph::Gives) in GIVES {
-        kerf_bridge::event::graph::Gives::Video => "video",
-        kerf_bridge::event::graph::Gives::Image => "image",
-        kerf_bridge::event::graph::Gives::Signal => "signal",
-        kerf_bridge::event::graph::Gives::Path => "path",
-        kerf_bridge::event::graph::Gives::Words => "words",
-        kerf_bridge::event::graph::Gives::File => "file",
     }
 }
 
@@ -2289,15 +1434,6 @@ fn each_value_an_event_of_the_wire_holds_is_filed() {
         AGENT_STATES,
     );
     every_value_is_filed(
-        "a version's state",
-        EVENTS,
-        &[("agent_version", "")],
-        Said::Under("state"),
-        as_read,
-        version_state_name,
-        VERSION_STATES,
-    );
-    every_value_is_filed(
         "a preview's status",
         EVENTS,
         &[("preview", "status")],
@@ -2305,51 +1441,6 @@ fn each_value_an_event_of_the_wire_holds_is_filed() {
         as_read,
         preview_status_name,
         PREVIEW_STATUSES,
-    );
-    every_value_is_filed(
-        "a neural preview's status",
-        EVENTS,
-        &[("neural_preview", "status")],
-        Said::Itself,
-        as_read,
-        neural_preview_status_name,
-        NEURAL_PREVIEW_STATUSES,
-    );
-    every_value_is_filed(
-        "a fit's status",
-        EVENTS,
-        &[("fit_3d", "status")],
-        Said::Itself,
-        as_read,
-        fit_3d_status_name,
-        FIT_3D_STATUSES,
-    );
-    every_value_is_filed(
-        "a camera track's status",
-        EVENTS,
-        &[("track_camera", "status")],
-        Said::Itself,
-        as_read,
-        track_camera_status_name,
-        TRACK_CAMERA_STATUSES,
-    );
-    every_value_is_filed(
-        "a check",
-        EVENTS,
-        &[("check", "")],
-        Said::Under("status"),
-        as_read,
-        check_status_name,
-        CHECK_STATUSES,
-    );
-    every_value_is_filed(
-        "a finding's severity",
-        EVENTS,
-        &[("check", "findings.*.severity")],
-        Said::Itself,
-        as_read,
-        severity_name,
-        SEVERITIES,
     );
     every_value_is_filed(
         "an export",
@@ -2370,24 +1461,6 @@ fn each_value_an_event_of_the_wire_holds_is_filed() {
         EXPORT_STATUSES,
     );
     every_value_is_filed(
-        "a loudness",
-        EVENTS,
-        &[("loudness", "")],
-        Said::Under("status"),
-        as_read,
-        loudness_status_name,
-        LOUDNESS_STATUSES,
-    );
-    every_value_is_filed(
-        "a signal's status",
-        EVENTS,
-        &[("scope_signal", "status")],
-        Said::Itself,
-        as_read,
-        signal_status_name,
-        SIGNAL_STATUSES,
-    );
-    every_value_is_filed(
         "a cloud account's access",
         EVENTS,
         &[("cloud", "access")],
@@ -2396,58 +1469,6 @@ fn each_value_an_event_of_the_wire_holds_is_filed() {
         cloud_access_name,
         CLOUD_ACCESSES,
     );
-    every_value_is_filed(
-        "a sync's stage",
-        EVENTS,
-        &[("collab_sync", "")],
-        Said::Under("stage"),
-        as_read,
-        collab_stage_name,
-        COLLAB_STAGES,
-    );
-    every_value_is_filed(
-        "whose side a conflict kept",
-        EVENTS,
-        &[("collab_sync", "report.conflicts.*.kept")],
-        Said::Itself,
-        as_read,
-        kept_name,
-        KEPTS,
-    );
-    every_value_is_filed(
-        "a recipe node's kind",
-        EVENTS,
-        &[("recipe", "nodes.*")],
-        Said::Under("kind"),
-        as_read,
-        node_kind_name,
-        NODE_KINDS,
-    );
-    every_value_is_filed(
-        "what a recipe's node or edge gives",
-        EVENTS,
-        &[("recipe", "nodes.*.gives"), ("recipe", "edges.*.gives")],
-        Said::Itself,
-        as_read,
-        gives_name,
-        GIVES,
-    );
-    // Each event that says what a clip was read from footage for says both.
-    for place in [
-        ("shot_picture", "of"),
-        ("shot_followed", "of"),
-        ("error", "of"),
-    ] {
-        every_value_is_filed(
-            "of",
-            EVENTS,
-            &[place],
-            Said::Itself,
-            as_read,
-            shot_of_name,
-            SHOT_OFS,
-        );
-    }
     every_value_is_filed(
         "the pending proposal",
         EVENTS,
@@ -2532,18 +1553,6 @@ fn each_value_an_event_of_the_wire_holds_is_filed() {
     for places in [[("export", "codec")], [("render_queue", "jobs.*.codec")]] {
         every_name_is_filed("the codec", EVENTS, &places, RenderCodec::NAMES);
     }
-
-    let passes = [("viewer_pass", "pass")];
-    every_name_is_filed("the pass", EVENTS, &passes, VIEWER_PASSES);
-    for pass in texts_at(EVENTS, &passes) {
-        assert_eq!(kerf_bridge::parse_viewer_pass(&pass).0, pass);
-    }
-    every_name_is_filed(
-        "the cast kind",
-        EVENTS,
-        &[("cast", "entries.*.kind")],
-        CAST_KINDS,
-    );
     every_name_is_filed(
         "the context's unit",
         EVENTS,

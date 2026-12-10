@@ -104,6 +104,7 @@ blade at=01:00:03:00 tracks=V1
 step m3 add render s1 {guide.mp4} size=832x480 rate=16
 step m3 add generate model=shot prompt="a boat leaves the harbour" guide={guide.mp4} seed=7
 step m3 set 2 seed=8
+step m3 add 1 render s1 {packets.kpb2} policy=complete preserve=0.5 size=960x540
 "##;
 
 /// What tidying the rich document takes away.
@@ -608,6 +609,49 @@ proptest! {
         prop_assert_eq!(&again.name, &name);
     }
 
+    /// How many metres a frame height is, any number above 0 a sequence's line or a script
+    /// says, is the number read back from the document Kerf prints and from the script it
+    /// prints; a sequence that says none says none after either.
+    #[test]
+    fn the_metres_of_a_frame_height_are_read_back_as_written(
+        metres in prop_oneof![
+            f64::MIN_POSITIVE..=f64::MAX,
+            0.001..1000.0f64,
+            prop::sample::select(vec![1.0, 0.5, 1.8, 2.54e-2]),
+        ],
+    ) {
+        let catalog = Catalog::builtin();
+        let document = |key: &str| {
+            format!(
+                "kerf 1\nproject name=\"\"\n\n\
+                 sequence s1 name=\"\" rate=24 size=1920x1080 audio=48000{key} start=00:00:00:00\n"
+            )
+        };
+        let said = document(&format!(" metres={metres}"));
+        let read = parse_document(&said, catalog).expect("the document reads").project;
+        prop_assert_eq!(read.sequences[0].metres, Some(metres));
+        let printed = print_document(&read, catalog, PrintOptions::default());
+        prop_assert_eq!(&printed, &said);
+        let again = parse_document(&printed, catalog).expect("the printed document reads");
+        prop_assert_eq!(&again.project, &read);
+
+        let unsaid = parse_document(&document(""), catalog).expect("the document reads").project;
+        prop_assert_eq!(unsaid.sequences[0].metres, None);
+        prop_assert_eq!(print_document(&unsaid, catalog, PrintOptions::default()), document(""));
+        let set = apply_script(&unsaid, catalog, &format!("sequence set s1 metres={metres}"))
+            .expect("the script runs");
+        prop_assert_eq!(&set.project, &read);
+        let script = print_ops(&unsaid, catalog, &set.ops);
+        let rerun = apply_script(&unsaid, catalog, &script).expect("the printed script runs");
+        prop_assert_eq!(&rerun.project, &read);
+        let cleared = apply_script(&read, catalog, "sequence set s1 metres=none")
+            .expect("the script runs");
+        prop_assert_eq!(&cleared.project, &unsaid);
+        let script = print_ops(&read, catalog, &cleared.ops);
+        let rerun = apply_script(&read, catalog, &script).expect("the printed script runs");
+        prop_assert_eq!(&rerun.project, &unsaid);
+    }
+
     #[test]
     fn reading_any_preset_never_panics(text in text(presets)) {
         let catalog = Catalog::builtin();
@@ -617,6 +661,117 @@ proptest! {
             let project = &seeds().projects[0];
             let _script = preset::instantiate(project, catalog, &text, &target, &bindings, &texts);
         }
+    }
+}
+
+/// A frame height of no metres, fewer than none, or a number of them that is no number is
+/// refused on the sequence's line and in a script, with the value it was given.
+#[test]
+fn a_frame_height_of_no_real_size_is_refused() {
+    let catalog = Catalog::builtin();
+    let document = |key: &str| {
+        format!(
+            "kerf 1\nproject name=\"\"\n\n\
+             sequence s1 name=\"\" rate=24 size=1920x1080 audio=48000{key} start=00:00:00:00\n"
+        )
+    };
+    let unsaid = parse_document(&document(""), catalog).unwrap().project;
+    for bad in ["0", "-0", "-1.5", "nan", "inf", "-inf", "1e999", "tall"] {
+        let wanted = format!("`{bad}` is not a number of metres above 0");
+        let refused = parse_document(&document(&format!(" metres={bad}")), catalog).unwrap_err();
+        assert_eq!(refused[0].message, wanted, "{refused:#?}");
+        let refused =
+            apply_script(&unsaid, catalog, &format!("sequence set s1 metres={bad}")).unwrap_err();
+        assert_eq!(refused[0].message, wanted, "{refused:#?}");
+        let refused = apply_script(
+            &unsaid,
+            catalog,
+            &format!("sequence add s2 rate=24 size=64x36 metres={bad}"),
+        )
+        .unwrap_err();
+        assert_eq!(refused[0].message, wanted, "{refused:#?}");
+    }
+    // `none` unsays it in a `sequence set` alone: a document's line says a number or nothing.
+    let refused = parse_document(&document(" metres=none"), catalog).unwrap_err();
+    assert_eq!(
+        refused[0].message,
+        "`none` is not a number of metres above 0"
+    );
+}
+
+/// A `render` step into a `.kpb2` file says what its Posterior v2 packets ask of a render
+/// model: every mode, with and without a precision it is held from, is printed as it was
+/// written and read again as the same step, in a document and from a `step` line; and what a
+/// packet file cannot take, or a picture cannot, is refused with why.
+#[test]
+fn a_render_step_says_the_policy_of_the_packets_it_packs() {
+    let catalog = Catalog::builtin();
+    let document = |step: &str| {
+        format!(
+            "kerf 1\nproject name=\"\"\n\n\
+             media m1 path=\"shots/take.mp4\" rate=24 dur=00:00:01:00 video=1920x1080\n  \
+             {step}\n\n\
+             sequence s1 name=\"\" rate=24 size=1920x1080 audio=48000 start=00:00:00:00\n"
+        )
+    };
+    let bare = document("render s1 {guide.mp4}");
+    let unsaid = parse_document(&bare, catalog).unwrap().project;
+    let options = PrintOptions { annotate: false };
+    assert_eq!(print_document(&unsaid, catalog, options), bare);
+    let mut steps = vec!["render s1 {packets.kpb2}".to_owned()];
+    for mode in kerf_model::making::PolicyMode::ALL {
+        for more in ["", " preserve=0.5", " preserve=5e-324 only=filmed from=0.5"] {
+            steps.push(format!(
+                "render s1 {{packets.kpb2}} policy={}{more}",
+                mode.name()
+            ));
+        }
+    }
+    for step in steps {
+        let text = document(&step);
+        let read = parse_document(&text, catalog).unwrap().project;
+        assert_eq!(print_document(&read, catalog, options), text);
+        let scripted = apply_script(
+            &unsaid,
+            catalog,
+            &format!("step m1 remove 1\nstep m1 add {step}"),
+        )
+        .unwrap()
+        .project;
+        assert_eq!(scripted.media, read.media, "{step}");
+    }
+    for (step, why) in [
+        (
+            "render s1 {packets.kpb2} policy=paint",
+            "`policy=paint` is not what Posterior v2 packets ask of a render model",
+        ),
+        (
+            "render s1 {packets.kpb2} policy=complete preserve=0",
+            "`preserve=0` is not a precision above 0",
+        ),
+        (
+            "render s1 {packets.kpb2} policy=complete preserve=nan",
+            "`preserve=nan` is not a precision above 0",
+        ),
+        (
+            "render s1 {packets.kpb2} preserve=0.5",
+            "`preserve=` is of a policy, which `policy=` names",
+        ),
+        (
+            "render s1 {guide.mp4} policy=complete",
+            "`{guide.mp4}` is not packets: name the file `.kpb2`",
+        ),
+        (
+            "render s1 {packets.kpb2} pass=depth",
+            "`pass=` is not of Posterior v2 packets",
+        ),
+        (
+            "render s1 {packets.kpb2} rate=16",
+            "`rate=` is not of Posterior v2 packets",
+        ),
+    ] {
+        let refused = parse_document(&document(step), catalog).unwrap_err();
+        assert!(refused[0].message.contains(why), "{refused:#?}");
     }
 }
 

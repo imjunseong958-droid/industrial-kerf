@@ -42,9 +42,9 @@ pub use kerf_protocol::{
     ProposalFreshness, ProposalStatus, ProposalVersion, RateSpec, RenderCodec, RenderJob,
     RenderQuality, RenderRange, RenderStatus, RequestEnvelope, RuntimeError, RuntimeRequest,
     RuntimeResponse, SpeedKeySpec, StartRenderOptions, StateSnapshot, TimelineView, TrimSide,
-    ViewClip, ViewEffect, ViewFxDef, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey,
-    ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack,
-    ViewTrackKind, ViewTransition, MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
+    ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey, ViewParam,
+    ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack, ViewTrackKind,
+    ViewTransition, MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
 };
 pub use kernel::{
     lower_ops, resolve_media_paths, resolve_media_paths_with_catalog, use_proxies, CachedFacts,
@@ -55,10 +55,7 @@ pub use projection::{
     pose_keys, pose_names, script_sets, CATALOG_MACROS,
 };
 pub use render::{render_cancel_path, run_render_job};
-pub use timeline::{
-    clip_properties, fx_catalog_all, fx_catalog_all_with_catalog, mask_properties,
-    timeline_view_for, timeline_view_for_with_catalog,
-};
+pub use timeline::{timeline_view_for, timeline_view_for_with_catalog};
 
 use kerf_model::{Catalog, Project};
 use runtime::runtime_actor;

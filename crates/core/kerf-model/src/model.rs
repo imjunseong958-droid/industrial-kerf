@@ -132,6 +132,9 @@ pub struct Sequence {
     pub color: ColorSpace,
     /// Timecode of the first frame, conventionally 01:00:00:00.
     pub start: Time,
+    /// How many metres a frame height of its world is ([`Sequence::metres_per_frame_height`]);
+    /// none for a sequence that does not say.
+    pub metres: Option<f64>,
     /// Where sound tracks are mixed before the sequence's own mix.
     pub buses: Vec<Bus>,
     pub tracks: Vec<Track>,
@@ -167,6 +170,12 @@ impl Bus {
 }
 
 impl Sequence {
+    /// How many metres a frame height of its world is: what it says, and 1 where it says
+    /// nothing.
+    pub fn metres_per_frame_height(&self) -> f64 {
+        self.metres.unwrap_or(1.0)
+    }
+
     /// Whether every clip in this sequence is purely procedural (generators, captions,
     /// single-frame stills, or recursively procedural nested sequences), so transition handles
     /// can safely hold boundary frames without running out of finite media footage.

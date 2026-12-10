@@ -35,6 +35,7 @@ fn resize(runtime: &mut Runtime, width: u32) -> StateSnapshot {
         sample_rate: None,
         color: None,
         start: None,
+        metres: None,
         sequence: None,
     }];
     let revision = runtime.state.revision;
@@ -1501,7 +1502,8 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
             "width": 1080,
             "height": 1920,
             "rate": "30",
-            "sampleRate": 48000
+            "sampleRate": 48000,
+            "metres": 1.8
         },
         {"op": "add-track", "kind": "video", "id": "V1", "sequence": "s2"},
         {"op": "add-track", "kind": "audio", "id": "A1", "sequence": "s2"},
@@ -1569,6 +1571,32 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
     assert_eq!(s2.timeline["width"], 1080);
     assert_eq!(s2.timeline["height"], 1920);
     assert_eq!(s2.timeline["tracks"].as_array().unwrap().len(), 2);
+    // How many metres a frame height is: said of the sequence that says it alone.
+    let metres = |timeline: &Value| -> Vec<Value> {
+        let sequences = timeline["sequences"].as_array().unwrap();
+        sequences.iter().map(|s| s["metres"].clone()).collect()
+    };
+    assert_eq!(metres(&s2.timeline), [Value::Null, json!(1.8)]);
+    for bad in [0.0, -2.0] {
+        let ops: Vec<EditOp> =
+            serde_json::from_value(json!([{"op": "set-sequence", "metres": bad}])).unwrap();
+        let refused = runtime
+            .apply_ops_request("ui", &format!("ext-metres-{bad}"), ops, 1)
+            .unwrap_err();
+        assert!(
+            refused
+                .message
+                .contains("is not a number of metres above 0"),
+            "{}",
+            refused.message
+        );
+    }
+    let ops: Vec<EditOp> =
+        serde_json::from_value(json!([{"op": "set-sequence", "metres": 0.5}])).unwrap();
+    let state = runtime
+        .apply_ops_request("ui", "ext-metres", ops, 1)
+        .expect("a frame height's metres are set");
+    assert_eq!(metres(&state.timeline), [json!(0.5), json!(1.8)]);
 
     let err = runtime
         .execute(RuntimeRequest::GetState {
@@ -1589,7 +1617,7 @@ fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
     ]))
     .unwrap();
     let after = runtime
-        .apply_ops_request("ui", "ext-2", cleanup, 1)
+        .apply_ops_request("ui", "ext-2", cleanup, 2)
         .expect("cleanup ops apply cleanly");
     assert_eq!(after.timeline["sequences"].as_array().unwrap().len(), 1);
 

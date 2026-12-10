@@ -7,7 +7,6 @@
 //! stays in `kerf-playback` so headless CLI/MCP builds never pull audio drivers.)
 
 pub use kerf_compose as compose;
-pub use kerf_core::{overlay, program};
 pub use kerf_media::{error, media, process};
 pub use kerf_oracle as oracle;
 pub use kerf_recipe as recipe;
@@ -34,11 +33,9 @@ pub use media::index::{
     MediaIndex, Peak, Tempo,
 };
 pub use media::probe::{
-    cached_exact_frames, cached_filmstrip, cached_waveform, cached_waveform_range,
-    create_contact_sheet, create_labelled_contact_sheet, detect_scenes, extract_exact_frames,
-    extract_frames, info, media_info, parse_scene_times, parse_silencedetect, FilmstripResult,
-    FrameGrab, FrameGrabSet, MediaInfo, ProbeInfo, SceneRange, SilenceRange, WaveformBucket,
-    WaveformResult,
+    cached_exact_frames, create_contact_sheet, create_labelled_contact_sheet, detect_scenes,
+    extract_exact_frames, extract_frames, info, media_info, parse_scene_times, parse_silencedetect,
+    FrameGrab, FrameGrabSet, MediaInfo, ProbeInfo, SceneRange, SilenceRange,
 };
 pub use media::proxy::{
     cached_proxy, create_proxy_cache_key, make_proxy, proxy_ffmpeg_args, PROXY_WIDTH,

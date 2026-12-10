@@ -30,9 +30,9 @@ own model setup without configuring a provider key in Kerf.
   reels, and stage previews to accept or reject in place.
 - **Native rendering & audio**: Kerf renders in linear light on GPU, OpenCL
   compute cards (`KERF_GPU=opencl`), or CPU (`KERF_GPU=0`), and
-  mixes audio in Rust across renders, live playback, and audio-reactive visuals
-  (`KERF_SOUND=ffmpeg` falls back to FFmpeg's audio filter graph). FFmpeg and
-  ffprobe remain controlled native sidecars for decode, encode, and probing.
+  mixes audio in Rust across renders, live playback, and audio-reactive visuals.
+  FFmpeg and ffprobe remain controlled native sidecars for decode, encode, and
+  probing.
 - **Bring your own models**: Kerf ships no AI models. Chat providers and
   external render/generation servers are configured separately (see
   [Model providers](#model-providers) and [Generation](#generation)).
@@ -121,7 +121,7 @@ and `kerf run <script.py>` (Python SDK).
 For scripts and external tools:
 - `kerf contract` prints the JSON version and capability contract (`kerf contract kernel --python` regenerates the Python SDK's kernel catalog).
 - `--json` (on `kerf proposals`, `kerf accept`, `kerf reject`, and `kerf catalog`) and `--errors json` (on any command) emit machine-readable JSON.
-- `kerf-bridge --dir <project>` (`cargo build -p kerf-bridge`) exposes the editor's line-delimited JSON command/event wire on stdio (`kerf-bridge --wire` prints the handshake; see `fixtures/protocol/bridge-v1`).
+- `kerf-bridge --dir <project>` (`cargo build -p kerf-bridge`) exposes the editor's line-delimited JSON command/event wire on stdio (`kerf-bridge --wire` prints the handshake; see `fixtures/protocol/bridge-v2`).
 
 ## Agents and MCP
 
@@ -254,6 +254,21 @@ writes, with the same settings and checks, to a `.kpb2` path inside the project;
 with `kpb2.live` it streams, as `stream` does, at most 33 frames, only in `auto`
 and counted against its `previews`. A script sends one transaction with
 `Project.submit()` and reads with `Project.observe()` (`kerf tx`, `kerf observe`).
+
+A document says the same of a media it makes: a `render` step into a file named
+`.kpb2` packs the sequence's frames as `pack` does, and `policy=` (with
+`preserve=`, the least precision a model is held to what is observed from) says
+what each packet asks of a render model. A later `generate` step can hand the
+file on (`guide={packets.kpb2}`):
+
+```
+media take path="shots/take.mp4" rate=24 dur=48f video=1920x1080
+  render s1 {packets.kpb2} policy=complete preserve=0.5 size=960x540
+  generate model=renderer prompt="wet asphalt at dusk" guide={packets.kpb2}
+```
+
+The steps do not stream through a Posterior v2 provider themselves; that is
+`kerf posterior stream` and `produce` `kpb2.live`.
 
 ### Reference server (`services/kerf-gen`)
 

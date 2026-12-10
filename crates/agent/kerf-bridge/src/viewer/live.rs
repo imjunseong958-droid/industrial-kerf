@@ -7,7 +7,7 @@
 //! What may be previewed is a version made on the revision the project is at, which accepting
 //! would make as it is previewed. Previewing ends, and the project as it is shows again, when
 //! the person leaves it (`preview_live` with none, `preview_exit`, `preview_stop`), when a
-//! rendered or neural preview is asked for, when the version can no longer be accepted as it
+//! rendered preview is asked for, when the version can no longer be accepted as it
 //! is (accepted, rejected, or made out of date by a change to the project), and when the
 //! project no longer reads. Each says so with `preview {status: exited, proposalId}`; another
 //! version previewed replaces it, and says so in the same way of the one it replaces. Each of

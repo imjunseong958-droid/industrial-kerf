@@ -93,7 +93,7 @@ impl Following {
         catalog: &Catalog,
         sequence: Option<&str>,
     ) -> Result<Self> {
-        let target = kerf_core::program::program_sequence(project, sequence)?;
+        let target = kerf_model::program::program_sequence(project, sequence)?;
         let drawing = |pass: Pass| -> Result<Compositor> {
             Ok(Compositor::new(
                 project,
@@ -230,7 +230,7 @@ pub fn follows_with_catalog(
     rate: u32,
 ) -> Result<Followed> {
     let mut following = Following::new_with_catalog(project, catalog, sequence)?;
-    let ends = kerf_core::program::program_sequence(project, sequence)?.duration();
+    let ends = kerf_model::program::program_sequence(project, sequence)?.duration();
     let size = following.size();
     kerf_media::media::index::small_grey_frames(take, rate.max(1), size, |seconds, grey| {
         if let Some(at) = Time::from_seconds(seconds).filter(|at| *at < ends) {

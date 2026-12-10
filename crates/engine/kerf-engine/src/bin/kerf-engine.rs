@@ -9,8 +9,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use kerf_engine::media::derivatives::DerivativeCache;
 use kerf_engine::media::probe::{
-    cached_filmstrip, cached_waveform, detect_scenes, extract_exact_frames, extract_frames, info,
-    parse_scene_times, parse_silencedetect, silence_detect,
+    detect_scenes, extract_exact_frames, extract_frames, info, parse_scene_times,
+    parse_silencedetect, silence_detect,
 };
 use kerf_engine::media::proxy::{
     create_proxy_cache_key, proxy_ffmpeg_args, proxy_run, proxy_settings_from_value, ProxySettings,
@@ -214,32 +214,6 @@ enum ProbeAction {
         #[arg(long, default_value_t = 1280)]
         max_width: u32,
     },
-    Filmstrip {
-        src: String,
-        #[arg(long)]
-        times: Option<String>,
-        #[arg(long, default_value_t = 8)]
-        frames: usize,
-        #[arg(long, default_value = ".")]
-        project_dir: PathBuf,
-        #[arg(long, default_value_t = 1280)]
-        max_width: u32,
-        #[arg(long, default_value_t = 4)]
-        columns: usize,
-    },
-    Waveform {
-        src: String,
-        #[arg(long, default_value = ".")]
-        project_dir: PathBuf,
-        #[arg(long, default_value_t = 256)]
-        buckets: usize,
-        #[arg(long)]
-        include_image: bool,
-        #[arg(long, default_value_t = 1200)]
-        image_width: u32,
-        #[arg(long, default_value_t = 240)]
-        image_height: u32,
-    },
     Transcribe {
         #[command(flatten)]
         options: TranscriptionArgs,
@@ -342,49 +316,6 @@ fn run(cli: Cli) -> Result<()> {
                     &[time],
                     std::path::Path::new(&out_dir),
                     max_width,
-                )?)?;
-            }
-            ProbeAction::Filmstrip {
-                src,
-                times,
-                frames,
-                project_dir,
-                max_width,
-                columns,
-            } => {
-                let meta = info(&src)?;
-                let duration = meta.duration.unwrap_or(60.0).max(0.01);
-                let times = if let Some(times) = times {
-                    parse_times(&times)?
-                } else {
-                    let count = frames.clamp(1, 32);
-                    (0..count)
-                        .map(|index| duration * (index as f64 + 0.5) / count as f64)
-                        .collect()
-                };
-                print_json(&cached_filmstrip(
-                    &src,
-                    &DerivativeCache::new(project_dir),
-                    &times,
-                    max_width,
-                    columns,
-                )?)?;
-            }
-            ProbeAction::Waveform {
-                src,
-                project_dir,
-                buckets,
-                include_image,
-                image_width,
-                image_height,
-            } => {
-                print_json(&cached_waveform(
-                    &src,
-                    &DerivativeCache::new(project_dir),
-                    buckets,
-                    include_image,
-                    image_width,
-                    image_height,
                 )?)?;
             }
             ProbeAction::Transcribe { options } => {
@@ -732,15 +663,6 @@ fn read_stdin() -> Result<String> {
     let mut buf = String::new();
     io::stdin().read_to_string(&mut buf)?;
     Ok(buf)
-}
-
-fn parse_times(value: &str) -> Result<Vec<f64>> {
-    value
-        .split(',')
-        .filter(|part| !part.is_empty())
-        .map(|part| part.parse::<f64>())
-        .collect::<std::result::Result<_, _>>()
-        .context("times must be comma-separated numbers")
 }
 
 fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {

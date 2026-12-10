@@ -174,71 +174,7 @@ pub struct Command {
     pub checkable: bool,
 }
 
-/// Whether `id` belongs to the agent-first editor's menus, palette, and
-/// shortcuts. The bridge's wire catalog stays intact for agents and CLI;
-/// manual timeline, clip, bin, preset, QC, and Git-collab commands are
-/// kept out of the desktop UI here.
-pub fn editor_command(id: &str) -> bool {
-    !matches!(
-        id,
-        "file.exportPreset"
-            | "file.applyPreset"
-            | "preset.save"
-            | "clip.delete"
-            | "clip.rippleDelete"
-            | "clip.extract"
-            | "clip.split"
-            | "clip.focusRegion"
-            | "clip.startPath"
-            | "clip.attach"
-            | "clip.detach"
-            | "clip.move"
-            | "clip.trim"
-            | "clip.roll"
-            | "clip.slip"
-            | "clip.slide"
-            | "bin.search"
-            | "bin.toggleView"
-            | "window.project"
-            | "source.insert"
-            | "source.overwrite"
-            | "media.replace"
-            | "media.make"
-            | "media.makeCancel"
-            | "marker.add"
-            | "sequence.addVideoTrack"
-            | "sequence.addAudioTrack"
-            | "sequence.snap"
-            | "sequence.setFormat"
-            | "sequence.setFormat.169"
-            | "sequence.setFormat.916"
-            | "track.set"
-            | "timeline.addTrack"
-            | "tool.selection"
-            | "tool.razor"
-            | "tool.ripple"
-            | "tool.roll"
-            | "tool.slip"
-            | "tool.slide"
-            | "view.timeline"
-            | "view.followKerf"
-            | "view.fitTracks"
-            | "view.resetTrackHeights"
-            | "qc.run"
-            | "collab.status"
-            | "collab.sync"
-            | "collab.live"
-            | "collab.commit"
-            | "collab.newBranch"
-            | "collab.switchBranch"
-            | "collab.pullRequest"
-            | "collab.publish"
-            | "collab.consolidate"
-    )
-}
-
-/// The registry in `keymap` (`kerf`, `premiere`, `fcp`), filtered to what
-/// the editor exposes ([`editor_command`]).
+/// The registry in `keymap` (`kerf`, `premiere`, `fcp`).
 pub fn catalog(keymap: &str) -> Vec<Command> {
     let catalog = kerf_bridge::commands_catalog(keymap);
     catalog["commands"]
@@ -246,12 +182,9 @@ pub fn catalog(keymap: &str) -> Vec<Command> {
         .map(|commands| {
             commands
                 .iter()
-                .filter_map(|command| {
+                .map(|command| {
                     let id = command["id"].as_str().unwrap_or_default().to_owned();
-                    if !editor_command(&id) {
-                        return None;
-                    }
-                    Some(Command {
+                    Command {
                         id,
                         label: command["label"].as_str().unwrap_or_default().to_owned(),
                         menu: command["menu"].as_str().unwrap_or_default().to_owned(),
@@ -267,7 +200,7 @@ pub fn catalog(keymap: &str) -> Vec<Command> {
                                     .collect()
                             })
                             .unwrap_or_default(),
-                    })
+                    }
                 })
                 .collect()
         })

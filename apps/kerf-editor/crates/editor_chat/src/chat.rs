@@ -48,8 +48,7 @@ pub use cards::{
     SCRIPT_TIP, VERSIONS_TIP,
 };
 pub use composer::{
-    check_suggestions, over_composer, COMPOSER_MOST, FOLDER_CHIP_MOST, OVER_COMPOSER,
-    OVER_COMPOSER_RISE,
+    over_composer, COMPOSER_MOST, FOLDER_CHIP_MOST, OVER_COMPOSER, OVER_COMPOSER_RISE,
 };
 pub use editor_state::book::{
     card_turns, changes_span, distance, pin_order, ProposalBook, Version,
@@ -95,7 +94,7 @@ use gpui::{
     Entity, EventEmitter, FocusHandle, Focusable, KeyBinding, Rgba, ScrollHandle, SharedString,
     Subscription, Task, Transformation, Window,
 };
-use kerf_bridge::event::{AgentState, Check};
+use kerf_bridge::event::AgentState;
 use kerf_bridge::Event;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -180,9 +179,6 @@ pub struct ChatView {
     /// Under Reduce Motion the working clock goes on once a second: the one
     /// timer that says so, while Kerf works ([`Self::follow_clock`]).
     clock: Option<Task<()>>,
-    /// What the last check found failing, as requests to fill the composer
-    /// with: the words shown, and the request.
-    fixes: Vec<(String, String)>,
     /// The keys a card's Accept and Reject name, as the keymap they were
     /// read from has them: read as a card first names them, and again once
     /// the keymap has changed.
@@ -310,7 +306,6 @@ impl ChatView {
             access: None,
             ask_reason: None,
             clock: None,
-            fixes: Vec::new(),
             keys: Default::default(),
             stage_proposal: None,
             picture_seen: None,
@@ -374,18 +369,12 @@ impl ChatView {
     }
 
     /// What the bridge says that the conversation keeps: the proposals'
-    /// book, what a check found failing, Kerf's account, and a turn stopped
+    /// book, Kerf's account, and a turn stopped
     /// from anywhere.
     fn hear_bridge(&mut self, event: &BridgeEvent, cx: &mut Context<Self>) {
         match &*event.0 {
             Event::State { snapshot } => {
                 self.book = ProposalBook::read(snapshot);
-                cx.notify();
-            }
-            Event::Check(Check::Done { summary, .. }) => {
-                // A check's failing rows are offered as what to ask next.
-                let fps = self.session.read(cx).timeline().rate();
-                self.fixes = check_suggestions(summary, fps);
                 cx.notify();
             }
             Event::Cloud(status) => {

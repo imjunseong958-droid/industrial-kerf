@@ -2086,20 +2086,21 @@ class WithKerf(WorldCase):
         counts widths of the frame, a world's heights)."""
         self.need_kerf()
         for size in ((1280, 720), (720, 720)):
-            for preset in ("studio", "dramatic", "sunset", "neon"):
+            for preset in ("studio", "dramatic", "sunset", "neon", "daylight"):
                 with self.subTest(size=size, preset=preset):
                     rig_dir = self.tmp / f"rig_{size[0]}_{preset}"
                     proj = kerf.Project("rig", dir=rig_dir, size=size)
                     seq = proj.sequence("main")
                     seq.camera("cam")
-                    seq.light_rig(preset, prefix="relight")
+                    seq.light_rig(preset, prefix="relight", shadow=0.4)
                     proj.save()
                     relit_dir = self.tmp / f"relit_{size[0]}_{preset}"
-                    World(size=size, out_dir=relit_dir).relight(preset).save()
+                    World(size=size, out_dir=relit_dir).relight(preset, shadow=0.4).save()
 
-                    def places(folder: Path) -> dict[str, list[float]]:
+                    def places(folder: Path) -> dict:
+                        # Each light whole: where it is, and its kind, color and strength.
                         sheet = json.loads(self.kerf("world", "sheet", str(folder)))
-                        return {light["id"]: light["pos"] for light in sheet["lights"]}
+                        return {light["id"]: light for light in sheet["lights"]}
 
                     self.assertEqual(places(relit_dir), places(rig_dir))
 
@@ -3345,7 +3346,43 @@ class OneTransaction(WorldCase):
         proj.submit(mode="undo", kerfd=kerfd_bin)
         self.assertNotIn("clip crate ", proj.observe(include=["document"], kerfd=kerfd_bin)["document"])
 
+class DocumentsReadByWorkerOrAlone(unittest.TestCase):
+    def test_a_document_is_read_alike_by_a_worker_and_no_kerf_is_started_for_it(self):
+        """A document the SDK holds goes to the worker as the command's input: what the
+        engine says of it is what a `kerf` started for it says, one it refuses too."""
+        import subprocess
+
+        from kerf import project
+
+        taken = (
+            'kerf 1\nproject name="t"\nsequence s rate=30000/1001 size=64x36 audio=48000\n'
+            "  track V1 video\n    clip c1 gen=solid@1 at=00:00:01;00 dur=2.5s\n"
+        )
+        refused = taken + "    clip c1 gen=solid@1 at=10s dur=1s\n"
+        unwritten = "not a document\n"
+
+        def read(text: str):
+            project._read_document_lenient.cache_clear()
+            try:
+                return project._read_document_lenient(text)
+            except project.DocumentError as error:
+                return str(error)
+
+        with mock.patch.dict("os.environ", {"KERF_WORKER": "0"}):
+            alone = [read(text) for text in (taken, refused, unwritten)]
+        self.assertIsNone(alone[0][1])
+        self.assertIsNotNone(alone[1][1])
+        self.assertIsInstance(alone[2], str)
+        with mock.patch.dict("os.environ", {"KERF_WORKER": "1"}), mock.patch.object(
+            subprocess, "run", side_effect=AssertionError("a kerf was started")
+        ):
+            by_worker = [read(text) for text in (taken, refused, unwritten)]
+            clock = [("rate", "30000/1001"), ("size", "64x36"), ("audio", "48000")]
+            frames = project._frames_on_clock(clock, [("00:00:01;00", "2.5s")])
+        self.assertEqual(by_worker, alone)
+        self.assertEqual(frames, [(30, 75)])
+        project._read_document_lenient.cache_clear()
+
 
 if __name__ == "__main__":
     unittest.main()
-

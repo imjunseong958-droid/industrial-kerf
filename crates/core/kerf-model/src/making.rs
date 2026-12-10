@@ -10,7 +10,9 @@
 //! A step is one of three things, and they run in order:
 //!
 //! - `render <sequence> {name}` has Kerf draw a sequence of the project
-//!   into a file: its picture, a pass of it, or the matte of one clip.
+//!   into a file: its picture, a pass of it, or the matte of one clip. Into a
+//!   file named `.kpb2` it writes the frames as Posterior v2 packets instead,
+//!   what a render model is sent, and `policy=` says what each asks of one.
 //! - `generate model=<name> …` asks a model the person has set up for a
 //!   file: what it should show, what guides it, for how long, with which
 //!   seed.
@@ -194,6 +196,70 @@ fn is_video_path(path: &str) -> bool {
     ["mp4", "mov", "mkv", "webm", "m4v"]
         .iter()
         .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+/// What a frame of Posterior v2 packets asks of a render model, as a policy's `mode` names it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PolicyMode {
+    /// Make the frame from what the engine drew.
+    #[default]
+    Forward,
+    /// Take footage apart into albedo, normals, depth, material and light.
+    Inverse,
+    /// Light the frame again.
+    Relight,
+    /// Make what was put in the footage look as if it was there.
+    Harmonize,
+    /// Keep what was observed, and make the rest.
+    Complete,
+    /// Compose a 4D scene of several references.
+    Compose4d,
+}
+
+impl PolicyMode {
+    /// Every mode, in the order they are declared.
+    pub const ALL: [Self; 6] = [
+        Self::Forward,
+        Self::Inverse,
+        Self::Relight,
+        Self::Harmonize,
+        Self::Complete,
+        Self::Compose4d,
+    ];
+
+    /// The mode a step's `policy=` names.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.name() == name)
+    }
+
+    /// Its name, as a step writes it and as Posterior v2 says it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Inverse => "inverse",
+            Self::Relight => "relight",
+            Self::Harmonize => "harmonize",
+            Self::Complete => "complete",
+            Self::Compose4d => "compose_4d",
+        }
+    }
+}
+
+/// What every frame of the Posterior v2 packets a `render` step writes asks of a render
+/// model: a Posterior v2 policy, as far as a document says one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Policy {
+    pub mode: PolicyMode,
+    /// The model is held to every pixel whose `precision` is this or more
+    /// (`preserve_observed_min_precision`): a finite number above 0. To nothing when none.
+    pub preserve: Option<f64>,
+}
+
+/// Whether a file a step makes, by the name it has in braces, is Posterior v2 packets: it
+/// ends `.kpb2`.
+pub fn names_packets(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(stem, extension)| !stem.is_empty() && extension.eq_ignore_ascii_case("kpb2"))
 }
 
 /// A file a model is handed.
@@ -650,6 +716,10 @@ pub enum Step {
         /// than a model makes at once is drawn a part at a time.
         from: Option<f64>,
         seconds: Option<f64>,
+        /// Where `to` is Posterior v2 packets (a `.kpb2`), what every frame of them asks
+        /// of a render model (`policy=`, `preserve=`); to make the frame, held to
+        /// nothing, when none.
+        policy: Option<Policy>,
     },
     /// A model asked for a file.
     Generate(Box<Ask>),
@@ -677,7 +747,7 @@ pub enum Named {
 pub const VERBS: [&str; 3] = ["render", "generate", "join"];
 
 /// How each kind of step is written, for an error that says so.
-pub const SHAPES: &str = "`render <sequence> {name} [size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion|clay] [matte=<clip>] [only=filmed] [from=<seconds>] [seconds=<seconds>]`, `generate model=<name> prompt=\"…\" …`, or `join {part} {part} … {name} [lap=<frames>]`";
+pub const SHAPES: &str = "`render <sequence> {name} [size=WxH] [rate=<fps>] [pass=ids|depth|relative|normals|motion|clay] [matte=<clip>] [only=filmed] [from=<seconds>] [seconds=<seconds>]`, `render <sequence> {name.kpb2} [policy=forward|inverse|relight|harmonize|complete|compose_4d] [preserve=<precision>] [size=WxH] [only=filmed] [from=<seconds>] [seconds=<seconds>]`, `generate model=<name> prompt=\"…\" …`, or `join {part} {part} … {name} [lap=<frames>]`";
 
 impl Step {
     /// Read a step from its words, the first of which says what it is: `render`,
@@ -695,7 +765,24 @@ impl Step {
                         words[1]
                     )
                 })?;
-                let (size, rate, pass, matte, only_filmed, from, seconds) = drawn_at(&words[2..])?;
+                let (size, rate, pass, matte, only_filmed, from, seconds, policy) =
+                    drawn_at(&words[2..])?;
+                if names_packets(&to) {
+                    let not_of_packets = [
+                        ("pass", pass != Pass::Picture),
+                        ("matte", matte.is_some()),
+                        ("rate", rate.is_some()),
+                    ];
+                    if let Some((name, _)) = not_of_packets.iter().find(|(_, given)| *given) {
+                        return Err(format!(
+                            "`{name}=` is not of Posterior v2 packets: `{{{to}}}` holds every frame of the sequence as a render model is sent it, at the sequence's own rate, and takes `policy=`, `preserve=`, `size=`, `only=filmed`, `from=` and `seconds=`"
+                        ));
+                    }
+                } else if policy.is_some() {
+                    return Err(format!(
+                        "`policy=` is what Posterior v2 packets ask of a render model, and `{{{to}}}` is not packets: name the file `.kpb2`, such as `{{packets.kpb2}}`"
+                    ));
+                }
                 Ok(Self::Render {
                     sequence: words[0].clone(),
                     to,
@@ -706,6 +793,7 @@ impl Step {
                     only_filmed,
                     from,
                     seconds,
+                    policy,
                 })
             }
             "join" if !words.is_empty() => {
@@ -737,10 +825,24 @@ impl Step {
                 only_filmed,
                 from,
                 seconds,
+                policy,
             } => {
                 let mut words = vec!["render".to_owned(), sequence.clone(), format!("{{{to}}}")];
                 if *pass != Pass::Picture {
                     words.push(format!("pass={}", pass.name()));
+                }
+                if let Some(policy) = policy {
+                    words.push(format!("policy={}", policy.mode.name()));
+                    if let Some(preserve) = policy.preserve {
+                        // The least precision there is, which holds a model to every
+                        // observed pixel, is hundreds of digits written out in full.
+                        let plain = preserve.to_string();
+                        words.push(if plain.len() > 24 {
+                            format!("preserve={preserve:e}")
+                        } else {
+                            format!("preserve={plain}")
+                        });
+                    }
                 }
                 if let Some(clip) = matte {
                     words.push(format!("matte={clip}"));
@@ -924,6 +1026,7 @@ type Drawn = (
     bool,
     Option<f64>,
     Option<f64>,
+    Option<Policy>,
 );
 
 /// A number of seconds a line gives as `name=value`: `least` or more.
@@ -976,8 +1079,29 @@ fn joined(words: &[String], made: &[String]) -> Result<(Vec<String>, String, u32
 fn drawn_at(words: &[String]) -> Result<Drawn, String> {
     let (mut size, mut rate, mut pass, mut matte) = (None, None, Pass::Picture, None);
     let (mut only_filmed, mut from, mut seconds) = (false, None, None);
+    let (mut mode, mut preserve) = (None, None);
     for word in words {
         match word.split_once('=') {
+            Some(("policy", value)) => {
+                mode = Some(PolicyMode::parse(value).ok_or_else(|| {
+                    format!(
+                        "`policy={value}` is not what Posterior v2 packets ask of a render model: `forward`, to make the frame from what Kerf drew, `inverse`, to take footage apart, `relight`, `harmonize`, `complete`, to keep what was observed and make the rest, or `compose_4d`"
+                    )
+                })?);
+            }
+            Some(("preserve", value)) => {
+                preserve = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|precision: &f64| precision.is_finite() && *precision > 0.0)
+                        .ok_or_else(|| {
+                            format!(
+                                "`preserve={value}` is not a precision above 0, such as 0.5: a render model is held to every pixel known that well or better"
+                            )
+                        })?,
+                );
+            }
             Some(("size", value)) => {
                 let (width, height) = size_of(value)
                     .ok_or_else(|| format!("`size={value}` is not a size such as 832x480"))?;
@@ -1013,18 +1137,27 @@ fn drawn_at(words: &[String]) -> Result<Drawn, String> {
             Some(("seconds", value)) => seconds = Some(seconds_of("seconds", value, f64::MIN_POSITIVE)?),
             _ => {
                 return Err(format!(
-                    "`{word}` is not something `render` takes; after the file it makes come `size=WxH`, `rate=<fps>`, `pass=ids|depth|relative|normals|motion|clay`, `matte=<clip>`, `only=filmed`, and the part of the sequence, `from=<seconds>` and `seconds=<seconds>`"
+                    "`{word}` is not something `render` takes; after the file it makes come `size=WxH`, `rate=<fps>`, `pass=ids|depth|relative|normals|motion|clay`, `matte=<clip>`, `only=filmed`, the part of the sequence, `from=<seconds>` and `seconds=<seconds>`, and of a `.kpb2` file of Posterior v2 packets `policy=<mode>` and `preserve=<precision>`"
                 ))
             }
         }
     }
+    let policy =
+        match (mode, preserve) {
+            (Some(mode), preserve) => Some(Policy { mode, preserve }),
+            (None, Some(_)) => return Err(
+                "`preserve=` is of a policy, which `policy=` names: `policy=complete preserve=0.5`"
+                    .to_owned(),
+            ),
+            (None, None) => None,
+        };
     if matte.is_some() && pass != Pass::Picture {
         return Err(
             "`matte=` is one clip in white on black, in place of a pass: give one of the two"
                 .to_owned(),
         );
     }
-    Ok((size, rate, pass, matte, only_filmed, from, seconds))
+    Ok((size, rate, pass, matte, only_filmed, from, seconds, policy))
 }
 
 /// The name an argument that is nothing but `{name}` holds.

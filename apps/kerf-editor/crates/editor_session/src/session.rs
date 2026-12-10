@@ -15,7 +15,7 @@ pub use updates::{
     UpdateStatus,
 };
 
-use editor_state::model::{ClipShow, SourceShow, Timeline, TimelineShow};
+use editor_state::model::{ClipShow, Timeline, TimelineShow};
 use editor_state::prefs::{Prefs, Provider};
 use editor_state::store::{Change, EditorState};
 use editor_ui::theme::motion;
@@ -132,8 +132,6 @@ pub struct Session {
     pub state: EditorState,
     pub prefs: Prefs,
     pub picture: Option<Picture>,
-    /// Latest 16-bit HDR scope signal frame taken from [`kerf_bridge::Bridge::signal`].
-    pub signal: Option<kerf_bridge::Signal>,
     /// Current playback monitor volume (`0.0..=1.0`) and mute switch.
     pub volume: f32,
     pub muted: bool,
@@ -162,9 +160,6 @@ pub struct Session {
     pub selection: Vec<String>,
     /// The media chosen in the band.
     pub chosen_media: Option<String>,
-    /// The mask chosen on the picture or in the inspector, by its id on
-    /// the chosen clip, so both choose the same one.
-    pub chosen_mask: Option<String>,
     /// The kerfd this window was started with, if one was given; a project
     /// opened from it keeps it.
     kerfd: Option<PathBuf>,
@@ -190,7 +185,7 @@ pub struct Session {
     pub pinned_proposal: Option<String>,
     /// What the window and Kerf did, a line each (Activity, in the title's menu).
     pub activity: ActivityLog,
-    /// Each media's poster, filmstrip and peaks, made off the window's
+    /// Each media's poster, made off the window's
     /// thread as the project's media come and change ([`crate::artwork`]).
     pub artwork: crate::artwork::Artwork,
     /// Whether the window shows its picture: a request is stamped with the
@@ -324,16 +319,15 @@ pub struct CutRender {
 
 impl CutRender {
     /// The first cut shown changed: once Kerf's edits have been quiet for
-    /// [`CUT_SETTLE`] it renders, under Follow Kerf and while no reel
-    /// plays, unless it is the one rendered last. A cut no longer shown
-    /// forgets what it rendered.
-    pub fn follow(&mut self, cut: Option<&str>, follow_kerf: bool, reel: bool, now: Instant) {
+    /// [`CUT_SETTLE`] it renders, while no reel plays, unless it is the
+    /// one rendered last. A cut no longer shown forgets what it rendered.
+    pub fn follow(&mut self, cut: Option<&str>, reel: bool, now: Instant) {
         let Some(id) = cut else {
             self.due = None;
             self.previewed = None;
             return;
         };
-        if follow_kerf && !reel && self.previewed.as_deref() != Some(id) {
+        if !reel && self.previewed.as_deref() != Some(id) {
             self.due = Some(now + CUT_SETTLE);
         }
     }
@@ -360,13 +354,13 @@ impl CutRender {
 
     /// A preview stopped running (`still`: another still renders): the
     /// next settled cut may render, and the cut shown, changed while it
-    /// rendered, is due under Follow Kerf.
-    pub fn rendered(&mut self, cut: Option<&str>, still: bool, follow_kerf: bool, now: Instant) {
+    /// rendered, is due.
+    pub fn rendered(&mut self, cut: Option<&str>, still: bool, now: Instant) {
         if !self.rendering || still {
             return;
         }
         self.rendering = false;
-        if follow_kerf && cut.is_some_and(|id| self.previewed.as_deref() != Some(id)) {
+        if cut.is_some_and(|id| self.previewed.as_deref() != Some(id)) {
             self.due = Some(now + CUT_SETTLE);
         }
     }
@@ -525,7 +519,6 @@ impl Session {
                 state: EditorState::default(),
                 prefs,
                 picture: None,
-                signal: None,
                 volume: 1.0,
                 muted: false,
                 picture_target: Cell::new(None),
@@ -538,7 +531,6 @@ impl Session {
                 conversation: None,
                 selection: Vec::new(),
                 chosen_media: None,
-                chosen_mask: None,
                 kerfd: kerfd.clone(),
                 // Quitting closes the bridge as closing the window does: the
                 // render running stops, the queued ones are cancelled. It
@@ -682,7 +674,6 @@ impl Session {
             more = events.len() >= DRAIN_MOST;
         }
         let frame = bridge.frame();
-        let scope_signal = bridge.signal();
         // What any view may draw changed; only the playhead, the picture or
         // the caption did.
         let mut changed = false;
@@ -701,9 +692,6 @@ impl Session {
             if let Some((kind, text)) = activity_of(&event) {
                 self.activity.push(kind, &text);
             }
-            for (kind, text) in self.state.take_logged() {
-                self.activity.push(kind, &text);
-            }
             if change == Change::Connection
                 && self.state.connection == editor_state::store::Connection::Connected
             {
@@ -713,41 +701,6 @@ impl Session {
             cx.emit(BridgeEvent(event.clone()));
             if let Event::Preview(preview) = &*event {
                 self.reel_follow_preview(preview.status, preview.proposal_id.as_deref());
-            }
-            if let Event::PickedClip {
-                clip: Some(clip_id),
-                ..
-            } = &*event
-                && self.timeline().clip(clip_id).is_some()
-            {
-                self.selection = vec![clip_id.clone()];
-                self.chosen_mask = None;
-                changed = true;
-            }
-            if let Event::Fit3d(fit) = &*event
-                && fit.status == kerf_bridge::event::Fit3dStatus::Ready
-                && let Some(mesh_clip) = fit.mesh_clip.as_deref()
-                && self.timeline().clip(mesh_clip).is_some()
-            {
-                self.selection = vec![mesh_clip.to_owned()];
-                self.chosen_mask = None;
-                changed = true;
-            }
-            if let Event::TrackCamera(tc) = &*event
-                && tc.status == kerf_bridge::event::TrackCameraStatus::Ready
-            {
-                let timeline = self.timeline();
-                let selected: Vec<String> = tc
-                    .camera_clips
-                    .iter()
-                    .filter(|id| timeline.clip(id).is_some())
-                    .cloned()
-                    .collect();
-                if !selected.is_empty() {
-                    self.selection = selected;
-                    self.chosen_mask = None;
-                    changed = true;
-                }
             }
             match &change {
                 Change::Snapshot => {
@@ -774,19 +727,8 @@ impl Session {
                     if self.state.connection == editor_state::store::Connection::Connected =>
                 {
                     // The jobs kerfd has, this window's or another's, finished
-                    // ones among them (Finish's Deliver page, the toolbar).
+                    // ones among them (the toolbar's Export).
                     self.send(Command::RenderQueue);
-                    // Live Sync as it was left for this project.
-                    if self
-                        .project
-                        .as_ref()
-                        .is_some_and(|project| self.prefs.live_sync.contains(project))
-                    {
-                        self.send(Command::CollabLive {
-                            enabled: true,
-                            interval: None,
-                        });
-                    }
                 }
                 // Gone, or only connecting: nothing plays, and the picture
                 // and its caption go.
@@ -841,10 +783,6 @@ impl Session {
         }
         if let Some(frame) = frame {
             self.take_frame(frame, window, cx);
-        }
-        if let Some(sig) = scope_signal {
-            self.signal = Some(sig);
-            changed = true;
         }
         if self
             .state
@@ -1070,49 +1008,9 @@ impl Session {
     }
 
     /// Follows the project's media as a snapshot has it: its artwork is
-    /// made for media new or changed, and kerfd is asked to describe media
-    /// it has not been asked about since connecting (`media_info`: the
-    /// pixel format a tile's alpha checkerboard follows).
+    /// made for media new or changed.
     fn follow_media(&mut self) {
-        let sources = &self.state.snapshot.timeline.sources;
-        self.artwork.sync(sources);
-        if self.state.connection != editor_state::store::Connection::Connected {
-            return;
-        }
-        let fresh: Vec<String> = sources
-            .iter()
-            .map(|source| source.id.clone())
-            .filter(|id| !id.is_empty() && !self.state.info_asked.contains(id))
-            .collect();
-        if fresh.is_empty() {
-            return;
-        }
-        let media = match fresh.as_slice() {
-            [only] => Some(only.clone()),
-            _ => None,
-        };
-        if self.send(Command::MediaInfo { media }) {
-            self.state.info_asked.extend(fresh);
-        }
-    }
-
-    /// Asks for media `media`'s index (its shots, silences and loudest
-    /// moments) unless it is known, refused or asked for already. The
-    /// Media band's Index page calls it for the chosen media.
-    pub fn ask_media_index(&mut self, media: &str) {
-        let state = &self.state;
-        if media.is_empty()
-            || state.media_indexes.contains_key(media)
-            || state.media_index_errors.contains_key(media)
-            || state.index_asked.contains(media)
-        {
-            return;
-        }
-        if self.send(Command::MediaIndex {
-            media: media.to_owned(),
-        }) {
-            self.state.index_asked.insert(media.to_owned());
-        }
+        self.artwork.sync(&self.state.snapshot.timeline.sources);
     }
 
     /// Media `id`'s readable name ([`editor_state::names`]).
@@ -1160,15 +1058,12 @@ impl Session {
         if !self.may_send(command.name()) {
             return false;
         }
-        let activity = activity_of_command(&command, self.timeline());
         let Some(bridge) = self.bridge.as_mut() else {
             return false;
         };
         let sent = bridge.send(command);
         if !sent {
             self.refused();
-        } else if let Some((kind, text)) = activity {
-            self.activity.push(kind, &text);
         }
         sent
     }
@@ -1236,25 +1131,6 @@ impl Session {
             .unwrap_or_else(|| "Industrial Kerf".into())
     }
 
-    /// Typed edits, in frames of the sequence.
-    pub fn edit_ops(&mut self, ops: Vec<kerf_bridge::EditOp>) -> bool {
-        let revision = self.revision();
-        self.send(Command::Edit { ops, revision })
-    }
-
-    /// Typed edits, in frames of the sequence, each written as JSON (an
-    /// [`kerf_bridge::EditOp`]): refused, as the bridge refused them, when
-    /// one does not read as an op.
-    pub fn edit(&mut self, ops: Vec<Value>) -> bool {
-        let revision = self.revision();
-        let ops: Result<Vec<kerf_bridge::EditOp>, _> =
-            ops.into_iter().map(serde_json::from_value).collect();
-        match ops {
-            Ok(ops) => self.send(Command::Edit { ops, revision }),
-            Err(_) => self.may_send(&CommandName::Edit) && self.refused(),
-        }
-    }
-
     /// Set playback monitor volume (`0.0..=1.0`) and unmute when positive.
     pub fn set_volume(&mut self, volume: f32) -> bool {
         let clamped = if volume.is_finite() {
@@ -1275,20 +1151,6 @@ impl Session {
         }
         let effective = if self.muted { 0.0 } else { self.volume };
         self.send(Command::Volume { value: effective })
-    }
-
-    /// Switch the active sequence shown in the timeline and playback viewer.
-    pub fn select_sequence(&mut self, sequence: Option<String>) -> bool {
-        self.selection.clear();
-        self.chosen_mask = None;
-        self.send(Command::SelectSequence { sequence })
-    }
-
-    /// Request a 16-bit HDR scope signal frame at the current playhead for Finish ▸ Scopes.
-    pub fn request_scope_signal(&mut self) -> bool {
-        let time = self.state.position.max(0.0);
-        let sequence = self.state.snapshot.timeline.sequence.clone();
-        self.send(Command::ScopeSignal { time, sequence })
     }
 
     pub fn undo(&mut self) {
@@ -1466,199 +1328,6 @@ impl Session {
         self.send(Command::PreviewSide { side })
     }
 
-    /// Switches which live compositor G-buffer pass the stage viewer draws
-    /// (`picture`, `clay`, `depth`, `normals`, `ids`, `motion`).
-    pub fn set_viewer_pass(&mut self, pass: &str) -> bool {
-        let (canon, _) = kerf_bridge::parse_viewer_pass(pass);
-        self.state.viewer_pass = canon.to_owned();
-        let sent = self.send(Command::ViewerPass {
-            pass: canon.to_owned(),
-        });
-        if sent {
-            let label = match canon {
-                "clay" => "Clay",
-                "depth" => "Depth",
-                "normals" => "Normals",
-                "ids" => "IDs",
-                "motion" => "Motion",
-                _ => "Picture",
-            };
-            self.activity
-                .push("preview", &format!("Viewer pass: {label}"));
-        }
-        sent
-    }
-
-    /// O(1) `Pass::Ids` pixel pick at normalized stage coordinates `(x, y)` (`0..1`) at the
-    /// current playhead. When a clip is hit, `Event::PickedClip` selects it automatically.
-    pub fn pick_clip(&mut self, x: f64, y: f64) -> bool {
-        if !x.is_finite() || !y.is_finite() {
-            return false;
-        }
-        self.send(Command::PickClip {
-            x: x.clamp(0.0, 1.0),
-            y: y.clamp(0.0, 1.0),
-            at: self.state.position.max(0.0),
-        })
-    }
-
-    /// Asks where the joints the `handles` of the skinned mesh clip `clip` move are `at`
-    /// seconds into the program, of the document as it is here: `Event::MeshHandles` answers
-    /// into `state.cage`, naming this question. False when it was not sent.
-    pub fn ask_mesh_handles(&mut self, clip: &str, at: f64) -> bool {
-        if clip.is_empty() || !at.is_finite() || at < 0.0 {
-            return false;
-        }
-        self.send(Command::MeshHandles {
-            clip: clip.to_owned(),
-            at,
-            revision: Some(self.revision()),
-        })
-    }
-
-    /// Launches a zero-model drag-box 4D rigid fit on `clip` over normalized `[x0, y0, x1, y1]`,
-    /// solving on the bridge runtime worker and applying the 4D trajectory edit atomically.
-    pub fn fit_3d(&mut self, clip: &str, bbox: [f64; 4], mesh: Option<&str>) -> bool {
-        if clip.is_empty() || bbox.iter().any(|v| !v.is_finite()) {
-            return false;
-        }
-        self.state.fit_3d.running = true;
-        self.state.fit_3d.clip = Some(clip.to_owned());
-        let sent = self.send(Command::Fit3d {
-            clip: clip.to_owned(),
-            bbox,
-            mesh: mesh.map(str::to_owned),
-            keyframes: None,
-            from: Some(self.state.position.max(0.0)),
-            to: None,
-            revision: self.revision(),
-        });
-        if sent {
-            self.activity.push("edit", &format!("Fit 3D on {clip}"));
-        } else {
-            self.state.fit_3d.running = false;
-        }
-        sent
-    }
-
-    /// Launches zero-model visual odometry camera tracking across the active sequence,
-    /// adding or updating a keyframed `gen=camera@1` clip on `V_cam`.
-    pub fn track_camera(&mut self) -> bool {
-        self.state.track_camera.running = true;
-        let sent = self.send(Command::TrackCamera {
-            from: None,
-            to: None,
-            max_frames: Some(20),
-            fov: None,
-            exclude_bbox: None,
-            revision: self.revision(),
-        });
-        if sent {
-            self.activity.push("edit", "Track Camera");
-        } else {
-            self.state.track_camera.running = false;
-        }
-        sent
-    }
-
-    /// Enables, disables, or reconfigures Live Neural Viewport preview on the stage.
-    pub fn set_neural_preview(&mut self, enabled: bool, decode: Option<&str>) -> bool {
-        self.set_neural_options(enabled, decode, None, None, None, None)
-    }
-
-    /// Reconfigures Live Neural Viewport options (`decode`, `still`, `bg_preserve`, live `prompt`,
-    /// optional `reference` image) and starts or updates the neural preview at the current playhead.
-    pub fn set_neural_options(
-        &mut self,
-        enabled: bool,
-        decode: Option<&str>,
-        still: Option<bool>,
-        bg_preserve: Option<bool>,
-        prompt: Option<&str>,
-        reference: Option<&str>,
-    ) -> bool {
-        let decode_str = decode
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.state.neural.decode_mode.clone());
-        let still_val = still.unwrap_or(self.state.neural.still);
-        let bg_preserve_val = bg_preserve.unwrap_or(self.state.neural.bg_preserve);
-        if let Some(p) = prompt {
-            let trimmed = p.trim();
-            self.state.neural.prompt = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        }
-        if let Some(r) = reference {
-            let trimmed = r.trim();
-            self.state.neural.reference = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        }
-        self.state.neural.still = still_val;
-        self.state.neural.bg_preserve = bg_preserve_val;
-        self.state.neural.decode_mode = if decode_str.eq_ignore_ascii_case("surrogate")
-            || decode_str.eq_ignore_ascii_case("fast")
-        {
-            "surrogate".to_owned()
-        } else {
-            "vae".to_owned()
-        };
-        let sent = self.send(Command::NeuralPreview {
-            enabled,
-            decode: Some(decode_str),
-            still: Some(still_val),
-            prompt: prompt.map(str::to_owned),
-            reference: reference.map(str::to_owned),
-            model: None,
-            seconds: None,
-            playhead: Some(self.state.position),
-            bg_preserve: Some(bg_preserve_val),
-        });
-        if sent {
-            self.activity.push(
-                "preview",
-                if enabled {
-                    if still_val {
-                        "Live neural still lookdev on"
-                    } else {
-                        "Live neural preview on"
-                    }
-                } else {
-                    "Live neural preview off"
-                },
-            );
-        }
-        sent
-    }
-
-    /// Toggles Live Neural Viewport preview between 3D proxy and GPU diffusion.
-    pub fn toggle_neural_preview(&mut self) -> bool {
-        let next = !self.state.neural.active;
-        self.set_neural_preview(next, None)
-    }
-
-    /// Switches neural preview decode between Fast (`surrogate`) and Crisp (`vae`).
-    pub fn toggle_neural_decode(&mut self) -> bool {
-        let next_mode = if self.state.neural.fast() {
-            "vae"
-        } else {
-            "surrogate"
-        };
-        if self.state.neural.active {
-            self.set_neural_preview(true, Some(next_mode))
-        } else {
-            self.state.neural.decode_mode = next_mode.to_owned();
-            true
-        }
-    }
-
-    /// Switches neural preview framing between 1-frame Still Lookdev and short preview Clip.
-    pub fn toggle_neural_still(&mut self) -> bool {
-        let next_still = !self.state.neural.still;
-        if self.state.neural.active {
-            self.set_neural_options(true, None, Some(next_still), None, None, None)
-        } else {
-            self.state.neural.still = next_still;
-            true
-        }
-    }
-
     pub fn import(&mut self, path: &Path, media_only: bool) {
         let sent = self.send(Command::Import {
             path: path.to_string_lossy().into_owned(),
@@ -1673,10 +1342,10 @@ impl Session {
         }
     }
 
-    /// Queues a render of `quality` as [`editor_state::delivery::request`] makes it:
-    /// a master goes where the project keeps it (its master output, else
-    /// deliveries/), a review copy into deliveries/, as ⌘E and the
-    /// toolbar's Export send them. False when it was not sent.
+    /// Queues a render of `quality` as
+    /// [`editor_state::delivery::export_request`] makes it: a master or a
+    /// review copy goes into deliveries/, as ⌘E and the toolbar's Export
+    /// send them. False when it was not sent.
     pub fn export(&mut self, quality: RenderQuality) -> bool {
         let name = match &quality {
             RenderQuality::Master => "Master",
@@ -1686,8 +1355,7 @@ impl Session {
             other @ RenderQuality::Other(_) => other.as_str(),
         }
         .to_owned();
-        let command =
-            editor_state::delivery::request(self.project.as_deref(), &self.prefs, quality);
+        let command = editor_state::delivery::export_request(self.project.as_deref(), quality);
         let sent = self.send(command);
         if sent {
             self.activity
@@ -1700,22 +1368,6 @@ impl Session {
     /// (Finish, ⌘E): [`Session::export`].
     pub fn deliver(&mut self, quality: RenderQuality) {
         self.export(quality);
-    }
-
-    /// Turns Live Sync on or off for this project, and remembers it for the
-    /// next time the project opens.
-    pub fn set_live_sync(&mut self, on: bool) {
-        self.send(Command::CollabLive {
-            enabled: on,
-            interval: None,
-        });
-        if let Some(project) = self.project.clone() {
-            self.prefs.live_sync.retain(|known| known != &project);
-            if on {
-                self.prefs.live_sync.push(project);
-            }
-            self.prefs.save();
-        }
     }
 
     pub fn cancel_export(&mut self, job: &str) {
@@ -1748,8 +1400,8 @@ impl Session {
         };
     }
 
-    /// While Kerf works, the playhead goes where it is looking (Follow
-    /// Kerf, View ▸ Follow Kerf): the first time it names, else the start
+    /// While Kerf works, the playhead goes where it is looking: the first
+    /// time it names, else the start
     /// of the first clip it names (in the program, else in the cut it
     /// proposes).
     fn follow_kerf(&mut self) {
@@ -1764,15 +1416,10 @@ impl Session {
         }
     }
 
-    /// The playhead goes to `at`, where Kerf is at work, under Follow Kerf,
-    /// unless something is playing or there is nothing to play.
+    /// The playhead goes to `at`, where Kerf is at work, unless something
+    /// is playing or there is nothing to play.
     fn show_agent_at(&mut self, at: f64) {
-        if !self.prefs.follow_kerf
-            || self.state.playing
-            || self.reel.is_some()
-            || !at.is_finite()
-            || at < 0.0
-        {
+        if self.state.playing || self.reel.is_some() || !at.is_finite() || at < 0.0 {
             return;
         }
         let proposed = self.live_cut().map_or(0.0, |(_, cut)| timeline_end(cut));
@@ -1863,16 +1510,12 @@ impl Session {
     }
 
     /// A first cut changed: once Kerf's edits have been quiet for
-    /// [`CUT_SETTLE`] it renders by itself, under Follow Kerf. A cut no
-    /// longer shown forgets what it rendered.
+    /// [`CUT_SETTLE`] it renders by itself. A cut no longer shown forgets
+    /// what it rendered.
     fn follow_cut(&mut self) {
         let cut = self.first_cut_id();
-        self.cut.follow(
-            cut.as_deref(),
-            self.prefs.follow_kerf,
-            self.reel.is_some(),
-            Instant::now(),
-        );
+        self.cut
+            .follow(cut.as_deref(), self.reel.is_some(), Instant::now());
     }
 
     /// The id of the first cut shown ([`Session::first_cut`]).
@@ -1907,7 +1550,6 @@ impl Session {
         self.cut.rendered(
             cut.as_deref(),
             self.state.preview.rendering(),
-            self.prefs.follow_kerf,
             Instant::now(),
         );
     }
@@ -2297,23 +1939,6 @@ impl Session {
         self.prefs.send_playhead && self.picture_open != Some(false)
     }
 
-    /// Asks Kerf from the Ask popover: about the chosen clip (`Clip`) or the
-    /// whole sequence around it (`Sequence`), else the sequence at the
-    /// playhead; stamped at the start of what it is about.
-    pub fn ask_about(&mut self, text: &str, scope: AskScope) -> bool {
-        let timeline = self.timeline();
-        let clip = self
-            .selection
-            .first()
-            .and_then(|id| timeline.clip(id))
-            .map(|(_, clip)| clip.id.clone());
-        let at = self.state.position;
-        let focus = ask_focus(timeline, clip.as_deref(), scope, at);
-        let label = ask_label(timeline, clip.as_deref(), scope, at);
-        let from = focus.from_frame as f64 / timeline.rate();
-        self.ask_with(text, focus, &label, Some(from))
-    }
-
     /// Asks `text` again (Ask again, under an answer that failed or was
     /// stopped) about what it was asked about the first time from this
     /// window: the Ask popover's clip or scope, or the sequence frame the
@@ -2413,49 +2038,17 @@ impl Session {
     /// What the command registry needs to know to say what is available
     /// and to resolve a command (the command registry's `Context`).
     pub fn command_context(&self) -> Value {
-        let timeline = self.timeline();
-        let count = |kind| {
-            timeline
-                .tracks
-                .iter()
-                .filter(|track| track.kind == kind)
-                .count()
-        };
         let mut context = json!({
             "connected": self.state.connection == editor_state::store::Connection::Connected,
             "revision": self.revision(),
             "canUndo": self.state.snapshot.can_undo,
             "canRedo": self.state.snapshot.can_redo,
-            "playheadFrame": timeline.frame_at(self.state.position),
-            "videoTracks": count(editor_state::model::TrackKind::Video),
-            "audioTracks": count(editor_state::model::TrackKind::Audio),
             "agentBusy": self.state.work.busy(),
             // Play waits on a render, never a pause ([`EditorState::play_waits`]).
             "previewRequired": self.state.play_waits(),
             "projectionStatus": self.state.snapshot.projection_status,
             "previewRenderable": self.state.preview_renderable(),
-            "sequence": self.state.snapshot.timeline.sequence,
         });
-        if let Some((track, clip)) = self.selection.first().and_then(|id| timeline.clip(id)) {
-            let kind = match track.kind {
-                editor_state::model::TrackKind::Video => "video",
-                editor_state::model::TrackKind::Audio => "audio",
-                editor_state::model::TrackKind::Subtitle => "subtitle",
-            };
-            context["selection"] = json!({
-                "clip": clip.id,
-                "track": kind,
-                "startFrame": clip.start_frame,
-                "durationFrames": clip.duration_frames,
-                "follows": clip.follows,
-                "shot": shot_of(timeline, &track.id, clip.start_frame),
-            });
-        }
-        if let Some(Ok(mut collab)) = self.state.collab.as_ref().map(serde_json::to_value) {
-            // Consolidate Media follows the media outside the project folder.
-            collab["externalMedia"] = json!(self.state.media_status.external.len());
-            context["collab"] = collab;
-        }
         // The pinned card's proposal, else (none pinned, or one gone since)
         // the newest pending one.
         let snapshot = &self.state.snapshot;
@@ -2472,73 +2065,12 @@ impl Session {
         if let Some(proposal) = proposal {
             context["proposal"] = proposal_context(proposal);
         }
-        if let Some(source) = self
-            .chosen_media
-            .as_deref()
-            .and_then(|id| timeline.source(id))
-        {
-            context["source"] = source_range(source, timeline.rate());
-            context["sourceTargets"] = json!(editor_state::model::source_targets(
-                timeline,
-                source,
-                self.source_targets.as_deref()
-            ));
-        }
         context
     }
 
     /// Typed command-registry context built directly from editor state without
     /// JSON serialization overhead.
     pub fn command_context_typed(&self) -> kerf_bridge::CommandContext {
-        let timeline = self.timeline();
-        let count = |kind| {
-            u32::try_from(
-                timeline
-                    .tracks
-                    .iter()
-                    .filter(|track| track.kind == kind)
-                    .count(),
-            )
-            .unwrap_or(u32::MAX)
-        };
-        let selection =
-            self.selection
-                .first()
-                .and_then(|id| timeline.clip(id))
-                .map(|(track, clip)| {
-                    let kind = match track.kind {
-                        editor_state::model::TrackKind::Video => "video",
-                        editor_state::model::TrackKind::Audio => "audio",
-                        editor_state::model::TrackKind::Subtitle => "subtitle",
-                    };
-                    kerf_bridge::CommandSelection {
-                        clip: clip.id.clone(),
-                        track: kind.to_owned(),
-                        start_frame: clip.start_frame,
-                        duration_frames: clip.duration_frames,
-                        follows: clip.follows.clone(),
-                        shot: shot_of(timeline, &track.id, clip.start_frame),
-                    }
-                });
-        let collab = self
-            .state
-            .collab
-            .as_ref()
-            .map(|collab| kerf_bridge::CommandCollabState {
-                repository: collab.git.repository,
-                branch: collab.git.branch.clone(),
-                upstream: collab.git.upstream.clone(),
-                remote: collab.git.remote.clone(),
-                ahead: collab.git.ahead,
-                behind: collab.git.behind,
-                changed: collab.git.changed,
-                conflicted: collab.git.conflicted,
-                branches: collab.git.branches.clone(),
-                live: collab.live,
-                busy: collab.busy,
-                external_media: u32::try_from(self.state.media_status.external.len())
-                    .unwrap_or(u32::MAX),
-            });
         let snapshot = &self.state.snapshot;
         let proposal = self
             .pinned_proposal
@@ -2554,44 +2086,17 @@ impl Session {
                 id: proposal.proposal_id.clone(),
                 blocked: proposal.is_stale().then(|| "stale".to_owned()),
             });
-        let (source, source_targets) = match self
-            .chosen_media
-            .as_deref()
-            .and_then(|id| timeline.source(id))
-        {
-            Some(source) => (
-                Some(kerf_bridge::CommandSourceRange {
-                    media: source.id.clone(),
-                    in_frame: 0,
-                    duration_frames: (source.placed_seconds() * timeline.rate()).round() as i64,
-                }),
-                editor_state::model::source_targets(
-                    timeline,
-                    source,
-                    self.source_targets.as_deref(),
-                ),
-            ),
-            None => (None, Vec::new()),
-        };
         kerf_bridge::CommandContext {
             connected: self.state.connection == editor_state::store::Connection::Connected,
             revision: self.revision(),
             can_undo: self.state.snapshot.can_undo,
             can_redo: self.state.snapshot.can_redo,
-            selection,
-            playhead_frame: timeline.frame_at(self.state.position),
             preview_required: self.state.play_waits(),
             preview_renderable: self.state.preview_renderable(),
-            video_tracks: count(editor_state::model::TrackKind::Video),
-            audio_tracks: count(editor_state::model::TrackKind::Audio),
-            source,
-            source_targets,
             proposal,
             agent_busy: self.state.work.busy(),
             ai_access: None,
             projection_status: Some(self.state.snapshot.projection_status.clone()),
-            sequence: self.state.snapshot.timeline.sequence.clone(),
-            collab,
         }
     }
 
@@ -2961,44 +2466,27 @@ pub fn nearer_frame(shown: Option<f64>, frame: f64, target: f64, fps: f64) -> bo
 
 /// Whether `command` goes to the bridge while kerfd is connecting or gone:
 /// what the bridge answers by itself (the conversations kept beside the
-/// project, Git, Kerf's account and models, the media's own analyses, the
-/// checks, a making stopped, a preview stopped or left or its side shown,
-/// the volume and the tracks heard alone), Reconnect and Stop, and a
+/// project, Kerf's account and models, an effect's previews,
+/// a preview stopped or left or its side shown,
+/// and the volume), Reconnect and Stop, and a
 /// request to Kerf (the composer says whether it can ask). Edits, renders and the rest of what
 /// kerfd answers, and playback and seeks, wait for it.
 pub fn sent_unconnected(kind: &CommandName) -> bool {
     matches!(
         kind,
-        CommandName::CollabStatus
-            | CommandName::CollabSync
-            | CommandName::CollabLive
-            | CommandName::CollabCommit
-            | CommandName::CollabBranch
-            | CommandName::CollabPullRequest
-            | CommandName::CollabPublish
-            | CommandName::CollabConsolidate
-            | CommandName::CloudSignIn
+        CommandName::CloudSignIn
             | CommandName::CloudSignOut
             | CommandName::CloudRefresh
             | CommandName::Reconnect
             | CommandName::Abort
             | CommandName::Conversations
             | CommandName::Agent
-            | CommandName::AgentVersions
             | CommandName::Models
-            | CommandName::MediaInfo
-            | CommandName::MediaIndex
-            | CommandName::MediaMakeCancel
-            | CommandName::Check
-            | CommandName::Loudness
-            | CommandName::ScopeSignal
             | CommandName::EffectPreviews
-            | CommandName::PresetLibrary
             | CommandName::PreviewStop
             | CommandName::PreviewSide
             | CommandName::PreviewExit
             | CommandName::Volume
-            | CommandName::Solo
     )
 }
 
@@ -3247,15 +2735,6 @@ fn timeline_end(timeline: &Timeline) -> f64 {
         .fold(0.0, f64::max)
 }
 
-/// What the command registry is told of the media chosen in the bin
-/// (the command registry's `SourceRange`): the whole of it, from its first frame,
-/// in frames at `rate`; a still, which has no length of its own, for
-/// [`editor_state::model::STILL_SECONDS`], as long as a source edit places it.
-pub fn source_range(source: &editor_state::model::Source, rate: f64) -> Value {
-    let frames = (source.placed_seconds() * rate).round() as i64;
-    json!({"media": source.id, "inFrame": 0, "durationFrames": frames})
-}
-
 /// What the command registry is told of the proposal its commands act on
 /// (the command registry's `ProposalState`): its id, and `blocked: "stale"` once
 /// the edit has changed under it, so Accept says to bring it forward and
@@ -3394,64 +2873,6 @@ pub fn activity_of(event: &Event) -> Option<(&'static str, String)> {
     }
 }
 
-/// The Activity line a command sent leaves, if any: a making a person said
-/// yes to ("Making m4 from its steps in the document", "Making 3 takes of
-/// m4 …"), steps carried into the document, a take chosen ("Using take 1
-/// of m5"), a file put behind a media ("Replacing m2 with b.mov").
-pub fn activity_of_command(
-    command: &Command,
-    timeline: &Timeline,
-) -> Option<(&'static str, String)> {
-    match command {
-        Command::MediaMake {
-            media,
-            confirmed: true,
-            rolls,
-        } => {
-            let from = timeline
-                .source(media)
-                .filter(|source| source.steps_in_document())
-                .map(|_| " from its steps in the document")
-                .unwrap_or_default();
-            let rolls = rolls.unwrap_or(1);
-            Some((
-                "import",
-                if rolls > 1 {
-                    format!("Making {rolls} takes of {media}{from}")
-                } else {
-                    format!("Making {media}{from}")
-                },
-            ))
-        }
-        Command::MediaCarry {
-            media,
-            confirmed: true,
-        } => Some((
-            "import",
-            format!("Carrying the steps of {media} into the document"),
-        )),
-        Command::MediaReplace { media, path } => {
-            let take = timeline.source(media).and_then(|source| {
-                source
-                    .takes
-                    .iter()
-                    .find(|take| !take.path.is_empty() && take.path == *path)
-            });
-            Some((
-                "import",
-                match take {
-                    Some(take) => format!("Using take {} of {media}", take.number),
-                    None => format!(
-                        "Replacing {media} with {}",
-                        editor_state::names::file_name(path)
-                    ),
-                },
-            ))
-        }
-        _ => None,
-    }
-}
-
 /// A playback picture (RGBA, `width` × `height`) as an image GPUI draws,
 /// whose textures take BGRA.
 pub fn render_image(pixels: &[u8], width: u32, height: u32) -> Option<Arc<RenderImage>> {
@@ -3535,23 +2956,4 @@ fn truncate(text: &str, most: usize) -> &str {
         end -= 1;
     }
     &text[..end]
-}
-
-/// The shot of a clip on `track` that starts at `start_frame`, which Attach to Its Shot has
-/// it follow: the clip of the first video track that plays there, or failing one the next
-/// after, or the last. None for a clip on that track itself, and with no clip on it.
-pub fn shot_of(timeline: &Timeline, track: &str, start_frame: i64) -> Option<String> {
-    let shots = timeline
-        .tracks
-        .iter()
-        .find(|track| track.kind == editor_state::model::TrackKind::Video)?;
-    if shots.id == track {
-        return None;
-    }
-    shots
-        .clips
-        .iter()
-        .find(|clip| clip.start_frame + clip.duration_frames > start_frame)
-        .or_else(|| shots.clips.last())
-        .map(|clip| clip.id.clone())
 }

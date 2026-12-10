@@ -9,7 +9,6 @@
 
 mod backend;
 mod native;
-mod versions;
 
 use crate::event::{AgentState, AgentUpdate, ErrorEvent, NextStep, ToolState};
 use crate::wake::Outbox;
@@ -27,7 +26,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
-use versions::run_versions;
 
 /// The agent behind a chat, whichever it is: what it is to the bridge is [`Backend`].
 pub(crate) type Agent = Box<dyn Backend>;
@@ -86,22 +84,6 @@ pub(crate) fn agent_worker(
                 message: None,
             },
         );
-        if request.versions > 0 {
-            run_versions(&directory, &binary, &request, &tx, &commands, &shared);
-            shared.agent.versions_are_over();
-            emit(
-                &tx,
-                Event::AgentState {
-                    state: AgentState::Completed,
-                    message: None,
-                },
-            );
-            shared.agent.end();
-            emit(&tx, Event::AgentBusy { busy: false });
-            // The runtime worker is gone only as the bridge closes, with nothing to refresh.
-            let _ = commands.send(Command::Refresh);
-            continue;
-        }
         shared.agent.begin_turn();
         // The turn in its conversation: the person's request first, and the
         // open proposals, to find the one this turn stages.
@@ -247,7 +229,6 @@ pub(crate) fn agent_worker(
             followup = Some(AgentRequest {
                 text: pending.text,
                 settings: request.settings.clone(),
-                versions: 0,
                 turn: Some((pending.prompt, conversation, pending.at)),
                 permissions: request.permissions,
             });
@@ -287,7 +268,7 @@ pub(crate) enum SteerOutcome {
 
 #[derive(Default)]
 struct TurnSteering {
-    /// True while a single-agent turn is active (not `agent_versions`).
+    /// True while a turn is active.
     accepting: bool,
     /// Live steer handle for the running agent, once started.
     live: Option<Steer>,
@@ -299,8 +280,8 @@ struct TurnSteering {
     followups: VecDeque<PendingSteer>,
 }
 
-/// Kerf's agent, as its thread and the bridge's callers share it: whether a request (a
-/// turn, or a request's versions) has it, what stops each, and how mid-turn steers reach it.
+/// Kerf's agent, as its thread and the bridge's callers share it: whether a turn has it,
+/// what stops it, and how mid-turn steers reach it.
 #[derive(Default)]
 pub(crate) struct Turns {
     busy: AtomicBool,
@@ -308,8 +289,6 @@ pub(crate) struct Turns {
     abort: Mutex<Option<Abort>>,
     /// Mid-turn steering state for the active single-agent turn.
     steering: Mutex<TurnSteering>,
-    /// What stops each agent making a version of a request, while they run.
-    versions: Mutex<Vec<Abort>>,
     /// What stops the script the person is running with `/run`, before the turn's agent.
     script: Mutex<Option<kerf_mcp::script::CancellationToken>>,
 }
@@ -476,24 +455,10 @@ impl Turns {
         (live_steers, next)
     }
 
-    /// One more agent is making a version: `abort` stops it.
-    fn version_runs(&self, abort: Abort) {
-        if let Ok(mut running) = self.versions.lock() {
-            running.push(abort);
-        }
-    }
-
-    fn versions_are_over(&self) {
-        if let Ok(mut running) = self.versions.lock() {
-            running.clear();
-        }
-    }
-
     /// Stop what is running, for the person who asked: without waiting for the turn's
     /// handle, and false when it could not be had this moment, so they may ask again.
     pub(crate) fn try_stop(&self) -> bool {
         self.clear_steering();
-        self.stop_versions();
         self.stop_script();
         match self.abort.try_lock() {
             Ok(abort) => {
@@ -514,7 +479,6 @@ impl Turns {
         {
             abort.abort();
         }
-        self.stop_versions();
         self.stop_script();
     }
 
@@ -536,14 +500,6 @@ impl Turns {
         steering.followups.clear();
         if let Some(live) = &steering.live {
             live.close();
-        }
-    }
-
-    fn stop_versions(&self) {
-        if let Ok(aborts) = self.versions.lock() {
-            for abort in aborts.iter() {
-                abort.abort();
-            }
         }
     }
 }
@@ -726,19 +682,6 @@ impl TurnEvents<'_> {
                         ..conversations::Ask::default()
                     }
                     .with_parts(parts.unwrap_or_default());
-                    emit(
-                        tx,
-                        Event::AgentAsk {
-                            media: ask.media.clone(),
-                            rolls: ask.rolls,
-                            take: ask.take,
-                            text: ask.text.clone(),
-                            why: ask.why.clone(),
-                            steps: ask.steps.clone(),
-                            notes: ask.notes.clone(),
-                            conversation: self.conversation.clone(),
-                        },
-                    );
                     if let Some(turn) = self.turn.as_deref_mut() {
                         turn.ask(ask);
                     }

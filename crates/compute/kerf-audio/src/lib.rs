@@ -59,3 +59,19 @@ pub fn sample_of(time: Time) -> i64 {
 pub fn time_of(sample: i64) -> Time {
     Time::from_flicks(sample * FLICKS_PER_SAMPLE)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kerf_model::Rate;
+
+    #[test]
+    fn a_time_falls_on_its_nearest_sample() {
+        assert_eq!(sample_of(Rate::FPS_23_976.time_of(1)), 2002);
+        assert_eq!(sample_of(Rate::FPS_24.time_of(24)), 48_000);
+        assert_eq!(
+            time_of(sample_of(Rate::FPS_24.time_of(7))),
+            Rate::FPS_24.time_of(7)
+        );
+    }
+}

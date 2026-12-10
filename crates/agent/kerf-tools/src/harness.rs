@@ -30,7 +30,7 @@ mod tools;
 mod track;
 mod tx;
 
-pub use project::{models_listed, ListedModel};
+pub use project::{models_listed, render_models_listed, ListedModel};
 pub(crate) use surface::disclosed;
 pub use tools::system_prompt;
 pub(crate) use tools::{input, input_schema, PreviewInput};

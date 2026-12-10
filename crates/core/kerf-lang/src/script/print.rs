@@ -6,7 +6,7 @@ use crate::doc::{
     content_text, mask_shape_text, mask_text, media_line, params_text, sequence_line, word_or_quote,
 };
 use crate::making::print_step;
-use crate::text::{print_fx_ref, print_speed, quote, Clock};
+use crate::text::{number, print_fx_ref, print_speed, quote, Clock};
 use kerf_model::{
     apply, Align, Bus, BusChange, BusFx, Catalog, ClipChange, Content, Domain, Edge, Effect, Id,
     MarkerChange, MarkerColor, Mask, MaskMode, MaskShape, Media, NewClip, Op, Param, Params,
@@ -357,6 +357,10 @@ fn set_sequence_line(project: &Project, sequence: &Id, change: &SequenceChange) 
     }
     if let Some(color) = change.color {
         write!(text, " color={}", color.id()).expect("writing to a String cannot fail");
+    }
+    if let Some(metres) = change.metres {
+        let said = metres.map_or_else(|| "none".to_owned(), number);
+        write!(text, " metres={said}").expect("writing to a String cannot fail");
     }
     if let Some((start, drop_frame)) = change.start {
         let rate = change

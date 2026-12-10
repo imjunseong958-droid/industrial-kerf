@@ -1,6 +1,7 @@
 //! Temporal checkpoint caches ([`WorldTimeline`], [`SurfaceTimeline`]) enabling bit-identical
 //! random-access scrubbing and causal edit invalidation over stateful physics simulations.
 
+use crate::obstacle::{project_obstacles, SurfaceObstacle};
 use crate::solver::{interpolate_state, step_world};
 use crate::surface::{solve_surface_step_pcg, SurfaceMeshSpec, SurfaceState};
 use crate::world::{WorldSpec, WorldState};
@@ -148,13 +149,43 @@ impl WorldTimeline {
     }
 }
 
+/// What one tick of a [`SurfaceTimeline`] reads in place of its spec's constants: the forces,
+/// stiffnesses and pin placement at the time the tick ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceStepDrive {
+    pub gravity: [f64; 3],
+    pub stretch_stiffness: f64,
+    pub bending_stiffness: f64,
+    pub linear_damping: f64,
+    /// Where the hard-pinned vertices are at the end of the tick, as a rigid motion of their rest
+    /// positions: `(rotation rows, translation)`. `None` leaves them where the state has them.
+    pub pin_frame: Option<([[f64; 3]; 3], [f64; 3])>,
+}
+
+impl SurfaceStepDrive {
+    fn is_valid(&self) -> bool {
+        let pins_finite = self
+            .pin_frame
+            .is_none_or(|(rot, trans)| rot.iter().flatten().chain(&trans).all(|v| v.is_finite()));
+        self.gravity.iter().all(|g| g.is_finite())
+            && [
+                self.stretch_stiffness,
+                self.bending_stiffness,
+                self.linear_damping,
+            ]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+            && pins_finite
+    }
+}
+
 /// Deterministic random-access timeline over a DEC variational [`SurfaceMeshSpec`] backed by
 /// periodic state checkpoints and exact [`solve_surface_step_pcg`] integration.
 ///
 /// Seeking to any [`Time`] finds the nearest cached checkpoint at or before the clip-local tick
 /// (`time - spawn_flicks`), replays deterministically from there, and linearly interpolates free
 /// vertex positions and velocities for sub-tick times while holding pinned/isolated vertices
-/// bitwise invariant.
+/// bitwise invariant. Pinned vertices that a [`SurfaceStepDrive`] moves are interpolated too.
 pub struct SurfaceTimeline {
     spec: SurfaceMeshSpec,
     initial_state: SurfaceState,
@@ -166,6 +197,16 @@ pub struct SurfaceTimeline {
     checkpoints: BTreeMap<u64, SurfaceState>,
     order: VecDeque<u64>,
     replay_steps: u64,
+    /// Entry `k` drives the tick from step `k` to step `k + 1`. Empty for none.
+    drive: Vec<SurfaceStepDrive>,
+    /// Whether any entry of `drive` places the pinned vertices.
+    pins_move: bool,
+    /// Entry `k` holds the obstacles at the end of the tick from step `k` to step `k + 1`.
+    /// Empty for none.
+    obstacles: Vec<Vec<SurfaceObstacle>>,
+    /// Whether `obstacles` is given tick by tick as it is needed ([`Self::push_obstacles`]), in
+    /// place of its last entry holding for every later tick.
+    obstacles_streamed: bool,
 }
 
 impl SurfaceTimeline {
@@ -225,7 +266,144 @@ impl SurfaceTimeline {
             checkpoints,
             order: VecDeque::new(),
             replay_steps: 0,
+            drive: Vec::new(),
+            pins_move: false,
+            obstacles: Vec::new(),
+            obstacles_streamed: false,
         })
+    }
+
+    /// Keep the free vertices out of rigid shapes: entry `k` holds the obstacles, in the
+    /// surface's space, at the end of the tick from step `k` to step `k + 1`, and the last entry
+    /// holds for every later tick. Each tick projects the vertices out of them after its solve
+    /// (see [`SurfaceObstacle`]); the surface does not push them back. The table must be set
+    /// before the first seek. An empty table leaves the surface unobstructed, bit for bit.
+    pub fn with_obstacles(mut self, obstacles: Vec<Vec<SurfaceObstacle>>) -> OracleResult<Self> {
+        if !obstacles.iter().flatten().all(SurfaceObstacle::is_valid) {
+            return Err(OracleError::InvalidInput(
+                "a surface obstacle is not finite or has a negative coefficient".to_owned(),
+            ));
+        }
+        self.obstacles = obstacles;
+        self.obstacles_streamed = false;
+        self.checkpoints.clear();
+        self.order.clear();
+        self.checkpoints.insert(0, self.initial_state.clone());
+        Ok(self)
+    }
+
+    /// Take the obstacles tick by tick ([`Self::push_obstacles`]) in place of a whole table. A
+    /// tick whose obstacles have not been given yet is not stepped, so every state is still a
+    /// function of the spec, the initial state and the entries alone.
+    pub fn with_streamed_obstacles(mut self) -> Self {
+        self.obstacles.clear();
+        self.obstacles_streamed = true;
+        self.checkpoints.clear();
+        self.order.clear();
+        self.checkpoints.insert(0, self.initial_state.clone());
+        self
+    }
+
+    /// How many ticks have their obstacles.
+    pub fn obstacle_ticks(&self) -> usize {
+        self.obstacles.len()
+    }
+
+    /// The obstacles at the end of the tick from step `step`, where it has any.
+    pub fn obstacles_at(&self, step: u64) -> &[SurfaceObstacle] {
+        self.obstacles_of(step).map_or(&[], |(now, _)| now)
+    }
+
+    /// Give the obstacles at the end of the next tick that has none yet, which is tick
+    /// [`Self::obstacle_ticks`]. Only after [`Self::with_streamed_obstacles`].
+    pub fn push_obstacles(&mut self, obstacles: Vec<SurfaceObstacle>) -> OracleResult<()> {
+        if !self.obstacles_streamed {
+            return Err(OracleError::InvalidInput(
+                "the surface timeline does not take its obstacles tick by tick".to_owned(),
+            ));
+        }
+        if !obstacles.iter().all(SurfaceObstacle::is_valid) {
+            return Err(OracleError::InvalidInput(
+                "a surface obstacle is not finite or has a negative coefficient".to_owned(),
+            ));
+        }
+        self.obstacles.push(obstacles);
+        Ok(())
+    }
+
+    /// The obstacles at the end of the tick from step `step`, and one tick earlier.
+    fn obstacles_of(&self, step: u64) -> Option<(&[SurfaceObstacle], &[SurfaceObstacle])> {
+        let last = self.obstacles.len().checked_sub(1)?;
+        let at = usize::try_from(step).ok()?;
+        if self.obstacles_streamed && at > last {
+            return None;
+        }
+        // Past the table its last entry holds, so nothing has moved since the tick before.
+        let before = if at > last {
+            last
+        } else {
+            at.saturating_sub(1)
+        };
+        Some((&self.obstacles[at.min(last)], &self.obstacles[before]))
+    }
+
+    /// Drive each tick by its own [`SurfaceStepDrive`]: entry `k` holds what the tick from step
+    /// `k` to step `k + 1` reads, and the last entry holds for every later tick. The states stay
+    /// a function of the spec, the initial state and this table alone, so the table must be set
+    /// before the first seek. An empty table leaves the spec's constants in force.
+    pub fn with_drive(mut self, drive: Vec<SurfaceStepDrive>) -> OracleResult<Self> {
+        if let Some(at) = drive.iter().position(|entry| !entry.is_valid()) {
+            return Err(OracleError::InvalidInput(format!(
+                "surface drive entry {at} is not finite or has a negative coefficient"
+            )));
+        }
+        self.pins_move = drive.iter().any(|entry| entry.pin_frame.is_some());
+        self.drive = drive;
+        self.checkpoints.clear();
+        self.order.clear();
+        self.checkpoints.insert(0, self.initial_state.clone());
+        Ok(self)
+    }
+
+    /// Advance `state` by one tick, under the drive of that tick when there is one.
+    fn advance(&mut self, state: &mut SurfaceState) -> bool {
+        let entry = usize::try_from(state.step)
+            .ok()
+            .map(|step| step.min(self.drive.len().saturating_sub(1)))
+            .and_then(|at| self.drive.get(at).copied());
+        if let Some(entry) = entry {
+            self.spec.gravity = entry.gravity;
+            self.spec.stretch_stiffness = entry.stretch_stiffness;
+            self.spec.bending_stiffness = entry.bending_stiffness;
+            self.spec.linear_damping = entry.linear_damping;
+            if let Some((rot, trans)) = entry.pin_frame {
+                let rest = self.spec.rest_positions();
+                for (i, pos) in state.positions.iter_mut().enumerate() {
+                    if self.spec.pinned[i] {
+                        let x = rest[i];
+                        for axis in 0..3 {
+                            pos[axis] = rot[axis][0] * x[0]
+                                + rot[axis][1] * x[1]
+                                + rot[axis][2] * x[2]
+                                + trans[axis];
+                        }
+                    }
+                }
+            }
+        }
+        if self.obstacles.is_empty() && !self.obstacles_streamed {
+            return solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol)
+                .is_ok();
+        }
+        let Some((now, before)) = self.obstacles_of(state.step) else {
+            return false;
+        };
+        let old = state.positions.clone();
+        if solve_surface_step_pcg(&self.spec, state, self.max_iters, self.grad_tol).is_err() {
+            return false;
+        }
+        project_obstacles(&self.spec, &old, state, now, before);
+        true
     }
 
     /// Override the per-tick PCG iteration cap and gradient tolerance.
@@ -237,6 +415,8 @@ impl SurfaceTimeline {
         self
     }
 
+    /// The spec. Under a drive, its gravity, stiffnesses and damping are those of the tick
+    /// stepped last.
     pub fn spec(&self) -> &SurfaceMeshSpec {
         &self.spec
     }
@@ -289,9 +469,7 @@ impl SurfaceTimeline {
             .unwrap_or_else(|| self.initial_state.clone());
 
         while state.step < target_step {
-            if solve_surface_step_pcg(&self.spec, &mut state, self.max_iters, self.grad_tol)
-                .is_err()
-            {
+            if !self.advance(&mut state) {
                 break;
             }
             self.replay_steps += 1;
@@ -321,8 +499,7 @@ impl SurfaceTimeline {
             hit.clone()
         } else {
             let mut next = lo.clone();
-            if solve_surface_step_pcg(&self.spec, &mut next, self.max_iters, self.grad_tol).is_ok()
-            {
+            if self.advance(&mut next) {
                 self.replay_steps += 1;
                 if next.step.is_multiple_of(self.checkpoint_stride) {
                     self.insert_checkpoint(next.step, next.clone());
@@ -331,7 +508,14 @@ impl SurfaceTimeline {
             next
         };
         let alpha = rem as f64 / step_flicks as f64;
-        interpolate_surface_state(&self.spec, &lo, &hi, alpha, Time::from_flicks(rel_flicks))
+        interpolate_surface_state(
+            &self.spec,
+            &lo,
+            &hi,
+            alpha,
+            Time::from_flicks(rel_flicks),
+            self.pins_move,
+        )
     }
 
     fn insert_checkpoint(&mut self, step: u64, state: SurfaceState) {
@@ -357,6 +541,7 @@ fn interpolate_surface_state(
     hi: &SurfaceState,
     alpha: f64,
     time: Time,
+    pins_move: bool,
 ) -> SurfaceState {
     let a = alpha.clamp(0.0, 1.0);
     let mass = spec.operator().mass();
@@ -364,7 +549,16 @@ fn interpolate_surface_state(
     let mut positions = Vec::with_capacity(n);
     let mut velocities = Vec::with_capacity(n);
     for i in 0..n {
-        if spec.pinned[i] || mass[i] <= 0.0 {
+        if pins_move && spec.pinned[i] {
+            let p0 = lo.positions[i];
+            let p1 = hi.positions[i];
+            positions.push([
+                p0[0] + (p1[0] - p0[0]) * a,
+                p0[1] + (p1[1] - p0[1]) * a,
+                p0[2] + (p1[2] - p0[2]) * a,
+            ]);
+            velocities.push([0.0; 3]);
+        } else if spec.pinned[i] || mass[i] <= 0.0 {
             positions.push(lo.positions[i]);
             velocities.push([0.0; 3]);
         } else {
@@ -395,6 +589,7 @@ fn interpolate_surface_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surface::SurfaceElasticModel;
     use crate::world::DEFAULT_STEP_FLICKS;
 
     fn mini_sheet(nx: usize, ny: usize) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
@@ -468,5 +663,149 @@ mod tests {
         // Causal invalidation discards checkpoints at/after edit time without breaking replay.
         rnd_tl.invalidate_from(probes[1]);
         assert_eq!(rnd_tl.state_at(probes[2]), sequential[2]);
+    }
+
+    fn driven_spec(model: SurfaceElasticModel) -> SurfaceMeshSpec {
+        let (pos, tris) = mini_sheet(5, 4);
+        let mut spec = SurfaceMeshSpec::try_new(pos, tris, DEFAULT_STEP_FLICKS).unwrap();
+        spec.gravity = [0.3, 2.0, 1.0];
+        spec.stretch_stiffness = 12.0;
+        spec.bending_stiffness = 0.004;
+        spec.linear_damping = 0.3;
+        spec.pinned[0] = true;
+        spec.pinned[4] = true;
+        spec.elastic = model;
+        spec
+    }
+
+    fn constants_of(spec: &SurfaceMeshSpec) -> SurfaceStepDrive {
+        SurfaceStepDrive {
+            gravity: spec.gravity,
+            stretch_stiffness: spec.stretch_stiffness,
+            bending_stiffness: spec.bending_stiffness,
+            linear_damping: spec.linear_damping,
+            pin_frame: None,
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+
+        /// A drive that repeats the spec's constants changes no bit of any state, so a document
+        /// whose cloth parameters do not move simulates as it did before ticks could be driven.
+        #[test]
+        fn constant_drive_is_bit_identical_to_no_drive(
+            corotational in proptest::bool::ANY,
+            entries in 1usize..40,
+            probe_a in 0i64..30,
+            probe_b in 0i64..30,
+            part in 0i64..DEFAULT_STEP_FLICKS,
+        ) {
+            let model = if corotational {
+                SurfaceElasticModel::COROTATIONAL
+            } else {
+                SurfaceElasticModel::Linearized
+            };
+            let spec = driven_spec(model);
+            let init = spec.initial_state();
+            let drive = vec![constants_of(&spec); entries];
+            let mut plain = SurfaceTimeline::try_new(spec.clone(), init.clone(), 0, 4, 16).unwrap();
+            let mut driven = SurfaceTimeline::try_new(spec, init, 0, 4, 16)
+                .unwrap()
+                .with_drive(drive)
+                .unwrap();
+            for step in [probe_a, probe_b] {
+                let at = Time::from_flicks(step * DEFAULT_STEP_FLICKS + part);
+                proptest::prop_assert_eq!(plain.state_at(at), driven.state_at(at));
+            }
+        }
+
+        /// Under a drive that changes every tick, a seek in any order gives the bits of stepping
+        /// tick by tick with that tick's values, and the pinned vertices sit where the drive
+        /// puts them.
+        #[test]
+        fn varying_drive_seeks_bit_identically_to_stepping_tick_by_tick(
+            corotational in proptest::bool::ANY,
+            wind in -3.0f64..3.0,
+            turn in -0.2f64..0.2,
+            first in 1u64..24,
+            second in 1u64..24,
+        ) {
+            let model = if corotational {
+                SurfaceElasticModel::COROTATIONAL
+            } else {
+                SurfaceElasticModel::Linearized
+            };
+            let spec = driven_spec(model);
+            let drive: Vec<SurfaceStepDrive> = (0..12)
+                .map(|k| {
+                    let t = k as f64 + 1.0;
+                    let (sin, cos) = (turn * t).sin_cos();
+                    SurfaceStepDrive {
+                        gravity: [wind * (0.4 * t).sin(), 2.0, wind * (0.3 * t).cos()],
+                        stretch_stiffness: 12.0 + t,
+                        bending_stiffness: 0.004 * t,
+                        linear_damping: 0.3 + 0.01 * t,
+                        pin_frame: Some((
+                            [[cos, 0.0, sin], [0.0, 1.0, 0.0], [-sin, 0.0, cos]],
+                            [0.01 * t, 0.0, 0.0],
+                        )),
+                    }
+                })
+                .collect();
+
+            // The reference: one solve per tick with that tick's values, and no cache.
+            let reference = |target: u64| {
+                let mut spec = spec.clone();
+                let mut state = spec.initial_state();
+                while state.step < target {
+                    let entry = drive[(state.step as usize).min(drive.len() - 1)];
+                    spec.gravity = entry.gravity;
+                    spec.stretch_stiffness = entry.stretch_stiffness;
+                    spec.bending_stiffness = entry.bending_stiffness;
+                    spec.linear_damping = entry.linear_damping;
+                    let (rot, trans) = entry.pin_frame.unwrap();
+                    for i in [0usize, 4] {
+                        let x = spec.rest_positions()[i];
+                        for axis in 0..3 {
+                            state.positions[i][axis] = rot[axis][0] * x[0]
+                                + rot[axis][1] * x[1]
+                                + rot[axis][2] * x[2]
+                                + trans[axis];
+                        }
+                    }
+                    solve_surface_step_pcg(
+                        &spec,
+                        &mut state,
+                        SurfaceTimeline::DEFAULT_MAX_ITERS,
+                        SurfaceTimeline::DEFAULT_GRAD_TOL,
+                    )
+                    .unwrap();
+                }
+                state
+            };
+
+            let mut timeline = SurfaceTimeline::try_new(spec.clone(), spec.initial_state(), 0, 4, 8)
+                .unwrap()
+                .with_drive(drive.clone())
+                .unwrap();
+            for target in [first, second, first] {
+                let expected = reference(target);
+                proptest::prop_assert_eq!(&timeline.state_at_step(target), &expected);
+                proptest::prop_assert!(expected.positions[0] != spec.rest_positions()[0] || turn == 0.0);
+            }
+            timeline.invalidate_from(Time::from_flicks(DEFAULT_STEP_FLICKS * 3));
+            proptest::prop_assert_eq!(timeline.state_at_step(second), reference(second));
+
+            // A pinned vertex between two ticks lies between its two placements.
+            let lo = reference(first).positions[4];
+            let hi = reference(first + 1).positions[4];
+            let mid = timeline
+                .state_at(Time::from_flicks(first as i64 * DEFAULT_STEP_FLICKS + DEFAULT_STEP_FLICKS / 2))
+                .positions[4];
+            for axis in 0..3 {
+                proptest::prop_assert!((mid[axis] - 0.5 * (lo[axis] + hi[axis])).abs() < 1e-12);
+            }
+        }
     }
 }

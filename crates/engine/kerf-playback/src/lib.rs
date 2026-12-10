@@ -12,7 +12,7 @@
 //!
 //! While it plays, a session meters the program it mixes
 //! ([`PlaybackSession::levels`]), can monitor a few audio tracks alone
-//! ([`PlaybackSession::set_solo`]), and counts the frames it could not show
+//! ([`PlaybackHandle::set_solo`]), and counts the frames it could not show
 //! in time ([`PlaybackClock::dropped`]).
 
 mod audio;
@@ -21,15 +21,19 @@ mod drawn;
 mod libav;
 mod loudness;
 mod mix;
+mod preview;
 mod timeline;
 
 pub use drawn::{drawing_settled, Drawers, OnFrame};
 pub use loudness::LEVEL_FLOOR_DB;
 pub use mix::live_mix;
+pub use preview::{
+    FindingSeverity, PreviewMode, PreviewPlan, PreviewRange, PreviewReason, MAX_PREVIEW_REASONS,
+};
 
 pub use timeline::{
     preview_plan, preview_plan_for, preview_plan_for_with_catalog, preview_plan_of, CaptionCue,
-    ClipKind, PlaybackClip, PlaybackSource, PlaybackTimeline, ResolvedClip,
+    ClipKind, PlaybackClip, PlaybackSource, PlaybackTimeline,
 };
 
 use audio::{AudioRuntime, LevelTap};
@@ -187,7 +191,6 @@ enum WorkerCommand {
     Seek(SeekRequest),
     SeekWake,
     SetVolume(f32),
-    SetMuted(bool),
     SetSolo(Vec<kerf_model::Id>),
     Shutdown,
 }
@@ -212,6 +215,9 @@ struct ControlState {
     next_request_id: u64,
     visible_epoch: u64,
     latest_seek: Option<SeekRequest>,
+    /// The last open asked for that the worker has not come to yet: a seek asked for after
+    /// it is of the program it opens, and waits for it.
+    pending_open: Option<u64>,
     /// Bumped on every open and exact seek, and on the first scrub of a run,
     /// so an in-flight GOP decode can stop. The scrubs that follow in a run
     /// leave it be: each rough picture takes longer to decode than the
@@ -235,6 +241,7 @@ impl ControlState {
             next_request_id: 1,
             visible_epoch: 0,
             latest_seek: None,
+            pending_open: None,
             epoch: Arc::new(AtomicU64::new(0)),
             scrubbing: false,
             playing: false,
@@ -289,6 +296,7 @@ impl PlaybackHandle {
             // Publish the boundary when the command is accepted so events
             // from an earlier open cannot escape while this one is queued.
             control.visible_epoch = control.visible_epoch.max(request_id);
+            control.pending_open = Some(request_id);
         }
         result
     }
@@ -357,10 +365,6 @@ impl PlaybackHandle {
             ));
         }
         self.send(WorkerCommand::SetVolume(volume))
-    }
-
-    pub fn set_muted(&self, muted: bool) -> Result<(), PlaybackError> {
-        self.send(WorkerCommand::SetMuted(muted))
     }
 
     /// Hear only these audio tracks of the program sequence, as a mix of
@@ -465,7 +469,6 @@ impl PlaybackSession {
             preview_requested: true,
             last_clock_event: Instant::now(),
             volume: 1.0,
-            muted: false,
             pending_events: VecDeque::new(),
             pending_event_capacity: event_queue_capacity,
             control: Arc::clone(&control),
@@ -517,19 +520,6 @@ impl PlaybackSession {
 
     pub fn scrub(&self, position: f64) -> Result<(), PlaybackError> {
         self.handle.scrub(position)
-    }
-
-    pub fn set_volume(&self, volume: f32) -> Result<(), PlaybackError> {
-        self.handle.set_volume(volume)
-    }
-
-    pub fn set_muted(&self, muted: bool) -> Result<(), PlaybackError> {
-        self.handle.set_muted(muted)
-    }
-
-    /// See [`PlaybackHandle::set_solo`].
-    pub fn set_solo(&self, tracks: Vec<kerf_model::Id>) -> Result<(), PlaybackError> {
-        self.handle.set_solo(tracks)
     }
 
     /// The program's level now, a reading meant to be polled (about 20
@@ -708,7 +698,6 @@ struct Worker {
     preview_requested: bool,
     last_clock_event: Instant,
     volume: f32,
-    muted: bool,
     pending_events: VecDeque<QueuedEvent>,
     pending_event_capacity: usize,
     control: Arc<Mutex<ControlState>>,
@@ -813,12 +802,24 @@ impl Worker {
             .shutdown
     }
 
+    /// The seek that waits, unless it was asked for after an open the worker has not come
+    /// to: served now, by a wake left from before that open, it would show the program
+    /// being replaced, and the one opened would be left where it opens.
     fn take_seek_request(&mut self) -> Option<SeekRequest> {
-        self.control
+        let mut control = self
+            .control
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .latest_seek
-            .take()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let after_open = control.pending_open.is_some_and(|open| {
+            control
+                .latest_seek
+                .as_ref()
+                .is_some_and(|request| request.request_id > open)
+        });
+        if after_open {
+            return None;
+        }
+        control.latest_seek.take()
     }
 
     fn take_seek_request_before(&mut self, request_id: u64) -> Option<SeekRequest> {
@@ -845,6 +846,9 @@ impl Worker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         control.visible_epoch = control.visible_epoch.max(request_id);
+        if control.pending_open == Some(request_id) {
+            control.pending_open = None;
+        }
     }
 
     fn handle_command(&mut self, command: WorkerCommand) -> bool {
@@ -917,10 +921,6 @@ impl Worker {
             WorkerCommand::SetVolume(volume) => {
                 self.volume = volume;
                 self.audio.set_volume(volume);
-            }
-            WorkerCommand::SetMuted(muted) => {
-                self.muted = muted;
-                self.audio.set_muted(muted);
             }
             WorkerCommand::SetSolo(tracks) => self.audio.set_solo(tracks),
             WorkerCommand::Shutdown => return false,
@@ -1768,7 +1768,6 @@ mod tests {
             preview_requested: false,
             last_clock_event: Instant::now(),
             volume: 1.0,
-            muted: false,
             pending_events: VecDeque::new(),
             pending_event_capacity: 16,
             control: Arc::clone(&control),

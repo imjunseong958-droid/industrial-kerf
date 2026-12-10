@@ -2,15 +2,13 @@
 //! repository, then `.kerf/presets` and the project folder. Presets are read
 //! here without kerfd, and the program is saved into the library.
 
-use crate::collab::git_text;
-use crate::event::{Event, PresetEntry, PresetLibrary, PresetMade, PresetSlot};
-use kerf_collab::scaffold::PRESETS_DIR;
+use crate::event::{PresetMade, PresetSlot};
 use kerf_lang::preset::{self, Preset};
 use kerf_mcp::PRESET_FOLDERS;
 use kerf_model::{Catalog, Content, Id, Project};
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_PRESET_BYTES: u64 = 1024 * 1024;
@@ -38,58 +36,6 @@ pub(crate) fn library_files(directory: &Path) -> Vec<PathBuf> {
     }
     files.truncate(MAX_LISTED);
     files
-}
-
-/// The `preset_library` event for the project in `directory`.
-pub(crate) fn library(directory: &Path, catalog: &Catalog) -> Event {
-    let presets = library_files(directory)
-        .iter()
-        .map(|relative| entry(directory, relative, catalog))
-        .collect();
-    Event::PresetLibrary(PresetLibrary {
-        directory: directory.join(PRESETS_DIR).to_string_lossy().into_owned(),
-        presets,
-    })
-}
-
-/// One library entry: what the preset needs, and who last changed it when
-/// the project is in a repository.
-fn entry(directory: &Path, relative: &Path, catalog: &Catalog) -> PresetEntry {
-    let path = relative.to_string_lossy().replace('\\', "/");
-    let mut entry = match read_with_catalog(&directory.join(relative), catalog) {
-        Ok((_, preset)) => {
-            let (slots, texts) = summary(&preset);
-            PresetEntry {
-                path: path.clone(),
-                name: preset.pattern.name.clone(),
-                slots,
-                texts,
-                made: Some(made(&preset)),
-                ..PresetEntry::default()
-            }
-        }
-        Err(message) => {
-            let name = relative
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            PresetEntry {
-                path: path.clone(),
-                name,
-                error: Some(message),
-                ..PresetEntry::default()
-            }
-        }
-    };
-    if let Some(line) = git_text(
-        directory,
-        &["log", "-1", "--format=%an%x1f%cI", "--", &path],
-    ) && let Some((author, updated)) = line.split_once('\u{1f}')
-    {
-        entry.author = Some(author.to_owned());
-        entry.updated = Some(updated.to_owned());
-    }
-    entry
 }
 
 /// A preset file's text and what it reads as against [`Catalog::builtin`].
@@ -162,128 +108,4 @@ fn clips_using(pattern: &Project, slot: &Id) -> usize {
         .flat_map(|track| &track.clips)
         .filter(|clip| matches!(&clip.content, Content::Media { media, .. } if media == slot))
         .count()
-}
-
-/// The program (the first sequence) as a preset document named `name`,
-/// else after the sequence, checked to read back.
-pub(crate) fn export_program(
-    project: &Project,
-    catalog: &Catalog,
-    name: Option<&str>,
-) -> Result<String, String> {
-    let sequence = project
-        .sequences
-        .first()
-        .ok_or_else(|| "no sequence to export".to_owned())?;
-    let name = name
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(&sequence.name);
-    let document = preset::export(project, catalog, &sequence.id, name)?;
-    preset::parse(&document, catalog)?;
-    if document.len() as u64 > MAX_PRESET_BYTES {
-        return Err("preset exceeds 1 MiB".into());
-    }
-    Ok(document)
-}
-
-/// The library file a preset named `name` is saved as.
-pub(crate) fn library_path(name: &str) -> Result<String, String> {
-    let stem = kerf_collab::scaffold::folder_name(name)
-        .map_err(|_| "the preset needs a name".to_owned())?;
-    Ok(format!("{PRESETS_DIR}/{stem}.{EXTENSION}"))
-}
-
-/// Save `document` in the library of the project in `directory` as the
-/// preset `name`, refusing an existing file unless `replace`. Returns the
-/// path relative to the project.
-pub(crate) fn save(
-    directory: &Path,
-    name: &str,
-    document: &str,
-    replace: bool,
-) -> Result<String, String> {
-    let relative = library_path(name)?;
-    let path = directory.join(&relative);
-    let failed = |error: io::Error| format!("cannot save {relative}: {error}");
-    fs::create_dir_all(directory.join(PRESETS_DIR)).map_err(failed)?;
-    if replace {
-        // Written where Git does not look, so a sync never commits half.
-        let temporary =
-            kerf_collab::media::incoming_path(directory, ".kerfpreset").map_err(failed)?;
-        let written = fs::write(&temporary, document).and_then(|_| fs::rename(&temporary, &path));
-        if let Err(error) = written {
-            // The write's error is the one to report; this only tidies the temporary file.
-            let _ = fs::remove_file(&temporary);
-            return Err(failed(error));
-        }
-        return Ok(relative);
-    }
-    let mut output = match OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(output) => output,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(format!(
-                "{relative} already exists; choose another name or replace it"
-            ))
-        }
-        Err(error) => return Err(failed(error)),
-    };
-    if let Err(error) = output
-        .write_all(document.as_bytes())
-        .and_then(|_| output.sync_all())
-    {
-        // The write's error is the one to report; this only tidies the half-written file.
-        let _ = fs::remove_file(&path);
-        return Err(failed(error));
-    }
-    Ok(relative)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tests_support::PROGRAM;
-
-    fn program() -> Project {
-        kerf_runtime::parse_document(PROGRAM).unwrap()
-    }
-
-    #[test]
-    fn saving_names_the_file_after_the_preset_and_never_overwrites() {
-        let directory = tempfile::tempdir().unwrap();
-        let document = export_program(&program(), Catalog::bundled(), Some("Quick Cut")).unwrap();
-        assert!(
-            document.contains("project name=\"Quick Cut\""),
-            "{document}"
-        );
-        let path = save(directory.path(), "Quick Cut", &document, false).unwrap();
-        assert_eq!(path, "presets/Quick Cut.kerfpreset");
-        assert_eq!(
-            fs::read_to_string(directory.path().join(&path)).unwrap(),
-            document
-        );
-
-        let other = export_program(&program(), Catalog::bundled(), Some("Other")).unwrap();
-        let refused = save(directory.path(), "Quick Cut", &other, false).unwrap_err();
-        assert!(refused.contains("already exists"), "{refused}");
-        assert_eq!(
-            fs::read_to_string(directory.path().join(&path)).unwrap(),
-            document
-        );
-
-        save(directory.path(), "Quick Cut", &other, true).unwrap();
-        assert_eq!(
-            fs::read_to_string(directory.path().join(&path)).unwrap(),
-            other
-        );
-        assert_eq!(library_path("a/b: c").unwrap(), "presets/a-b- c.kerfpreset");
-        assert!(library_path("  ").is_err());
-        let names: Vec<_> = fs::read_dir(directory.path().join("presets"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(names.len(), 1, "{names:?}");
-        let incoming = directory.path().join(kerf_collab::media::INCOMING_DIR);
-        assert_eq!(fs::read_dir(incoming).unwrap().count(), 0);
-    }
 }

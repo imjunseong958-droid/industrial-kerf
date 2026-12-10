@@ -1,11 +1,11 @@
-//! Building the timeline view ([`TimelineView`]) editor snapshots carry, and
-//! the catalog of effects in the same terms: parameter definitions as
-//! [`ViewParamDef`]s (their defaults JSON), and values as [`ViewParam`]s.
+//! Building the timeline view ([`TimelineView`]) editor snapshots carry:
+//! parameter definitions as [`ViewParamDef`]s (their defaults JSON), and
+//! values as [`ViewParam`]s.
 
 use crate::{
-    TimelineView, ViewClip, ViewEffect, ViewFxDef, ViewKey, ViewMarker, ViewMask, ViewOutline,
-    ViewOutlineKey, ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake,
-    ViewTrack, ViewTrackKind, ViewTransition,
+    TimelineView, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey,
+    ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack,
+    ViewTrackKind, ViewTransition,
 };
 use kerf_model::{
     Catalog, Clip, Content, Domain, FxKind, Mask, MaskMode, MaskShape, Media, Param, ParamDef,
@@ -144,27 +144,19 @@ fn sequence_view(sequence: &Sequence) -> ViewSequence {
         drop_frame: sequence.drop_frame,
         duration: sequence.duration().seconds(),
         color: sequence.color.id().to_owned(),
+        metres: sequence.metres,
     }
 }
 
 /// The properties a clip has by its track's type, `video` and `audio`, as a timeline's
 /// `properties` carries them.
-pub fn clip_properties() -> BTreeMap<String, Vec<ViewParamDef>> {
+fn clip_properties() -> BTreeMap<String, Vec<ViewParamDef>> {
     [Domain::Video, Domain::Audio]
         .into_iter()
         .map(|domain| {
             let defs = Catalog::builtin().props(domain).iter();
             (domain.name().to_owned(), defs.map(param_def_view).collect())
         })
-        .collect()
-}
-
-/// The built-in mask properties as `Catalog::mask_props()` defines them.
-pub fn mask_properties() -> Vec<ViewParamDef> {
-    Catalog::builtin()
-        .mask_props()
-        .iter()
-        .map(param_def_view)
         .collect()
 }
 
@@ -415,36 +407,6 @@ fn params_json(params: &Params, rate: Rate) -> BTreeMap<String, ViewParam> {
         .iter()
         .map(|(name, param)| (name.clone(), param_json(param, rate)))
         .collect()
-}
-
-/// The whole catalog: picture and sound effects, transitions, and
-/// generators (titles and other pictures a clip makes on its own, `kind`
-/// `generator`), each with its display name, when to use it, what renders
-/// it, its parameter definitions and its `domain` (`video` or `audio`).
-pub fn fx_catalog_all() -> Vec<ViewFxDef> {
-    fx_catalog_all_with_catalog(Catalog::bundled())
-}
-
-/// [`fx_catalog_all`] using an explicit project-scoped `catalog`.
-pub fn fx_catalog_all_with_catalog(catalog: &Catalog) -> Vec<ViewFxDef> {
-    catalog.all().map(fx_def_view).collect()
-}
-
-fn fx_def_view(fx: &kerf_model::FxDef) -> ViewFxDef {
-    let name = fx
-        .doc
-        .split_once(": ")
-        .map_or_else(|| fx.doc.trim_end_matches('.'), |(name, _)| name);
-    ViewFxDef {
-        id: fx.id.as_str().to_owned(),
-        kind: fx.kind.name().to_owned(),
-        category: fx.category.clone(),
-        name: name.to_owned(),
-        doc: fx.doc.clone(),
-        engine: fx.engine.name().to_owned(),
-        params: fx.params.iter().map(param_def_view).collect(),
-        domain: fx.domain.name().to_owned(),
-    }
 }
 
 fn param_def_view(def: &ParamDef) -> ViewParamDef {

@@ -16,7 +16,7 @@
 
 use crate::draw::Planned;
 use crate::ComposeError;
-use kerf_core::program::{program_sequence, ProgramError};
+use kerf_model::program::{program_sequence, ProgramError};
 use kerf_model::{Catalog, Project, Rate, Sequence, Time};
 use std::sync::{Arc, OnceLock};
 
@@ -95,7 +95,7 @@ impl CompiledWorldsheet {
 
     /// The size of the program's frames, made even as a render encodes them.
     pub fn size(&self) -> (u32, u32) {
-        kerf_core::program::canvas(self.sequence())
+        kerf_model::program::canvas(self.sequence())
     }
 
     /// The rate the program's frames are counted at.

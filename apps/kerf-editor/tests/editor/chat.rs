@@ -1,19 +1,18 @@
 //! The conversation: what is said and asked, the composer, the proposals Kerf stages and how a turn reads.
 
-use crate::support::{apply, clip, event, preview, snapshot, texts, timeline_value};
-use kerf_bridge::event::{Check, CheckSummary};
-use kerf_bridge::{Event, Focus, FocusScope};
+use crate::support::{apply, clip, preview, snapshot, texts, timeline_value};
+use kerf_bridge::{Focus, FocusScope};
 use kerf_editor::changes::{clip_changes, signed_frames};
 use kerf_editor::chat::{
-    access_reason, card_picture_size, card_turns, change_rows, check_suggestions, clock_time,
-    colour_change, cut_frames, describe_script_line, effect_label, file_rows, finishing,
-    join_queued, length_badge, media_stem, model_choices, model_label, next_permissions,
-    permission_look, permission_words, pin_order, previewing, recent_conversations, refusal,
-    request_before, rim_point, say_permissions, script_seconds, script_summary, script_words,
-    settled_age, settled_age_changes, settled_words, shown_frame, signed_seconds, spans,
-    strays_note, timecode_position, timecode_seconds, try_asking, work_clock, work_length,
-    worked_headline, world_rows, ProposalBook, Queued, Span, CARD_DONE, CARD_MARKS_AFTER,
-    CARD_PICTURE_TALLEST, CARD_PICTURE_WIDEST, MODE_HOLD,
+    access_reason, card_picture_size, card_turns, change_rows, clock_time, colour_change,
+    cut_frames, describe_script_line, effect_label, file_rows, finishing, join_queued,
+    length_badge, media_stem, model_choices, model_label, next_permissions, permission_look,
+    permission_words, pin_order, previewing, recent_conversations, refusal, request_before,
+    rim_point, say_permissions, script_seconds, script_summary, script_words, settled_age,
+    settled_age_changes, settled_words, shown_frame, signed_seconds, spans, strays_note,
+    timecode_position, timecode_seconds, try_asking, work_clock, work_length, worked_headline,
+    world_rows, ProposalBook, Queued, Span, CARD_DONE, CARD_MARKS_AFTER, CARD_PICTURE_TALLEST,
+    CARD_PICTURE_WIDEST, MODE_HOLD,
 };
 use kerf_editor::model::{
     timecode, ConversationSummary, Proposal, ProposalFreshness, ProposalStatus, Snapshot,
@@ -228,35 +227,6 @@ fn only_a_lone_colour_change_is_said_so() {
     );
     assert_eq!(effect_label("grade.film_grain"), "Film grain");
     assert_eq!(effect_label("sat"), "Sat");
-}
-
-#[test]
-fn a_checks_failings_become_requests_to_fix_them() {
-    let event = event(
-        json!({"type": "check", "status": "done", "summary": {"rows": [
-            {"name": "True peak", "passed": false, "at": 4.5},
-            {"name": "Loudness", "passed": true},
-            {"name": "", "passed": false},
-            {"name": "Black frames", "passed": false},
-        ]}}),
-    );
-    let Event::Check(Check::Done { summary, .. }) = &event else {
-        panic!("{event:?} is not a finished check");
-    };
-    assert_eq!(
-        check_suggestions(summary, 24.0),
-        vec![
-            (
-                "Fix the true peak".to_owned(),
-                "Fix the true peak at 00:00:04:12".to_owned()
-            ),
-            (
-                "Fix the black frames".to_owned(),
-                "Fix the black frames".to_owned()
-            ),
-        ]
-    );
-    assert!(check_suggestions(&CheckSummary::default(), 24.0).is_empty());
 }
 
 fn plain(words: &str) -> Span {

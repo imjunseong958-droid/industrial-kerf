@@ -5,15 +5,36 @@
 use super::*;
 use kerf_geom::lie::{Quat, Se3, Twist};
 use kerf_sim::{
-    Constraint, RigidBody, SurfaceMeshSpec, SurfaceTimeline, WorldSpec, WorldTimeline,
-    DEFAULT_STEP_FLICKS,
+    Constraint, RigidBody, SurfaceElasticModel, SurfaceMeshSpec, SurfaceObstacle, SurfaceStepDrive,
+    SurfaceTimeline, WorldSpec, WorldTimeline, DEFAULT_STEP_FLICKS,
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+/// How far outside a rigid body's shape a cloth vertex is kept, in frame heights: the cloth
+/// meets a body at its vertices alone, and the gap keeps the faces between them off the shape.
+const CLOTH_CONTACT_MARGIN: f64 = 0.005;
+
 /// Maximum welded vertex count simulated per `physics=cloth` clip (guards against accidentally
 /// tagging giant external `.glb` meshes as cloth).
 const MAX_CLOTH_VERTICES: usize = 16_384;
+
+/// Ticks a cloth with moving parameters reads them for, about nine minutes. Later ticks hold the
+/// last values read.
+const MAX_CLOTH_DRIVE_TICKS: i64 = 1 << 16;
+
+/// The cloth parameters a tick reads at its own time.
+const CLOTH_FORCE_NAMES: [&str; 6] = [
+    "world_gravity",
+    "wind_x",
+    "wind_z",
+    "stretch",
+    "bending",
+    "linear_drag",
+];
+
+/// The parameters that place a clip in depth, which carry a cloth's pinned vertices.
+const CLOTH_POSE_NAMES: [&str; 3] = ["z", "rotate_x", "rotate_y"];
 
 /// Physics participation mode declared on a video clip via `physics=none|dynamic|static|cloth`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +120,33 @@ impl SequenceWorldSpec {
     }
 }
 
+/// A cloth whose clip moves: the cloth is simulated in the space the clip had when it spawned,
+/// and the clip carries the pinned vertices through that space.
+struct MovingClothFrame {
+    clip: Clip,
+    size: (u32, u32),
+    fit: bool,
+    canvas: (f64, f64),
+    /// The clip's placement when the cloth spawned.
+    spawn_pose: Se3,
+    spawn_flicks: i64,
+}
+
+impl MovingClothFrame {
+    /// Where the clip's own space is at the clip's time `local`, seen from the space it had
+    /// when the cloth spawned: `(rotation rows, translation)`.
+    fn frame_at(&self, local: Time) -> ([[f64; 3]; 3], [f64; 3]) {
+        let (pose, _) = pose_and_extents_at(&self.clip, self.size, self.fit, self.canvas, local);
+        let from = self.spawn_pose.rot.to_basis();
+        let to = pose.rot.to_basis();
+        let moved = minus(pose.trans, self.spawn_pose.trans);
+        (
+            [0, 1, 2].map(|row| [0, 1, 2].map(|col| dot(from[row], to[col]))),
+            [0, 1, 2].map(|row| dot(from[row], moved)),
+        )
+    }
+}
+
 struct SurfaceClipRuntime {
     timeline: SurfaceTimeline,
     orig_to_welded: Vec<usize>,
@@ -106,11 +154,189 @@ struct SurfaceClipRuntime {
     welded_rest_normals: Vec<Vector>,
     inv_scale: [f64; 3],
     normal_sign: f64,
+    /// Set when the clip's placement moves and carries the pinned vertices.
+    moving: Option<MovingClothFrame>,
+    /// The clip's placement when the cloth spawned: the space the cloth is simulated in.
+    spawn_pose: Se3,
+    /// Set when the sequence's rigid bodies move or spawn while the cloth is simulated: the
+    /// cloth is then given them tick by tick, as it is asked for later times.
+    meets: Option<ToCloth>,
+}
+
+/// What takes the sequence's space to the space a cloth is simulated in: `(rotation rows,
+/// translation)`.
+type ToCloth = ([[f64; 3]; 3], [f64; 3]);
+
+/// The rigid bodies as a cloth meets them at `flicks`, in the cloth's own space: the shapes the
+/// rigid solver collides, each where its body is. One entry a body, whatever the time.
+fn cloth_obstacles(bodies: &[RigidBody], flicks: i64, to_cloth: &ToCloth) -> Vec<SurfaceObstacle> {
+    let (rows, shift) = to_cloth;
+    bodies
+        .iter()
+        .map(|body| {
+            // A half-space and a mesh of the sequence's own points are given in its space;
+            // the other shapes are about their body's placement.
+            let (rot, trans) = if matches!(body.collider, kerf_sim::Collider::Plane { .. }) {
+                (*rows, *shift)
+            } else {
+                let basis = body.pose.rot.to_basis();
+                (
+                    [0, 1, 2].map(|row| [0, 1, 2].map(|col| dot(rows[row], basis[col]))),
+                    [0, 1, 2].map(|row| dot(rows[row], body.pose.trans) + shift[row]),
+                )
+            };
+            SurfaceObstacle {
+                collider: body.collider.clone(),
+                rot,
+                trans,
+                friction: body.friction.max(0.0),
+                margin: CLOTH_CONTACT_MARGIN,
+                active: body.is_active_at(flicks),
+            }
+        })
+        .collect()
+}
+
+/// What a `physics=cloth` clip's simulation says of it at one moment, in the sequence's space:
+/// frame heights, `x` right, `y` down, `z` away from the camera, about the frame's middle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClothReading {
+    /// Simulated (welded) vertices, and how many of them are pinned.
+    pub vertices: usize,
+    pub pinned: usize,
+    /// The box that holds every vertex.
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    /// The mean of the vertices.
+    pub center: [f64; 3],
+    /// The furthest any vertex is below (`+y`) where it was at rest.
+    pub drop: f64,
+    /// Root mean square and greatest speed of the free vertices, in frame heights a second.
+    pub speed: f64,
+    pub fastest: f64,
+    /// The greatest relative change of any edge's length from its rest length.
+    pub stretch: f64,
+    /// Rigid bodies in the sequence the cloth cannot enter at this moment.
+    pub obstacles: usize,
+    /// Free vertices resting on a sphere, box or plane body (within twice the contact gap).
+    pub touching: usize,
 }
 
 impl SurfaceClipRuntime {
-    fn sample(&mut self, at: Time) -> Arc<DeformedSurface> {
+    /// Give the cloth the rigid bodies of every tick up to `at` that it has not been given.
+    fn meet(&mut self, world: &mut WorldTimeline, at: Time) {
+        let Some(to_cloth) = &self.meets else {
+            return;
+        };
+        let spawn = self.timeline.spawn_flicks();
+        let rel = at.flicks().saturating_sub(spawn);
+        if rel <= 0 {
+            return;
+        }
+        let ticks = rel / DEFAULT_STEP_FLICKS + i64::from(rel % DEFAULT_STEP_FLICKS != 0);
+        while (self.timeline.obstacle_ticks() as i64) < ticks {
+            let end = spawn + (self.timeline.obstacle_ticks() as i64 + 1) * DEFAULT_STEP_FLICKS;
+            let bodies = world.state_at(Time::from_flicks(end)).bodies;
+            if self
+                .timeline
+                .push_obstacles(cloth_obstacles(&bodies, end, to_cloth))
+                .is_err()
+            {
+                // A body that left the finite numbers: the cloth stops where it last was.
+                return;
+            }
+        }
+    }
+
+    fn reading(&mut self, at: Time) -> ClothReading {
         let state = self.timeline.state_at(at);
+        let spec = self.timeline.spec();
+        let rest = spec.rest_positions();
+        let mass = spec.operator().mass();
+        let free = |i: usize| !spec.pinned[i] && mass[i] > 0.0;
+        let obstacles: Vec<&SurfaceObstacle> = state
+            .step
+            .checked_sub(1)
+            .map(|tick| self.timeline.obstacles_at(tick))
+            .unwrap_or_default()
+            .iter()
+            .filter(|obstacle| obstacle.active)
+            .collect();
+        let count = state.positions.len();
+        let mut min = [f64::INFINITY; 3];
+        let mut max = [f64::NEG_INFINITY; 3];
+        let mut sum = [0.0; 3];
+        let (mut drop, mut squares, mut fastest) = (0.0f64, 0.0f64, 0.0f64);
+        let (mut moving, mut touching) = (0usize, 0usize);
+        for (i, p) in state.positions.iter().enumerate() {
+            let placed = self.spawn_pose.apply_point(*p);
+            for axis in 0..3 {
+                min[axis] = min[axis].min(placed[axis]);
+                max[axis] = max[axis].max(placed[axis]);
+            }
+            sum = add(sum, placed);
+            drop = drop.max(placed[1] - self.spawn_pose.apply_point(rest[i])[1]);
+            if free(i) {
+                let speed = dot(state.velocities[i], state.velocities[i]);
+                squares += speed;
+                fastest = fastest.max(speed.sqrt());
+                moving += 1;
+                let near = |obstacle: &&SurfaceObstacle| {
+                    obstacle
+                        .clearance(*p)
+                        .is_some_and(|gap| gap <= 2.0 * obstacle.margin)
+                };
+                touching += usize::from(obstacles.iter().any(near));
+            }
+        }
+        let mut stretch = 0.0f64;
+        for &[a, b, c] in spec.triangles() {
+            for (i, j) in [(a, b), (b, c), (c, a)] {
+                let (i, j) = (i as usize, j as usize);
+                let was = dot(minus(rest[i], rest[j]), minus(rest[i], rest[j])).sqrt();
+                let edge = minus(state.positions[i], state.positions[j]);
+                if was > 1e-12 {
+                    stretch = stretch.max((dot(edge, edge).sqrt() / was - 1.0).abs());
+                }
+            }
+        }
+        ClothReading {
+            vertices: count,
+            pinned: spec.pinned.iter().filter(|pinned| **pinned).count(),
+            min,
+            max,
+            center: times(sum, 1.0 / count.max(1) as f64),
+            drop,
+            speed: (squares / moving.max(1) as f64).sqrt(),
+            fastest,
+            stretch,
+            obstacles: obstacles.len(),
+            touching,
+        }
+    }
+
+    fn sample(&mut self, at: Time) -> Arc<DeformedSurface> {
+        let mut state = self.timeline.state_at(at);
+        if let Some(moving) = self
+            .moving
+            .as_ref()
+            .filter(|m| at.flicks() > m.spawn_flicks)
+        {
+            // Bring the cloth back into the clip's own space as it is now, where the picture
+            // places it. A pinned vertex is at rest there, whatever the tick it is between.
+            let (rot, trans) = moving.frame_at(moving.clip.time_at(at));
+            let spec = self.timeline.spec();
+            let rest = spec.rest_positions();
+            for (i, p) in state.positions.iter_mut().enumerate() {
+                if spec.pinned[i] {
+                    *p = rest[i];
+                } else {
+                    let d = minus(*p, trans);
+                    *p = [0, 1, 2]
+                        .map(|col| rot[0][col] * d[0] + rot[1][col] * d[1] + rot[2][col] * d[2]);
+                }
+            }
+        }
         let nw = state.positions.len();
         let [isx, isy, isz] = self.inv_scale;
         let mut local_welded = Vec::with_capacity(nw);
@@ -171,9 +397,25 @@ impl PhysicsWorld {
         }
         let mut surfaces = HashMap::with_capacity(self.surfaces.len());
         for (id, rt) in &mut self.surfaces {
+            if let Some((_, world)) = self.rigid.as_mut() {
+                rt.meet(world, at);
+            }
             surfaces.insert(id.clone(), rt.sample(at));
         }
         PhysicsSample { rigid, surfaces }
+    }
+
+    /// What the simulation says of the `physics=cloth` clip `clip` at sequence time `at`, or
+    /// `None` when no cloth of that id is simulated.
+    pub(in crate::draw) fn cloth_reading(&mut self, clip: &str, at: Time) -> Option<ClothReading> {
+        let rt = self
+            .surfaces
+            .iter_mut()
+            .find_map(|(id, rt)| (id.as_str() == clip).then_some(rt))?;
+        if let Some((_, world)) = self.rigid.as_mut() {
+            rt.meet(world, at);
+        }
+        Some(rt.reading(at))
     }
 }
 
@@ -186,11 +428,22 @@ fn initial_pose_and_extents(
     fit: bool,
     canvas: (f64, f64),
 ) -> (Se3, [f64; 2]) {
+    pose_and_extents_at(clip, size, fit, canvas, Time::ZERO)
+}
+
+/// [`initial_pose_and_extents`] at the clip's own time `local`.
+fn pose_and_extents_at(
+    clip: &Clip,
+    size: (u32, u32),
+    fit: bool,
+    canvas: (f64, f64),
+    local: Time,
+) -> (Se3, [f64; 2]) {
     let height = canvas.1.max(1.0);
     let center = (canvas.0 / 2.0, canvas.1 / 2.0);
-    let numbers = geometry_numbers(clip, None, Time::ZERO);
+    let numbers = geometry_numbers(clip, None, local);
     let (to_output, _) = numbers.placed(pixels(size), fit, false, canvas);
-    let read = |name: &str| number(&param(clip, name).value_at(Time::ZERO));
+    let read = |name: &str| number(&param(clip, name).value_at(local));
     let depth_nums = [read("z") * height, read("rotate_x"), read("rotate_y")];
     let (place, middle) = lifted(&to_output, pixels(size), center, depth_nums, None);
     let across_len = dot(place.x, place.x).sqrt().max(1e-9);
@@ -710,7 +963,11 @@ pub(in crate::draw) fn build_sequence_physics(
                 continue;
             };
             let read = |name: &str| number(&param(clip, name).value_at(Time::ZERO));
-            let (pose, _) = initial_pose_and_extents(clip, plan.size, plan.fit, canvas_f);
+            let spawn_flicks = clip.start.flicks().max(0);
+            // The clip's own time when the cloth spawns: its first frame, or the sequence's
+            // when the clip starts before it.
+            let spawn_local = clip.time_at(Time::from_flicks(spawn_flicks));
+            let (pose, _) = pose_and_extents_at(clip, plan.size, plan.fit, canvas_f, spawn_local);
             let scale = read("scale").abs().max(1e-3);
             let sx = scale * read("scale_x").abs().max(1e-3);
             let sy = scale * read("scale_y").abs().max(1e-3);
@@ -748,7 +1005,6 @@ pub(in crate::draw) fn build_sequence_physics(
             let bending = read("bending").max(0.0);
             let linear_drag = read("linear_drag").max(0.0);
             let vel_world = [read("vel_x"), read("vel_y"), read("vel_z")];
-            let spawn_flicks = clip.start.flicks().max(0);
 
             // Rotate world acceleration & initial velocity into the mesh's local orthonormal frame
             // so tilted or rotated cloths still drape downward in world space.
@@ -757,12 +1013,70 @@ pub(in crate::draw) fn build_sequence_physics(
             let acc_local = [dot(acc_world, rx), dot(acc_world, ry), dot(acc_world, rz)];
             let vel_local = [dot(vel_world, rx), dot(vel_world, ry), dot(vel_world, rz)];
 
+            // A parameter that moves is read at each tick's own time, and a placement that moves
+            // carries the pinned vertices. The table below is all the simulation reads of them,
+            // and all of it goes into the digest, so no frame key outlives a change to either.
+            let forces_vary = CLOTH_FORCE_NAMES
+                .iter()
+                .any(|name| param(clip, name).varies());
+            let pose_varies = Geometry::NAMES
+                .iter()
+                .chain(&CLOTH_POSE_NAMES)
+                .any(|name| param(clip, name).varies());
+            let moving = pose_varies.then(|| MovingClothFrame {
+                clip: clip.clone(),
+                size: plan.size,
+                fit: plan.fit,
+                canvas: canvas_f,
+                spawn_pose: pose,
+                spawn_flicks,
+            });
+            let mut drive = Vec::new();
+            if forces_vary || pose_varies {
+                let ticks = ((clip.end().flicks() - spawn_flicks).max(0) / DEFAULT_STEP_FLICKS + 2)
+                    .min(MAX_CLOTH_DRIVE_TICKS);
+                for tick in 1..=ticks {
+                    let local =
+                        clip.time_at(Time::from_flicks(spawn_flicks + tick * DEFAULT_STEP_FLICKS));
+                    let read = |name: &str| number(&param(clip, name).value_at(local));
+                    let acc_world = [read("wind_x"), read("world_gravity"), read("wind_z")];
+                    drive.push(SurfaceStepDrive {
+                        gravity: [dot(acc_world, rx), dot(acc_world, ry), dot(acc_world, rz)],
+                        stretch_stiffness: read("stretch").max(0.0),
+                        bending_stiffness: read("bending").max(0.0),
+                        linear_damping: read("linear_drag").max(0.0),
+                        pin_frame: moving.as_ref().map(|m| m.frame_at(local)),
+                    });
+                }
+            }
+            // A placement that only resizes the clip turns and shifts nothing.
+            let still = |entry: &SurfaceStepDrive| {
+                entry.pin_frame.is_none_or(|(rot, trans)| {
+                    let turned = (0..3).any(|row| {
+                        (0..3).any(|col| {
+                            (rot[row][col] - f64::from(u8::from(row == col))).abs() > 1e-12
+                        })
+                    });
+                    !turned && trans.iter().all(|t| t.abs() <= 1e-12)
+                })
+            };
+            let moving = if drive.iter().all(still) {
+                drive.iter_mut().for_each(|entry| entry.pin_frame = None);
+                None
+            } else {
+                moving
+            };
+            if !forces_vary && moving.is_none() {
+                drive.clear();
+            }
+
             spec.area_density = (mass / total_area).clamp(1e-6, 1e8);
             spec.gravity = acc_local;
             spec.stretch_stiffness = stretch;
             spec.bending_stiffness = bending;
             spec.linear_damping = linear_drag;
             spec.pinned = pinned;
+            spec.elastic = SurfaceElasticModel::COROTATIONAL;
 
             let mut init = spec.initial_state();
             let v_mass = spec.operator().mass();
@@ -771,9 +1085,57 @@ pub(in crate::draw) fn build_sequence_physics(
                     init.velocities[i] = vel_local;
                 }
             }
-            let Ok(timeline) = SurfaceTimeline::try_new(spec, init, spawn_flicks, 6, 64) else {
+            let drive_digest = {
+                let mut hasher = DefaultHasher::new();
+                drive.len().hash(&mut hasher);
+                for entry in &drive {
+                    let (rot, trans) = entry
+                        .pin_frame
+                        .unwrap_or(([[f64::NAN; 3]; 3], [f64::NAN; 3]));
+                    for v in entry
+                        .gravity
+                        .iter()
+                        .chain(&[
+                            entry.stretch_stiffness,
+                            entry.bending_stiffness,
+                            entry.linear_damping,
+                        ])
+                        .chain(rot.iter().flatten())
+                        .chain(&trans)
+                    {
+                        v.to_bits().hash(&mut hasher);
+                    }
+                }
+                hasher.finish()
+            };
+            let Ok(mut timeline) = SurfaceTimeline::try_new(spec, init, spawn_flicks, 6, 64)
+                .and_then(|timeline| timeline.with_drive(drive))
+            else {
                 continue;
             };
+            // The sequence's rigid bodies are in the cloth's way, and the cloth is not in
+            // theirs: it is simulated after them and moves none of them. Bodies that never
+            // move are given once; ones that move or spawn later are given tick by tick.
+            let mut meets = None;
+            if let Some(world) = &rigid_spec {
+                let to_cloth: ToCloth =
+                    ([rx, ry, rz], [rx, ry, rz].map(|row| -dot(row, pose.trans)));
+                let first = spawn_flicks + DEFAULT_STEP_FLICKS;
+                let bodies = &world.spec.bodies;
+                let fixed = bodies
+                    .iter()
+                    .all(|body| !body.is_dynamic() && body.is_active_at(first));
+                timeline = if fixed {
+                    let table = vec![cloth_obstacles(bodies, first, &to_cloth)];
+                    match timeline.with_obstacles(table) {
+                        Ok(timeline) => timeline,
+                        Err(_) => continue,
+                    }
+                } else {
+                    meets = Some(to_cloth);
+                    timeline.with_streamed_obstacles()
+                };
+            }
 
             // Hash every deterministic cloth property into the sequence physics digest.
             clip.id.hash(&mut hasher);
@@ -809,6 +1171,20 @@ pub(in crate::draw) fn build_sequence_physics(
             ] {
                 v.to_bits().hash(&mut hasher);
             }
+            // The elastic model, so frames kept from the linearized one are not taken for these.
+            "corotational".hash(&mut hasher);
+            kerf_sim::DEFAULT_COROTATIONAL_ITERATIONS.hash(&mut hasher);
+            drive_digest.hash(&mut hasher);
+            // What the cloth meets is the rigid world, whose digest is above; this says that it
+            // meets it and how, so no frame kept from before it did is taken for these. A
+            // sequence with no rigid body hashes nothing here and keeps its keys.
+            if rigid_spec.is_some() {
+                "obstacles".hash(&mut hasher);
+                CLOTH_CONTACT_MARGIN.to_bits().hash(&mut hasher);
+                for v in pose.trans {
+                    v.to_bits().hash(&mut hasher);
+                }
+            }
 
             surfaces.insert(
                 clip.id.clone(),
@@ -819,6 +1195,9 @@ pub(in crate::draw) fn build_sequence_physics(
                     welded_rest_normals,
                     inv_scale: [1.0 / sx, 1.0 / sy, 1.0 / sz],
                     normal_sign,
+                    moving,
+                    spawn_pose: pose,
+                    meets,
                 },
             );
         }

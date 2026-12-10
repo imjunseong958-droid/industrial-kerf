@@ -315,10 +315,6 @@ pub struct Prefs {
     pub sidebar_folded: BTreeMap<String, bool>,
     /// Projects opened, newest first.
     pub recent: Vec<PathBuf>,
-    /// Projects whose Live Sync was left on.
-    pub live_sync: Vec<PathBuf>,
-    /// While Kerf works, the playhead goes where it is looking.
-    pub follow_kerf: bool,
     /// Action and title safe drawn over the picture (View ▸ Safe Zones).
     pub safe_zones: bool,
     /// A request carries where the playhead was when it was asked.
@@ -337,9 +333,6 @@ pub struct Prefs {
     /// started for a kerf:// link hands it to the one already open
     /// ([`crate::links::inbox_address`]); made the first time it is needed.
     pub links_inbox: String,
-    /// Where Export Master renders each project ([`MasterOutput`]), by the
-    /// project's absolute folder ([`project_key`]).
-    pub master_outputs: BTreeMap<String, MasterOutput>,
     /// What this copy last read from or wrote to the file: bookkeeping,
     /// public only so prefs can be built field by field elsewhere
     /// (`..Prefs::default()`).
@@ -374,8 +367,6 @@ impl Default for Prefs {
             sidebar_width: crate::tokens::layout::SIDEBAR,
             sidebar_folded: BTreeMap::new(),
             recent: Vec::new(),
-            live_sync: Vec::new(),
-            follow_kerf: true,
             safe_zones: false,
             send_playhead: true,
             kept_keys: Default::default(),
@@ -384,7 +375,6 @@ impl Default for Prefs {
             launcher_rate: String::new(),
             launcher_details: false,
             links_inbox: String::new(),
-            master_outputs: BTreeMap::new(),
             known: Known::default(),
         }
     }
@@ -692,11 +682,6 @@ impl Prefs {
         self.links_inbox.clone()
     }
 
-    /// Where Export Master renders `project`, if it was set.
-    pub fn master_output(&self, project: &Path) -> Option<&MasterOutput> {
-        self.master_outputs.get(&project_key(project))
-    }
-
     /// Whether `folder`'s conversations were left folded (true) or unfolded
     /// (false) by hand in the sidebar; None: never by hand, so as the
     /// sidebar starts it.
@@ -878,24 +863,6 @@ pub fn random_id() -> String {
         hasher.finish()
     };
     format!("{:016x}{:016x}", half(1), half(2))
-}
-
-// ---------------------------------------------------------------- the master
-
-/// Where Export Master renders a project, when it is not deliveries/ as
-/// `<project>_master`, ProRes 422 HQ: its folder (relative to the project,
-/// or absolute; empty for where kerfd puts it), file name and codec
-/// (`prores_hq`, `h264`, `hevc`, `hevc_hdr`). What is left out keeps its
-/// default.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct MasterOutput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub folder: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codec: Option<String>,
 }
 
 /// `path` made absolute and clean (no `.`, no `..`, no trailing slash), so

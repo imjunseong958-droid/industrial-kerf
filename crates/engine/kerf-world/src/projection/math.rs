@@ -4,7 +4,11 @@
 
 use std::sync::LazyLock;
 
-use kerf_geom::place::Camera;
+// How well a point is known from the cameras that saw it, as the Posterior v2 packer has it too.
+pub(crate) use kerf_geom::epistemic::{
+    accumulate_metric, border_weight, camera_pullback_jacobian, clamp_metric_f32, footprint_weight,
+    fuse_multiview_huber, metric_from_jacobian, weighted_median_sorted,
+};
 
 pub(crate) static SRGB_TO_LINEAR_LUT: LazyLock<[f32; 256]> = LazyLock::new(srgb_to_linear_lut);
 
@@ -81,148 +85,6 @@ pub(crate) fn edge2d(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f6
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
 }
 
-/// Antisymmetric weighted median of sorted `(value, weight)` pairs with positive total weight.
-///
-/// Averages the two straddling samples when cumulative weight lands exactly on `0.5 * total_w`,
-/// so negating all values negates the median exactly (`median(-x) == -median(x)`).
-#[inline]
-pub(crate) fn weighted_median_sorted(vals: &[(f64, f64)], total_w: f64) -> f64 {
-    let half = 0.5 * total_w;
-    let mut cum = 0.0;
-    for (i, &(v, w)) in vals.iter().enumerate() {
-        cum += w;
-        if (cum - half).abs() <= 1e-15 * total_w {
-            return if let Some(&(next_v, _)) = vals.get(i + 1) {
-                0.5 * (v + next_v)
-            } else {
-                v
-            };
-        }
-        if cum > half {
-            return v;
-        }
-    }
-    vals.last().map_or(0.0, |&(v, _)| v)
-}
-
-/// Output of multi-view robust Huber consensus fusion at one UV texel.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct HuberFusion {
-    /// Fused linear-light RGB estimate.
-    pub(crate) rgb: [f64; 3],
-    /// Total effective Huber-weighted precision $\Lambda = \sum_t w_{\mathrm{eff},t}$.
-    pub(crate) precision: f64,
-    /// Raw-weight RMS multi-view RGB $L_2$ disagreement around `rgb` (`0.0` for $\le 1$ view).
-    pub(crate) residual_rms: f64,
-}
-
-/// Robust multi-view RGB fusion: antisymmetric weighted coordinate median initialization (50%
-/// breakdown point) followed by 2 Huber IRLS steps (`delta = 0.06` linear RGB).
-///
-/// Writes the final per-sample effective Huber weights `w_eff,t` into `eff_weights_out` so callers
-/// can accumulate `anisotropy = sum(w_eff,t * J_t^T J_t)` strictly under the same natural-parameter
-/// weighting as `precision = sum(w_eff,t)`, while `residual_rms` stays raw-weighted so outliers
-/// remain visible to uncertainty reporting.
-pub(crate) fn fuse_multiview_huber(
-    samples: &[([f64; 3], f64)],
-    eff_weights_out: &mut Vec<f64>,
-) -> HuberFusion {
-    eff_weights_out.clear();
-    if samples.is_empty() {
-        return HuberFusion {
-            rgb: [0.0; 3],
-            precision: 0.0,
-            residual_rms: 0.0,
-        };
-    }
-    let total_w: f64 = samples.iter().map(|(_, w)| *w).sum();
-    if !(total_w > 1e-15 && total_w.is_finite()) {
-        eff_weights_out.resize(samples.len(), 0.0);
-        return HuberFusion {
-            rgb: [0.0; 3],
-            precision: 0.0,
-            residual_rms: 0.0,
-        };
-    }
-    if samples.len() == 1 {
-        eff_weights_out.push(samples[0].1.max(0.0));
-        return HuberFusion {
-            rgb: samples[0].0,
-            precision: samples[0].1.max(0.0),
-            residual_rms: 0.0,
-        };
-    }
-    let (est, eff_total) = if samples.len() == 2 {
-        eff_weights_out.push(samples[0].1);
-        eff_weights_out.push(samples[1].1);
-        let rgb = [0, 1, 2]
-            .map(|c| (samples[0].0[c] * samples[0].1 + samples[1].0[c] * samples[1].1) / total_w);
-        (rgb, total_w)
-    } else {
-        let mut est = [0.0f64; 3];
-        let mut vals: Vec<(f64, f64)> = Vec::with_capacity(samples.len());
-        for c in 0..3 {
-            vals.clear();
-            for &(rgb, w) in samples {
-                vals.push((rgb[c], w));
-            }
-            vals.sort_by(|a, b| a.0.total_cmp(&b.0));
-            est[c] = weighted_median_sorted(&vals, total_w);
-        }
-        const HUBER_DELTA: f64 = 0.06;
-        eff_weights_out.resize(samples.len(), 0.0);
-        for (slot, &(_, w)) in eff_weights_out.iter_mut().zip(samples) {
-            *slot = w;
-        }
-        let mut cand_w = vec![0.0f64; samples.len()];
-        let mut eff_total = total_w;
-        for _ in 0..2 {
-            let mut num = [0.0f64; 3];
-            let mut den = 0.0f64;
-            for (slot, &(rgb, w)) in cand_w.iter_mut().zip(samples) {
-                let dr = rgb[0] - est[0];
-                let dg = rgb[1] - est[1];
-                let db = rgb[2] - est[2];
-                let r = (dr * dr + dg * dg + db * db).sqrt();
-                let huber = if r > HUBER_DELTA {
-                    HUBER_DELTA / r
-                } else {
-                    1.0
-                };
-                let ww = w * huber;
-                *slot = ww;
-                num[0] += rgb[0] * ww;
-                num[1] += rgb[1] * ww;
-                num[2] += rgb[2] * ww;
-                den += ww;
-            }
-            if den > 1e-15 && den.is_finite() {
-                est = [num[0] / den, num[1] / den, num[2] / den];
-                eff_total = den;
-                eff_weights_out.copy_from_slice(&cand_w);
-            } else {
-                break;
-            }
-        }
-        (est, eff_total)
-    };
-
-    let mut err2_sum = 0.0f64;
-    for &(rgb, w) in samples {
-        let dr = rgb[0] - est[0];
-        let dg = rgb[1] - est[1];
-        let db = rgb[2] - est[2];
-        err2_sum += w * (dr * dr + dg * dg + db * db);
-    }
-    let residual_rms = (err2_sum / total_w).max(0.0).sqrt();
-
-    HuberFusion {
-        rgb: est,
-        precision: eff_total,
-        residual_rms,
-    }
-}
-
 /// Compute constant world-space surface tangents `(\partial p / \partial u, \partial p / \partial v)`
 /// over one triangle with world positions `(p0, p1, p2)` and normalized UV coords `(uv0, uv1, uv2)`.
 /// Returns `None` for degenerate UV triangles.
@@ -252,68 +114,6 @@ pub(crate) fn triangle_uv_tangents(
         Some((dp_du, dp_dv))
     } else {
         None
-    }
-}
-
-/// Exact analytical 2×2 Jacobian
-/// `J = ∂(px_obs, py_obs) / ∂(tx_atlas, ty_atlas) = [[j00, j01], [j10, j11]]`
-/// measured in `source pixels / atlas texel`.
-#[inline]
-pub(crate) fn camera_pullback_jacobian(
-    cam: &Camera,
-    p_w: [f64; 3],
-    dp_du: [f64; 3],
-    dp_dv: [f64; 3],
-    obs_size: (usize, usize),
-    atlas_size: (usize, usize),
-    aspect: f64,
-) -> Option<[[f64; 2]; 2]> {
-    let d = sub3(p_w, cam.eye);
-    let z = dot3(d, cam.forward);
-    if !(z > 1e-9 && z.is_finite()) {
-        return None;
-    }
-    let inv_z = 1.0 / z;
-    let xz = dot3(d, cam.right) * inv_z;
-    let yz = dot3(d, cam.down) * inv_z;
-
-    let sx_scale = (obs_size.0 as f64) * cam.focal / aspect.max(1e-9) * inv_z;
-    let sy_scale = (obs_size.1 as f64) * cam.focal * inv_z;
-    let inv_aw = 1.0 / (atlas_size.0.max(1) as f64);
-    let inv_ah = 1.0 / (atlas_size.1.max(1) as f64);
-
-    let dx_du = dot3(dp_du, cam.right);
-    let dy_du = dot3(dp_du, cam.down);
-    let dz_du = dot3(dp_du, cam.forward);
-
-    let dx_dv = dot3(dp_dv, cam.right);
-    let dy_dv = dot3(dp_dv, cam.down);
-    let dz_dv = dot3(dp_dv, cam.forward);
-
-    let j00 = sx_scale * (dx_du - xz * dz_du) * inv_aw;
-    let j10 = sy_scale * (dy_du - yz * dz_du) * inv_aw;
-    let j01 = sx_scale * (dx_dv - xz * dz_dv) * inv_ah;
-    let j11 = sy_scale * (dy_dv - yz * dz_dv) * inv_ah;
-
-    if j00.is_finite() && j01.is_finite() && j10.is_finite() && j11.is_finite() {
-        Some([[j00, j01], [j10, j11]])
-    } else {
-        None
-    }
-}
-
-/// Symmetric positive semi-definite 2×2 pullback metric `G = J^T J = [g_uu, g_uv, g_vv]` from
-/// Jacobian `j = [[j00, j01], [j10, j11]]`.
-#[inline]
-pub(crate) fn metric_from_jacobian(j: [[f64; 2]; 2]) -> [f64; 3] {
-    let [[j00, j01], [j10, j11]] = j;
-    let guu = j00 * j00 + j10 * j10;
-    let guv = j00 * j01 + j10 * j11;
-    let gvv = j01 * j01 + j11 * j11;
-    if guu.is_finite() && guv.is_finite() && gvv.is_finite() {
-        [guu, guv, gvv]
-    } else {
-        [0.0; 3]
     }
 }
 
@@ -348,24 +148,6 @@ pub fn sym2_eigenvalues(g: [f32; 3]) -> (f32, f32) {
     let (lam_max, lam_min) = sym2_eigenvalues_f64(g);
     let cap = f64::from(f32::MAX);
     (lam_max.min(cap) as f32, lam_min.min(cap) as f32)
-}
-
-/// Scale a finite symmetric `f64` 2×2 metric uniformly into `[-0.5 * f32::MAX, 0.5 * f32::MAX]`
-/// whenever any entry overflows, preserving positive semi-definiteness, eigenvector orientation,
-/// and eigenvalue ratio while ensuring `lambda_max <= f32::MAX`.
-#[inline]
-pub(crate) fn clamp_metric_f32(g: [f64; 3]) -> [f32; 3] {
-    if !(g[0].is_finite() && g[1].is_finite() && g[2].is_finite()) {
-        return [0.0; 3];
-    }
-    let max_abs = g[0].abs().max(g[1].abs()).max(g[2].abs());
-    let limit = 0.5 * f64::from(f32::MAX);
-    if max_abs > limit {
-        let s = limit / max_abs;
-        [(g[0] * s) as f32, (g[1] * s) as f32, (g[2] * s) as f32]
-    } else {
-        [g[0] as f32, g[1] as f32, g[2] as f32]
-    }
 }
 
 /// Map continuous projection diagnostics to an 8-bit epistemic trust byte.

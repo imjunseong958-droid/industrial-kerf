@@ -31,6 +31,38 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Clips in depth to be drawn by the pixel ([`Drawing::crossing_run`]).
+#[derive(Default)]
+pub(super) struct Crossing<'p> {
+    /// The clips of a run of tracks in depth, far to near as they stand.
+    pub(super) run: Vec<&'p Shown>,
+    /// The clips in depth under a flat layer the run is over that may be nearer than one of
+    /// the run somewhere, and hide it there.
+    pub(super) hides: Vec<&'p Shown>,
+}
+
+/// Where a clip in depth stands, to tell whether it may be before another.
+struct Stands {
+    plane: three_d::Plane,
+    crop: Rect,
+    /// How far ahead the least and the most of it are.
+    ahead: (f64, f64),
+    mesh: bool,
+}
+
+impl Stands {
+    /// Whether it is nowhere nearer than `other` as `scene` is seen: two flat clips by their
+    /// planes ([`three_d::Plane::surely_behind`]), and a mesh, which has none, by the least of
+    /// the one being no nearer than the most of the other.
+    fn surely_behind(&self, other: &Stands, scene: &three_d::Scene) -> bool {
+        if self.mesh || other.mesh {
+            return self.ahead.0 >= other.ahead.1;
+        }
+        self.plane
+            .surely_behind(self.crop, &other.plane, other.crop, scene)
+    }
+}
+
 type NestedMemoKey = (usize, Pass, usize, i64, u64, Option<Id>);
 
 struct CpuNestedMemo {
@@ -176,12 +208,12 @@ impl Drawing {
         }
         let mut next = 0;
         while next < tracks.len() {
-            let crossing = self.crossing_run(plan, &tracks[next..], &moment);
-            if crossing.is_empty() {
+            let crossing = self.crossing_run(plan, &tracks, next, &moment);
+            if crossing.run.is_empty() {
                 self.track(&mut canvas, plan, tracks[next], &moment);
                 next += 1;
             } else {
-                next += crossing.len();
+                next += crossing.run.len();
                 self.crossing(&mut canvas, plan, &crossing, &moment);
             }
         }
@@ -424,30 +456,57 @@ impl Drawing {
             .collect()
     }
 
-    /// The clips of the run of tracks in depth at the start of `tracks`, far to near as they stand, if
-    /// any two of them cross; else none, and they draw one by one as ever.
+    /// The clips of the run of tracks in depth that starts at `tracks[next]`, far to near as they
+    /// stand, if they are to be drawn by the pixel, with the clips that hide them: none, and they
+    /// draw one by one as ever, unless two of them cross or a clip hides one of them.
+    ///
+    /// A clip hides those of a run when it is a clip in depth of a track under a flat layer the
+    /// run is over, and may be nearer than one of them somewhere. All the clips in depth of a
+    /// sequence are one scene, in which the nearer is before the farther whichever tracks they are
+    /// on, and a flat layer between them is in its place among the tracks without parting them.
+    /// So the clip, which went down under the flat layer, is still before the run's clips where it
+    /// is the nearer, and they are drawn by as much less there ([`three_d::composite_by_depth`]).
+    /// One that is nowhere the nearer hides nothing: the run goes down over it as ever.
     pub(super) fn crossing_run<'p>(
         &self,
         plan: &'p SequencePlan,
         tracks: &[&'p TrackPlan],
+        next: usize,
         moment: &Moment,
-    ) -> Vec<&'p Shown> {
+    ) -> Crossing<'p> {
         let Moment {
             at, scale, scene, ..
         } = *moment;
+        let none = Crossing::default();
         let Some(scene) = scene else {
-            return Vec::new();
+            return none;
         };
-        let run: Vec<&Shown> = tracks
+        let run: Vec<&Shown> = tracks[next..]
             .iter()
             .map_while(|track| track.lone_in_depth(at))
             .collect();
-        if run.len() < 2 {
-            return Vec::new();
+        // The clips in depth under the last flat layer the run is over.
+        let under: Vec<&Shown> = match tracks[..next].iter().rposition(|track| !track.in_depth(at))
+        {
+            Some(flat) if !run.is_empty() => tracks[..flat]
+                .iter()
+                .filter_map(|track| track.lone_in_depth(at))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if run.len() < 2 && under.is_empty() {
+            return none;
         }
-        let planes: Vec<(three_d::Plane, Rect)> = run
-            .iter()
-            .map(|shown| self.plane_in_run(plan, &shown.plan, at, scale, scene))
+        // How far ahead each is matters only where one may hide another.
+        let ahead = !under.is_empty();
+        let stands = |shown: &&Shown| self.stands(plan, &shown.plan, at, scale, scene, ahead);
+        let planes: Vec<Stands> = run.iter().map(stands).collect();
+        let hides: Vec<&Shown> = under
+            .into_iter()
+            .filter(|shown| {
+                let under = stands(shown);
+                planes.iter().any(|over| !under.surely_behind(over, scene))
+            })
             .collect();
         // Two that cross are cut where they meet. Two that do not are one way round all over, but
         // not always the way their middles have them: then they too are drawn by the pixel, so
@@ -457,17 +516,51 @@ impl Drawing {
         let meshes = run
             .iter()
             .any(|shown| matches!(shown.plan.source, Source::Mesh));
-        let crosses = meshes
-            || planes.iter().enumerate().any(|(index, (plane, crop))| {
-                planes[index + 1..].iter().any(|(other, other_crop)| {
-                    plane.crosses(*crop, other, *other_crop)
-                        || !plane.surely_behind(*crop, other, *other_crop, scene)
-                })
-            });
+        let crosses = !hides.is_empty()
+            || run.len() >= 2
+                && (meshes
+                    || planes.iter().enumerate().any(|(index, stands)| {
+                        let (plane, crop) = (&stands.plane, stands.crop);
+                        planes[index + 1..].iter().any(|other| {
+                            plane.crosses(crop, &other.plane, other.crop)
+                                || !plane.surely_behind(crop, &other.plane, other.crop, scene)
+                        })
+                    }));
         if crosses {
-            run
+            Crossing { run, hides }
         } else {
-            Vec::new()
+            none
+        }
+    }
+
+    /// Where a clip in depth stands at `at`, as `scene` sees it: its plane and what of its picture
+    /// is on it ([`Self::plane_in_run`]), and, of a clip that may hide another or be hidden,
+    /// how far ahead the least and the most of it are, which for a mesh are those of its corners.
+    fn stands(
+        &self,
+        plan: &SequencePlan,
+        clip: &ClipPlan,
+        at: Time,
+        scale: f64,
+        scene: &three_d::Scene,
+        ahead: bool,
+    ) -> Stands {
+        let (plane, crop) = self.plane_in_run(plan, clip, at, scale, scene);
+        let mesh = matches!(clip.source, Source::Mesh);
+        let ahead = match (ahead, mesh) {
+            (false, _) => (f64::NEG_INFINITY, f64::INFINITY),
+            (true, true) => {
+                let placement = plan.placement(clip, at).scaled(scale);
+                let points = three_d::mesh::in_the_world(scene, clip, &placement).points;
+                three_d::ahead_of(scene, points.into_iter())
+            }
+            (true, false) => plane.ahead(crop, scene),
+        };
+        Stands {
+            plane,
+            crop,
+            ahead,
+            mesh,
         }
     }
 
@@ -505,17 +598,21 @@ impl Drawing {
         &self,
         canvas: &mut Image,
         sequence: &SequencePlan,
-        run: &[&Shown],
+        crossing: &Crossing,
         moment: &Moment,
     ) {
         if moment.scene.is_none() {
             return;
         }
         let size = (canvas.w, canvas.h);
-        let layers: Vec<three_d::Layer> = run
-            .iter()
-            .filter_map(|shown| {
+        // Those that hide first, so that a clip of the run at the depth of one is over it, as
+        // its track is.
+        let hides = crossing.hides.iter().map(|shown| (shown, true));
+        let layers: Vec<three_d::Layer> = hides
+            .chain(crossing.run.iter().map(|shown| (shown, false)))
+            .filter_map(|(shown, hides)| {
                 let mut layer = self.in_run(sequence, shown, moment, size)?;
+                layer.hides = hides;
                 if self.is_hard() {
                     // Whole or not at all, and so too where two cross.
                     harden(
@@ -525,7 +622,7 @@ impl Drawing {
                     );
                     layer.opacity = 1.0;
                 }
-                layer.clears = moment.clears && shown.plan.filmed;
+                layer.clears = !hides && moment.clears && shown.plan.filmed;
                 Some(layer)
             })
             .collect();
@@ -574,6 +671,7 @@ impl Drawing {
             opacity: ready.opacity,
             blend: self.blend(shown.plan.blend),
             clears: false,
+            hides: false,
         })
     }
 
@@ -894,6 +992,7 @@ impl Drawing {
             opacity,
             blend,
             clears: false,
+            hides: false,
         })
     }
 }

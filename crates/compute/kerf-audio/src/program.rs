@@ -2,9 +2,8 @@
 //! where it goes. Made once; a [`Mixer`](crate::Mixer) plays it from any sample.
 //!
 //! A clip is heard over its span with its crossfades' handles, kept inside its media or nested
-//! sequence, as FFmpeg's lowering (`kerf_core::program`) hears it: the same tracks (sound tracks
-//! that are on and not muted, or the one track a clip holding the sequence names as its angle),
-//! the same crossfades, the same parameters with the catalog's defaults.
+//! sequence. The tracks heard are the sound tracks that are on and not muted, or the one track a
+//! clip holding the sequence names as its angle; parameters not set take the catalog's defaults.
 
 use crate::curve::Fade;
 use crate::fx::EffectPlan;

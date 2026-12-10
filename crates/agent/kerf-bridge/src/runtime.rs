@@ -7,14 +7,11 @@ use crate::viewer::live;
 use crate::viewer::preview::{self, preview_unstarted};
 use crate::wake::Outbox;
 use crate::{
-    analysis, emit, error, key, media, paperwork, presets, proposed, queue, recipes, takes, tracks,
-    Command, CommandName, Event, Shared,
+    emit, error, key, media, paperwork, proposed, queue, Command, CommandName, Event, Shared,
 };
-use kerf_mcp::{KerfMcpRouter, PresetInspection, ToolError};
 use kerf_model::Project;
 use kerf_runtime::{RuntimeClient, StateSnapshot};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
@@ -112,8 +109,6 @@ fn publish_snapshot(
                     &catalog,
                     &shared.directory,
                 );
-                // What new media are, for the bin and the inspector.
-                analysis::media_changed(shared, tx, &project);
                 if let Ok(mut model) = shared.model.lock() {
                     *model = Some(project.clone());
                 }
@@ -140,9 +135,6 @@ fn publish_snapshot(
             &mut published.made,
             project_changed,
         );
-    }
-    if project_changed {
-        crate::viewer::neural::refresh_if_active(shared, tx);
     }
     published.snapshot = Some(snapshot);
     emit(
@@ -389,7 +381,6 @@ pub(crate) fn runtime_worker(
         shared,
         published,
         client,
-        router: None,
         polled: Instant::now(),
         changes: Arc::default(),
     };
@@ -447,7 +438,6 @@ pub(crate) fn runtime_worker(
 /// locals and arguments dropped in before they were gathered here: kerfd's client first.
 struct Worker {
     client: Option<RuntimeClient>,
-    router: Option<KerfMcpRouter>,
     published: Published,
     /// When the state was last asked of kerfd.
     polled: Instant,
@@ -468,18 +458,8 @@ struct Worker {
 struct Answer {
     /// The state it leaves, or why it left none.
     result: Result<StateSnapshot, kerf_runtime::RuntimeError>,
-    /// What follows that state.
-    then: Option<Event>,
     /// The command a refusal of it names; with none, a refusal is a plain error.
     refusal: Option<CommandName>,
-}
-
-/// What kerf-mcp's `edit` says of the preset it staged, as much as the editor is told.
-#[derive(Deserialize)]
-struct Staged {
-    /// The proposal it staged.
-    #[serde(default)]
-    proposal: Option<String>,
 }
 
 impl Worker {
@@ -504,7 +484,6 @@ impl Worker {
         let _ = self.media.try_send(Command::Pause);
         connection_event(&self.tx, ConnectionStatus::Disconnected, Some(message));
         self.client = None;
-        self.router = None;
     }
 
     /// `reconnect`: reach kerfd again, pausing playback first while it was reached.
@@ -513,7 +492,6 @@ impl Worker {
             // As in `disconnect`: never waits on the media worker.
             let _ = self.media.try_send(Command::Pause);
         }
-        self.router = None;
         self.client = connect_runtime(
             &self.directory,
             &self.binary,
@@ -552,7 +530,7 @@ impl Worker {
             return;
         };
         let operation = key();
-        let force_refresh = matches!(&command, Command::Refresh | Command::SelectSequence { .. });
+        let force_refresh = matches!(&command, Command::Refresh);
         // Render queue, paperwork files and saved looks answer with their
         // own events, never a state.
         let Some(command) = self.side(command, &active_client) else {
@@ -609,26 +587,6 @@ impl Worker {
         let mut refusal: Option<CommandName> = None;
         let result = match command {
             Command::Refresh => state_for_active(active_client, &self.shared),
-            Command::SelectSequence { sequence } => {
-                let normalized = sequence
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                match active_client.get_state_for(normalized.as_deref()) {
-                    Ok(state) => {
-                        if let Ok(mut slot) = self.shared.selected_sequence.lock() {
-                            *slot = normalized;
-                        }
-                        self.published.forget();
-                        Ok(state)
-                    }
-                    Err(err) => {
-                        refusal = Some(CommandName::SelectSequence);
-                        Err(err)
-                    }
-                }
-            }
             Command::Reload => {
                 self.published.forget();
                 state_for_active(active_client, &self.shared)
@@ -656,68 +614,10 @@ impl Worker {
                 }
                 .map(|(state, _, _)| state)
             }),
-            Command::MediaReplace { media, path }
-                if media::needs_copy(&self.directory, Path::new(&path)) =>
-            {
-                media::copy_then(
-                    &self.shared,
-                    &path,
-                    &self.commands,
-                    &self.tx,
-                    media::probe,
-                    move |path| Command::MediaReplace { media, path },
-                );
-                return None;
-            }
-            Command::SignalFromSound { clip, of } => {
-                self.signal_from_sound(active_client, operation, clip, of)?
-            }
-            Command::Fit3d {
-                clip,
-                bbox,
-                mesh,
-                keyframes,
-                from,
-                to,
-                revision,
-            } => {
-                let spec = crate::viewer::three_d::Fit3dSpec {
-                    clip: &clip,
-                    bbox,
-                    mesh: mesh.as_deref(),
-                    keyframes,
-                    from,
-                    to,
-                };
-                return self.fit_3d(active_client, operation, &spec, revision);
-            }
-            Command::TrackCamera {
-                from,
-                to,
-                max_frames,
-                fov,
-                exclude_bbox,
-                revision,
-            } => {
-                let req = crate::viewer::three_d::TrackCameraRequest {
-                    from,
-                    to,
-                    max_frames,
-                    fov,
-                    exclude_bbox,
-                };
-                return self.track_camera(active_client, operation, &req, revision);
-            }
-            Command::MediaReplace { media, path } => active_client.get_state().and_then(|state| {
-                active_client.replace_media_request("ui", operation, &media, &path, state.revision)
-            }),
             Command::ProjectionImport => active_client.get_state().and_then(|state| {
                 active_client.import_projection_request("ui", operation, state.revision)
             }),
             Command::ProjectionRepair => active_client.repair_projection(),
-            Command::Edit { ops, revision } => {
-                active_client.apply_ops_request("ui", operation, ops, revision)
-            }
             Command::Undo { revision } => active_client.undo_request("ui", operation, revision),
             Command::Redo { revision } => active_client.redo_request("ui", operation, revision),
             Command::Accept {
@@ -736,12 +636,6 @@ impl Worker {
                 refusal = Some(CommandName::Forward);
                 active_client.forward_proposal(operation, revision, &proposal_id)
             }
-            Command::PresetApply {
-                path,
-                bindings,
-                texts,
-                revision,
-            } => self.preset_apply(active_client, path, bindings, texts, revision),
             Command::Preview {
                 proposal_id,
                 start,
@@ -770,412 +664,16 @@ impl Worker {
                 self.preview_live(turn, proposal_id, active_client);
                 return None;
             }
-            command => {
-                self.on_its_own(command, active_client);
-                return None;
-            }
+            // No other command is queued for this worker.
+            _ => return None,
         };
-        Some(Answer {
-            result,
-            then: None,
-            refusal,
-        })
+        Some(Answer { result, refusal })
     }
 
-    /// Carry out a command that answers with events of its own, never a state: makings, the
-    /// cast, recipes, shots and takes, and presets saved, exported or read. Any
-    /// other command is let go.
-    fn on_its_own(&mut self, command: Command, active_client: &RuntimeClient) {
-        match command {
-            Command::MediaMake {
-                media,
-                confirmed,
-                rolls,
-            } => {
-                let rolls = rolls.unwrap_or(1).clamp(1, 16);
-                media::make(
-                    &self.shared,
-                    active_client,
-                    &media,
-                    confirmed,
-                    rolls,
-                    &self.commands,
-                    &self.tx,
-                );
-            }
-            Command::CastGet => {
-                media::cast(&self.shared, active_client, None, &self.tx);
-            }
-            Command::CastSet { entries } => {
-                media::cast(&self.shared, active_client, Some(entries), &self.tx);
-            }
-            Command::MediaCarry { media, confirmed } => {
-                recipes::carry(&self.shared, active_client, &media, confirmed, &self.tx);
-            }
-            Command::RecipeGet { media } => {
-                recipes::get(&self.shared, active_client, &media, &self.tx);
-            }
-            Command::RecipeEdit(edit) => {
-                recipes::edit(&self.shared, active_client, &edit, &self.tx);
-            }
-            Command::ShotPicture { clip, of } => {
-                tracks::picture(&self.shared, active_client, clip, of, &self.tx);
-            }
-            Command::ShotFollow(asked) => {
-                tracks::follow(&self.shared, active_client, asked, &self.tx);
-            }
-            Command::TakesRead { media } => {
-                takes::read(&self.shared, active_client, media, &self.tx);
-            }
-            Command::PresetSave { name, replace } => {
-                self.preset_save(active_client, name, replace);
-            }
-            Command::PresetExport { path } => {
-                self.preset_export(active_client, path);
-            }
-            Command::PresetInspect { path } => {
-                self.preset_inspect(path);
-            }
-            _ => {}
-        }
-    }
-
-    /// `fit_3d`: zero-model drag-box 4D rigid fit solved off-document and applied atomically to
-    /// kerfd, returning the updated state followed by `Event::Fit3d { status: Ready }`.
-    fn fit_3d(
-        &mut self,
-        active_client: &RuntimeClient,
-        operation: &str,
-        spec: &crate::viewer::three_d::Fit3dSpec<'_>,
-        expected_revision: u64,
-    ) -> Option<Answer> {
-        use crate::event::{Fit3dEvent, Fit3dStatus};
-
-        crate::viewer::three_d::emit_running(&self.tx, spec.clip);
-        let catalog = self.shared.catalog();
-        let opened = active_client
-            .get_document(false)
-            .and_then(|(revision, text)| {
-                kerf_runtime::parse_document_with_catalog(&text, &catalog)
-                    .map(|project| (revision, project))
-            });
-        let (revision, project) = match opened {
-            Ok(opened) => opened,
-            Err(err) => {
-                emit(
-                    &self.tx,
-                    Event::Fit3d(Fit3dEvent {
-                        status: Fit3dStatus::Error,
-                        clip: spec.clip.to_owned(),
-                        message: Some(err.message.clone()),
-                        ..Fit3dEvent::default()
-                    }),
-                );
-                return Some(Answer {
-                    result: Err(err),
-                    then: None,
-                    refusal: Some(CommandName::Fit3d),
-                });
-            }
-        };
-        let target_rev = if expected_revision > 0 {
-            expected_revision
-        } else {
-            revision
-        };
-        let active_seq = self.shared.active_sequence();
-        match crate::viewer::three_d::plan_fit_3d_in_sequence(
-            &project,
-            &self.directory,
-            active_seq.as_deref(),
-            spec,
-        ) {
-            Ok(plan) => {
-                let then = Event::Fit3d(Fit3dEvent {
-                    status: Fit3dStatus::Ready,
-                    clip: spec.clip.to_owned(),
-                    mesh_clip: Some(plan.mesh_clip),
-                    mean_iou: Some((plan.mean_iou * 10_000.0).round() / 10_000.0),
-                    homography_stabilized: plan.homography_stabilized,
-                    interior_flow_active: plan.interior_flow_active,
-                    elapsed_ms: Some((plan.elapsed_ms * 10.0).round() / 10.0),
-                    message: None,
-                });
-                let result = active_client.apply_script_request(
-                    "ui",
-                    operation,
-                    &plan.full_script,
-                    target_rev,
-                );
-                if let Err(ref err) = result {
-                    emit(
-                        &self.tx,
-                        Event::Fit3d(Fit3dEvent {
-                            status: Fit3dStatus::Error,
-                            clip: spec.clip.to_owned(),
-                            message: Some(err.message.clone()),
-                            ..Fit3dEvent::default()
-                        }),
-                    );
-                }
-                Some(Answer {
-                    result,
-                    then: Some(then),
-                    refusal: Some(CommandName::Fit3d),
-                })
-            }
-            Err(why) => {
-                emit(
-                    &self.tx,
-                    Event::Fit3d(Fit3dEvent {
-                        status: Fit3dStatus::Error,
-                        clip: spec.clip.to_owned(),
-                        message: Some(why.clone()),
-                        ..Fit3dEvent::default()
-                    }),
-                );
-                error(&self.tx, why);
-                self.publish_as_it_is(active_client);
-                None
-            }
-        }
-    }
-
-    /// `track_camera`: zero-model visual odometry camera tracker solved off-document and applied
-    /// atomically to kerfd, returning the updated state followed by `Event::TrackCamera { status: Ready }`.
-    fn track_camera(
-        &mut self,
-        active_client: &RuntimeClient,
-        operation: &str,
-        req: &crate::viewer::three_d::TrackCameraRequest,
-        expected_revision: u64,
-    ) -> Option<Answer> {
-        use crate::event::{TrackCameraEvent, TrackCameraStatus};
-
-        crate::viewer::three_d::emit_track_camera_running(&self.tx);
-        let catalog = self.shared.catalog();
-        let opened = active_client
-            .get_document(false)
-            .and_then(|(revision, text)| {
-                kerf_runtime::parse_document_with_catalog(&text, &catalog)
-                    .map(|project| (revision, project))
-            });
-        let (revision, project) = match opened {
-            Ok(opened) => opened,
-            Err(err) => {
-                emit(
-                    &self.tx,
-                    Event::TrackCamera(TrackCameraEvent {
-                        status: TrackCameraStatus::Error,
-                        message: Some(err.message.clone()),
-                        ..TrackCameraEvent::default()
-                    }),
-                );
-                return Some(Answer {
-                    result: Err(err),
-                    then: None,
-                    refusal: Some(CommandName::TrackCamera),
-                });
-            }
-        };
-        let target_rev = if expected_revision > 0 {
-            expected_revision
-        } else {
-            revision
-        };
-        let active_seq = self.shared.active_sequence();
-        match crate::viewer::three_d::plan_track_camera_in_sequence(
-            &project,
-            &self.directory,
-            active_seq.as_deref(),
-            req,
-        ) {
-            Ok(plan) => {
-                let then = Event::TrackCamera(plan.to_ready_event());
-                let result = active_client.apply_script_request(
-                    "ui",
-                    operation,
-                    &plan.full_script,
-                    target_rev,
-                );
-                if let Err(ref err) = result {
-                    emit(
-                        &self.tx,
-                        Event::TrackCamera(TrackCameraEvent {
-                            status: TrackCameraStatus::Error,
-                            message: Some(err.message.clone()),
-                            ..TrackCameraEvent::default()
-                        }),
-                    );
-                }
-                Some(Answer {
-                    result,
-                    then: Some(then),
-                    refusal: Some(CommandName::TrackCamera),
-                })
-            }
-            Err(why) => {
-                emit(
-                    &self.tx,
-                    Event::TrackCamera(TrackCameraEvent {
-                        status: TrackCameraStatus::Error,
-                        message: Some(why.clone()),
-                        ..TrackCameraEvent::default()
-                    }),
-                );
-                error(&self.tx, why);
-                self.publish_as_it_is(active_client);
-                None
-            }
-        }
-    }
-
-    /// `signal_from_sound`: the keys of the signal clip `clip` set from the onsets of the
-    /// sound `of` plays, as one edit; `None` once keys that cannot be read (the clips are not
-    /// what it takes, or the sound has no onsets) are said here, with no edit asked of kerfd.
-    fn signal_from_sound(
-        &mut self,
-        active_client: &RuntimeClient,
-        operation: &str,
-        clip: String,
-        of: String,
-    ) -> Option<Result<StateSnapshot, kerf_runtime::RuntimeError>> {
-        let catalog = self.shared.catalog();
-        let opened = active_client
-            .get_document(false)
-            .and_then(|(revision, text)| {
-                kerf_runtime::parse_document_with_catalog(&text, &catalog)
-                    .map(|project| (revision, project))
-            });
-        let (revision, project) = match opened {
-            Ok(opened) => opened,
-            Err(error) => return Some(Err(error)),
-        };
-        match kerf_shots::signals::from_sound(&project, &self.shared.directory, &of, &clip, None) {
-            Ok(read) => Some(active_client.apply_script_request(
-                "ui",
-                operation,
-                &read.script(&clip),
-                revision,
-            )),
-            Err(why) => {
-                error(&self.tx, why);
-                self.publish_as_it_is(active_client);
-                None
-            }
-        }
-    }
-
-    /// `preset_save`: the program saved as the project's preset `name`.
-    fn preset_save(&self, active_client: &RuntimeClient, name: String, replace: bool) {
-        let catalog = self.shared.catalog();
-        let saved = active_client
-            .get_document(false)
-            .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))
-            .map_err(|error| error.message)
-            .and_then(|project| presets::export_program(&project, &catalog, Some(&name)))
-            .and_then(|document| presets::save(&self.directory, &name, &document, replace));
-        match saved {
-            Ok(path) => emit(&self.tx, Event::PresetSaved { path }),
-            Err(message) => error(&self.tx, message),
-        }
-    }
-
-    /// `preset_export`: the program as a preset document, for the editor to write to `path`.
-    fn preset_export(&self, active_client: &RuntimeClient, path: String) {
-        let catalog = self.shared.catalog();
-        match active_client
-            .get_document(false)
-            .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog))
-        {
-            Ok(project) => match presets::export_program(&project, &catalog, None) {
-                Ok(document) => emit(&self.tx, Event::PresetExport { path, document }),
-                Err(message) => error(&self.tx, message),
-            },
-            Err(err) => error(&self.tx, err.message),
-        }
-    }
-
-    /// Lazily construct and reuse one [`KerfMcpRouter`] across preset inspections and applies so
-    /// skills, catalogs, and runtime clients are not rebuilt on every UI click.
-    fn router(&mut self) -> Result<KerfMcpRouter, String> {
-        if let Some(router) = &self.router {
-            return Ok(router.clone());
-        }
-        let router = KerfMcpRouter::new(&self.directory, Some(&self.binary))?;
-        // The editor's own controls are the person's: a preset they apply is their proposal.
-        router.set_author(kerf_runtime::Author::person());
-        crate::tools::begin_on_drawers(&router, &self.shared);
-        self.router = Some(router.clone());
-        Ok(router)
-    }
-
-    /// `preset_inspect`: what the preset at `path` holds, as kerf-mcp's `look` reads it.
-    fn preset_inspect(&mut self, path: String) {
-        match self.router() {
-            Ok(router) => {
-                match router.call_as::<PresetInspection>("look", json!({"preset":path})) {
-                    Ok(preset) => emit(&self.tx, Event::PresetInspect { path, preset }),
-                    Err(ToolError::Refused(refusal)) => error(&self.tx, refusal.message),
-                    Err(ToolError::Unread(why)) => {
-                        error(&self.tx, format!("cannot read preset: {why}"));
-                    }
-                }
-            }
-            Err(message) => error(&self.tx, message),
-        }
-    }
-
-    /// `preset_apply`: the preset at `path` staged as a proposal with kerf-mcp's `edit`,
-    /// while the project is still at `revision`. The state to publish either way.
-    fn preset_apply(
-        &mut self,
-        active_client: &RuntimeClient,
-        path: String,
-        bindings: Value,
-        texts: Value,
-        revision: u64,
-    ) -> Result<StateSnapshot, kerf_runtime::RuntimeError> {
-        match active_client.get_state() {
-            Ok(state) if state.revision == revision => match self.router() {
-                Ok(router) => {
-                    match router.call_as::<Staged>(
-                        "edit",
-                        json!({"preset":path,"bindings":bindings,"texts":texts}),
-                    ) {
-                        Ok(staged) => emit(
-                            &self.tx,
-                            Event::PresetApplied {
-                                path,
-                                proposal: staged.proposal.into(),
-                            },
-                        ),
-                        Err(ToolError::Refused(refusal)) => error(&self.tx, refusal.message),
-                        Err(ToolError::Unread(why)) => {
-                            error(&self.tx, format!("cannot apply preset: {why}"));
-                        }
-                    }
-                }
-                Err(message) => error(&self.tx, message),
-            },
-            Ok(_) => error(
-                &self.tx,
-                "The project changed while choosing preset media. Apply the preset again.",
-            ),
-            Err(err) => error(&self.tx, err.message),
-        }
-        // Publish the same proposal state used by the native review UI.
-        active_client.get_state()
-    }
-
-    /// Publish the state a command left, then what follows it; or say why it left none, and
+    /// Publish the state a command left; or say why it left none, and
     /// publish the state as it is.
     fn answered(&mut self, answer: Answer, force_refresh: bool, active_client: &RuntimeClient) {
-        let Answer {
-            result,
-            mut then,
-            refusal,
-        } = answer;
+        let Answer { result, refusal } = answer;
         match result {
             Ok(mut state) => {
                 // Mutations (`ApplyOps`, `Undo`, `Redo`, `AcceptProposal`, etc.) return kerfd's
@@ -1192,9 +690,6 @@ impl Worker {
                     publish_force(state, &self.shared, &self.tx, &mut self.published);
                 } else {
                     publish(state, &self.shared, &self.tx, &mut self.published);
-                }
-                if let Some(event) = then.take() {
-                    emit(&self.tx, event);
                 }
             }
             Err(error) if error.is_transport() => self.disconnect(&error.message),

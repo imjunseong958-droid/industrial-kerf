@@ -299,6 +299,10 @@ pub fn document_view(
             if let Some(fps) = pose_fps {
                 said["poseFps"] = json!(fps);
             }
+            // How many metres a frame height is, where the sequence says.
+            if let Some(metres) = sequence.metres {
+                said["metres"] = json!(metres);
+            }
             said
         })
         .collect();

@@ -27,7 +27,7 @@ pub use picture::{shown_aspect, snap_bounds, wide, zoom_words, zoomed, WIDE_FROM
 pub use preview::{preview_chip_words, preview_offer, previewed_version, PreviewOffer};
 pub use reel::{base64_decode, compare_at};
 pub use scrub::{scrub_fraction, scrub_time, time_fraction};
-pub use skim::{skim, Heard, Kept};
+pub use skim::{Heard, Kept};
 pub use stand_in::{placed_clips, poster_source, releases_cover};
 pub use transport::{
     meter_bar_fill, next_volume_step, transport_reasons, transport_reasons_typed, transport_tip,
@@ -46,7 +46,6 @@ use gpui::{
 };
 use kerf_bridge::Event;
 use picture::{place, to_pt, FramePicture, Painting, Placement, ScaledPicture};
-use skim::forget_skim;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -152,7 +151,6 @@ pub struct StageView {
 
 impl StageView {
     pub fn new(session: Entity<Session>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let id = session.entity_id();
         let playhead = session.read(cx).playhead.clone();
         let subscriptions = vec![
             cx.observe(&session, |_, _, cx| cx.notify()),
@@ -172,9 +170,6 @@ impl StageView {
             }),
             // A key that moves the playhead while the pointer skims ends the skim.
             cx.observe_keystrokes(|this, _, _, cx| this.follow_playhead(cx)),
-            cx.on_release(move |_, cx| {
-                forget_skim(id, cx);
-            }),
         ];
         Self {
             session,
@@ -256,23 +251,20 @@ impl StageView {
         match change {
             Change::Playback if state.playing && self.kept.is_some() => {
                 let kept = self.kept.take();
-                if self.skim.take().is_some() {
-                    forget_skim(session.entity_id(), cx);
-                    if let Some(kept) = kept {
-                        session.update(cx, |session, cx| {
-                            session.seek(kept.playhead(), false);
-                            cx.notify();
-                        });
-                    }
+                if self.skim.take().is_some()
+                    && let Some(kept) = kept
+                {
+                    session.update(cx, |session, cx| {
+                        session.seek(kept.playhead(), false);
+                        cx.notify();
+                    });
                 }
                 cx.notify();
             }
             Change::Connection
                 if state.connection != editor_state::store::Connection::Connected =>
             {
-                if self.skim.take().is_some() {
-                    forget_skim(session.entity_id(), cx);
-                }
+                self.skim = None;
                 self.kept = None;
                 self.scrubbing = false;
                 self.scrub_hover = None;

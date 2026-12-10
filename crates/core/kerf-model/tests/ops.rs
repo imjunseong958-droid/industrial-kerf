@@ -97,6 +97,7 @@ fn scene() -> Project {
         sample_rate: 48_000,
         color: Default::default(),
         start: f(24 * 3600),
+        metres: None,
         tracks: vec![
             track(
                 "V1",
@@ -2032,6 +2033,7 @@ fn incremental_indexes_handle_remove_sequence_ripple_followed_links_overlaps_and
         sample_rate: 48_000,
         color: Default::default(),
         start: Time::ZERO,
+        metres: None,
         tracks: Vec::new(),
         markers: Vec::new(),
         world: None,

@@ -359,6 +359,7 @@ fn compose_generator(
         sample_rate: 48_000,
         color: Default::default(),
         start: Time::ZERO,
+        metres: None,
         tracks: vec![track],
         markers: Vec::new(),
         world: None,
@@ -419,7 +420,7 @@ fn decode(
         kerf_engine::process::ffmpeg::resolve_ffmpeg_bin(),
     )
     .args(["-hide_banner", "-loglevel", "error", "-ss"])
-    .arg(kerf_engine::program::secs(source))
+    .arg(kerf_engine::process::ffmpeg::secs(source))
     .arg("-i")
     .arg(&media.path)
     .args(["-frames:v", "1", "-vf"])
@@ -468,7 +469,7 @@ fn on_picture(
         per_canvas: per_source / fit.max(1e-6),
         rate: sequence.rate,
         duration: clip.duration,
-        seed: kerf_core::raster::seed(clip.id.as_str()),
+        seed: kerf_model::program::seed(clip.id.as_str()),
         masks: &clip.masks,
     };
     let mut frame = picture.rgba.clone();

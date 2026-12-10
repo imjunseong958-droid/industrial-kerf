@@ -307,6 +307,19 @@ impl Drawing {
                     ((f64::from(plan.size.0) * factor).round() as u32).max(1),
                     ((f64::from(plan.size.1) * factor).round() as u32).max(1),
                 );
+                // Where clips are drawn each in its one color, a picture that is nowhere
+                // clear, and that no effect reads to say where it is, is only its shape: no
+                // frame of its file is decoded to draw that. Not where the passes of a frame
+                // share a clip's picture: the one that shows it takes what this one made.
+                if self.current_pass() == Pass::Ids
+                    && self.sharing.is_none()
+                    && !plan.alpha
+                    && plan.effects.is_empty()
+                {
+                    let (w, h) = (size.0 as usize, size.1 as usize);
+                    let opaque = Arc::new(spare::filled(w, h, [0.0, 0.0, 0.0, 1.0]));
+                    return Some((opaque, w as f64 / f64::from(plan.size.0)));
+                }
                 let decoded = self.pictures.picture(*picture, time, size)?;
                 let per_source = decoded.w as f64 / f64::from(plan.size.0);
                 (decoded, per_source)

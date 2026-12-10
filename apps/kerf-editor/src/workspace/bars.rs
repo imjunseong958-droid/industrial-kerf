@@ -294,23 +294,9 @@ pub fn first_line(text: &str) -> &str {
 }
 
 /// Whether an error the bridge sends stays in the error bar: not what a
-/// view answers in place (a making, a shot's graph, a recipe, the Cast
-/// dialog).
+/// view answers in place (a making).
 pub fn kept_in_bar(command: Option<&CommandName>) -> bool {
-    !matches!(
-        command,
-        Some(
-            CommandName::MediaMake
-                | CommandName::MediaCarry
-                | CommandName::TakesRead
-                | CommandName::Cast
-                | CommandName::Recipe
-                | CommandName::RecipeGet
-                | CommandName::RecipeEdit
-                | CommandName::ShotPicture
-                | CommandName::ShotFollow
-        )
-    )
+    !matches!(command, Some(CommandName::MediaMake))
 }
 
 /// An error as a person reads it: an engine diagnostic's severity and code

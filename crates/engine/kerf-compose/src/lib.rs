@@ -10,13 +10,12 @@ mod draw;
 pub(crate) use kerf_decode::footage;
 mod frames;
 mod worldsheet;
-pub use kerf_decode::ramps;
 pub(crate) use kerf_decode::sound;
 
 use kerf_model::{Catalog, Project, Rate, Time};
 
 pub use draw::kernel::{kernel_scene_warnings, validate_kernels, KernelCompileError};
-pub use kerf_core::ComposeError;
+pub use kerf_model::program::ComposeError;
 pub use worldsheet::CompiledWorldsheet;
 
 /// Where frames are drawn.
@@ -112,7 +111,8 @@ pub use disk::{
     remove_stamped, FrameCacheStats,
 };
 pub use draw::{
-    gpu_settled, sequence_world_spec, Form, InDepth, SequenceWorldSpec, World, ID_COLORS,
+    gpu_settled, sequence_cloth_readings, sequence_world_spec, ClothReading, Form, InDepth,
+    SequenceWorldSpec, World, ID_COLORS,
 };
 
 /// One frame of straight RGBA, row by row: 8 bits a component, or 16 from

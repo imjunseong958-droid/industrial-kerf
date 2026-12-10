@@ -1,46 +1,15 @@
 //! kerf-bridge's integration tests, one test binary, each former test file a module.
 //! `connection` stays a binary of its own (it counts access violations with a process-wide
-//! exception handler on Windows, and CI runs it alone); `making` isolates its process-wide
-//! generation file via [`alone`], and `sharing` runs each test in a child with its own HOME.
+//! exception handler on Windows, and CI runs it alone); `sharing` runs each test in a child
+//! with its own HOME.
 
 mod api;
 mod delivery;
-#[cfg(unix)]
-mod making;
 mod protocol;
 #[cfg(unix)]
 mod sharing;
 mod time;
 mod wire;
-
-/// Run `test` in a process of its own when `cargo test` shares one across tests; under
-/// `cargo nextest` each test already has its own process.
-#[cfg(unix)]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"
-)]
-pub(crate) fn alone(test: &str) -> bool {
-    const MARKER: &str = "KERF_BRIDGE_TEST_ALONE";
-    if std::env::var_os("NEXTEST").is_some() || std::env::var_os(MARKER).is_some() {
-        return true;
-    }
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact"])
-        .env(MARKER, "1")
-        .output()
-        .unwrap();
-    let said = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        out.status.success() && said.contains("test result: ok. 1 passed"),
-        "{test}, in a process of its own:\n{said}"
-    );
-    false
-}
 
 use kerf_bridge::{Bridge, Command};
 use serde_json::Value;
