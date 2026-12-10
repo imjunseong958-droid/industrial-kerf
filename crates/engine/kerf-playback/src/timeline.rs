@@ -1,7 +1,7 @@
 use crate::PlaybackError;
-use kerf_compose::{ComposeOptions, Compositor};
+use kerf_compose::CompiledWorldsheet;
 use kerf_core::preview::{FindingSeverity, PreviewMode, PreviewPlan, PreviewRange, PreviewReason};
-use kerf_core::program::{program_sequence, ProgramError};
+use kerf_core::program::ProgramError;
 use kerf_model::{
     Catalog, Clip, Content, Domain, Effect, Id, Mask, Param, Project, Rate, Sequence, Time,
     TimeChain, TimeMap, TrackKind, Value,
@@ -160,18 +160,15 @@ pub struct PlaybackTimeline {
     caption_prefix_max_end: Vec<f64>,
     clip_index: Vec<ClipIndexEntry>,
     clip_prefix_max_end: Vec<f64>,
-    /// The program's sound as the mixer plans it.
-    sounds: Planned,
-    /// The project as it plays (looks expanded), for a solo to remix.
-    program: Arc<Project>,
-    /// The sequence id played (or `None` for the first sequence).
-    sequence_id: Option<String>,
+    /// The program compiled once, which its sound and pictures are played from: `None` for a
+    /// project without a sequence, which plays nothing.
+    plan: Planned,
 }
 
-/// A program's sound as the mixer plans it; `None` for one it cannot mix. It is made from the
-/// timeline's project and sequence, so timelines that are the same in those have the same.
+/// A program's plan. It is made from the timeline's project and sequence, so timelines that are
+/// the same in those have the same.
 #[derive(Clone, Debug)]
-struct Planned(Option<kerf_audio::Program>);
+struct Planned(Option<Arc<CompiledWorldsheet>>);
 
 impl PartialEq for Planned {
     fn eq(&self, _: &Self) -> bool {
@@ -193,8 +190,7 @@ impl PlaybackTimeline {
     /// The program's frame showing at `seconds`, as the compositor counts it when it draws
     /// the picture ([`crate::drawn`]).
     pub(crate) fn frame_at(&self, seconds: f64) -> i64 {
-        let frames = seconds * f64::from(self.rate.num()) / f64::from(self.rate.den());
-        ((frames + 1e-6).floor() as i64).max(0)
+        frame_at(self.rate, seconds).max(0)
     }
 
     /// When the program's frame after the one showing at `seconds` starts. A time stepped on
@@ -209,20 +205,26 @@ impl PlaybackTimeline {
         self.rate
     }
 
-    /// The program's sound, as a render mixes it.
+    /// The program's sound, as a render mixes it: `None` for one the mixer cannot mix, which
+    /// plays silence.
     pub(crate) fn sounds(&self) -> Option<kerf_audio::Program> {
-        self.sounds.0.clone()
+        self.plan()?.sound().ok().cloned()
+    }
+
+    /// The program compiled once, which it plays: `None` for a project without a sequence.
+    pub(crate) fn plan(&self) -> Option<&CompiledWorldsheet> {
+        self.plan.0.as_deref()
     }
 
     /// The program's sound with only the audio tracks `solo` heard; the
     /// whole mix when `solo` names none of them (see
     /// [`crate::mix::soloed_sounds`]).
     pub(crate) fn soloed_sounds(&self, solo: &[Id]) -> Option<kerf_audio::Program> {
+        let plan = self.plan()?;
         if solo.is_empty() {
             return self.sounds();
         }
-        crate::mix::soloed_sounds(&self.program, self.sequence_id.as_deref(), solo)
-            .unwrap_or_else(|| self.sounds())
+        crate::mix::soloed_sounds(plan, solo).unwrap_or_else(|| self.sounds())
     }
 
     /// Build a playback plan from the first sequence of a validated project.
@@ -245,9 +247,42 @@ impl PlaybackTimeline {
         catalog: &Catalog,
         sequence_id: Option<&str>,
     ) -> Result<Self, PlaybackError> {
+        Self::compiled(project, Arc::new(catalog.clone()), sequence_id)
+    }
+
+    /// The playback plan of `sequence_id` of `project` (the first sequence when `None`, or when
+    /// it names none), compiled once ([`CompiledWorldsheet`]) for its sound and its pictures.
+    pub(crate) fn compiled(
+        project: &Project,
+        catalog: Arc<Catalog>,
+        sequence_id: Option<&str>,
+    ) -> Result<Self, PlaybackError> {
         let sequence = sequence_id
             .and_then(|id| project.sequence(id))
             .or_else(|| project.sequences.first());
+        let plan = match sequence {
+            Some(sequence) => Some(
+                CompiledWorldsheet::compile_shared(
+                    Arc::new(project.clone()),
+                    catalog,
+                    Some(sequence.id.as_str()),
+                )
+                .map_err(|error| PlaybackError::InvalidProject(error.to_string()))?,
+            ),
+            None => None,
+        };
+        Ok(Self::of(project, plan.map(Arc::new)))
+    }
+
+    /// The playback plan of the program `plan` compiled ([`CompiledWorldsheet`]).
+    pub fn from_worldsheet(plan: Arc<CompiledWorldsheet>) -> Self {
+        Self::of(&Arc::clone(plan.project()), Some(plan))
+    }
+
+    /// The playback plan of `project`, whose program `plan` is: `None` for a project without a
+    /// sequence, which plays nothing.
+    fn of(project: &Project, plan: Option<Arc<CompiledWorldsheet>>) -> Self {
+        let sequence = plan.as_deref().map(CompiledWorldsheet::sequence);
         let sources: Vec<PlaybackSource> = project
             .media
             .iter()
@@ -310,15 +345,17 @@ impl PlaybackTimeline {
                 Some(*max_end)
             })
             .collect();
-        let (width, height) = sequence.map_or((1920, 1080), kerf_core::program::canvas);
+        let (width, height) = plan
+            .as_deref()
+            .map_or((1920, 1080), CompiledWorldsheet::size);
         // A program a render cannot mix plays no sound; the preview plan
         // says why. The mixer plays a clip that ramps as it is, with its
         // pitch kept, as a render does.
-        let selected_id = sequence.map(|s| s.id.as_str());
-        let sounds = Planned(crate::mix::program_sound(project, catalog, selected_id));
-        let program = project.clone();
+        if let Some(Err(error)) = plan.as_deref().map(CompiledWorldsheet::sound) {
+            log::warn!("the program plays no sound: {error}");
+        }
         let rate = sequence.map_or(Rate::FPS_30, |sequence| sequence.rate);
-        Ok(Self {
+        Self {
             fps: rate.fps(),
             rate,
             width,
@@ -332,10 +369,8 @@ impl PlaybackTimeline {
             caption_prefix_max_end,
             clip_index,
             clip_prefix_max_end,
-            sounds,
-            program: Arc::new(program),
-            sequence_id: selected_id.map(str::to_owned),
-        })
+            plan: Planned(plan),
+        }
     }
 
     pub fn audio_at(&self, timeline_time: f64) -> Vec<ResolvedClip> {
@@ -437,6 +472,16 @@ impl PlaybackTimeline {
             .filter(|cue| timeline_time >= cue.start && timeline_time < cue.end)
             .cloned()
             .collect()
+    }
+}
+
+/// The frame of a program at `rate` showing at `seconds` of it: counted in flicks, as the
+/// compositor counts the frame it draws at a time, from the flick `seconds` is nearest. A time
+/// a flick can not hold is counted in seconds.
+pub(crate) fn frame_at(rate: Rate, seconds: f64) -> i64 {
+    match Time::from_seconds(seconds) {
+        Some(time) => rate.frames_floor(time),
+        None => (seconds * f64::from(rate.num()) / f64::from(rate.den())).floor() as i64,
     }
 }
 
@@ -562,10 +607,10 @@ pub fn preview_plan_for_with_catalog(
     catalog: &Catalog,
     sequence_id: Option<&str>,
 ) -> PreviewPlan {
-    let sequence = match program_sequence(project, sequence_id) {
-        Ok(sequence) => sequence,
+    match CompiledWorldsheet::compile(project, catalog, sequence_id) {
+        Ok(compiled) => preview_plan_of(&compiled),
         Err(ProgramError::Invalid(message) | ProgramError::Unsupported { what: message, .. }) => {
-            return plan(
+            plan(
                 PreviewMode::Unavailable,
                 vec![reason(
                     "compiler_rejected_feature",
@@ -574,38 +619,34 @@ pub fn preview_plan_for_with_catalog(
                     message,
                     FindingSeverity::Error,
                 )],
-            );
+            )
         }
-    };
+    }
+}
+
+/// How the viewer plays the program `compiled` is the plan of: [`preview_plan_for`] of what it
+/// was compiled from, judged by the parts it holds compiled.
+pub fn preview_plan_of(compiled: &CompiledWorldsheet) -> PreviewPlan {
+    let (project, sequence) = (compiled.project(), compiled.sequence());
     if !sequence.duration().is_positive() {
         return plan(PreviewMode::NativeExact, Vec::new());
     }
     // Playback and a render mix the sound with kerf-audio, and draw the picture with the
     // compositor.
-    let seq_opt = Some(sequence.id.as_str().to_owned());
-    let unmixed = kerf_audio::Program::new(project, catalog, seq_opt.as_deref())
-        .err()
-        .map(|error| {
-            let entity = match &error {
-                kerf_audio::PlanError::Unsupported { entity, .. } => Some(entity.as_str()),
-                kerf_audio::PlanError::Invalid(_) => None,
-            };
-            reason(
-                "compiler_rejected_feature",
-                entity,
-                None,
-                error.to_string(),
-                FindingSeverity::Error,
-            )
-        });
-    let drawn = Compositor::new(
-        project,
-        catalog,
-        &ComposeOptions {
-            sequence: seq_opt,
-            ..ComposeOptions::default()
-        },
-    );
+    let unmixed = compiled.sound().err().map(|error| {
+        let entity = match error {
+            kerf_audio::PlanError::Unsupported { entity, .. } => Some(entity.as_str()),
+            kerf_audio::PlanError::Invalid(_) => None,
+        };
+        reason(
+            "compiler_rejected_feature",
+            entity,
+            None,
+            error.to_string(),
+            FindingSeverity::Error,
+        )
+    });
+    let drawn = compiled.drawable();
     let mut check = NativeCheck {
         project,
         picture: Vec::new(),
@@ -616,10 +657,10 @@ pub fn preview_plan_for_with_catalog(
     check.sequence(sequence, Time::ZERO, (Time::ZERO, sequence.duration()));
     let NativeCheck { picture, sound, .. } = check;
     match drawn {
-        Ok(_) if unmixed.is_none() && picture.is_empty() && sound.is_empty() => {
+        Ok(()) if unmixed.is_none() && picture.is_empty() && sound.is_empty() => {
             plan(PreviewMode::NativeExact, Vec::new())
         }
-        Ok(_) => {
+        Ok(()) => {
             let mut reasons = sound;
             reasons.extend(unmixed.map(|reason| PreviewReason {
                 severity: FindingSeverity::Warning,

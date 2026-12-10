@@ -9,6 +9,7 @@ mod domains;
 mod draw;
 pub(crate) use kerf_decode::footage;
 mod frames;
+mod worldsheet;
 pub use kerf_decode::ramps;
 pub(crate) use kerf_decode::sound;
 
@@ -16,6 +17,7 @@ use kerf_model::{Catalog, Project, Rate, Time};
 
 pub use draw::kernel::{kernel_scene_warnings, validate_kernels, KernelCompileError};
 pub use kerf_core::ComposeError;
+pub use worldsheet::CompiledWorldsheet;
 
 /// Where frames are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -334,6 +336,18 @@ impl Compositor {
         })
     }
 
+    /// A compositor of `plan`'s program, drawing it as [`Self::new`] would draw the document it
+    /// was compiled from with `options`, from the pictures the plan holds planned: none of the
+    /// program is planned again for it. `options` name the plan's sequence, or none.
+    pub fn from_worldsheet(
+        plan: &CompiledWorldsheet,
+        options: &ComposeOptions,
+    ) -> Result<Self, ComposeError> {
+        Ok(Self {
+            drawing: draw::Drawing::of(plan, options)?,
+        })
+    }
+
     /// A compositor for each of `options`, each a pass of one sequence, that draw together what is
     /// the same in every pass: each clip's picture before a pass is made of it, and what of it the
     /// camera sees at each pixel, are drawn once a frame for all of them, and each makes its pass of
@@ -345,27 +359,33 @@ impl Compositor {
     /// that nests a sequence, is drawn by each, as its picture may be another in each pass.
     ///
     /// All of them are of the same sequence, and each draws only the clips a model films or each
-    /// draws them all.
+    /// draws them all. The sequence is planned once for all of them.
     pub fn passes(
         project: &Project,
         catalog: &Catalog,
         options: &[ComposeOptions],
     ) -> Result<Vec<Self>, ComposeError> {
-        let drawn = |options: &ComposeOptions| (options.sequence.clone(), options.only_filmed);
-        if let Some(first) = options.first()
-            && options.iter().any(|other| drawn(other) != drawn(first))
-        {
-            return Err(ComposeError::Invalid(
-                "the passes drawn together are of one sequence, drawn whole or of what a model films"
-                    .to_owned(),
-            ));
-        }
+        one_sequence(options)?;
+        let Some(first) = options.first() else {
+            return Ok(Vec::new());
+        };
+        let plan = CompiledWorldsheet::compile(project, catalog, first.sequence.as_deref())
+            .map_err(|error| ComposeError::Invalid(error.to_string()))?;
+        Self::passes_of(&plan, options)
+    }
+
+    /// [`Self::passes`] of `plan`'s program.
+    pub fn passes_of(
+        plan: &CompiledWorldsheet,
+        options: &[ComposeOptions],
+    ) -> Result<Vec<Self>, ComposeError> {
+        one_sequence(options)?;
         let mut compositors = Vec::with_capacity(options.len());
         for together in options.chunks(draw::MOST_SHARING) {
             let shared = (together.len() > 1)
                 .then(|| std::sync::Arc::new(draw::Shared::new(together.len())));
             for (me, options) in together.iter().enumerate() {
-                let mut drawing = draw::Drawing::new(project, catalog, options)?;
+                let mut drawing = draw::Drawing::of(plan, options)?;
                 if let Some(shared) = &shared {
                     drawing.share_with(shared.clone(), me);
                 }
@@ -605,5 +625,19 @@ impl Compositor {
     /// nothing.
     pub fn problems(&self) -> Vec<String> {
         self.drawing.problems()
+    }
+}
+
+/// Passes drawn together are of one sequence, drawn whole or of what a model films.
+fn one_sequence(options: &[ComposeOptions]) -> Result<(), ComposeError> {
+    let drawn = |options: &ComposeOptions| (options.sequence.clone(), options.only_filmed);
+    match options.first() {
+        Some(first) if options.iter().any(|other| drawn(other) != drawn(first)) => {
+            Err(ComposeError::Invalid(
+                "the passes drawn together are of one sequence, drawn whole or of what a model films"
+                    .to_owned(),
+            ))
+        }
+        _ => Ok(()),
     }
 }

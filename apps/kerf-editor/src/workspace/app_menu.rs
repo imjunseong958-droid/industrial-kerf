@@ -11,8 +11,8 @@ use editor_sidebar::sidebar;
 use editor_ui::theme::layout;
 use editor_ui::ui;
 use gpui::{
-    canvas, div, prelude::*, px, App, Context, DismissEvent, DispatchPhase, Entity,
-    ScrollWheelEvent, Window,
+    canvas, div, prelude::*, px, App, Context, DismissEvent, DispatchPhase, Entity, ScrollEvent,
+    Window,
 };
 
 impl Workspace {
@@ -66,7 +66,7 @@ impl Workspace {
                         // occludes), so its wheel is heard here.
                         let (room_top, room_foot) = (px(top), px(top + room));
                         let wheel = wheel.clone();
-                        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, _| {
+                        window.on_mouse_event(move |event: &ScrollEvent, phase, window, _| {
                             let at = event.position;
                             if phase != DispatchPhase::Bubble
                                 || at.x < bounds.left()
@@ -128,10 +128,6 @@ impl Workspace {
             states: &states,
             checked: &checked,
             zoom: self.stage.read(cx).zoom(),
-            collab: session.state.collab.as_ref(),
-            // Why the last sync failed, until one succeeds: View ▸ Sync says so.
-            sync_failure: self.collab.read(cx).failure(),
-            revision: session.revision(),
             // Only macOS draws a menu bar.
             menu_bar: cfg!(target_os = "macos"),
             recent: &session.prefs.recent,

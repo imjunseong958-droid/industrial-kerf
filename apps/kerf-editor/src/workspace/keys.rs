@@ -1,22 +1,18 @@
-//! Where the window's keys go: settled on the timeline while it shows, else
-//! with the window, never away from a field, a menu or what is open over the
-//! window ([`settle_keys`]); what Esc does first, ahead of every Esc the
-//! window binds ([`escape_goes`]); and each command's keys in the keymap in
-//! use, for the toolbar's tips.
+//! Where the window's keys go: settled on the window's own box unless a field,
+//! a menu, or what is open over the window holds them ([`settle_keys`]); what
+//! Esc does first, ahead of every Esc the window binds ([`escape_goes`]); and
+//! each command's keys in the keymap in use, for the toolbar's tips.
 
 use super::asked::CONFIRM;
 use super::Workspace;
 use editor_sidebar::sidebar;
-use editor_state::store::Connection;
 use editor_ui::ui;
-use gpui::{App, Context, Focusable, Subscription, Window};
+use gpui::{App, Context, Subscription, Window};
 
 impl Workspace {
-    /// Esc, before the timeline's (Reject Proposal, or letting the chosen
-    /// clip go) or a field's has it ([`escape_goes`]): an open menu goes,
-    /// wherever the keys are (a menu's press leaves them where they were);
-    /// else the preview render its card shows stops; else the Media band is
-    /// put away.
+    /// Esc, ahead of every Esc the window binds ([`escape_goes`]): an open
+    /// menu goes, wherever the keys are (a menu's press leaves them where
+    /// they were); else the preview render its card shows stops.
     pub(super) fn escape_first(window: &Window, cx: &mut Context<Self>) -> Subscription {
         let this = cx.weak_entity();
         let handle = window.window_handle();
@@ -33,17 +29,13 @@ impl Workspace {
                     let mut at = this.escape_at(&event.context_stack, cx);
                     // The conversation's own intercept may have put
                     // its menu away on this Esc already: it was the
-                    // menu's, not a render's or the band's.
+                    // menu's, not a render's.
                     at.menu_open |= this.chat.update(cx, |chat, _| chat.take_escape());
                     match escape_goes(at) {
                         EscapeGoes::On => false,
                         EscapeGoes::CloseMenus => this.close_menus(window, cx),
                         EscapeGoes::StopRender => {
                             this.stop_render(cx);
-                            true
-                        }
-                        EscapeGoes::PutBandAway => {
-                            this.set_media(false, cx);
                             true
                         }
                     }
@@ -55,43 +47,22 @@ impl Workspace {
         })
     }
 
-    /// Whether the panel shows the timeline, with kerfd there to answer
-    /// its keys: where the keys belong when nothing else holds them.
-    fn timeline_in_view(&self, cx: &App) -> bool {
-        self.panel_open
-            && self.timeline_shown.target() > 0.5
-            && self.modal.is_none()
-            && self.session.read(cx).state.connection == Connection::Connected
-    }
-
-    /// Settles the keys where they belong: on the timeline while the panel
-    /// shows it, since its keys (Space, Home and End, the arrows, S, Delete, M,
-    /// the tools) work only from it; never away from a field being typed in, a
-    /// menu, or what is open over the window. A region folded away gives back
-    /// the keys it held. Called as the window first comes to the front, as what
-    /// is over it or the Media band closes, when Esc leaves a field, and when
-    /// nothing holds them.
+    /// Settles the keys where they belong: on the window's own box when
+    /// nothing holds them, so its shortcuts (Space, arrows, palette) keep
+    /// working; never away from a field being typed in, a menu, or what is
+    /// open over the window.
     pub fn settle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_some() {
             return;
         }
-        // The Media band put away keeps nothing of the keys (it stays laid
-        // out, no height; what leaves the window gives them up by itself).
-        if !self.media_open && self.media.focus_handle(cx).contains_focused(window, cx) {
-            window.focus(&self.focus_handle);
-        }
-        let timeline = self.timeline.focus_handle(cx);
         let holder = match window.focused(cx) {
             None => Holder::Nothing,
             Some(focused) if focused == self.focus_handle => Holder::Nothing,
-            Some(focused) if focused == timeline => Holder::Timeline,
             Some(_) if holds_keys_itself(&window.context_stack()) => Holder::Busy,
             Some(_) => Holder::Other,
         };
-        match settle_keys(self.timeline_in_view(cx), holder) {
-            KeysGo::Timeline => self.timeline.read(cx).focus(window),
-            KeysGo::Window => window.focus(&self.focus_handle),
-            KeysGo::Stay => {}
+        if settle_keys(holder) == KeysGo::Window {
+            window.focus(&self.focus_handle, cx);
         }
     }
 
@@ -132,28 +103,24 @@ impl Workspace {
             .map(|key| editor_state::shortcuts::shown_keys(key))
     }
 
-    /// Esc in the window (outside a field, the timeline, and whatever is
-    /// open over the window): stops the preview render its card shows,
-    /// else puts the Media band away.
+    /// Esc in the window (outside a field and whatever is open over the
+    /// window): closes open menus, else stops the preview render its card
+    /// shows.
     pub(super) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_menus(window, cx) {
             return;
         }
         if self.render_card_shows(cx) {
             self.stop_render(cx);
-        } else if self.media_open {
-            self.set_media(false, cx);
         }
     }
 
     /// Whether the preview render's card shows over the picture: the stage
-    /// draws it ([`StageView::render_card_shown`]) and the picture is in.
+    /// draws it ([`StageView::render_card_shown`]) and the preview panel is in.
     ///
     /// [`StageView::render_card_shown`]: editor_stage::stage::StageView::render_card_shown
     fn render_card_shows(&self, cx: &App) -> bool {
-        self.panel_open
-            && self.picture_shown.target() > 0.5
-            && self.stage.read(cx).render_card_shown(cx)
+        self.panel_open && self.stage.read(cx).render_card_shown(cx)
     }
 
     /// Where the keys are (`stack`, their key contexts) and what stands
@@ -168,17 +135,12 @@ impl Workspace {
                 || self.sidebar.read(cx).menu_open()
                 || self.chat.read(cx).menu_open(),
             in_field: has(editor_ui::input::CONTEXT),
-            // The chip's questions count as dialogs: their own Close has
-            // Esc, keys in them or not.
             in_dialog: self.modal.is_some()
                 || self.export.is_some()
                 || ui::panel_of(stack).is_some()
                 || has(editor_session::palette::CONTEXT)
-                || has(CONFIRM)
-                || self.collab.read(cx).asking(cx),
-            on_picture: has(editor_stage::stage::CONTEXT),
+                || has(CONFIRM),
             rendering: self.render_card_shows(cx),
-            band_open: self.media_open,
         }
     }
 
@@ -197,37 +159,28 @@ impl Workspace {
 pub enum Holder {
     /// Nothing, or the window's own box.
     Nothing,
-    /// The timeline.
-    Timeline,
     /// A field being typed in, a menu, or a panel open over the window
     /// ([`holds_keys_itself`]).
     Busy,
-    /// Something else that takes the keys: a button, a row, the picture.
+    /// Something else that takes the keys: a button, a row, the stage.
     Other,
 }
 
 /// Where the keys go as the window settles them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeysGo {
-    Timeline,
-    /// The window's own box: its keys (the palette, the mask tools) work.
+    /// The window's own box: its playback and palette shortcuts work.
     Window,
     /// Where they are.
     Stay,
 }
 
-/// Where the keys go as the window settles them: to the timeline while it is in
-/// view (`timeline_in_view`), unless someone is typing, choosing in a menu, or
-/// in a panel over the window; with no timeline in view they stay where they
-/// are, and the timeline folded away gives them back to the window.
-pub fn settle_keys(timeline_in_view: bool, holder: Holder) -> KeysGo {
+/// Where the keys go as the window settles them: to the window when nothing
+/// holds them; otherwise they stay where they are.
+pub fn settle_keys(holder: Holder) -> KeysGo {
     match holder {
-        Holder::Busy => KeysGo::Stay,
-        Holder::Timeline if timeline_in_view => KeysGo::Stay,
-        Holder::Timeline => KeysGo::Window,
-        Holder::Nothing | Holder::Other if timeline_in_view => KeysGo::Timeline,
         Holder::Nothing => KeysGo::Window,
-        Holder::Other => KeysGo::Stay,
+        Holder::Busy | Holder::Other => KeysGo::Stay,
     }
 }
 
@@ -261,39 +214,31 @@ pub struct EscapeAt {
     /// A field is being typed in: its own Esc goes first.
     pub in_field: bool,
     /// What one goes into is over the window, with the keys or not:
-    /// Settings, the palette, a question, a shot's graph, Export's popover.
+    /// Settings, the palette, a question, Export's popover.
     pub in_dialog: bool,
-    /// The picture has the keys (a mask tool out, a mask chosen).
-    pub on_picture: bool,
     /// The preview render's card shows over the picture
     /// ([`render_card_shows`]): Esc stops a render only while its card is
     /// in sight, never one the person cannot see.
     ///
     /// [`render_card_shows`]: super::render_card_shows
     pub rendering: bool,
-    /// The Media band is open.
-    pub band_open: bool,
 }
 
-/// What Esc does first, ahead of every Esc the window binds (the
-/// timeline's Reject Proposal and its letting a clip go among them).
+/// What Esc does first, ahead of every Esc the window binds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscapeGoes {
     /// Nothing here: it goes on to what has the keys (a menu, a field, a
-    /// dialog, the picture), then to the window's own bindings.
+    /// dialog), then to the window's own bindings.
     On,
     /// The open menus close.
     CloseMenus,
     /// The preview rendering stops.
     StopRender,
-    /// The Media band is put away.
-    PutBandAway,
 }
 
 /// What Esc does first: an open menu goes first; then a preview rendering
-/// stops (not from a field, a menu or a dialog, whose own Esc comes
-/// first); then the Media band closes (not from a field, the picture or a
-/// dialog); else it goes on to whatever has the keys.
+/// stops (not from a field, a menu or a dialog, whose own Esc comes first);
+/// else it goes on to whatever has the keys.
 pub fn escape_goes(at: EscapeAt) -> EscapeGoes {
     if at.menu_has_keys {
         return EscapeGoes::On;
@@ -306,9 +251,6 @@ pub fn escape_goes(at: EscapeAt) -> EscapeGoes {
     }
     if at.rendering {
         return EscapeGoes::StopRender;
-    }
-    if at.band_open && !at.on_picture {
-        return EscapeGoes::PutBandAway;
     }
     EscapeGoes::On
 }

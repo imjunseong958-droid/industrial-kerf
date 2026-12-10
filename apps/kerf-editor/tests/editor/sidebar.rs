@@ -100,9 +100,6 @@ fn the_app_menu_offers_sign_out_only_while_signed_in() {
             states: &states,
             checked: &checked,
             zoom: 0.0,
-            collab: None,
-            sync_failure: None,
-            revision: 3,
             menu_bar: true,
             recent: &[],
             current: None,
@@ -113,7 +110,7 @@ fn the_app_menu_offers_sign_out_only_while_signed_in() {
     };
     assert_eq!(
         words(rows(false)),
-        ["Settings…", "Account…", "Media", "Import…", "View"]
+        ["Settings…", "Account…", "Import…", "View"]
     );
     let signed_in = rows(true);
     let sign_out = signed_in.last().unwrap();

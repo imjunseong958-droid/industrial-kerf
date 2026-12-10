@@ -25,9 +25,6 @@ pub(super) struct ErrorBar {
     pub(super) text: String,
     /// A failed turn's: the next turn takes it away.
     pub(super) from_agent: bool,
-    /// A failed sync's ("Sync failed: <why>"): a later sync, started or
-    /// done, takes it away.
-    pub(super) from_sync: bool,
     /// Its place among the errors, so a new one fades in afresh.
     pub(super) key: u64,
 }
@@ -35,14 +32,11 @@ pub(super) struct ErrorBar {
 impl Workspace {
     /// What stands in the way, as the toolbar's line says it in red
     /// ([`standing_problem`]).
-    pub(super) fn standing_problem(&self, session: &Session, cx: &App) -> Option<String> {
-        let collab = self.collab.read(cx);
+    pub(super) fn standing_problem(&self, session: &Session, _cx: &App) -> Option<String> {
         standing_problem(&StandingInput {
             has_project: session.has_project(),
             connection: &session.state.connection,
             error: self.error.as_ref().map(|error| error.text.as_str()),
-            conflicted: collab.conflicted(),
-            sync_failure: collab.standing_failure(),
         })
     }
 
@@ -212,28 +206,17 @@ pub fn bar_takes_error(raw: &str, connection: &Connection) -> bool {
     raw != DISCONNECTED || matches!(connection, Connection::Connected)
 }
 
-/// A failed sync as its bar and the toolbar's line say it.
-pub fn sync_failed(why: &str) -> String {
-    format!("Sync failed: {}", readable_error(why))
-}
-
 /// What the toolbar's red line weighs.
 pub struct StandingInput<'a> {
     pub has_project: bool,
     pub connection: &'a Connection,
     /// The error bar's words, while it shows.
     pub error: Option<&'a str>,
-    /// A merge is unfinished.
-    pub conflicted: bool,
-    /// Why the last sync failed, while no sync has started since.
-    pub sync_failure: Option<&'a str>,
 }
 
 /// What stands in the way, as the toolbar's line says it in red, the first of:
 /// kerfd gone ("Offline") or coming ("Connecting…"); the error bar's first
-/// line; an unfinished merge; a failed sync, after its bar is dismissed, until
-/// a later sync starts or succeeds. None with no project, or nothing in the
-/// way.
+/// line. None with no project, or nothing in the way.
 pub fn standing_problem(input: &StandingInput) -> Option<String> {
     if !input.has_project {
         return None;
@@ -241,19 +224,7 @@ pub fn standing_problem(input: &StandingInput) -> Option<String> {
     match input.connection {
         Connection::Failed(_) => Some("Offline".into()),
         Connection::Connecting => Some("Connecting…".into()),
-        Connection::Connected => input
-            .error
-            .map(|error| first_line(error).to_owned())
-            .or_else(|| {
-                input
-                    .conflicted
-                    .then(|| "A merge is unfinished; finish it with git".to_owned())
-            })
-            .or_else(|| {
-                input
-                    .sync_failure
-                    .map(|why| first_line(&sync_failed(why)).to_owned())
-            }),
+        Connection::Connected => input.error.map(|error| first_line(error).to_owned()),
     }
 }
 

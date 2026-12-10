@@ -3,8 +3,7 @@
 //! picture keeps ([`Kept`]) while kerfd may still answer the skim's seeks;
 //! off the picture, on a press or on Play, the playhead's frame is back.
 
-use super::overlay::Pt;
-use super::picture::{to_point, to_pt};
+use super::picture::{to_point, to_pt, Pt};
 use super::StageView;
 use editor_session::session::Session;
 use gpui::{App, Bounds, Context, Entity, EntityId, Global, Pixels};

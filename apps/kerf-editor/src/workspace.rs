@@ -1,12 +1,12 @@
 //! The editor's window: one room. The folders and conversations at the
-//! left, the conversation with Kerf beside them, and at the right a panel
-//! with the picture, the Media band and the timeline once there is a cut
-//! to show. What one goes into (Settings) is over the window, which dims.
+//! left, the conversation with Kerf beside them, and at the right a clean
+//! studio preview stage once there is a cut to show. What one goes into
+//! (Settings) is over the window, which dims.
 //!
 //! Every region moves by a [`Tween`] of its own: the sidebar slides in from
-//! the window's edge, the panel from the right with its left edge against
-//! the conversation's right as it narrows, the Media band down from under
-//! the picture. State changes at once; motion follows.
+//! the window's edge, and the preview panel from the right with its left edge
+//! against the conversation's right as it narrows. State changes at once;
+//! motion follows.
 //!
 //! Under the toolbar, bars say what stands in the way until it is dealt
 //! with: kerfd gone (Reconnect), project.kerf changed on disk (keep the
@@ -32,22 +32,17 @@ mod title;
 mod toolbar;
 
 pub use app_menu::{app_menu_place, app_menu_room};
-pub use asked::{
-    sync_params, sync_question, AskWords, CloseConfirm, Confirm, ConfirmDefault, WordsAsked,
-};
+pub use asked::{CloseConfirm, Confirm, ConfirmDefault};
 pub use bars::{
     bar_takes_error, conversation_error, first_line, kept_in_bar, notice_bottom, readable_error,
-    standing_problem, sync_failed, StandingInput,
+    standing_problem, StandingInput,
 };
 pub use flights::{
-    back_flight_at, clip_flight_at, export_flight_at, grow_flight_at, grow_shows, landing_in,
-    lerp_bounds, let_go_flight_at, placed_since, FlightKind, PaneGoes, PlacedClip,
+    back_flight_at, export_flight_at, grow_flight_at, grow_shows, landing_in, lerp_bounds,
+    let_go_flight_at, FlightKind,
 };
 pub use keys::{escape_goes, holds_keys_itself, settle_keys, EscapeAt, EscapeGoes, Holder, KeysGo};
-pub use panel::{
-    panel_heights, panel_layout, panes_opening, picture_in, picture_within, timeline_split,
-    PanelLayout,
-};
+pub use panel::{picture_in, picture_within};
 pub use projects::{
     folder_media, open_conversation_in, open_folder, open_folder_in, open_folder_with,
     window_title, FOLDER_MEDIA,
@@ -58,26 +53,23 @@ pub use title::{
 };
 pub use toolbar::{running_words, toolbar_places, ToolbarPlaces};
 
-/// How long before the picture has grown the timeline starts to come in,
-/// and how long its stand-in takes to fade (kept here for the tests and
-/// views that name them so).
+/// How long a stand-in holds and fades (kept here for the tests and views
+/// that name them so).
 pub use editor_stage::stage::{render_card_shows, render_stop_holds, RenderCard};
-pub use editor_ui::theme::motion::{STAND_IN_MOST, STAND_IN_RELEASE, TIMELINE_LEAD};
+pub use editor_ui::theme::motion::{STAND_IN_MOST, STAND_IN_RELEASE};
 
 use bars::{ErrorBar, BAR};
 use editor_chat::chat::ChatView;
-use editor_finish::export::ExportView;
-use editor_making::media::MediaBand;
+use editor_launcher::export::ExportView;
 use editor_session::commands::WORKSPACE;
 use editor_session::session::Session;
 use editor_sidebar::sidebar::SidebarView;
 use editor_stage::stage::StageView;
-use editor_timeline::timeline::TimelineView;
 use editor_ui::input::TextInput;
 use editor_ui::motion::Tween;
 use editor_ui::theme::{self, layout, motion as scene, text};
 use editor_ui::ui;
-use flights::{flown, Flight, PendingClip};
+use flights::{flown, Flight};
 use gpui::{
     div, prelude::*, px, AnyElement, AnyView, App, Context, Entity, FocusHandle, Focusable, Pixels,
     StyleRefinement, Subscription, Window,
@@ -96,13 +88,7 @@ pub struct Workspace {
     sidebar: Entity<SidebarView>,
     chat: Entity<ChatView>,
     stage: Entity<StageView>,
-    timeline: Entity<TimelineView>,
-    media: Entity<MediaBand>,
-    inspector: Entity<editor_inspector::inspector::InspectorView>,
-    formats: Entity<editor_inspector::inspector::FormatBank>,
-    collab: Entity<editor_finish::finish::Collab>,
-    /// Settings while open, and how many times it has been opened.
-    /// What one has gone into (Settings, a shot's graph, Finish), over the
+    /// What one has gone into (Settings, the palette, a dialog), over the
     /// window, and how many times one has been opened.
     modal: Option<(AnyView, u64)>,
     modals_opened: u64,
@@ -115,10 +101,6 @@ pub struct Workspace {
     /// The person closed the panel: a cut arriving does not open it again
     /// until something asks for it.
     panel_by_hand: bool,
-    media_open: bool,
-    media_shown: Tween,
-    picture_shown: Tween,
-    timeline_shown: Tween,
     /// The window is too narrow for the sidebar (as it was last sized): it
     /// gives way, whatever its switch says.
     sidebar_gives_way: bool,
@@ -145,17 +127,10 @@ pub struct Workspace {
     /// The renders this window queued, by job: one that finishes flies home.
     queued_here: HashSet<String>,
     /// What travels over the window: a frame going home (Manual export),
-    /// the clips of a cut being built, the picture growing out of what it
-    /// came from or going back into its card.
+    /// the picture growing out of what it came from or going back into its card.
     flights: Vec<Flight>,
-    /// The clips a cut being built placed, waiting for the timeline to
-    /// draw them (and for the picture to have grown) before they fly.
-    pending_clips: Vec<PendingClip>,
-    /// What the cut being built had placed when last seen ("clip@end").
-    live_seen: HashSet<String>,
-    /// The picture growing out of what it came from, since when, and the
-    /// clip it stood in for (which does not fly again).
-    grow: Option<(Instant, Option<String>)>,
+    /// The picture growing out of what it came from, since when.
+    grow: Option<Instant>,
     /// What was called off before it landed (a stand-in a new one takes
     /// over from, one yet to leave as its pane went): it leaves the window
     /// as it next draws, a frame it carried with it ([`Workspace::flights_now`]).
@@ -181,8 +156,8 @@ pub struct Workspace {
     title_stop: FocusHandle,
     export_focus: FocusHandle,
     export_options_focus: FocusHandle,
-    /// The first snapshot has settled the keys: on the timeline when it
-    /// came with a cut, else in the composer.
+    /// The first snapshot has settled the keys: in the composer when opening
+    /// a fresh project without a cut.
     keys_found_their_place: bool,
     /// The conversation Kerf works in, while it does: a turn that ends in
     /// it while the window is in the back leaves its dot.
@@ -192,8 +167,6 @@ pub struct Workspace {
     /// While what a proposal changed is watched, the stage reaches over
     /// the conversation, which falls back (`ChatView` dims itself).
     reel_reach: Tween,
-    /// The picture's mask tool out when last seen, for the menu bar's tick.
-    mask_tool_seen: Option<editor_stage::stage::MaskTool>,
     /// Drawn again as the title tip's "Edited 2 min ago" turns over.
     ages: editor_ui::motion::Redraw,
     _subscriptions: Vec<Subscription>,
@@ -222,10 +195,6 @@ struct Regions {
     reach: f32,
     /// The toolbar is at the window's leading edge (the sidebar away).
     leading: bool,
-    /// The chosen clip's inspector stands beside the picture.
-    inspecting: bool,
-    /// The picture's shape, which splits the panel.
-    aspect: f32,
     /// Where the toolbar's controls and their popups start.
     places: ToolbarPlaces,
     title_left: f32,
@@ -239,27 +208,14 @@ impl Workspace {
         let sidebar = cx.new(|cx| SidebarView::new(session.clone(), window, cx));
         let chat = cx.new(|cx| ChatView::new(session.clone(), window, cx));
         let stage = cx.new(|cx| StageView::new(session.clone(), window, cx));
-        let timeline = cx.new(|cx| TimelineView::new(session.clone(), window, cx));
-        // The tracks are as tall as they were left in this project.
-        if let Some(project) = session.read(cx).project.clone() {
-            let heights = session.read(cx).prefs.track_heights_of(&project);
-            timeline.update(cx, |timeline, cx| timeline.set_track_heights(heights, cx));
-        }
-        let media = cx.new(|cx| MediaBand::new(session.clone(), window, cx));
-        let inspector = cx
-            .new(|cx| editor_inspector::inspector::InspectorView::new(session.clone(), window, cx));
-        let formats =
-            cx.new(|cx| editor_inspector::inspector::FormatBank::new(session.clone(), window, cx));
-        let collab = cx.new(|cx| editor_finish::finish::Collab::new(session.clone(), window, cx));
         let sidebar_open = session.read(cx).prefs.sidebar_open;
         sidebar.update(cx, |sidebar, cx| sidebar.set_shown(sidebar_open, cx));
         let title_field =
             cx.new(|cx| TextInput::new(cx, "Conversation title").with_style(text::TITLE));
         let title_focus = title_field.read(cx).focus_handle(cx);
-        let mut subscriptions = Self::follow_session(&session, &stage, &collab, window, cx);
+        let mut subscriptions = Self::follow_session(&session, window, cx);
         subscriptions.extend(Self::follow_views(
             &sidebar,
-            &timeline,
             &chat,
             &title_field,
             window,
@@ -269,31 +225,22 @@ impl Workspace {
         subscriptions.push(Self::escape_first(window, cx));
         subscriptions
             .push(cx.observe_global::<editor_session::session::UpdateGlobal>(|_, cx| cx.notify()));
-        // The conversation, the sidebar and the inspector keep what they drew until they
-        // say they changed (`still`): the window saying it changed says so for them too,
-        // as what they draw of it (an update ready, a pane opened) they do not follow.
+        // The conversation and the sidebar keep what they drew until they
+        // say they changed (`still`): the window saying it changed says so
+        // for them too, as what they draw of it (an update ready, a pane
+        // opened) they do not follow.
         subscriptions.push(cx.observe_self(|this, cx| {
             this.chat.update(cx, |_, cx| cx.notify());
             this.sidebar.update(cx, |_, cx| cx.notify());
-            this.inspector.update(cx, |_, cx| cx.notify());
         }));
         let focus_handle = cx.focus_handle();
-        // A press on what takes no keys (the conversation's empty room, a
-        // chip, a label) gives them to the window's own box: they settle
-        // again, on the timeline while it shows, so its keys still work
-        // after the press.
         subscriptions.push(cx.on_focus(&focus_handle, window, |this, _, cx| this.settle_soon(cx)));
-        window.focus(&focus_handle);
+        window.focus(&focus_handle, cx);
         let mut this = Self {
             session,
             sidebar,
             chat,
             stage,
-            timeline,
-            media,
-            inspector,
-            formats,
-            collab,
             modal: None,
             modals_opened: 0,
             export: None,
@@ -303,10 +250,6 @@ impl Workspace {
             panel_open: false,
             panel_shown: Tween::at(0.0),
             panel_by_hand: false,
-            media_open: false,
-            media_shown: Tween::at(0.0),
-            picture_shown: Tween::at(1.0),
-            timeline_shown: Tween::at(1.0),
             sidebar_gives_way: false,
             title_menu: None,
             app_menu: None,
@@ -321,8 +264,6 @@ impl Workspace {
             activity_open: false,
             queued_here: HashSet::new(),
             flights: Vec::new(),
-            pending_clips: Vec::new(),
-            live_seen: HashSet::new(),
             grow: None,
             called_off: Vec::new(),
             going_back: None,
@@ -337,7 +278,6 @@ impl Workspace {
             working_in: None,
             revision_time: None,
             reel_reach: Tween::at(0.0),
-            mask_tool_seen: None,
             ages: editor_ui::motion::Redraw::default(),
             _subscriptions: subscriptions,
         };
@@ -354,6 +294,14 @@ impl Workspace {
 
     pub fn session(&self) -> &Entity<Session> {
         &self.session
+    }
+
+    /// Marks a folder that was no project yet so its media imports once kerfd
+    /// sends the first snapshot.
+    pub(crate) fn set_start_media(&mut self, folder: PathBuf) {
+        if self.start_media.is_none() {
+            self.start_media = Some(folder);
+        }
     }
 
     /// Whether Kerf works in conversation `id` now.
@@ -429,7 +377,7 @@ impl Workspace {
             0.0
         };
         let content_height = (window_height - layout::TOOLBAR - bars_height - update_foot).max(0.0);
-        // The conversation keeps a rail beside an open panel.
+        // The conversation keeps a rail beside an open preview panel.
         let rail = layout::RAIL
             .min((main_width * 0.45).max(layout::RAIL_LEAST))
             .min(main_width);
@@ -437,11 +385,6 @@ impl Workspace {
         let conversation_width = main_width - panel_width * panel;
         // How far the stage reaches over the conversation while changes are watched.
         let reach = REEL_REACH.min(conversation_width) * reach * panel;
-        // The chosen clip's inspector stands beside the picture when there is
-        // room, taking its side of the picture's row (`panel_layout`).
-        let inspecting = !session.selection.is_empty() && panel_width > layout::INSPECTOR * 2.2;
-        // The picture's shape, which splits the panel.
-        let aspect = editor_stage::stage::shown_aspect(session);
         // Where the title and ⋯ are, for their menus to open under them.
         let places = toolbar_places(leading, editor_ui::chrome::window_buttons_room(window));
         Regions {
@@ -457,8 +400,6 @@ impl Workspace {
             conversation_width,
             reach,
             leading,
-            inspecting,
-            aspect,
             places,
             title_left: main_left + places.title,
             // Where the panel's left edge is drawn, and where it comes to rest.
@@ -483,14 +424,13 @@ impl Workspace {
     }
 
     /// The main column, right of the sidebar: the toolbar, the bars under
-    /// it, and the conversation with the panel beside it. `shows` is how
-    /// much of the stage and of the timeline the panel draws.
+    /// it, and the conversation with the preview stage beside it.
     fn main_column(
         &self,
         regions: &Regions,
         bars: Vec<AnyElement>,
         update_foot: Option<AnyElement>,
-        shows: (f32, f32),
+        stage_shows: f32,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -520,7 +460,7 @@ impl Workspace {
                     )
                     .when(regions.panel > 0.001, |content| {
                         content.child(
-                            // The panel comes in from the right, its left edge
+                            // The preview stage comes in from the right, its left edge
                             // against the conversation's right.
                             div()
                                 .absolute()
@@ -533,7 +473,7 @@ impl Workspace {
                                 // Reaching over the conversation, the
                                 // words under it take no press.
                                 .occlude()
-                                .child(self.panel(regions, shows, window)),
+                                .child(self.panel(regions, stage_shows)),
                         )
                     }),
             )
@@ -591,16 +531,10 @@ impl Render for Workspace {
         // Where the picture will be once the panel has come to rest, for
         // what grows into it.
         let picture_home = self.picture_home(stage_drawn, &regions, cx);
-        // What a cut being built placed flies once the timeline draws it.
-        self.launch_clips(cx);
-        if !self.pending_clips.is_empty() {
-            window.request_animation_frame();
-        }
         let flights = self.flights_now(Some(picture_home), window, cx);
         // While the picture grows the stage is not drawn until its
-        // stand-in lands, and the timeline comes in after it; going back
-        // into its card, the stage is not drawn.
-        let shows = self.panel_shows();
+        // stand-in lands; going back into its card, the stage is not drawn.
+        let stage_shows = self.panel_shows();
 
         Self::actions(
             div().key_context(WORKSPACE).track_focus(&self.focus_handle),
@@ -613,7 +547,7 @@ impl Render for Workspace {
         .font(theme::ui_font(gpui::FontWeight::NORMAL))
         .text_color(theme::ink())
         .child(self.sidebar_slot(&regions))
-        .child(self.main_column(&regions, bars, update_foot, shows, window, cx))
+        .child(self.main_column(&regions, bars, update_foot, stage_shows, window, cx))
         .when_some(
             self.export.as_ref().map(|(export, _)| export.clone()),
             |root, export| root.child(export_popover(export)),
@@ -627,8 +561,8 @@ impl Render for Workspace {
         .when_some(self.app_menu.clone(), |root, (menu, from_account)| {
             root.child(self.app_menu_layer(menu, from_account, &regions, window))
         })
-        // What travels over the window: frames going home, clips
-        // flying to the timeline, the picture growing or going back.
+        // What travels over the window: frames going home, the picture
+        // growing or going back.
         .children(flights.into_iter().map(flown))
         .children(self.modal(window, cx))
         // Notices sit over the conversation, above what is open over the window.
@@ -654,9 +588,9 @@ pub fn points(value: Pixels) -> f32 {
 use editor_ui::theme::motion::REEL_REACH;
 
 /// `view` filling its place, drawn again only when it says it changed (or its place does):
-/// what it laid out and painted last is used again meanwhile. Playback and a drag on the
-/// timeline draw the window many times a second, and the conversation, the sidebar and the
-/// inspector, which lay out all they hold, change in few of them.
-fn still<V: Render>(view: &Entity<V>) -> AnyView {
+/// what it laid out and painted last is used again meanwhile. Playback draws the window
+/// many times a second, and the conversation and sidebar, which lay out all they hold,
+/// change in few of them.
+fn still<V: Render>(view: &Entity<V>) -> gpui::ViewElement<AnyView> {
     AnyView::from(view.clone()).cached(StyleRefinement::default().size_full())
 }

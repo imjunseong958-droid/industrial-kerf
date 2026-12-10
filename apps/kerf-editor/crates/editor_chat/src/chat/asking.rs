@@ -6,7 +6,7 @@
 use super::{ChatView, PLACEHOLDER};
 use editor_session::session::Focused;
 use editor_state::store::Connection;
-use gpui::{prelude::*, Context, SharedString, Window};
+use gpui::{Context, SharedString, Window};
 
 /// Placeholder while Kerf is actively working in this conversation, signaling
 /// that follow-ups send immediately to steer the turn by default.
@@ -153,37 +153,6 @@ pub fn access_reason(access: &str) -> Option<String> {
 }
 
 impl ChatView {
-    /// Opens the Ask popover over `anchor` (in the window: the chosen clip
-    /// on the timeline, else the timeline at the playhead), with the
-    /// playhead's time as its title; its request goes about the chosen
-    /// clip or the whole sequence ([`crate::ask::AskView`]). The window
-    /// calls it for Ask Kerf… (`ai.ask`, ⌘J). A second call while it is
-    /// open moves it.
-    pub fn open_ask(
-        &mut self,
-        anchor: gpui::Bounds<gpui::Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let session = self.session.clone();
-        let ask = cx.new(|cx| crate::ask::AskView::new(session, anchor, window, cx));
-        cx.subscribe(&ask, |this, ask, _: &gpui::DismissEvent, cx| {
-            if this.ask.as_ref() == Some(&ask) {
-                this.ask = None;
-                cx.notify();
-            }
-        })
-        .detach();
-        ask.read(cx).focus(window, cx);
-        self.ask = Some(ask);
-        cx.notify();
-    }
-
-    /// Whether the Ask popover is open.
-    pub fn asking(&self) -> bool {
-        self.ask.is_some()
-    }
-
     /// The request waiting for Kerf to finish, if one is.
     pub fn queued(&self) -> Option<&str> {
         self.queued.text()

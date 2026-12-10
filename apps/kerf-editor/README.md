@@ -75,8 +75,6 @@ beside itself, in the installed app on macOS, or in `target/debug` and `target/r
 - `--screenshot <file>` writes a PNG of the first window as the run quits (after
   `--quit-after-ms`, else half a second) on X11 and macOS; on Wayland and Windows it says
   it cannot, and the picture is taken from outside (below).
-- `--graph <media>` opens that shot's graph once the project has it, with
-  `--graph-node <id>` chosen in it.
 - `--serve-mcp --dir <project>` opens no window: it serves Kerf's tools over MCP on stdin
   and stdout, as `kerf-mcp` does. Claude Code and Codex, as the editor's chat providers, are
   given the editor to run this way where no `kerf-mcp` is found (`kerf-providers`'

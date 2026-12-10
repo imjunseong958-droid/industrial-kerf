@@ -164,13 +164,6 @@ impl ChatView {
                         column = column.child(self.proposal_named(proposal, named));
                     }
                 }
-                // What it asked to have made, a card each, under its answer.
-                if !turn.asks.is_empty() {
-                    let cards = self
-                        .makings
-                        .update(cx, |makings, cx| makings.cards_for(&turn.asks, cx));
-                    column = column.children(cards);
-                }
                 let again = troubled
                     .then(|| request_before(turns, index))
                     .flatten()

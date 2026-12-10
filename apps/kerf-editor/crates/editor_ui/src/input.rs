@@ -20,10 +20,11 @@ use gpui::{
     actions, div, fill, point, prelude::*, px, size, App, AvailableSpace, Bounds, ClipboardItem,
     ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ScrollWheelEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Rgba, ScrollEvent,
     SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
 };
 use std::ops::Range;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
@@ -182,10 +183,6 @@ pub fn key_bindings_for(mac: bool) -> Vec<KeyBinding> {
         KeyBinding::new("shift-right", SelectRight, context),
         KeyBinding::new("shift-up", SelectUp, context),
         KeyBinding::new("shift-down", SelectDown, context),
-        KeyBinding::new("secondary-a", SelectAll, context),
-        KeyBinding::new("secondary-v", Paste, context),
-        KeyBinding::new("secondary-c", Copy, context),
-        KeyBinding::new("secondary-x", Cut, context),
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
         KeyBinding::new("shift-home", SelectHome, context),
@@ -204,17 +201,20 @@ pub fn key_bindings_for(mac: bool) -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-backspace", DeleteWordLeft, context),
         KeyBinding::new("alt-delete", DeleteWordRight, context),
         KeyBinding::new("ctrl-delete", DeleteWordRight, context),
-        // The typing's own undo, before the project's (the registry's
-        // Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y).
-        KeyBinding::new("secondary-z", Undo, context),
-        KeyBinding::new("secondary-shift-z", Redo, context),
-        KeyBinding::new("secondary-y", Redo, context),
         KeyBinding::new("escape", Cancel, context),
         KeyBinding::new("tab", FocusNext, context),
         KeyBinding::new("shift-tab", FocusPrevious, context),
     ];
     if mac {
         bindings.extend([
+            KeyBinding::new("cmd-a", SelectAll, context),
+            KeyBinding::new("cmd-v", Paste, context),
+            KeyBinding::new("cmd-c", Copy, context),
+            KeyBinding::new("cmd-x", Cut, context),
+            // The typing's own undo, before the project's.
+            KeyBinding::new("cmd-z", Undo, context),
+            KeyBinding::new("cmd-shift-z", Redo, context),
+            KeyBinding::new("cmd-y", Redo, context),
             KeyBinding::new("cmd-left", Home, context),
             KeyBinding::new("cmd-right", End, context),
             KeyBinding::new("cmd-up", TextStart, context),
@@ -224,18 +224,28 @@ pub fn key_bindings_for(mac: bool) -> Vec<KeyBinding> {
             KeyBinding::new("shift-cmd-up", SelectTextStart, context),
             KeyBinding::new("shift-cmd-down", SelectTextEnd, context),
             KeyBinding::new("cmd-backspace", DeleteToLineStart, context),
+            // In code, Enter is a new line, and this is what sends it.
+            KeyBinding::new("cmd-enter", SubmitCode, Some(CODE)),
         ]);
     } else {
         bindings.extend([
+            KeyBinding::new("ctrl-a", SelectAll, context),
+            KeyBinding::new("ctrl-v", Paste, context),
+            KeyBinding::new("ctrl-c", Copy, context),
+            KeyBinding::new("ctrl-x", Cut, context),
+            // The typing's own undo, before the project's.
+            KeyBinding::new("ctrl-z", Undo, context),
+            KeyBinding::new("ctrl-shift-z", Redo, context),
+            KeyBinding::new("ctrl-y", Redo, context),
             KeyBinding::new("ctrl-home", TextStart, context),
             KeyBinding::new("ctrl-end", TextEnd, context),
             KeyBinding::new("shift-ctrl-home", SelectTextStart, context),
             KeyBinding::new("shift-ctrl-end", SelectTextEnd, context),
+            // In code, Enter is a new line, and this is what sends it.
+            KeyBinding::new("ctrl-enter", SubmitCode, Some(CODE)),
         ]);
     }
     bindings.extend([
-        // In code, Enter is a new line, and this is what sends it.
-        KeyBinding::new("secondary-enter", SubmitCode, Some(CODE)),
         // In code Tab types the indent Settings writes its JSON with;
         // Ctrl+Tab is the way out.
         KeyBinding::new("tab", Indent, Some(CODE)),
@@ -522,7 +532,7 @@ pub struct TextInput {
 /// Where the text was drawn last, to find the index under the pointer.
 #[derive(Clone)]
 struct Layout {
-    lines: Vec<WrappedLine>,
+    lines: Rc<Vec<WrappedLine>>,
     line_height: Pixels,
     /// The field's own bounds: what of the text shows.
     bounds: Bounds<Pixels>,
@@ -640,8 +650,8 @@ impl TextInput {
         self.set_text("", cx);
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        window.focus(&self.focus_handle);
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -971,7 +981,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         self.is_selecting = true;
         let offset = self.index_for_mouse_position(event.position);
         let unit = Unit::of_clicks(event.click_count);
@@ -1032,7 +1042,7 @@ impl TextInput {
         let Some(text) = cx.read_from_primary().and_then(|item| item.text()) else {
             return;
         };
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         let offset = self.index_for_mouse_position(event.position);
         self.move_to(offset, cx);
         let text = if self.multiline {
@@ -1057,7 +1067,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         let offset = self.index_for_mouse_position(event.position);
         let range = &self.selected_range;
         if range.is_empty() || offset < range.start || offset > range.end {
@@ -1146,12 +1156,7 @@ impl TextInput {
 
     /// A wheel over a field that scrolls moves its text, and goes no
     /// further while it can; at either end it goes on to what holds it.
-    fn on_scroll_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_scroll_wheel(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(layout) = self.layout.as_ref() else {
             return;
         };
@@ -1291,7 +1296,7 @@ impl TextInput {
     fn index_for_local(&self, layout: &Layout, local: Point<Pixels>) -> usize {
         let mut top = Pixels::ZERO;
         let mut start = 0;
-        for line in &layout.lines {
+        for line in layout.lines.iter() {
             let height = line.size(layout.line_height).height;
             if local.y < top + height {
                 let within = point(local.x, local.y - top);
@@ -1311,7 +1316,7 @@ impl TextInput {
         let shown = self.shown_offset(offset);
         let mut top = Pixels::ZERO;
         let mut start = 0;
-        for line in &layout.lines {
+        for line in layout.lines.iter() {
             let end = start + line.len();
             if shown <= end {
                 let at = line.position_for_index(shown - start, layout.line_height)?;
@@ -1582,7 +1587,7 @@ struct TextElement {
 }
 
 struct Prepaint {
-    lines: Vec<WrappedLine>,
+    lines: Rc<Vec<WrappedLine>>,
     quads: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     /// How far the text is scrolled up and sideways, and the height of
@@ -1590,14 +1595,6 @@ struct Prepaint {
     scroll: Pixels,
     scroll_x: Pixels,
     height: Pixels,
-}
-
-impl IntoElement for TextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 /// Where a field `visible` tall scrolled `scroll` up goes to show a line
@@ -1738,16 +1735,18 @@ impl Element for TextElement {
             if empty { None } else { marked.as_ref() },
         );
         let wrap = input.multiline.then_some(bounds.size.width);
-        let lines: Vec<WrappedLine> = window
-            .text_system()
-            .shape_text(text.into(), input.font_size(), &runs, wrap, None)
-            .map(|lines| lines.into_iter().collect())
-            .unwrap_or_default();
+        let lines = Rc::new(
+            window
+                .text_system()
+                .shape_text(text.into(), input.font_size(), &runs, wrap, None)
+                .map(|lines| lines.into_iter().collect::<Vec<WrappedLine>>())
+                .unwrap_or_default(),
+        );
         let height = lines.iter().fold(Pixels::ZERO, |sum, line| {
             sum + line.size(line_height).height
         });
         let layout = Layout {
-            lines: lines.clone(),
+            lines: Rc::clone(&lines),
             line_height,
             bounds,
             scroll: Pixels::ZERO,
@@ -1892,7 +1891,7 @@ impl Element for TextElement {
                 window.paint_quad(quad);
             }
             let mut top = bounds.origin.y - scroll;
-            for line in &prepaint.lines {
+            for line in prepaint.lines.iter() {
                 if let Err(error) = line.paint(
                     point(bounds.origin.x - scroll_x, top),
                     line_height,
@@ -1911,7 +1910,7 @@ impl Element for TextElement {
                 window.paint_quad(cursor);
             }
         });
-        let lines = std::mem::take(&mut prepaint.lines);
+        let lines = Rc::clone(&prepaint.lines);
         let height = prepaint.height;
         self.input.update(cx, |input, _cx| {
             input.scroll = scroll;
@@ -1984,7 +1983,7 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(TextElement {
                 input: cx.entity(),
                 color: theme::ink(),

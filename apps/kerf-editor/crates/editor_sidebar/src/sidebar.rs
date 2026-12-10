@@ -34,8 +34,7 @@ mod row;
 pub use account::{account_line, account_of};
 pub use ages::{parse_time, relative_time, relative_time_changes};
 pub use app_menu::{
-    app_menu_items, app_rows, sync_problem, sync_summary, AppDoes, AppMenuInput, AppRow,
-    ChooseKeymap, SignOut, SwitchBranch,
+    app_menu_items, app_rows, AppDoes, AppMenuInput, AppRow, ChooseKeymap, SignOut,
 };
 pub use conversation_files::{conversation_summary, folder_conversations, CONVERSATIONS};
 pub use edge::{is_second_press, EDGE_TIP};
@@ -282,9 +281,9 @@ impl SidebarView {
                     let shown = this.read_with(cx, |this, _| this.shown).unwrap_or(false);
                     if at_window && shown {
                         if modifiers.shift {
-                            window.focus_prev();
+                            window.focus_prev(cx);
                         } else {
-                            window.focus_next();
+                            window.focus_next(cx);
                         }
                         cx.stop_propagation();
                     }
@@ -388,7 +387,7 @@ impl Render for SidebarView {
         if let Some(back) = self.refocus.take()
             && self.menu_focus.is_focused(window)
         {
-            cx.defer_in(window, move |_, window, _| window.focus(&back));
+            cx.defer_in(window, move |_, window, cx| window.focus(&back, cx));
         }
         // A menu gone by a key still down holds the keys, unseen, until it
         // comes up; Enter and Space press nothing meanwhile.
@@ -414,8 +413,8 @@ impl Render for SidebarView {
             .border_r_1()
             .border_color(theme::line())
             .key_context(CONTEXT)
-            .on_action(cx.listener(|_, _: &FocusNext, window, _| window.focus_next()))
-            .on_action(cx.listener(|_, _: &FocusPrevious, window, _| window.focus_prev()))
+            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
             .children(key_down_after_choice)
             .child(Self::head(window, cx))
             .child(self.top_rows(new_chosen, cx))

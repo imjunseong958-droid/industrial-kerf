@@ -35,7 +35,7 @@ pub fn scroll_fade(handle: &ScrollHandle, ground: Rgba) -> impl IntoElement + us
         move |_, _, window, _| {
             let view = handle.bounds();
             let scrolled = -f32::from(handle.offset().y);
-            let most = f32::from(handle.max_offset().height);
+            let most = f32::from(handle.max_offset().y);
             let rows: Vec<(f32, f32)> = (0..handle.children_count())
                 .filter_map(|at| handle.bounds_for_item(at))
                 .map(|row| (f32::from(row.top()), f32::from(row.bottom())))

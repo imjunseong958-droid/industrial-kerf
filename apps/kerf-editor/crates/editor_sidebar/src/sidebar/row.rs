@@ -108,8 +108,8 @@ impl SidebarView {
         self.rename.update(cx, |field, cx| {
             field.set_text(title, cx);
             field.choose_all(cx);
+            field.focus(window, cx);
         });
-        self.rename.read(cx).focus(window);
         cx.notify();
     }
 

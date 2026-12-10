@@ -1,9 +1,8 @@
 //! The project window: its layout, toolbar and chrome, dialogs, menus and tips, and several windows at once.
 
-use crate::support::{bounds, rect, window};
-use gpui::{point, px, size, Action, Bounds, MenuItem, WindowBounds};
+use crate::support::{bounds, rect, window, TEST_OS};
+use gpui::{point, px, size, Bounds, MenuItem, WindowBounds};
 use jiff::tz::TimeZone;
-use kerf_bridge::event::CollabStatus;
 use kerf_bridge::{CommandName, CrashReport, CrashReports};
 use kerf_editor::app::{
     crash_notice_text, parse_window_size, path_with_tool_folders, titlebar, window_buttons_at,
@@ -11,19 +10,15 @@ use kerf_editor::app::{
 };
 use kerf_editor::chrome::lead_past;
 use kerf_editor::commands::{
-    recent_rows, HideApp, HideOtherApps, MenuBranches, MenuStates, NoOtherBranches, RecentRow,
-    ShowAllApps, Unavailable, NO_MASK_CLIP,
+    recent_rows, HideApp, HideOtherApps, MenuStates, RecentRow, ShowAllApps, Unavailable,
 };
-use kerf_editor::finish::NO_OTHER_BRANCHES;
 use kerf_editor::keymap::{
-    app_menu, app_menu_bindings, branch_menu, menus_with, menus_with_branches, menus_with_states,
-    recent_menu,
+    app_menu, app_menu_bindings, menus_with, menus_with_states, recent_menu,
 };
 use kerf_editor::model::{RenderJob, RenderQuality, RenderStatus};
 use kerf_editor::prefs::Prefs;
 use kerf_editor::settings::component_name;
-use kerf_editor::sidebar::{app_rows, sync_problem, AppDoes, AppMenuInput, AppRow, SwitchBranch};
-use kerf_editor::stage::{mask_tool_id, MaskTool};
+use kerf_editor::sidebar::{app_rows, AppDoes, AppMenuInput, AppRow};
 use kerf_editor::store::{Connection, Preview};
 use kerf_editor::theme::{layout, text};
 use kerf_editor::ui::{
@@ -31,12 +26,10 @@ use kerf_editor::ui::{
 };
 use kerf_editor::workspace::{
     app_menu_place, app_menu_room, bar_takes_error, edited_ago_changes_in, edited_ago_in,
-    first_line, frame_step, kept_in_bar, local_day, panel_heights, panel_layout, panes_opening,
-    picture_in, picture_within, readable_error, running_words, standing_problem, sync_failed,
-    sync_params, sync_question, timeline_split, title_tip, toolbar_places, StandingInput,
-    ToolbarPlaces,
+    first_line, frame_step, kept_in_bar, local_day, picture_in, picture_within, readable_error,
+    running_words, standing_problem, title_tip, toolbar_places, StandingInput, ToolbarPlaces,
 };
-use kerf_editor::{commands, keymap, sidebar, theme};
+use kerf_editor::{commands, keymap, theme};
 use proptest::prelude::*;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -141,50 +134,12 @@ const DISCONNECTED: &str = "Runtime is disconnected; reconnect to continue";
 
 // ---------------------------------------------------------------- the toolbar's red line
 
-fn standing_input<'a>(
-    connection: &'a Connection,
-    error: Option<&'a str>,
-    conflicted: bool,
-    sync_failure: Option<&'a str>,
-) -> StandingInput<'a> {
+fn standing_input<'a>(connection: &'a Connection, error: Option<&'a str>) -> StandingInput<'a> {
     StandingInput {
         has_project: true,
         connection,
         error,
-        conflicted,
-        sync_failure,
     }
-}
-
-#[test]
-fn the_red_line_says_a_failed_sync_after_its_bar_is_dismissed() {
-    let connected = Connection::Connected;
-    // The bar shows: the line says its first line.
-    let bar = sync_failed("could not reach origin");
-    assert_eq!(bar, "Sync failed: could not reach origin");
-    assert_eq!(
-        standing_problem(&standing_input(
-            &connected,
-            Some(&bar),
-            false,
-            Some("could not reach origin")
-        )),
-        Some("Sync failed: could not reach origin".into())
-    );
-    // Dismissed: the line still says it, until a later sync starts.
-    assert_eq!(
-        standing_problem(&standing_input(
-            &connected,
-            None,
-            false,
-            Some("could not reach origin")
-        )),
-        Some("Sync failed: could not reach origin".into())
-    );
-    assert_eq!(
-        standing_problem(&standing_input(&connected, None, false, None)),
-        None
-    );
 }
 
 #[test]
@@ -192,55 +147,23 @@ fn the_red_line_keeps_its_order() {
     let connected = Connection::Connected;
     let failed = Connection::Failed("gone".into());
     let connecting = Connection::Connecting;
-    let why = Some("no route");
     assert_eq!(
-        standing_problem(&standing_input(&failed, Some("an error"), true, why)),
+        standing_problem(&standing_input(&failed, Some("an error"))),
         Some("Offline".into())
     );
     assert_eq!(
-        standing_problem(&standing_input(&connecting, Some("an error"), true, why)),
+        standing_problem(&standing_input(&connecting, Some("an error"))),
         Some("Connecting…".into())
     );
     assert_eq!(
-        standing_problem(&standing_input(
-            &connected,
-            Some("an error\nmore"),
-            true,
-            why
-        )),
+        standing_problem(&standing_input(&connected, Some("an error\nmore"))),
         Some("an error".into())
     );
-    assert_eq!(
-        standing_problem(&standing_input(&connected, None, true, why)),
-        Some("A merge is unfinished; finish it with git".into())
-    );
-    assert_eq!(
-        standing_problem(&standing_input(&connected, None, false, why)),
-        Some("Sync failed: no route".into())
-    );
+    assert_eq!(standing_problem(&standing_input(&connected, None)), None);
     // No project: nothing stands in the way of one.
-    let mut none = standing_input(&failed, Some("an error"), true, why);
+    let mut none = standing_input(&failed, Some("an error"));
     none.has_project = false;
     assert_eq!(standing_problem(&none), None);
-}
-
-#[test]
-fn a_failed_sync_reads_as_a_person_does() {
-    assert_eq!(
-        sync_failed("error[git.fetch]: could not read from remote"),
-        "Sync failed: could not read from remote"
-    );
-    // A long failure (git's lines) is one line in the toolbar.
-    let connected = Connection::Connected;
-    assert_eq!(
-        standing_problem(&standing_input(
-            &connected,
-            None,
-            false,
-            Some("fatal: '/gone' does not appear to be a git repository\nfatal: Could not read")
-        )),
-        Some("Sync failed: fatal: '/gone' does not appear to be a git repository".into())
-    );
 }
 
 // ---------------------------------------------------------------- disconnected
@@ -263,49 +186,6 @@ fn runtime_is_disconnected_has_no_bar_while_kerfd_is_away() {
 }
 
 proptest! {
-
-    #[test]
-    fn the_panel_is_shared_out_whole(
-        height in 0.0f32..2000.0,
-        width in 1.0f32..3000.0,
-        aspect in 0.3f32..3.0,
-        picture in 0.0f32..=1.0,
-        timeline in 0.0f32..=1.0,
-        media in 0.0f32..=1.0,
-    ) {
-        let (picture_tall, band, lanes) =
-            panel_heights(height, width, aspect, (picture, timeline, media));
-        prop_assert!(picture_tall >= 0.0 && band >= 0.0 && lanes >= 0.0);
-        prop_assert!(picture_tall + band + lanes <= height.max(band) + 0.5);
-        if timeline == 0.0 {
-            prop_assert_eq!(lanes, 0.0);
-        }
-    }
-
-    #[test]
-    fn choosing_a_clip_moves_neither_the_transport_nor_the_lanes(
-        height in 0.0f32..2000.0,
-        // Wide enough for the inspector to stand beside the picture.
-        width in 660.0f32..3000.0,
-        aspect in 0.3f32..3.0,
-        picture in 0.0f32..=1.0,
-        timeline in 0.0f32..=1.0,
-        media in 0.0f32..=1.0,
-    ) {
-        let shown = (picture, timeline, media);
-        let none = panel_layout(width, height, aspect, shown, false);
-        let chosen = panel_layout(width, height, aspect, shown, true);
-        // The picture's row (the transport at its foot), the band and the
-        // lanes under it are where they were.
-        prop_assert_eq!(
-            (chosen.picture, chosen.band, chosen.timeline),
-            (none.picture, none.band, none.timeline)
-        );
-        // The inspector takes its side of the row from the stage.
-        prop_assert_eq!(none.stage_width, width);
-        prop_assert!((chosen.stage_width - (width - layout::INSPECTOR)).abs() < 1e-3);
-    }
-
     #[test]
     fn a_picture_placed_in_its_slot_keeps_its_shape(
         width in 200.0f32..2000.0, height in 200.0f32..1500.0, aspect in 0.4f32..2.5,
@@ -372,76 +252,6 @@ proptest! {
             prop_assert!((back * rate - own).abs() < 1e-6);
         }
     }
-
-    #[test]
-    fn the_panel_splits_by_the_pictures_shape(
-        height in 200f32..2000.0,
-        width in 200f32..2400.0,
-        aspect in 0.4f32..3.0,
-        band in prop::sample::select(vec![0.0f32, layout::MEDIA_BAND]),
-    ) {
-        let timeline = timeline_split(height, band, width, aspect);
-        let picture = height - band - timeline;
-        prop_assert!(timeline >= 0.0);
-        prop_assert!(picture >= -0.01, "the picture is never less than nothing");
-        // The transport is always under the picture.
-        prop_assert!(picture >= layout::TRANSPORT.min(height - band) - 0.01);
-        if aspect >= layout::WIDE {
-            // A wide picture never has more height than its width uses:
-            // the timeline has the rest.
-            let air = 64.0;
-            prop_assert!(picture - layout::TRANSPORT <= (width - air).max(0.0) / aspect + air + 0.01);
-        }
-        if band > 0.0 && height - band >= layout::MEDIA_BAND_TIMELINE_LEAST + layout::TRANSPORT {
-            // The band leaves the timeline (with the transport) its least.
-            prop_assert!(timeline + layout::TRANSPORT >= layout::MEDIA_BAND_TIMELINE_LEAST - 0.01);
-        }
-    }
-}
-
-#[test]
-fn a_vertical_picture_leaves_the_timeline_less_than_a_wide_one() {
-    // The panel of a 1600 × 1000 window with the sidebar out.
-    let (height, width) = (952.0, 864.0);
-    let wide = timeline_split(height, 0.0, width, 16.0 / 9.0);
-    let vertical = timeline_split(height, 0.0, width, 9.0 / 16.0);
-    // Under a wide picture 56% of the height, the transport counted in.
-    let wide_share = height * layout::TIMELINE_WIDE_SHARE;
-    assert!(
-        (wide + layout::TRANSPORT - wide_share).abs() < 0.5,
-        "{wide}"
-    );
-    let upright_share = height * layout::TIMELINE_UPRIGHT_SHARE;
-    assert!(
-        (vertical + layout::TRANSPORT - upright_share).abs() < 0.5,
-        "{vertical}"
-    );
-    assert!(vertical < wide);
-    // A wide picture in a narrow stage leaves the timeline what it cannot use.
-    let narrow = timeline_split(height, 0.0, 400.0, 16.0 / 9.0);
-    assert!(narrow > wide + 100.0, "{narrow}");
-}
-
-#[test]
-fn the_view_menu_has_the_mask_tools() {
-    let menus = menus_with("kerf", &[], None);
-    let view = menus
-        .iter()
-        .find(|menu| menu.name.as_ref() == "View")
-        .expect("a View menu");
-    let names: Vec<&str> = view
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            MenuItem::Action { name, .. } => Some(name.as_ref()),
-            _ => None,
-        })
-        .collect();
-    let tools = &names[names.len() - 3..];
-    assert_eq!(tools, ["Rectangle mask", "Ellipse mask", "Pen mask"]);
-    // A separator before them, after the registry's own.
-    let at = view.items.len() - 4;
-    assert!(matches!(view.items[at], MenuItem::Separator));
 }
 
 // ------------------------------------------------------------ the menu bar
@@ -503,7 +313,7 @@ fn the_application_menu_has_services_hide_hide_others_and_show_all() {
             binding
                 .keystrokes()
                 .iter()
-                .map(|keystroke| keystroke.unparse())
+                .map(|keystroke| keystroke.unparse(TEST_OS))
                 .collect::<Vec<_>>()
                 .join(" ")
         })
@@ -515,73 +325,13 @@ fn the_application_menu_has_services_hide_hide_others_and_show_all() {
     }
 }
 
-/// View's mask tool rows in the menu bar: their names and whether each is
-/// greyed (Unavailable).
-fn mask_rows(states: &MenuStates) -> Vec<(String, bool)> {
-    let menus = menus_with_states("kerf", &[], None, states);
-    let view = menus.iter().find(|menu| menu.name == "View").unwrap();
-    view.items
-        .iter()
-        .rev()
-        .take(3)
-        .rev()
-        .map(|item| match item {
-            MenuItem::Action { name, action, .. } => {
-                (name.to_string(), action.partial_eq(&Unavailable))
-            }
-            _ => panic!("a mask tool row"),
-        })
-        .collect()
-}
-
-#[test]
-fn the_menu_bars_mask_tools_are_ticked_while_out_and_greyed_with_no_clip_to_draw_on() {
-    let free = mask_rows(&MenuStates::default());
-    assert_eq!(
-        free,
-        [
-            ("Rectangle mask".to_owned(), false),
-            ("Ellipse mask".to_owned(), false),
-            ("Pen mask".to_owned(), false),
-        ]
-    );
-    let none = MenuStates {
-        unavailable: MaskTool::ALL
-            .map(|tool| mask_tool_id(tool).to_owned())
-            .into(),
-        checked: BTreeSet::new(),
-    };
-    assert!(mask_rows(&none).iter().all(|(_, greyed)| *greyed));
-    let pen = MenuStates {
-        unavailable: BTreeSet::new(),
-        checked: [mask_tool_id(MaskTool::Pen).to_owned()].into(),
-    };
-    assert_eq!(
-        mask_rows(&pen),
-        [
-            ("Rectangle mask".to_owned(), false),
-            ("Ellipse mask".to_owned(), false),
-            ("✓ Pen mask".to_owned(), false),
-        ]
-    );
-    // Each has an id of its own.
-    let ids: BTreeSet<&str> = MaskTool::ALL.map(mask_tool_id).into();
-    assert_eq!(ids.len(), 3);
-}
-
 // ------------------------------------------------------------ the app's menu
-
-/// The project's Git standing as a `collab` event's `status` says it.
-fn collab_status(status: Value) -> CollabStatus {
-    serde_json::from_value(status).unwrap()
-}
 
 fn kerf_menu_input<'a>(
     commands: &'a [commands::Command],
     menus: &'a [String],
     states: &'a Value,
     checked: &'a BTreeSet<String>,
-    collab: Option<&'a CollabStatus>,
     menu_bar: bool,
 ) -> AppMenuInput<'a> {
     AppMenuInput {
@@ -592,9 +342,6 @@ fn kerf_menu_input<'a>(
         states,
         checked,
         zoom: 0.0,
-        collab,
-        sync_failure: None,
-        revision: 7,
         menu_bar,
         recent: &[],
         current: None,
@@ -608,47 +355,6 @@ fn find_row<'a>(rows: &'a [AppRow], words: &str) -> &'a AppRow {
 }
 
 #[test]
-fn the_app_menus_mask_tools_are_ticked_while_out_and_greyed_with_why() {
-    let commands = commands::catalog("kerf");
-    let menus: Vec<String> = ["View".to_owned()].into();
-    let mut states = json!({});
-    for tool in MaskTool::ALL {
-        states[mask_tool_id(tool)] = json!(NO_MASK_CLIP);
-    }
-    let checked = BTreeSet::new();
-    // With the menu bar's menus repeated (Linux, Windows) and without.
-    for menu_bar in [true, false] {
-        let rows = app_rows(&kerf_menu_input(
-            &commands, &menus, &states, &checked, None, menu_bar,
-        ));
-        let mut views = vec![find_row(&rows, "View")];
-        if !menu_bar {
-            views.extend(rows.iter().filter(|row| row.words == "View").skip(1));
-        }
-        for view in views {
-            for tool in MaskTool::ALL {
-                let row = find_row(&view.rows, tool.label());
-                assert!(row.disabled, "{}", tool.label());
-                assert_eq!(row.tip.as_deref(), Some(NO_MASK_CLIP));
-                assert!(!row.checked);
-                assert_eq!(row.does, AppDoes::Mask(tool));
-            }
-        }
-    }
-    // A picture clip chosen, the Ellipse out.
-    let states = json!({});
-    let checked: BTreeSet<String> = [mask_tool_id(MaskTool::Ellipse).to_owned()].into();
-    let rows = app_rows(&kerf_menu_input(
-        &commands, &menus, &states, &checked, None, false,
-    ));
-    for view in rows.iter().filter(|row| row.words == "View") {
-        assert!(find_row(&view.rows, "Ellipse mask").checked);
-        assert!(!find_row(&view.rows, "Rectangle mask").checked);
-        assert!(!find_row(&view.rows, "Pen mask").disabled);
-    }
-}
-
-#[test]
 fn ask_kerf_is_greyed_with_why_where_the_app_menu_lists_it() {
     let commands = commands::catalog("kerf");
     let menus: Vec<String> = ["Clip".to_owned()].into();
@@ -659,7 +365,7 @@ fn ask_kerf_is_greyed_with_why_where_the_app_menu_lists_it() {
     let states = kerf_bridge::commands_states(&context);
     let checked = BTreeSet::new();
     let rows = app_rows(&kerf_menu_input(
-        &commands, &menus, &states, &checked, None, false,
+        &commands, &menus, &states, &checked, false,
     ));
     let clip = find_row(&rows, "Clip");
     let ask = clip
@@ -677,9 +383,7 @@ fn ask_kerf_is_greyed_with_why_where_the_app_menu_lists_it() {
     let busy = kerf_bridge::commands_states(&json!({
         "connected": true, "revision": 3, "agentBusy": true,
     }));
-    let rows = app_rows(&kerf_menu_input(
-        &commands, &menus, &busy, &checked, None, false,
-    ));
+    let rows = app_rows(&kerf_menu_input(&commands, &menus, &busy, &checked, false));
     let ask = find_row(&rows, "Clip")
         .rows
         .iter()
@@ -702,56 +406,6 @@ fn ask_kerf_is_greyed_with_why_where_the_app_menu_lists_it() {
         MenuItem::Action { name, action, .. }
             if name == "Ask Kerf…" && action.partial_eq(&Unavailable)
     )));
-}
-
-#[test]
-fn view_sync_says_why_the_last_sync_failed_until_one_succeeds() {
-    let status = collab_status(json!({
-        "repository": true, "branch": "main", "branches": ["main"],
-        "behind": 0, "ahead": 1, "conflicted": false,
-    }));
-    // Nothing went wrong: no warning.
-    assert_eq!(sync_problem(Some(&status), None), None);
-    assert_eq!(sync_problem(None, None), None);
-    let failed = Some("could not reach origin");
-    assert_eq!(
-        sync_problem(Some(&status), failed).as_deref(),
-        Some("Sync failed: could not reach origin")
-    );
-    // No standing heard yet: nothing to say it under.
-    assert_eq!(sync_problem(None, Some("no")), None);
-    // An unfinished merge is said first: no sync goes until it is finished.
-    let mut conflicted = status.clone();
-    conflicted.git.conflicted = true;
-    assert_eq!(
-        sync_problem(Some(&conflicted), failed).as_deref(),
-        Some("A merge is unfinished; finish it with git")
-    );
-    // In the Sync submenu, a greyed row under its summary.
-    let commands = commands::catalog("kerf");
-    let states = json!({});
-    let checked = BTreeSet::new();
-    let mut input = kerf_menu_input(&commands, &[], &states, &checked, Some(&status), true);
-    input.sync_failure = failed;
-    let rows = app_rows(&input);
-    let sync = find_row(&find_row(&rows, "View").rows, "Sync");
-    assert_eq!(sync.rows[1].words, "Sync failed: could not reach origin");
-    assert!(sync.rows[1].disabled);
-    assert_eq!(sync.rows[1].does, AppDoes::Nothing);
-    // Succeeded since: the window gives none, and the warning goes.
-    let rows = app_rows(&kerf_menu_input(
-        &commands,
-        &[],
-        &states,
-        &checked,
-        Some(&status),
-        true,
-    ));
-    let sync = find_row(&find_row(&rows, "View").rows, "Sync");
-    assert!(!sync
-        .rows
-        .iter()
-        .any(|row| row.words.starts_with("Sync failed")));
 }
 
 // ------------------------------------------------------------ tips
@@ -798,65 +452,6 @@ fn a_tip_of_several_lines_goes_over_its_control_where_under_would_run_off() {
     // With room under it, it stays under.
     let at = tip_origin(tile, tip, window);
     assert!(f32::from(at.y) >= 520.0);
-}
-
-fn actions(menu: &gpui::Menu) -> Vec<(String, Box<dyn Action>)> {
-    menu.items
-        .iter()
-        .filter_map(|item| match item {
-            gpui::MenuItem::Action { name, action, .. } => {
-                Some((name.to_string(), action.boxed_clone()))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn switch_branch_in_the_menu_bar_is_a_submenu_of_the_other_branches() {
-    let branches = MenuBranches {
-        others: vec!["trailer".into(), "colour".into()],
-        blocked: false,
-    };
-    let menus = menus_with_branches("kerf", &[], None, &MenuStates::default(), &branches);
-    let collaborate = menus
-        .iter()
-        .find(|menu| menu.name == "Collaborate")
-        .expect("a Collaborate menu");
-    let switch = collaborate
-        .items
-        .iter()
-        .find_map(|item| match item {
-            gpui::MenuItem::Submenu(menu) if menu.name == "Switch Branch" => Some(menu),
-            _ => None,
-        })
-        .expect("Switch Branch is a submenu");
-    let rows = actions(switch);
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].0, "trailer");
-    assert!(rows[0].1.partial_eq(&SwitchBranch {
-        name: "trailer".into()
-    }));
-    assert!(rows[1].1.partial_eq(&SwitchBranch {
-        name: "colour".into()
-    }));
-    // No row of Collaborate runs Switch Branch with no branch named.
-    assert!(!actions(collaborate)
-        .iter()
-        .any(|(_, action)| action.partial_eq(&commands::RunCommand::new("collab.switchBranch"))));
-    // With none, it says so, greyed (nothing carries it out).
-    let alone = branch_menu(&MenuBranches::default());
-    let rows = actions(&alone);
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, NO_OTHER_BRANCHES);
-    assert_eq!(rows[0].0, "No Other Branches");
-    assert!(rows[0].1.partial_eq(&NoOtherBranches));
-    // Held back (a sync cannot run now), each branch is greyed.
-    let held = branch_menu(&MenuBranches {
-        others: vec!["trailer".into()],
-        blocked: true,
-    });
-    assert!(actions(&held)[0].1.partial_eq(&Unavailable));
 }
 
 // ---------------------------------------------------------------- startup
@@ -1054,50 +649,6 @@ proptest::proptest! {
     }
 }
 
-// ------------------------------------------------------------ the panes
-
-#[test]
-fn a_pane_asked_for_with_the_panel_closed_comes_in_alone() {
-    // Closed: only what is asked for.
-    assert_eq!(
-        panes_opening(false, (true, true), (false, true)),
-        (false, true)
-    );
-    assert_eq!(
-        panes_opening(false, (true, true), (true, false)),
-        (true, false)
-    );
-    // Open: it joins what shows.
-    assert_eq!(
-        panes_opening(true, (false, true), (true, false)),
-        (true, true)
-    );
-    // The panel's button asks for neither in particular: both.
-    assert_eq!(
-        panes_opening(false, (false, false), (false, false)),
-        (true, true)
-    );
-}
-
-proptest! {
-    #[test]
-    fn the_panel_always_shows_what_was_asked_and_something(
-        open in any::<bool>(),
-        shown in any::<(bool, bool)>(),
-        asked in any::<(bool, bool)>(),
-    ) {
-        let (picture, timeline) = panes_opening(open, shown, asked);
-        prop_assert!(picture || timeline);
-        prop_assert!(picture || !asked.0);
-        prop_assert!(timeline || !asked.1);
-        if !open && asked != (false, false) {
-            prop_assert_eq!((picture, timeline), asked);
-        }
-        // Asking again changes nothing.
-        prop_assert_eq!(panes_opening(true, (picture, timeline), asked), (picture, timeline));
-    }
-}
-
 // ------------------------------------------------------------ the app's menu
 
 fn premiere_menu_input<'a>(
@@ -1105,7 +656,6 @@ fn premiere_menu_input<'a>(
     menus: &'a [String],
     states: &'a Value,
     checked: &'a BTreeSet<String>,
-    collab: Option<&'a CollabStatus>,
     menu_bar: bool,
 ) -> AppMenuInput<'a> {
     AppMenuInput {
@@ -1116,9 +666,6 @@ fn premiere_menu_input<'a>(
         states,
         checked,
         zoom: 0.5,
-        collab,
-        sync_failure: None,
-        revision: 22,
         menu_bar,
         recent: &[],
         current: None,
@@ -1137,18 +684,15 @@ fn find<'a>(rows: &'a [AppRow], words: &str) -> &'a AppRow {
 }
 
 #[test]
-fn the_app_menus_view_holds_the_panes_the_tools_the_zoom_the_keyboard_and_the_sync() {
+fn the_app_menus_view_holds_the_panes_the_zoom_and_the_keyboard() {
     let commands = commands::catalog("premiere");
-    let states = json!({"view.timeline": null, "view.picture": null});
-    let checked: BTreeSet<String> = ["view.sidebar", "view.followKerf"]
-        .map(str::to_owned)
-        .into();
+    let states = json!({"view.picture": null});
+    let checked: BTreeSet<String> = ["view.sidebar", "view.safeZones"].map(str::to_owned).into();
     let rows = app_rows(&premiere_menu_input(
         &commands,
         &[],
         &states,
         &checked,
-        None,
         true,
     ));
     let view = find(&rows, "View");
@@ -1157,27 +701,17 @@ fn the_app_menus_view_holds_the_panes_the_tools_the_zoom_the_keyboard_and_the_sy
         words,
         [
             "Sidebar",
-            "Picture",
-            "Timeline",
-            "Follow Kerf",
-            "Rectangle mask",
-            "Ellipse mask",
-            "Pen mask",
+            "Preview",
             "Safe Zones",
             "Viewer Zoom",
-            "Keyboard",
-            "Sync"
+            "Keyboard"
         ]
     );
     // The switches on are ticked, with their keys.
     assert!(find(&view.rows, "Sidebar").checked);
-    assert!(!find(&view.rows, "Picture").checked);
-    assert!(find(&view.rows, "Follow Kerf").checked);
+    assert!(!find(&view.rows, "Preview").checked);
+    assert!(find(&view.rows, "Safe Zones").checked);
     assert!(find(&view.rows, "Sidebar").key.is_some());
-    assert_eq!(
-        find(&view.rows, "Pen mask").does,
-        AppDoes::Mask(kerf_editor::stage::MaskTool::Pen)
-    );
     // The zoom in use and the keymap in use are ticked.
     let zoom = find(&view.rows, "Viewer Zoom");
     let ticked: Vec<&str> = zoom
@@ -1210,7 +744,7 @@ fn without_a_menu_bar_the_registrys_menus_are_in_the_app_menu() {
     let states = json!({"edit.undo": "Nothing to undo"});
     let checked = BTreeSet::new();
     let rows = app_rows(&premiere_menu_input(
-        &commands, &menus, &states, &checked, None, false,
+        &commands, &menus, &states, &checked, false,
     ));
     let file = find(&rows, "File");
     assert!(file.separated);
@@ -1236,59 +770,6 @@ fn without_a_menu_bar_the_registrys_menus_are_in_the_app_menu() {
 }
 
 #[test]
-fn the_sync_says_how_it_stands_and_switches_branches() {
-    assert_eq!(
-        sidebar::sync_summary(None, 4),
-        "Revision 4 · not shared yet"
-    );
-    let status = collab_status(json!({
-        "repository": true, "branch": "main", "branches": ["main", "trailer"],
-        "behind": 1, "ahead": 2, "conflicted": false, "live": true,
-    }));
-    assert_eq!(
-        sidebar::sync_summary(Some(&status), 22),
-        "Revision 22 · 1 commit to pull · 2 commits to push"
-    );
-    let commands = commands::catalog("kerf");
-    let states = json!({});
-    let checked: BTreeSet<String> = ["collab.live".to_owned()].into();
-    let rows = app_rows(&premiere_menu_input(
-        &commands,
-        &[],
-        &states,
-        &checked,
-        Some(&status),
-        true,
-    ));
-    let sync = find(&find(&rows, "View").rows, "Sync");
-    assert!(sync.rows[0].disabled);
-    assert_eq!(find(&sync.rows, "main").does, AppDoes::Nothing);
-    assert!(find(&sync.rows, "main").checked);
-    assert_eq!(
-        find(&sync.rows, "trailer").does,
-        AppDoes::Branch("trailer".into())
-    );
-    let live = sync
-        .rows
-        .iter()
-        .find(|row| row.does == AppDoes::Command("collab.live".into()))
-        .unwrap();
-    assert!(live.checked);
-    // No repository yet: only Publish.
-    let none = app_rows(&premiere_menu_input(
-        &commands,
-        &[],
-        &states,
-        &checked,
-        None,
-        true,
-    ));
-    let sync = find(&find(&none, "View").rows, "Sync");
-    assert_eq!(sync.rows.len(), 2);
-    assert_eq!(sync.rows[1].does, AppDoes::Command("collab.publish".into()));
-}
-
-#[test]
 fn every_row_of_the_app_menu_does_something_or_says_how_things_stand() {
     let commands = commands::catalog("kerf");
     let menus: Vec<String> = kerf_bridge::commands_catalog("kerf")["menus"]
@@ -1300,7 +781,7 @@ fn every_row_of_the_app_menu_does_something_or_says_how_things_stand() {
         .collect();
     let states = json!({});
     let checked = BTreeSet::new();
-    let mut input = premiere_menu_input(&commands, &menus, &states, &checked, None, false);
+    let mut input = premiere_menu_input(&commands, &menus, &states, &checked, false);
     input.signed_in = true;
     let rows = app_rows(&input);
     fn walk(rows: &[AppRow]) {
@@ -1358,7 +839,12 @@ fn the_menu_bar_greys_what_cannot_run_and_ticks_what_is_on() {
             .unwrap()
             .checkable
     };
-    assert!(checkable("view.safeZones") && checkable("tool.razor") && checkable("window.project"));
+    assert!(
+        checkable("view.safeZones")
+            && checkable("view.sidebar")
+            && checkable("view.picture")
+            && checkable("playback.loop")
+    );
     assert!(!checkable("edit.undo"));
 }
 
@@ -1428,26 +914,6 @@ fn the_toolbar_says_what_renders_queued_exports_too() {
     );
 }
 
-#[test]
-fn the_sync_asks_for_the_words_it_needs() {
-    let commit = sync_question("collab.commit", "main", "Harbour").unwrap();
-    assert_eq!(commit.title, "Commit");
-    assert_eq!(
-        sync_params("collab.commit", " Trim the sea "),
-        json!({"message": "Trim the sea"})
-    );
-    let request = sync_question("collab.pullRequest", "sea-trim_v2", "Harbour").unwrap();
-    assert_eq!(request.text, "Sea trim v2");
-    assert!(request.detail.contains("sea-trim_v2"));
-    let publish = sync_question("collab.publish", "", "Harbour test").unwrap();
-    assert_eq!(publish.text, "Harbour-test");
-    assert_eq!(
-        sync_params("collab.publish", "Harbour-test"),
-        json!({"github": {"name": "Harbour-test", "private": true}})
-    );
-    assert!(sync_question("collab.sync", "", "").is_none());
-}
-
 // ------------------------------------------------------------ the app's menu in a short window
 
 #[test]
@@ -1488,55 +954,6 @@ proptest! {
             prop_assert!(down + tall <= room + 1e-3);
         }
     }
-}
-
-#[test]
-fn switch_branch_in_the_app_menu_offers_the_other_branches() {
-    let commands = commands::catalog("kerf");
-    let menus = vec!["Collaborate".to_owned()];
-    let status = collab_status(json!({
-        "repository": true, "branch": "main", "branches": ["main", "trailer", "colour"],
-        "behind": 0, "ahead": 0, "conflicted": false, "live": false,
-    }));
-    let states = json!({});
-    let checked = BTreeSet::new();
-    let rows = app_rows(&premiere_menu_input(
-        &commands,
-        &menus,
-        &states,
-        &checked,
-        Some(&status),
-        false,
-    ));
-    let switch = find(&find(&rows, "Collaborate").rows, "Switch Branch");
-    // It asks for nothing itself: its rows are the branches it goes to.
-    assert_eq!(switch.does, AppDoes::Nothing);
-    let to: Vec<&AppDoes> = switch.rows.iter().map(|row| &row.does).collect();
-    assert_eq!(
-        to,
-        [
-            &AppDoes::Branch("trailer".into()),
-            &AppDoes::Branch("colour".into())
-        ]
-    );
-    // With none to go to it says so; and it is greyed with why while the
-    // registry says it cannot run.
-    let alone = collab_status(json!({"repository": true, "branch": "main", "branches": ["main"]}));
-    let states = json!({"collab.switchBranch": "There are no other branches"});
-    let rows = app_rows(&premiere_menu_input(
-        &commands,
-        &menus,
-        &states,
-        &checked,
-        Some(&alone),
-        false,
-    ));
-    let switch = find(&find(&rows, "Collaborate").rows, "Switch Branch");
-    assert!(switch.disabled);
-    assert_eq!(switch.tip.as_deref(), Some("There are no other branches"));
-    assert_eq!(switch.rows.len(), 1);
-    assert_eq!(switch.rows[0].words, "No Other Branches");
-    assert!(switch.rows[0].disabled);
 }
 
 // ---------------------------------------------------------------- the window

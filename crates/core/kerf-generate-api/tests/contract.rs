@@ -269,10 +269,17 @@ mod posterior_v2 {
 
     /// A training file of two 4×2 frames, frame 1 held out from frame 0.
     fn file() -> (Vec<u8>, Value) {
-        let radiance: Vec<f32> = (0..24).map(|i| i as f32 / 8.0).collect();
+        let source: Vec<i32> = [vec![-1; 8], vec![0, 0, -1, 0, 0, -1, 0, 0]].concat();
+        // Both frames' light, dark where frame 1 has no observation: its light is what it
+        // observes.
+        let radiance: Vec<f32> = (0..24)
+            .map(|i| match source[8 + i / 3] < 0 {
+                true => 0.0,
+                false => i as f32 / 8.0,
+            })
+            .collect();
         let depth: Vec<f32> = (0..16).map(|i| 1.0 + i as f32 / 4.0).collect();
         let ids: Vec<u32> = (0..16).map(|i| if i % 2 == 0 { 7 } else { 0 }).collect();
-        let source: Vec<i32> = [vec![-1; 8], vec![0, 0, -1, 0, 0, -1, 0, 0]].concat();
         let mask: Vec<u8> = [vec![255; 8], vec![255, 255, 255, 255, 255, 0, 255, 255]].concat();
         let target: Vec<f32> = (0..48).map(|i| i as f32 / 16.0).collect();
         let radiance_bytes = halves(radiance.iter().copied().chain(radiance.iter().copied()));
@@ -355,6 +362,8 @@ mod posterior_v2 {
         precision: Vec<f32>,
         alpha: Vec<f32>,
         footage: Vec<f32>,
+        /// `direct_radiance`: of the held-out frame, what it observes.
+        light: Vec<f32>,
         target: Vec<f32>,
     }
 
@@ -362,7 +371,8 @@ mod posterior_v2 {
 
     impl Holdout {
         /// Frame 1 observed from frames 0 and 2 at six pixels, with its pixel 6, which has no
-        /// observation, hidden as well; where it has none, it has no footage, alpha or precision.
+        /// observation, hidden as well; where it has none, it has no light, footage, alpha or
+        /// precision.
         fn held_out() -> Self {
             let mut source = vec![-1i32; 3 * PIXELS];
             source[PIXELS..2 * PIXELS].copy_from_slice(&[0, 2, 0, 2, -1, 0, -1, 2]);
@@ -375,7 +385,7 @@ mod posterior_v2 {
             let alpha = (0..3 * PIXELS)
                 .map(|at| if carries(at) { 1.0 } else { 0.0 })
                 .collect();
-            let footage = (0..3 * PIXELS * 3)
+            let footage: Vec<f32> = (0..3 * PIXELS * 3)
                 .map(|at| {
                     if carries(at / 3) {
                         0.25 * (at % 4 + 1) as f32
@@ -393,6 +403,7 @@ mod posterior_v2 {
                 mask_channels: 1,
                 precision,
                 alpha,
+                light: footage.clone(),
                 footage,
                 target: (0..3 * PIXELS * 3).map(|at| at as f32 / 16.0).collect(),
             }
@@ -441,6 +452,7 @@ mod posterior_v2 {
                 .collect();
             let alpha = halves(self.alpha.iter().copied());
             let footage = halves(self.footage.iter().copied());
+            let light = halves(self.light.iter().copied());
             let target = halves(self.target.iter().copied());
             let tensor = |name, dtype, channels, data| TensorOut {
                 name,
@@ -454,6 +466,7 @@ mod posterior_v2 {
                 Continuity::Continuous,
                 manifest,
                 &[
+                    tensor("direct_radiance", Dtype::F16, 3, &light),
                     tensor("footage_rgb", Dtype::F16, 3, &footage),
                     tensor("footage_alpha", Dtype::F16, 1, &alpha),
                     tensor("precision", Dtype::F32, 1, &precision),
@@ -493,6 +506,7 @@ mod posterior_v2 {
                         it.alpha[pixel] = 1.0;
                         for channel in pixel * 3..pixel * 3 + 3 {
                             it.footage[channel] = it.target[channel];
+                            it.light[channel] = 0.0;
                         }
                     }
                 }),
@@ -511,6 +525,32 @@ mod posterior_v2 {
             (
                 "unobserved_with_footage",
                 held_out().changed(|it| it.footage[(PIXELS + 4) * 3] = 0.5),
+                None,
+            ),
+            (
+                "unobserved_with_light",
+                held_out().changed(|it| it.light[(PIXELS + 4) * 3 + 1] = 0.5),
+                None,
+            ),
+            (
+                "hidden_with_light",
+                held_out().changed(|it| it.light[(PIXELS + 6) * 3] = 0.25),
+                None,
+            ),
+            (
+                "labelled_unobserved_but_its_light_is_the_target",
+                held_out().changed(|it| {
+                    for pixel in PIXELS..2 * PIXELS {
+                        it.source[pixel] = -1;
+                        it.mask[pixel] = 255;
+                        it.precision[pixel] = 0.0;
+                        it.alpha[pixel] = 0.0;
+                        for channel in pixel * 3..pixel * 3 + 3 {
+                            it.footage[channel] = 0.0;
+                            it.light[channel] = it.target[channel];
+                        }
+                    }
+                }),
                 None,
             ),
             (

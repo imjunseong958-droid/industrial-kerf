@@ -40,14 +40,6 @@ pub fn cut_line(words: impl Into<SharedString>) -> CutLine {
 /// See [`cut_line`].
 pub struct CutLine(SharedString);
 
-impl IntoElement for CutLine {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// The type of what holds a [`CutLine`]: its size, its line's height and
 /// the run of its words.
 fn cut_line_type(words: &str, window: &Window) -> (Pixels, Pixels, TextRun, gpui::Font) {
@@ -112,11 +104,17 @@ impl gpui::Element for CutLine {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let (font_size, line_height, run, font) = cut_line_type(&self.0, window);
-        let mut runs = vec![run];
-        let words = cx
+        let runs = [run];
+        let (words, runs) = cx
             .text_system()
             .line_wrapper(font, font_size)
-            .truncate_line(self.0.clone(), bounds.size.width, "…", &mut runs);
+            .truncate_line(
+                self.0.clone(),
+                bounds.size.width,
+                "…",
+                &runs,
+                gpui::TruncateFrom::End,
+            );
         let shaped = window
             .text_system()
             .shape_line(words, font_size, &runs, None);
@@ -145,6 +143,8 @@ impl gpui::Element for CutLine {
         if let Err(error) = shaped.paint(
             point(bounds.origin.x + left, bounds.origin.y),
             *line_height,
+            gpui::TextAlign::Left,
+            None,
             window,
             cx,
         ) {
