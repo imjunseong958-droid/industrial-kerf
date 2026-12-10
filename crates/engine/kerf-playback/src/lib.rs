@@ -211,6 +211,9 @@ struct ControlState {
     next_request_id: u64,
     visible_epoch: u64,
     latest_seek: Option<SeekRequest>,
+    /// The last open asked for that the worker has not come to yet: a seek asked for after
+    /// it is of the program it opens, and waits for it.
+    pending_open: Option<u64>,
     /// Bumped on every open and exact seek, and on the first scrub of a run,
     /// so an in-flight GOP decode can stop. The scrubs that follow in a run
     /// leave it be: each rough picture takes longer to decode than the
@@ -234,6 +237,7 @@ impl ControlState {
             next_request_id: 1,
             visible_epoch: 0,
             latest_seek: None,
+            pending_open: None,
             epoch: Arc::new(AtomicU64::new(0)),
             scrubbing: false,
             playing: false,
@@ -288,6 +292,7 @@ impl PlaybackHandle {
             // Publish the boundary when the command is accepted so events
             // from an earlier open cannot escape while this one is queued.
             control.visible_epoch = control.visible_epoch.max(request_id);
+            control.pending_open = Some(request_id);
         }
         result
     }
@@ -793,12 +798,24 @@ impl Worker {
             .shutdown
     }
 
+    /// The seek that waits, unless it was asked for after an open the worker has not come
+    /// to: served now, by a wake left from before that open, it would show the program
+    /// being replaced, and the one opened would be left where it opens.
     fn take_seek_request(&mut self) -> Option<SeekRequest> {
-        self.control
+        let mut control = self
+            .control
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .latest_seek
-            .take()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let after_open = control.pending_open.is_some_and(|open| {
+            control
+                .latest_seek
+                .as_ref()
+                .is_some_and(|request| request.request_id > open)
+        });
+        if after_open {
+            return None;
+        }
+        control.latest_seek.take()
     }
 
     fn take_seek_request_before(&mut self, request_id: u64) -> Option<SeekRequest> {
@@ -825,6 +842,9 @@ impl Worker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         control.visible_epoch = control.visible_epoch.max(request_id);
+        if control.pending_open == Some(request_id) {
+            control.pending_open = None;
+        }
     }
 
     fn handle_command(&mut self, command: WorkerCommand) -> bool {

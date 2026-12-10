@@ -403,7 +403,7 @@ impl Player {
                 live(PreviewStatus::Ready, None)
             }),
         );
-        self.open(project, composited, pass, tx, shared);
+        self.open(project, composited, pass, !plan.unavailable(), tx, shared);
         true
     }
 
@@ -414,6 +414,7 @@ impl Player {
         project: Project,
         composited: bool,
         pass: kerf_model::Pass,
+        playable: bool,
         tx: &Outbox,
         shared: &Shared,
     ) {
@@ -431,11 +432,12 @@ impl Player {
         });
         // A session that plays a program shown the same way takes this one in its place: its
         // worker, its sound and what draws for it stay, and nothing it showed of the program
-        // before is shown after (`PlaybackHandle::open`). Anything else is a new session.
+        // before is shown after (`PlaybackHandle::open`). Anything else is a new session, and
+        // so is a program that may not play: a new session says so as it is opened.
         let kept = self
             .session
             .take()
-            .filter(|_| opened.is_some() && self.opened == opened);
+            .filter(|_| playable && opened.is_some() && self.opened == opened);
         let session = match kept {
             Some(session) => session
                 .handle()

@@ -1674,6 +1674,16 @@ mod tests {
         assert_eq!(summary.targets.tracks, vec!["V9"]);
         assert_eq!(summary.error.as_deref(), Some("the last thing said"));
         assert!(summary.truncated);
+        // A result within the bound is read whole, whatever lies beside its lists.
+        let tracks: Vec<Value> = (0..30)
+            .map(|index| json!({"trackId": format!("t{index}"), "detail": {"n": [1, 2, 3]}}))
+            .collect();
+        let summary = summarize_tool_result(&json!({
+            "result": {"a": tracks, "last": {"clipId": "c9"}, "status": "ok"},
+        }));
+        assert!(!summary.truncated);
+        assert_eq!(summary.targets.tracks.len(), 8);
+        assert_eq!(summary.targets.clips, vec!["c9"]);
 
         let summary = summarize_tool_result(&json!({
             "revision": 9,
