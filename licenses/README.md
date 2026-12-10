@@ -6,37 +6,8 @@ the root; noncommercial use only).
 Required Notice: Copyright (c) 2026 LIM JUN SEONG (https://github.com/imjunseong958-droid/industrial-kerf)
 
 This folder holds the licenses and notices of what Kerf carries from elsewhere:
-code from ArtCraft's EffectCraft and FilmCraft, and the fonts its text engine
-bundles. `NOTICE` gathers their notices.
-
-## EffectCraft and FilmCraft
-
-Kerf copied this code from
-[storytold/effectcraft](https://github.com/storytold/effectcraft) at
-`9581b53c3f8945683252af0eb5fac79e0e43aed4` (Release 0.16.0) and
-[storytold/filmcraft](https://github.com/storytold/filmcraft) at
-`0f9966189daf46dcdc4bcb1fb73441bac80076be`. It is developed here from then
-on, and Kerf does not follow upstream.
-
-| Where | What it carries |
-|---|---|
-| `crates/compute/kerf-raster` | EffectCraft's raster images, blurs, the feature tracker, and optical flow |
-| `crates/compute/kerf-track/src/planar.rs` | EffectCraft's homography fit and RANSAC |
-| `crates/compute/kerf-track/src/roto.rs` and `roto/` | EffectCraft's graph cut, colour models, and matte propagation |
-| `crates/compute/kerf-track/src/camera.rs` and `camera/` | EffectCraft's camera tracker (`track/src/camtrack`): its linear algebra, two-view geometry, bundle adjustment, and solve, with no lens distortion, zoom, or stored tracks |
-| `crates/compute/kerf-scopes` | FilmCraft's scope summaries, reduced to what an agent reads |
-| `crates/core/kerf-color` | FilmCraft's color science |
-| `crates/core/kerf-geom` | FilmCraft's and EffectCraft's 2D geometry |
-| `crates/core/kerf-text` | FilmCraft's text engine |
-| `crates/compute/kerf-draw` | FilmCraft's renderer, in Kerf's terms |
-| `crates/core/kerf-text/testdata` | Nothing carried: the small variable font the tests set axes on is Kerf's own, written by the script beside it |
-| `crates/engine/kerf-compose/src/draw/focus.rs` | EffectCraft's circle of confusion and progressive blur for depth of field (`render/three_d/bokeh.rs`) |
-| `crates/compute/kerf-motion/src/outline.rs` | EffectCraft's path offsetting and how it uses the sweep (`crates/path`), on polygons rather than curves |
-| `crates/compute/kerf-gpu/src/picture.wgsl` | FilmCraft's blend modes and dissolve pattern in WGSL |
-
-That code is MIT OR Apache-2.0, at your option: `LICENSE-MIT-ArtCraft` and
-`LICENSE-APACHE-2.0`. The ArtCraft name, wordmark, and logos are trademarks
-outside that license and are not carried.
+the fonts its text engine bundles, and what packaged releases ship beside FFmpeg.
+`NOTICE` gathers their notices.
 
 ## Fonts
 
