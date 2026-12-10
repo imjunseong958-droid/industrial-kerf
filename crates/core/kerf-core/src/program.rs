@@ -21,10 +21,6 @@ use kerf_model::{
 };
 use std::collections::HashMap;
 
-mod sound;
-
-pub use sound::{program_sound, LiveBus, ProgramSound, SoundCut};
-
 /// Output audio sample rate.
 pub const SAMPLE_RATE: u32 = 48_000;
 
@@ -661,16 +657,6 @@ impl Crossfade {
             _ => None,
         }
     }
-
-    fn reveal(self) -> (Reveal, Time, Time) {
-        (
-            Reveal::Crossfade {
-                equal_power: self.equal_power,
-            },
-            self.start,
-            self.end,
-        )
-    }
 }
 
 /// The filters that make one audio clip's sound, as a render mixes it,
@@ -769,25 +755,6 @@ pub fn sound_filters(
     ));
     filters.push("asetpts=PTS-STARTPTS".into());
     Ok(filters.join(","))
-}
-
-/// The filters that start a sound `delay` samples into a stream `total`
-/// long: how playback places a nested clip's sound inside its holder
-/// (`sound`). A render lays a track's sounds end to end instead
-/// ([`Graph::lanes`]).
-fn place(delay: i64, total: Time) -> String {
-    // `adelay` leaves the silence it adds before its first input frame
-    // untimed, and times what follows from there, which `atrim` misreads
-    // as the stream's end: count the samples instead.
-    let delay = if delay > 0 {
-        format!("adelay=delays={delay}S:all=1,asetpts=N/SR/TB,")
-    } else {
-        String::new()
-    };
-    format!(
-        "{delay}apad,atrim=duration={},asetpts=PTS-STARTPTS",
-        secs(total)
-    )
 }
 
 /// The filters a clip's sound effects lower to, in order. A render and

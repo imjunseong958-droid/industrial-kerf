@@ -243,3 +243,100 @@ fn compositors_of_one_plan_draw_what_the_document_draws() {
     // The document the plan was made from is kept as it was.
     assert_eq!(**plan.project(), project);
 }
+
+/// The sound a plan holds for a render to mix is the mixer's plan of its document, or the
+/// mixer's refusal of it, word for word: for each sequence, whatever of it the mixer leaves out,
+/// nested once or twice, heard through an angle or not.
+#[test]
+fn a_plan_mixes_what_the_mixer_plans_of_its_document() {
+    let head = "kerf 1\nproject name=\"t\"\n\
+                media a path=\"/media/a.wav\" rate=24 dur=96f audio=2ch@48000\n\
+                media b path=\"/media/b.wav\" rate=24 dur=96f audio=2ch@48000\n";
+    let picture_fx = "fx audio.eq3 low=6";
+    let bodies = [
+        // Mixed whole, through buses, a crossfade, and a sequence nested twice.
+        "sequence s1 rate=24 size=160x90 audio=48000\n\
+         \x20 bus mix1 gain=-3\n\
+         \x20 track A1 audio bus=mix1\n\
+         \x20   clip a1 media=a src=0f at=0f dur=24f\n\
+         \x20   clip a2 media=b src=12f at=24f dur=24f\n\
+         \x20   transition t1 from=a1 to=a2 fx=crossfade dur=6f\n\
+         \x20 track A2 audio\n\
+         \x20   clip n1 seq=inner src=0f at=0f dur=12f\n\
+         \x20   clip n2 seq=inner src=6f at=12f dur=12f speed=2\n\
+         sequence inner rate=24 size=160x90 audio=48000\n\
+         \x20 track A1 audio\n\
+         \x20   clip i1 media=a src=0f at=0f dur=48f\n\
+         \x20     set gain=-6\n"
+            .to_owned(),
+        // An effect the mixer does not know (below), on the top sequence and inside one nested
+        // twice: the mixer refuses the first it meets.
+        format!(
+            "sequence s1 rate=24 size=160x90 audio=48000\n\
+             \x20 track A1 audio\n\
+             \x20   clip n1 seq=inner src=0f at=0f dur=12f\n\
+             \x20   clip n2 seq=inner src=0f at=12f dur=12f\n\
+             \x20 track A2 audio\n\
+             \x20   clip a1 media=a src=0f at=0f dur=24f\n\
+             \x20     {picture_fx}\n\
+             sequence inner rate=24 size=160x90 audio=48000\n\
+             \x20 track A1 audio\n\
+             \x20   clip i1 media=b src=0f at=0f dur=24f\n\
+             \x20     {picture_fx}\n\
+             \x20 track A2 audio\n\
+             \x20   clip i2 media=a src=0f at=0f dur=24f\n"
+        ),
+        // Angles: one heard on a muted track, another on a track with an effect.
+        format!(
+            "sequence s1 rate=24 size=160x90 audio=48000\n\
+             \x20 track A1 audio\n\
+             \x20   clip m1 seq=cams src=0f at=0f dur=12f angle=A2\n\
+             \x20   clip m2 seq=cams src=0f at=12f dur=12f angle=A3\n\
+             sequence cams rate=24 size=160x90 audio=48000\n\
+             \x20 track A2 audio muted=true\n\
+             \x20   clip c2 media=a src=0f at=0f dur=24f\n\
+             \x20 track A3 audio\n\
+             \x20   clip c3 media=b src=0f at=0f dur=24f\n\
+             \x20     {picture_fx}\n"
+        ),
+    ];
+    let catalog = Catalog::builtin();
+    let mut refused = 0;
+    for body in bodies {
+        let project = parse_document(&format!("{head}{body}"), catalog)
+            .unwrap_or_else(|errors| panic!("{errors:?}"))
+            .project;
+        // The same, with an effect the mixer does not know where each `audio.eq3` is.
+        let mut unknown = project.clone();
+        for clip in unknown
+            .sequences
+            .iter_mut()
+            .flat_map(|sequence| &mut sequence.tracks)
+            .flat_map(|track| &mut track.clips)
+        {
+            for effect in &mut clip.effects {
+                effect.fx = kerf_model::Id::new("audio.unheard").expect("an id");
+            }
+        }
+        for (project, sequence) in [&project, &unknown].into_iter().flat_map(|project| {
+            project
+                .sequences
+                .iter()
+                .map(move |sequence| (project, sequence))
+        }) {
+            let id = Some(sequence.id.as_str());
+            let plan =
+                kerf_compose::CompiledWorldsheet::compile(project, catalog, id).expect("plans");
+            let mixer = kerf_audio::Program::new(project, catalog, id);
+            refused += usize::from(mixer.is_err());
+            assert_eq!(
+                format!("{:?}", plan.sound()),
+                format!("{mixer:?}"),
+                "{}",
+                sequence.id
+            );
+        }
+    }
+    // Some of them the mixer refuses, so that its refusals are compared too.
+    assert!(refused >= 3, "{refused}");
+}
