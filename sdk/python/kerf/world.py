@@ -1777,9 +1777,12 @@ class World:
 
         Objects' `origin` and `se3_delta` and lights' `pos` are in world units. The camera's
         `t0` is its first key's numbers as its clip writes them (`CameraKey`: `x` in frame
-        widths, `z` from where the camera rests), as the engine's sheet says them; its eye in
-        world units is `world.camera.at(0.0).eye(world.aspect)`."""
+        widths, `z` from where the camera rests), as the engine's sheet says them, and beside
+        them its `eye`: where they put the camera in world units,
+        `world.camera.at(0.0).eye(world.aspect)`, so that a camera and an object at one point
+        of the world say the same three numbers."""
         cam0 = self.camera.at(0.0)
+        eye0 = cam0.eye(self.aspect)
         objs_summary: list[dict[str, Any]] = []
         for o in self.objects:
             p0 = o.effective_pose_at(0.0)
@@ -1819,6 +1822,7 @@ class World:
                     "tilt": round(cam0.tilt, 2),
                     "roll": round(cam0.roll, 2),
                     "fov": round(cam0.fov, 2),
+                    "eye": [round(eye0[0], 3), round(eye0[1], 3), round(eye0[2], 3)],
                 },
             },
             "objects": objs_summary,

@@ -14,8 +14,12 @@
 //! The numbers are those `World.matrix_sheet()` of `sdk/python/kerf/world.py` gives for the same
 //! world, rounded as Python rounds them. Places are in frame heights, x right, y down and z
 //! away; a document's `x` is in frame widths, so a light's and an object's is multiplied by the
-//! frame's aspect, and a camera's is not. An object is where its showing parents carry it, as
-//! the compositor carries it: a parent that does not show carries nothing.
+//! frame's aspect, and a camera's is not: its `x`, `y` and `z` are its lens's numbers as its clip
+//! writes them, `x` in frame widths and `z` from where a camera rests, in front of the frame.
+//! Its `eye` beside them is where those put it in the places a light and an object are said in,
+//! so that a camera and an object at one point of the world say the same three numbers. An
+//! object is where its showing parents carry it, as the compositor carries it: a parent that
+//! does not show carries nothing, and a camera's `eye` is its own, before any parent moves it.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -23,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use kerf_geom::glb;
 use kerf_geom::lie::{Quat, Se3};
-use kerf_geom::place::Lens;
+use kerf_geom::place::{Camera, Lens};
 use kerf_lang::legacy::{is_anchor_id, lift_world_anchor, AnchorFile, Lifted};
 use kerf_model::world::{place_in_world, retimed, LightSaid, PoseKey};
 use kerf_model::{Catalog, Clip, ClockMorphism, Content, Domain, Param, Project, Sequence, Time};
@@ -452,7 +456,17 @@ impl<'a> World<'a> {
                 let base: Vec<LensKey> = base.iter().map(|key| (key.t, key.lens())).collect();
                 !same_keys(&base, &keys)
             });
+        // The lens's numbers as the clip writes them, and beside them where they put its eye in
+        // the world: the place the engine's own camera is drawn from, on a frame one high.
         let pose_obj = |[x, y, z, pan, tilt, roll, fov]: [f64; 7]| {
+            let lens = Lens {
+                at: [x, y, z],
+                tilt,
+                pan,
+                roll,
+                fov,
+            };
+            let eye = Camera::of(&lens, (self.aspect, 1.0), None).eye;
             json!({
                 "x": rounded(x, 3),
                 "y": rounded(y, 3),
@@ -461,6 +475,7 @@ impl<'a> World<'a> {
                 "tilt": rounded(tilt, 2),
                 "roll": rounded(roll, 2),
                 "fov": rounded(fov, 2),
+                "eye": places(eye),
             })
         };
         let mut out = Map::new();

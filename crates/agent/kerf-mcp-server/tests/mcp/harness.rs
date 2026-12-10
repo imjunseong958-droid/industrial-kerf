@@ -9617,7 +9617,7 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
         "camera": {
             "keys": 1,
             "delta_applied": true,
-            "t0": {"x": 0.1, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 35.0},
+            "t0": {"x": 0.1, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 35.0, "eye": [0.178, 0.0, -1.374]},
         },
         "lights": [],
         // The anchor is where the world keeps what the document cannot say, not a thing in it.
