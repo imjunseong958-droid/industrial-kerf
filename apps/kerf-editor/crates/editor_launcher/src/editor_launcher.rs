@@ -1,7 +1,5 @@
-//! The project launcher, presets, Settings and the cast: they open one
-//! another.
+//! The project launcher, Export popover, and Settings.
 
-pub mod cast;
+pub mod export;
 pub mod launcher;
-pub mod presets;
 pub mod settings;

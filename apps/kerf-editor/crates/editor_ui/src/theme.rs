@@ -665,11 +665,7 @@ pub mod layout {
     pub const WINDOW_BUTTONS_ROOM: f32 = 76.0;
     /// The window buttons' height, to stand them on the toolbar's middle.
     pub const WINDOW_BUTTON: f32 = 14.0;
-    pub const STRIP: f32 = 28.0;
-    pub const MEDIA_BAND: f32 = 152.0;
-    // The sidebar's first width and a track's first height: the settings start
-    // from them, so they are defined with the settings in editor_state.
-    pub use editor_state::tokens::layout::{SIDEBAR, TRACK_LANE};
+    pub const SIDEBAR: f32 = editor_state::tokens::layout::SIDEBAR;
     pub const SIDEBAR_LEAST: f32 = 232.0;
     pub const SIDEBAR_LEAVES: f32 = 640.0;
     pub const SIDEBAR_GRIP: f32 = 8.0;
@@ -678,30 +674,16 @@ pub mod layout {
     pub const RAIL: f32 = 448.0;
     pub const RAIL_LEAST: f32 = 320.0;
     pub const CONVERSATION_COLUMN: f32 = 720.0;
-    pub const TIMELINE: f32 = 260.0;
-    pub const TRACK_HEADER: f32 = 120.0;
-    pub const RULER: f32 = 24.0;
-    /// A track head menu's Small and Large heights; Medium is each track's
-    /// own height.
-    pub const TRACK_SMALL: f32 = 20.0;
-    pub const TRACK_LARGE: f32 = 48.0;
-    pub const TRANSPORT: f32 = 40.0;
-    /// With the picture pane closed, the transport in the timeline's strip:
-    /// from its last button to the timecode, and from the strip's edge to
-    /// its first (the first button's middle 16 in).
-    pub const STRIP_TRANSPORT_GAP: f32 = 28.0;
-    pub const STRIP_EDGE: f32 = 4.0;
-    /// Between the strip transport's buttons.
-    pub const STRIP_TRANSPORT_SPACING: f32 = 4.0;
-    /// Room past what it needs before a strip that let go of some of its
-    /// pieces (`timeline::StripFit`) shows them again, so a width on the
-    /// edge does not show and hide them by turns.
-    pub const STRIP_REGROW: f32 = 2.0;
+    pub const TRANSPORT: f32 = 42.0;
+    /// Interactive scrub bar above the transport controls: hit area height,
+    /// resting rail thickness, hovered/active rail thickness, and handle size.
+    pub const SCRUB_BAR: f32 = 22.0;
+    pub const SCRUB_RAIL: f32 = 3.0;
+    pub const SCRUB_RAIL_ACTIVE: f32 = 5.0;
+    pub const SCRUB_THUMB: f32 = 11.0;
     /// The widest why a rendered preview is needed is said before the
     /// stage's Render preview button; the rest in its tip.
     pub const PREVIEW_REASON_MOST: f32 = 320.0;
-    /// The chosen clip's inspector, beside the picture.
-    pub const INSPECTOR: f32 = 300.0;
     /// A bar under the toolbar (kerfd gone, the file changed, an error).
     pub const BAR: f32 = 40.0;
     /// Points a press on an edge or a handle moves before it is a drag.
@@ -715,16 +697,6 @@ pub mod layout {
     pub const NOTICE_FOOT: f32 = 120.0;
     /// Width over height from which a picture is wide.
     pub const WIDE: f32 = 1.2;
-    /// The timeline's share of the panel's height under a wide picture,
-    /// and its least there (the transport, under the picture, counted in).
-    pub const TIMELINE_WIDE_SHARE: f32 = 0.5625;
-    pub const TIMELINE_WIDE_LEAST: f32 = 260.0;
-    /// And under a vertical or square one.
-    pub const TIMELINE_UPRIGHT_SHARE: f32 = 0.36;
-    pub const TIMELINE_UPRIGHT_LEAST: f32 = 220.0;
-    /// What the Media band leaves the timeline under it before the
-    /// picture gives way.
-    pub const MEDIA_BAND_TIMELINE_LEAST: f32 = 200.0;
 
     /// Points wide the ring round what has the keys, just inside its edge.
     pub const FOCUS_RING: f32 = 2.0;
@@ -732,7 +704,7 @@ pub mod layout {
     /// inside would not show, it goes round it outside, this far out, as
     /// the design drew every ring.
     pub const FOCUS_RING_OUT: f32 = 1.0;
-    /// What a panel one goes into (Settings, Finish) leaves of the window
+    /// What a panel one goes into (Settings) leaves of the window
     /// round it at least, and the share of the height to spare above it.
     pub const MODAL_MARGIN: f32 = 48.0;
     pub const MODAL_ABOVE: f32 = 0.25;
@@ -764,8 +736,6 @@ pub mod layout {
     /// tick, the tick). A menu as wide as its longest words and this cuts
     /// none of them.
     pub const MENU_ROW_ROOM: f32 = 2.0 * MENU_PAD + 2.0 + 2.0 * 10.0 + 14.0 + 3.0 * 8.0 + 14.0;
-    /// How wide a Media tile's menu is.
-    pub const MEDIA_MENU_WIDTH: f32 = 272.0;
     /// A cut's picture on its card: at most this wide, an upright one at
     /// most this tall; the room round it for the light; the play mark.
     pub const CARD_PICTURE_WIDEST: f32 = 440.0;
@@ -778,10 +748,6 @@ pub mod layout {
     /// to leave from, and how far above the composer's top it starts.
     pub const OVER_COMPOSER: (f32, f32) = (128.0, 72.0);
     pub const OVER_COMPOSER_RISE: f32 = 84.0;
-    /// A clip in flight to the timeline: how wide its ring is, and how tall
-    /// it must be to carry its name.
-    pub const CLIP_FLIGHT_RING: f32 = 2.0;
-    pub const CLIP_FLIGHT_NAMED: f32 = 24.0;
     /// The widest the chip over the picture is: what a making last said is
     /// cut short past it, and said whole in its tip.
     pub const CHIP_MOST: f32 = 420.0;
@@ -789,16 +755,6 @@ pub mod layout {
     pub const CHIP_IN: f32 = 12.0;
     /// How wide a new conversation's column of folders and conversations is.
     pub const WELCOME_COLUMN: f32 = 384.0;
-    /// The Ask popover: its width, about its height, how far it keeps from
-    /// its anchor and the window's edges, and where its Scope menu opens.
-    pub const ASK_WIDTH: f32 = 380.0;
-    pub const ASK_HEIGHT: f32 = 176.0;
-    pub const ASK_GAP: f32 = 8.0;
-    pub const ASK_SCOPE_MENU_AT: (f32, f32) = (52.0, 68.0);
-    /// How wide the Ask popover's Scope menu is.
-    pub const ASK_SCOPE_MENU_WIDTH: f32 = 280.0;
-    /// How wide the stage transport's Live Lookdev popover is.
-    pub const LOOKDEV_WIDTH: f32 = 348.0;
     /// The widest the composer's folder chip grows before its name is cut.
     pub const COMPOSER_FOLDER_MOST: f32 = 160.0;
     /// Points the Before/After tags and the reel's strip keep in from the
@@ -806,14 +762,6 @@ pub mod layout {
     pub const COMPARE_TAG_IN: f32 = 12.0;
     pub const REEL_STRIP_IN: f32 = 12.0;
     pub const REEL_STRIP_MOST: f32 = 460.0;
-    /// The Media band: a tile's picture, the room between tiles, the Roles
-    /// column, a list row, an index row and the search row.
-    pub const MEDIA_THUMB: (f32, f32) = (112.0, 63.0);
-    pub const MEDIA_TILE_GAP: f32 = 12.0;
-    pub const MEDIA_ROLES_WIDTH: f32 = 216.0;
-    pub const MEDIA_LIST_ROW: f32 = 24.0;
-    pub const MEDIA_INDEX_ROW: f32 = 20.0;
-    pub const MEDIA_SEARCH_ROW: f32 = 24.0;
 
     /// The widest a drag leaves the sidebar in a window `window` wide.
     pub fn sidebar_most(window: f32) -> f32 {
@@ -987,23 +935,18 @@ pub fn overlay_screen() -> Rgba {
 }
 
 /// What is drawn over the picture, whatever it shows: white over a dark
-/// rule reads on any picture, in the accent's own hue too, so none of it
-/// is the accent but the chosen mask's tag and its handles.
+/// rule reads on any picture.
 pub mod over_picture {
     use gpui::{rgb, rgba, Rgba};
-    /// A chosen mask's outline, a motion path's curve, a handle's edge.
+    /// A divider line or guide drawn over the picture.
     pub fn line() -> Rgba {
         rgb(0xffffff)
-    }
-    /// A mask's outline while it is not the chosen one (white, 70%).
-    pub fn line_idle() -> Rgba {
-        rgba(0xffffffb3)
     }
     /// The dark rule under a line, so that it reads on a light picture (black, 55%).
     pub fn rule() -> Rgba {
         rgba(0x0000008c)
     }
-    /// A mask's name tag; the chosen one's is the accent (black, 60%).
+    /// A pill or badge over the picture (black, 60%).
     pub fn tag() -> Rgba {
         rgba(0x00000099)
     }
@@ -1015,12 +958,9 @@ pub mod over_picture {
     pub fn tick() -> Rgba {
         rgba(0xffffff73)
     }
-    /// The device round the picture: its bezel, and a phone's island.
+    /// The neutral studio frame surrounding the picture.
     pub fn bezel() -> Rgba {
-        rgb(0x0a0a0a)
-    }
-    pub fn island() -> Rgba {
-        rgb(0x000000)
+        rgb(0x09090b)
     }
     /// The ground under the caption at the playhead, and its words.
     pub fn caption_ground() -> Rgba {
@@ -1029,11 +969,4 @@ pub mod over_picture {
     pub fn caption_ink() -> Rgba {
         rgb(0xffffff)
     }
-    /// The box a check found text overlapping in (the brick, 32%).
-    pub fn overlap() -> Rgba {
-        rgba(0xec5d6152)
-    }
-    /// A cage handle's dot over a skinned mesh, across, in points: as it lies, and in hand.
-    pub const CAGE_DOT: f32 = 8.0;
-    pub const CAGE_DOT_HELD: f32 = 10.0;
 }

@@ -1,5 +1,3 @@
-//! The conversation with Kerf ([`chat`]) and what it asks the person
-//! ([`ask`]).
+//! The conversation with Kerf ([`chat`]).
 
-pub mod ask;
 pub mod chat;

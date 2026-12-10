@@ -11,20 +11,15 @@
 //! tests.
 
 pub mod app;
-pub mod focus;
 pub mod keymap;
 pub mod workspace;
 
-pub use editor_chat::{ask, chat};
-pub use editor_finish::{export, finish};
-pub use editor_inspector::inspector;
-pub use editor_launcher::{cast, launcher, presets, settings};
-pub use editor_making::{making, media};
+pub use editor_chat::chat;
+pub use editor_launcher::{export, launcher, settings};
 pub use editor_session::{artwork, commands, palette, session};
 pub use editor_sidebar::sidebar;
 pub use editor_stage::stage;
 pub use editor_state::{
-    changes, chip, delivery, folders, links, model, names, prefs, preset_file, shortcuts, store,
+    changes, chip, delivery, folders, links, model, names, prefs, shortcuts, store,
 };
-pub use editor_timeline::timeline;
 pub use editor_ui::{chrome, icons, input, motion, selectable, theme, ui};

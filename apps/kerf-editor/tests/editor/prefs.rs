@@ -1,7 +1,6 @@
 //! What the editor keeps in its settings file, and how it reads an older one.
 
 use kerf_bridge::UpdateCheck;
-use kerf_editor::making::placement_key;
 use kerf_editor::prefs::{
     default_provider, merge, migrate, project_key, ApiMode, Keymap, MasterOutput, Prefs, Provider,
     UPDATE_EVERY_MS, VERSION,
@@ -9,58 +8,9 @@ use kerf_editor::prefs::{
 use kerf_editor::theme::Face;
 use proptest::prelude::*;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 // ------------------------------------------------- kept with the editor's settings
-
-proptest! {
-    /// Each project's track heights read back from the editor's settings
-    /// file as they were left, by its folder; another window keeping its
-    /// own project's heights loses neither; a project left at each kind's
-    /// own heights keeps nothing.
-    #[test]
-    fn track_heights_are_kept_for_each_project(
-        tracks in prop::collection::btree_map(
-            "[VAS][1-4]",
-            kerf_editor::timeline::TRACK_LEAST..kerf_editor::timeline::TRACK_MOST,
-            0..4,
-        ),
-        all in prop::option::of(
-            kerf_editor::timeline::TRACK_LEAST..kerf_editor::timeline::TRACK_MOST,
-        ),
-    ) {
-        use kerf_editor::prefs::{Prefs, TrackHeights};
-        use std::path::Path;
-        let tracks = tracks
-            .into_iter()
-            .map(|(id, height)| (id, height.round()))
-            .collect();
-        let heights = TrackHeights { all: all.map(f32::round), tracks };
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("editor.json");
-        let court = Path::new("/projects/court");
-        let harbour = Path::new("/projects/harbour");
-        let mut one = Prefs::load_from(&file);
-        let mut two = Prefs::load_from(&file);
-        one.keep_track_heights(court, heights.clone());
-        one.save_to(&file).unwrap();
-        let mut tall = TrackHeights::default();
-        tall.set("V1", Some(80.0));
-        two.keep_track_heights(harbour, tall.clone());
-        two.save_to(&file).unwrap();
-        let read = Prefs::load_from(&file);
-        prop_assert_eq!(read.track_heights_of(court), heights.clone());
-        prop_assert_eq!(read.track_heights_of(harbour), tall);
-        prop_assert_eq!(
-            read.track_heights_of(Path::new("/projects/elsewhere")),
-            TrackHeights::default()
-        );
-        let mut reset = read;
-        reset.keep_track_heights(court, TrackHeights::default());
-        prop_assert_eq!(reset.track_heights.len(), 1);
-    }
-}
 
 #[test]
 fn choices_round_trip_through_the_file() {
@@ -401,65 +351,6 @@ fn update_notices_ask_at_most_every_20_hours_and_never_offer_a_skipped_release()
         None
     );
     assert_eq!(prefs.update_offer(&Err("offline".into())), None);
-}
-
-proptest! {
-
-    /// Places kept under a key read back as they were from the editor's
-    /// settings file; its other keys are kept; none kept lets the key go.
-    #[test]
-    fn card_places_are_kept_by_project_and_shot(
-        places in prop::collection::hash_map("[a-z:{}.]{1,12}", (-5000.0f32..5000.0, -5000.0f32..5000.0), 0..8),
-        other in prop::collection::hash_map("[a-z]{1,6}", (-10.0f32..10.0, -10.0f32..10.0), 1..4),
-    ) {
-        let places: HashMap<String, (f32, f32)> = places
-            .into_iter()
-            .map(|(id, (x, y))| (id, (x.round(), y.round())))
-            .collect();
-        let other: HashMap<String, (f32, f32)> = other
-            .into_iter()
-            .map(|(id, (x, y))| (id, (x.round(), y.round())))
-            .collect();
-        let shot = placement_key(Some(Path::new("/projects/court")), "shot");
-        let flow = placement_key(Some(Path::new("/projects/court")), "other");
-        let folder = tempfile::tempdir().unwrap();
-        let file = folder.path().join("editor.json");
-        let mut prefs = Prefs::load_from(&file);
-        prefs.keep_graph_places(&flow, &other);
-        prefs.keep_graph_places(&shot, &places);
-        prefs.save_to(&file).unwrap();
-        let mut read = Prefs::load_from(&file);
-        prop_assert_eq!(read.graph_places_of(&shot), places.clone());
-        prop_assert_eq!(read.graph_places_of(&flow), other.clone());
-        read.keep_graph_places(&shot, &HashMap::new());
-        read.save_to(&file).unwrap();
-        let cleared = Prefs::load_from(&file);
-        prop_assert!(cleared.graph_places_of(&shot).is_empty());
-        prop_assert_eq!(cleared.graph_places_of(&flow), other);
-    }
-}
-
-#[test]
-fn each_shots_cards_are_kept_apart() {
-    let shot = placement_key(Some(Path::new("/p/court")), "shot");
-    assert_ne!(shot, placement_key(Some(Path::new("/p/harbour")), "shot"));
-    assert_ne!(shot, placement_key(Some(Path::new("/p/court")), "other"));
-    // Two windows each keep their own shot's cards: neither loses the other's.
-    let folder = tempfile::tempdir().unwrap();
-    let file = folder.path().join("editor.json");
-    let mut one = Prefs::load_from(&file);
-    let mut two = Prefs::load_from(&file);
-    let harbour = placement_key(Some(Path::new("/p/harbour")), "shot");
-    one.keep_graph_places(&shot, &HashMap::from([("takes".to_owned(), (3.0, 4.0))]));
-    one.save_to(&file).unwrap();
-    two.keep_graph_places(
-        &harbour,
-        &HashMap::from([("model".to_owned(), (-8.0, 2.0))]),
-    );
-    two.save_to(&file).unwrap();
-    let read = Prefs::load_from(&file);
-    assert_eq!(read.graph_places_of(&shot)["takes"], (3.0, 4.0));
-    assert_eq!(read.graph_places_of(&harbour)["model"], (-8.0, 2.0));
 }
 
 #[test]

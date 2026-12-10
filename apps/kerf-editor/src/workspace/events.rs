@@ -1,36 +1,28 @@
 //! What the window hears and does about it: its session (a snapshot, the
-//! connection, Kerf's work, the bridge's errors and renders), the Git chip, its
-//! own views (the sidebar, the timeline, the conversation, the title's field),
-//! and the window itself (coming to the front, its size, its keys).
+//! connection, Kerf's work, the bridge's errors and renders), its own views
+//! (the sidebar, the conversation, the title's field), and the window itself
+//! (coming to the front, its size, its keys).
 
 use super::bars::{
-    bar_takes_error, conversation_error, kept_in_bar, readable_error, sync_failed, ErrorBar,
-    DISCONNECTED,
+    bar_takes_error, conversation_error, kept_in_bar, readable_error, ErrorBar, DISCONNECTED,
 };
-use super::flights::placed_since;
 use super::projects::{folder_media, open_conversation_in, window_title};
 use super::Workspace;
 use editor_chat::chat::{ChatEvent, ChatView};
 use editor_session::session::{BridgeEvent, Session};
 use editor_sidebar::sidebar::{self, SidebarEvent, SidebarView};
-use editor_stage::stage::StageView;
 use editor_state::store::Change;
-use editor_timeline::timeline::TimelineView;
 use editor_ui::input::{InputEvent, TextInput};
 use editor_ui::theme::motion as scene;
-use gpui::{App, Context, Entity, FocusHandle, Subscription, Window};
+use gpui::{Context, Entity, FocusHandle, Subscription, Window};
 use kerf_bridge::event::{AgentState, ConnectionStatus, Export, ExportStatus};
 use kerf_bridge::{Command, CommandName, ConversationsRequest, Event};
-use std::collections::HashSet;
 
 impl Workspace {
-    /// What the window hears from its session and the Git chip: each
-    /// change the session draws from, its changes, the bridge's events, a
-    /// failed sync.
+    /// What the window hears from its session: each change the session draws
+    /// from, its changes, and the bridge's events.
     pub(super) fn follow_session(
         session: &Entity<Session>,
-        stage: &Entity<StageView>,
-        collab: &Entity<editor_finish::finish::Collab>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
@@ -42,37 +34,17 @@ impl Workspace {
                 this.follow_reel(cx);
                 cx.notify()
             }),
-            // A mask tool taken out or put down (⇧R ⇧E ⇧P, the transport):
-            // the menu bar ticks it as the window next draws.
-            cx.observe(stage, |this, stage, cx| {
-                let tool = stage.read(cx).mask_tool();
-                if tool != this.mask_tool_seen {
-                    this.mask_tool_seen = tool;
-                    cx.notify();
-                }
-            }),
             cx.subscribe_in(session, window, Self::session_changed),
             cx.subscribe(session, |this, _, event: &BridgeEvent, cx| {
                 this.bridge_event(&event.0, cx)
             }),
-            // A failed sync is said in the error bar until it is dismissed
-            // or a later sync starts or succeeds; the toolbar's line says
-            // it meanwhile, and after a Dismiss until then, so a sync that
-            // failed is not forgotten once its bar is put away.
-            cx.subscribe(
-                collab,
-                |this, _, event: &editor_finish::finish::CollabEvent, cx| {
-                    this.collab_event(event, cx)
-                },
-            ),
         ]
     }
 
     /// What the window hears from its own views: the sidebar, the
-    /// timeline, the conversation, the field the toolbar's title becomes.
+    /// conversation, and the field the toolbar's title becomes.
     pub(super) fn follow_views(
         sidebar: &Entity<SidebarView>,
-        timeline: &Entity<TimelineView>,
         chat: &Entity<ChatView>,
         title_field: &Entity<TextInput>,
         window: &mut Window,
@@ -88,7 +60,7 @@ impl Workspace {
                     SidebarEvent::Delete(id) => this.confirm_delete(id.clone(), window, cx),
                     SidebarEvent::Done => {
                         if this.modal.is_none() {
-                            window.focus(&this.focus_handle);
+                            window.focus(&this.focus_handle, cx);
                             this.settle_focus(window, cx);
                         }
                     }
@@ -111,32 +83,6 @@ impl Workspace {
                     }
                 },
             ),
-            // What the timeline cannot reach itself: the picture follows its
-            // skim, Insert and Overwrite its targets, and the project keeps
-            // its tracks' heights.
-            cx.subscribe(
-                timeline,
-                |this, _, event: &editor_timeline::timeline::TimelineEvent, cx| match event {
-                    editor_timeline::timeline::TimelineEvent::Skim(time) => {
-                        let time = *time;
-                        this.stage.update(cx, |stage, cx| stage.skim_at(time, cx));
-                    }
-                    editor_timeline::timeline::TimelineEvent::Targets(targets) => {
-                        let targets = targets.clone();
-                        this.session
-                            .update(cx, |session, _| session.source_targets = targets);
-                    }
-                    editor_timeline::timeline::TimelineEvent::Heights(heights) => {
-                        let heights = heights.clone();
-                        this.session.update(cx, |session, _| {
-                            if let Some(project) = session.project.clone() {
-                                session.prefs.keep_track_heights(&project, heights);
-                                session.save_prefs();
-                            }
-                        });
-                    }
-                },
-            ),
             // A cut's card pressed: its picture grows out of the card.
             cx.subscribe_in(
                 chat,
@@ -147,19 +93,13 @@ impl Workspace {
                     }
                 },
             ),
-            // The lanes draw the version of a proposal the pinned card shows.
-            cx.observe(chat, |this, chat, cx| {
-                let shown = chat.read(cx).pinned_proposal(cx);
-                this.timeline
-                    .update(cx, |timeline, cx| timeline.show_version(shown, cx));
-            }),
             cx.subscribe_in(
                 title_field,
                 window,
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Submit | InputEvent::Cancel => {
                         this.finish_title_rename(*event == InputEvent::Submit, cx);
-                        window.focus(&this.focus_handle);
+                        window.focus(&this.focus_handle, cx);
                         this.settle_focus(window, cx);
                     }
                     InputEvent::Changed => {}
@@ -207,12 +147,10 @@ impl Workspace {
                 this.finish_title_rename(true, cx)
             }),
             // Nothing has the keys (Esc left the composer or a field, what
-            // had them went away): they settle again, on the timeline while
-            // it shows, else with the window, so the timeline's keys (Play,
-            // the arrows, S, Delete) and the window's (the palette, the
-            // mask tools) go on working.
+            // had them went away): they settle again with the window, so
+            // playback and palette shortcuts keep working.
             cx.on_focus_lost(window, |this, window, cx| {
-                window.focus(&this.focus_handle);
+                window.focus(&this.focus_handle, cx);
                 this.settle_focus(window, cx);
             }),
         ]
@@ -240,7 +178,7 @@ impl Workspace {
     ) {
         if *change == Change::Snapshot {
             // Picture arrives: a project with clips on its timeline opens the
-            // panel, the stage growing as the conversation gives way.
+            // preview stage, growing as the conversation gives way.
             let has_clips = self.session.read(cx).timeline().has_clips()
                 || self
                     .session
@@ -262,15 +200,10 @@ impl Workspace {
                 // The picture grows out of what it came from.
                 self.grow_for_cut(cx);
                 window.refresh();
-                // The timeline is in view: the keys go to it, unless
-                // someone is typing.
                 self.settle_focus(window, cx);
             }
-            // What a cut being built placed flies to where it lands.
-            self.follow_cut_build(cx);
-            // The first snapshot puts the keys where they belong: on the
-            // timeline with a cut, else in the composer to ask Kerf, unless
-            // something holds them already.
+            // The first snapshot puts the keys in the composer on a fresh
+            // project without a cut, unless something holds them already.
             if !self.keys_found_their_place && self.modal.is_none() {
                 self.keys_found_their_place = true;
                 let free = window
@@ -292,29 +225,16 @@ impl Workspace {
                         }
                         cx.notify();
                     });
-                    if !self.media_open {
-                        self.set_media(true, cx);
-                    }
                 }
             }
         }
         match change {
-            // Back in touch with kerfd, the timeline answers its keys again.
             Change::Connection => self.settle_focus(window, cx),
             // Where Kerf works, for its dot when it ends unseen.
             Change::Work => {
                 let session = self.session.read(cx);
                 let work = &session.state.work;
                 if work.busy() {
-                    // A turn starts: what its cut has placed already is not new.
-                    if self.working_in.is_none() {
-                        self.live_seen = session
-                            .live_cut()
-                            .map(|(_, cut)| {
-                                placed_since(session.timeline(), cut, &HashSet::new()).1
-                            })
-                            .unwrap_or_default();
-                    }
                     self.working_in = work
                         .conversation
                         .clone()
@@ -325,7 +245,6 @@ impl Workspace {
             // in the back leaves its dot too, until the window comes to the
             // front on it.
             Change::TurnEnded => {
-                self.live_seen.clear();
                 let ended = self.working_in.take();
                 if !window.is_window_active()
                     && let Some(ended) = ended
@@ -360,27 +279,6 @@ impl Workspace {
                 }
                 // As the store said it: a message left out reads as empty.
                 let raw = error.message.clone();
-                // Saving over a preset of that name: the Save dialog asks
-                // about it itself (the store kept the question).
-                if editor_state::preset_file::existing_preset(&raw).is_some()
-                    && self.session.read(cx).state.preset_exists.is_some()
-                {
-                    return;
-                }
-                // A file imported for a preset's slot, refused: said under
-                // its slot in the dialog, not again here.
-                if self.preset_importing(cx)
-                    && editor_launcher::presets::import_refusal(event).is_some()
-                {
-                    self.session.update(cx, |session, cx| {
-                        session
-                            .state
-                            .notices
-                            .retain(|notice| !(notice.error && notice.text == raw));
-                        cx.notify();
-                    });
-                    return;
-                }
                 // Changing a conversation failed (renaming, archiving,
                 // deleting, opening it): the notice says so, for
                 // `scene::NOTICE_HOLD`, and the conversations are listed
@@ -425,7 +323,6 @@ impl Workspace {
                     raw,
                     text,
                     from_agent: command == Some(&CommandName::Agent),
-                    from_sync: false,
                     key: self.errors,
                 });
                 cx.notify();
@@ -476,43 +373,5 @@ impl Workspace {
             }
             _ => {}
         }
-    }
-
-    /// Whether Import Editing Preset's dialog is open over the window with
-    /// a file for one of its slots coming in.
-    fn preset_importing(&self, cx: &App) -> bool {
-        self.modal
-            .as_ref()
-            .and_then(|(view, _)| {
-                view.clone()
-                    .downcast::<editor_launcher::presets::ApplyPreset>()
-                    .ok()
-            })
-            .is_some_and(|dialog| dialog.read(cx).importing())
-    }
-
-    /// The Git chip's news: a failed sync goes into the error bar, which a
-    /// later sync, started or done, takes away.
-    fn collab_event(&mut self, event: &editor_finish::finish::CollabEvent, cx: &mut Context<Self>) {
-        match event {
-            editor_finish::finish::CollabEvent::SyncFailed { why, said: true } => {
-                self.errors += 1;
-                self.error = Some(ErrorBar {
-                    raw: why.clone(),
-                    text: sync_failed(why),
-                    from_agent: false,
-                    from_sync: true,
-                    key: self.errors,
-                });
-            }
-            editor_finish::finish::CollabEvent::SyncFailed { said: false, .. } => {}
-            editor_finish::finish::CollabEvent::SyncCleared => {
-                if self.error.as_ref().is_some_and(|error| error.from_sync) {
-                    self.error = None;
-                }
-            }
-        }
-        // The toolbar's line follows either way.
-        cx.notify();
     }
 }

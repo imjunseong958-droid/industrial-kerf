@@ -947,13 +947,6 @@ impl EditorState {
                     return Change::Making;
                 }
                 let message = error.message.as_str();
-                // Saving over a preset of that name is asked about, not refused.
-                if self.saving_preset.is_some()
-                    && let Some(path) = crate::preset_file::existing_preset(message)
-                {
-                    self.preset_exists = Some(path.to_owned());
-                    return Change::Other;
-                }
                 self.notify(message, true);
                 Change::Notice
             }
@@ -1514,18 +1507,6 @@ impl EditorState {
             }
             Event::PresetApplied { .. } => {
                 self.notify("Preset proposal ready for review", false);
-                Change::Notice
-            }
-            // The bridge hands back the document; the editor writes it.
-            Event::PresetExport { path, document } => {
-                match crate::preset_file::write_document(std::path::Path::new(path), document) {
-                    Ok(()) => {
-                        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                        self.notify(&format!("Preset exported: {name}"), false);
-                        self.log("preset", path);
-                    }
-                    Err(error) => self.notify(&format!("Could not export preset: {error}"), true),
-                }
                 Change::Notice
             }
             Event::PresetSaved { path } => {

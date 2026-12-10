@@ -3,7 +3,6 @@
 use crate::support::{apply, clip, event, preview, snapshot, texts, timeline_value};
 use kerf_bridge::event::{Check, CheckSummary};
 use kerf_bridge::{Event, Focus, FocusScope};
-use kerf_editor::ask::{place, scope_choices, scope_words, GAP, HEIGHT, WIDTH};
 use kerf_editor::changes::{clip_changes, signed_frames};
 use kerf_editor::chat::{
     access_reason, card_picture_size, card_turns, change_rows, check_suggestions, clock_time,
@@ -578,38 +577,6 @@ fn the_ask_popover_asks_about_the_clip_or_the_whole_sequence() {
         ask_label(&timeline, None, AskScope::Sequence, 2.0),
         "Sequence at 00:00:02:00"
     );
-    assert_eq!(
-        scope_words(AskScope::Clip, Some("A019")),
-        "This clip · A019"
-    );
-    assert_eq!(scope_words(AskScope::Clip, None), "Whole sequence");
-    assert_eq!(
-        scope_words(AskScope::Sequence, Some("A019")),
-        "Whole sequence"
-    );
-}
-
-proptest! {
-    #[test]
-    fn the_ask_popover_stays_inside_the_window(
-        x in -200f32..2000.0, y in -200f32..1200.0, w in 0f32..400.0, h in 0f32..200.0,
-        width in 500f32..2400.0, height in 400f32..1400.0,
-    ) {
-        let anchor = gpui::Bounds {
-            origin: gpui::point(gpui::px(x), gpui::px(y)),
-            size: gpui::size(gpui::px(w), gpui::px(h)),
-        };
-        let at = place(anchor, gpui::size(gpui::px(width), gpui::px(height)));
-        let left = f32::from(at.x);
-        prop_assert!(left >= GAP - 1e-3);
-        prop_assert!(left + WIDTH <= width.max(WIDTH + 2.0 * GAP) - GAP + 1e-3);
-        // Above the anchor when there is room for it there.
-        if y - GAP - HEIGHT >= GAP {
-            prop_assert!((f32::from(at.y) + HEIGHT + GAP - y).abs() < 1e-3);
-        } else {
-            prop_assert!(f32::from(at.y) > y);
-        }
-    }
 }
 
 proptest! {
@@ -1003,36 +970,6 @@ fn the_permission_chip_carries_its_mode_s_icon_and_tone() {
     );
     let (_, auto) = permission_look(Permissions::Auto);
     assert_eq!(auto, Some(theme::activity::gpu()));
-}
-
-#[test]
-fn the_scope_menu_offers_the_clip_then_the_sequence_and_jumps_by_letter() {
-    assert_eq!(
-        scope_choices(Some("A019_C001")),
-        [
-            (AskScope::Clip, "This clip · A019_C001".to_owned()),
-            (AskScope::Sequence, "Whole sequence".to_owned()),
-        ]
-    );
-    assert_eq!(
-        scope_choices(None),
-        [(AskScope::Sequence, "Whole sequence".to_owned())]
-    );
-    let choices = scope_choices(Some("A019_C001"));
-    let words: Vec<&str> = choices.iter().map(|(_, words)| words.as_str()).collect();
-    let enabled = [true, true];
-    assert_eq!(
-        kerf_editor::ui::menu_letter(&words, &enabled, Some(0), 'w'),
-        Some(1)
-    );
-    assert_eq!(
-        kerf_editor::ui::menu_letter(&words, &enabled, Some(1), 'T'),
-        Some(0)
-    );
-    assert_eq!(
-        kerf_editor::ui::menu_letter(&words, &enabled, None, 'x'),
-        None
-    );
 }
 
 #[test]

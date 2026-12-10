@@ -1,7 +1,7 @@
 //! Keys: bindings and shortcuts, Tab and focus, and the keys of a text field.
 
-use crate::support::key;
-use gpui::{point, px, size, Action, Bounds, KeyBinding, KeyContext, Keymap, Keystroke, NoAction};
+use crate::support::{key, parse_key};
+use gpui::{point, px, size, Action, Bounds, KeyBinding, KeyContext, Keymap, NoAction};
 use kerf_editor::chat::{CyclePermissions, COMPOSER_CONTEXT};
 use kerf_editor::commands::{catalog, RunCommand, WORKSPACE};
 use kerf_editor::input::{
@@ -30,6 +30,16 @@ use serde_json::json;
 
 // ------------------------------------------------------------ keys
 
+fn test_binding<A: Action>(keys: &str, action: A, context: Option<&str>) -> KeyBinding {
+    let resolved = if cfg!(target_os = "macos") {
+        keys.replace("secondary-", "cmd-")
+    } else {
+        keys.replace("secondary-", "ctrl-")
+    };
+    let leaked: &'static str = Box::leak(resolved.into_boxed_str());
+    KeyBinding::new(leaked, action, context)
+}
+
 /// The window's keymap as `keymap::bind` and the sidebar make it.
 fn window_keymap_with_sidebar(keymap: &str) -> Keymap {
     let mut bindings = input::key_bindings();
@@ -39,13 +49,10 @@ fn window_keymap_with_sidebar(keymap: &str) -> Keymap {
             let Some(keys) = keystroke(shortcut) else {
                 continue;
             };
-            if keys
-                .split_whitespace()
-                .any(|part| Keystroke::parse(part).is_err())
-            {
+            if keys.split_whitespace().any(|part| parse_key(part).is_err()) {
                 continue;
             }
-            bindings.push(KeyBinding::new(
+            bindings.push(test_binding(
                 &keys,
                 RunCommand {
                     id: command.id.clone().into(),
@@ -57,7 +64,7 @@ fn window_keymap_with_sidebar(keymap: &str) -> Keymap {
                 .iter()
                 .any(|modifier| first.contains(modifier));
             if plain {
-                bindings.push(KeyBinding::new(&keys, NoAction, Some(input::CONTEXT)));
+                bindings.push(test_binding(&keys, NoAction, Some(input::CONTEXT)));
             }
         }
     }
@@ -67,8 +74,7 @@ fn window_keymap_with_sidebar(keymap: &str) -> Keymap {
 
 /// The actions `key` runs with `contexts` (outermost first) holding the keys.
 fn actions(keymap: &Keymap, contexts: &[&str], key: &str) -> Vec<Box<dyn Action>> {
-    let (bindings, _) =
-        keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack(contexts));
+    let (bindings, _) = keymap.bindings_for_input(&[parse_key(key).unwrap()], &stack(contexts));
     bindings
         .iter()
         .map(|binding| binding.action().boxed_clone())
@@ -167,13 +173,10 @@ fn window_keymap_with_kit(keymap: &str, extra: Vec<KeyBinding>) -> Keymap {
             let Some(keys) = keystroke(shortcut) else {
                 continue;
             };
-            if keys
-                .split_whitespace()
-                .any(|part| Keystroke::parse(part).is_err())
-            {
+            if keys.split_whitespace().any(|part| parse_key(part).is_err()) {
                 continue;
             }
-            bindings.push(KeyBinding::new(
+            bindings.push(test_binding(
                 &keys,
                 RunCommand {
                     id: command.id.clone().into(),
@@ -185,7 +188,7 @@ fn window_keymap_with_kit(keymap: &str, extra: Vec<KeyBinding>) -> Keymap {
                 .iter()
                 .any(|modifier| first.contains(modifier));
             if plain {
-                bindings.push(KeyBinding::new(&keys, NoAction, Some(input::CONTEXT)));
+                bindings.push(test_binding(&keys, NoAction, Some(input::CONTEXT)));
             }
         }
     }
@@ -518,15 +521,12 @@ fn what_is_folded_away_is_passed_over_and_what_is_scrolled_off_is_not() {
     let control = Bounds::new(point(px(900.0), px(700.0)), size(px(24.0), px(24.0)));
     // Shown.
     assert!(!is_folded_away(control, window, window));
-    // The Media band put away: the box it is in has no height.
-    let band = Bounds::new(point(px(0.0), px(690.0)), size(px(1200.0), px(0.0)));
-    assert!(is_folded_away(control, band.intersect(&window), window));
     // The sidebar put away: slid off the window's left edge.
     let slid = Bounds::new(point(px(-272.0), px(6.0)), size(px(28.0), px(28.0)));
     assert!(is_folded_away(slid, window, window));
     // Scrolled off a list: still a stop, whether the list's own edge cuts
     // it off (below the window too), or a card in it was scrolled wholly
-    // out (a clip that ends before it begins).
+    // out (which GPUI 0.3 clamps to a zero-sized intersection inside the list).
     let list = Bounds::new(point(px(600.0), px(280.0)), size(px(576.0), px(490.0)));
     let below = Bounds::new(point(px(628.0), px(1100.0)), size(px(109.0), px(28.0)));
     assert!(!is_folded_away(below, list, window));
@@ -775,7 +775,7 @@ fn window_keymap(keymap: &str) -> Keymap {
             let Some(keys) = keystroke(shortcut) else {
                 continue;
             };
-            bindings.push(KeyBinding::new(
+            bindings.push(test_binding(
                 &keys,
                 RunCommand {
                     id: command.id.clone().into(),
@@ -787,7 +787,7 @@ fn window_keymap(keymap: &str) -> Keymap {
                 .iter()
                 .any(|modifier| first.contains(modifier));
             if plain {
-                bindings.push(KeyBinding::new(&keys, NoAction, Some(input::CONTEXT)));
+                bindings.push(test_binding(&keys, NoAction, Some(input::CONTEXT)));
             }
         }
     }
@@ -800,7 +800,7 @@ fn in_the_composer(keymap: &Keymap, key: &str) -> Vec<Box<dyn Action>> {
         .into_iter()
         .map(|context| KeyContext::parse(context).unwrap())
         .collect();
-    let (bindings, _) = keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack);
+    let (bindings, _) = keymap.bindings_for_input(&[parse_key(key).unwrap()], &stack);
     bindings
         .iter()
         .map(|binding| binding.action().boxed_clone())
@@ -817,8 +817,7 @@ fn a_fields_own_keys_come_before_what_the_keymap_unbinds_in_fields() {
                 .next()
                 .unwrap_or_else(|| panic!("{name}: {key} does nothing in a field"))
         };
-        // Esc is Reject Proposal and Backspace Ripple Delete outside a field;
-        // in one they do what they do there.
+        // Esc is Reject Proposal outside a field; in one it does what it does there.
         assert!(first("escape").partial_eq(&Cancel), "{name}: escape");
         assert!(first("backspace").partial_eq(&Backspace), "{name}");
         assert!(first("left").partial_eq(&Left), "{name}");
@@ -828,7 +827,7 @@ fn a_fields_own_keys_come_before_what_the_keymap_unbinds_in_fields() {
         assert!(first("enter").partial_eq(&Submit), "{name}");
         assert!(first("shift-tab").partial_eq(&CyclePermissions), "{name}");
         // Typed, a command's plain key is a letter, never the command.
-        for key in ["space", "m", "i", "o", "s"] {
+        for key in ["space", "j", "k", "l", "i", "o"] {
             assert!(
                 in_the_composer(&keymap, key)
                     .iter()
@@ -878,7 +877,7 @@ fn the_palette_lists_the_recent_projects_after_the_commands() {
 // ------------------------------------------------------------ Esc
 
 fn every_escape() -> Vec<EscapeAt> {
-    (0u32..1 << 7)
+    (0u32..1 << 5)
         .map(|bits| {
             let on = |bit: u32| bits & (1 << bit) != 0;
             EscapeAt {
@@ -886,16 +885,14 @@ fn every_escape() -> Vec<EscapeAt> {
                 menu_open: on(1),
                 in_field: on(2),
                 in_dialog: on(3),
-                on_picture: on(4),
-                rendering: on(5),
-                band_open: on(6),
+                rendering: on(4),
             }
         })
         .collect()
 }
 
 #[test]
-fn esc_goes_to_a_menu_first_then_a_render_then_the_band_then_the_rest() {
+fn esc_goes_to_a_menu_first_then_a_render_then_the_rest() {
     for at in every_escape() {
         let goes = escape_goes(at);
         let menu = at.menu_has_keys || at.menu_open;
@@ -909,68 +906,34 @@ fn esc_goes_to_a_menu_first_then_a_render_then_the_band_then_the_rest() {
             EscapeGoes::On
         } else if at.rendering {
             EscapeGoes::StopRender
-        } else if at.band_open && !at.on_picture {
-            EscapeGoes::PutBandAway
         } else {
             EscapeGoes::On
         };
         assert_eq!(goes, expected, "{at:?}");
-        // A render never stops, nor the band closes, while a menu is open
-        // or someone types in a field or a dialog.
+        // A render never stops while a menu is open or someone types in a field or dialog.
         if menu || held {
-            assert!(
-                !matches!(goes, EscapeGoes::StopRender | EscapeGoes::PutBandAway),
-                "{at:?}"
-            );
-        }
-        // The band closes only once nothing renders.
-        if goes == EscapeGoes::PutBandAway {
-            assert!(!at.rendering && at.band_open && !at.on_picture, "{at:?}");
+            assert_ne!(goes, EscapeGoes::StopRender, "{at:?}");
         }
     }
 }
 
 #[test]
-fn esc_on_the_timeline_stops_a_render_before_rejecting_or_letting_a_clip_go() {
-    // The timeline has the keys (nothing of the window's own takes Esc),
-    // a proposal's preview renders, the band is open: the render stops.
-    let timeline = EscapeAt {
+fn esc_stops_a_render_before_passing_on() {
+    let rendering = EscapeAt {
         rendering: true,
-        band_open: true,
         ..EscapeAt::default()
     };
-    assert_eq!(escape_goes(timeline), EscapeGoes::StopRender);
-    // Then the band.
-    let rendered = EscapeAt {
-        rendering: false,
-        ..timeline
-    };
-    assert_eq!(escape_goes(rendered), EscapeGoes::PutBandAway);
-    // Then the timeline's own (Reject Proposal, letting the clip go).
+    assert_eq!(escape_goes(rendering), EscapeGoes::StopRender);
     assert_eq!(escape_goes(EscapeAt::default()), EscapeGoes::On);
-    // From the picture, the render stops all the same; the band waits for
-    // what the picture leaves of Esc.
-    let picture = EscapeAt {
-        on_picture: true,
-        ..timeline
-    };
-    assert_eq!(escape_goes(picture), EscapeGoes::StopRender);
-    assert_eq!(
-        escape_goes(EscapeAt {
-            rendering: false,
-            ..picture
-        }),
-        EscapeGoes::On
-    );
     // Typing, or in Settings, Esc is the field's or the dialog's.
     for held in [
         EscapeAt {
             in_field: true,
-            ..timeline
+            ..rendering
         },
         EscapeAt {
             in_dialog: true,
-            ..timeline
+            ..rendering
         },
     ] {
         assert_eq!(escape_goes(held), EscapeGoes::On);
@@ -985,9 +948,8 @@ fn esc_stops_a_render_only_while_its_card_shows() {
         ..RenderCard::default()
     };
     assert!(render_card_shows(shown));
-    // No card while Kerf builds its cut, while a change reel plays (or a
-    // first cut is cut), once stopped here, or with the picture away: Esc
-    // goes on to the band and the timeline, and no render stops unseen.
+    // No card while Kerf builds its cut, while a change reel plays, once
+    // stopped here, or with the picture away: no render stops unseen.
     for hidden in [
         RenderCard {
             kerf_building: true,
@@ -1013,33 +975,20 @@ fn esc_stops_a_render_only_while_its_card_shows() {
         assert!(!render_card_shows(hidden), "{hidden:?}");
         let at = EscapeAt {
             rendering: render_card_shows(hidden),
-            band_open: true,
             ..EscapeAt::default()
         };
-        assert_eq!(escape_goes(at), EscapeGoes::PutBandAway, "{hidden:?}");
-        assert_eq!(
-            escape_goes(EscapeAt {
-                band_open: false,
-                ..at
-            }),
-            EscapeGoes::On,
-            "{hidden:?}"
-        );
+        assert_eq!(escape_goes(at), EscapeGoes::On, "{hidden:?}");
     }
 }
 
 #[test]
-fn esc_in_the_chips_question_is_the_questions() {
-    // Publish ▸ This computer, the keys on the question (not its field),
-    // the band open and a render's card showing: the question's own Close
-    // has Esc, for the question is in front of them.
-    let question = EscapeAt {
+fn esc_in_a_dialog_is_the_dialogs() {
+    let dialog = EscapeAt {
         in_dialog: true,
         rendering: true,
-        band_open: true,
         ..EscapeAt::default()
     };
-    assert_eq!(escape_goes(question), EscapeGoes::On);
+    assert_eq!(escape_goes(dialog), EscapeGoes::On);
 }
 
 #[test]
@@ -1091,7 +1040,7 @@ proptest! {
         shift in any::<bool>(),
     ) {
         prop_assume!(control || alt || platform);
-        let mut keystroke = Keystroke::parse(&letter).unwrap();
+        let mut keystroke = parse_key(&letter).unwrap();
         keystroke.modifiers.control = control;
         keystroke.modifiers.alt = alt;
         keystroke.modifiers.platform = platform;
@@ -1225,7 +1174,7 @@ fn every_shortcut_in_every_keymap_is_one_gpui_reads() {
                 };
                 for part in keystroke.split_whitespace() {
                     assert!(
-                        gpui::Keystroke::parse(part).is_ok(),
+                        parse_key(part).is_ok(),
                         "{keymap}: {} binds {shortcut} as {part}, which GPUI does not read",
                         command.id
                     );
@@ -1248,8 +1197,8 @@ fn the_palette_finds_a_command_by_any_words_of_it() {
     };
     assert!(found("undo").contains(&"edit.undo".to_owned()));
     assert!(
-        found("split play").contains(&"clip.split".to_owned()),
-        "Split at Playhead, by two of its words"
+        found("render prev").contains(&"sequence.renderPreview".to_owned()),
+        "Render Preview, by two of its words"
     );
     assert!(found("PLAYBACK")
         .iter()
@@ -1268,19 +1217,12 @@ fn the_palette_finds_a_command_by_any_words_of_it() {
 // ------------------------------------------------------------ the keys
 
 #[test]
-fn the_keys_settle_on_the_timeline_unless_someone_is_typing() {
-    // With the timeline in view, what nothing in particular holds goes to it.
-    assert_eq!(settle_keys(true, Holder::Nothing), KeysGo::Timeline);
-    assert_eq!(settle_keys(true, Holder::Other), KeysGo::Timeline);
-    assert_eq!(settle_keys(true, Holder::Timeline), KeysGo::Stay);
-    // A field, a menu, a panel over the window keep them.
-    assert_eq!(settle_keys(true, Holder::Busy), KeysGo::Stay);
-    assert_eq!(settle_keys(false, Holder::Busy), KeysGo::Stay);
-    // With no timeline in view they wait with the window, and a timeline
-    // folded away gives them back.
-    assert_eq!(settle_keys(false, Holder::Nothing), KeysGo::Window);
-    assert_eq!(settle_keys(false, Holder::Timeline), KeysGo::Window);
-    assert_eq!(settle_keys(false, Holder::Other), KeysGo::Stay);
+fn the_keys_settle_on_the_window_unless_someone_is_typing() {
+    // What nothing in particular holds goes back to the window.
+    assert_eq!(settle_keys(Holder::Nothing), KeysGo::Window);
+    // A field, a menu, a panel, or another control keep them.
+    assert_eq!(settle_keys(Holder::Busy), KeysGo::Stay);
+    assert_eq!(settle_keys(Holder::Other), KeysGo::Stay);
 }
 
 #[test]
@@ -1299,14 +1241,9 @@ fn a_field_a_menu_or_a_panel_keeps_the_keys() {
         "SidebarMenu"
     ])));
     assert!(holds_keys_itself(&stack(&["Workspace", "Settings"])));
-    assert!(holds_keys_itself(&stack(&[
-        "Workspace",
-        "KitPanel FocusRegion"
-    ])));
     assert!(holds_keys_itself(&stack(&["Workspace", "CommandPalette"])));
-    // The window, the timeline, a button of the kit: they do not.
+    // The window or a button of the kit: they do not.
     assert!(!holds_keys_itself(&stack(&["Workspace"])));
-    assert!(!holds_keys_itself(&stack(&["Workspace", "Timeline"])));
     assert!(!holds_keys_itself(&stack(&["Workspace", "KitControl"])));
 }
 
@@ -1394,7 +1331,7 @@ fn every_shortcut_as_written_binds_the_keys_it_is_bound_to() {
     let pressed = |shortcut: &str| -> Option<Vec<gpui::Keystroke>> {
         keystroke(shortcut)?
             .split_whitespace()
-            .map(|part| gpui::Keystroke::parse(part).ok())
+            .map(|part| parse_key(part).ok())
             .collect()
     };
     for keymap in ["kerf", "premiere", "fcp"] {

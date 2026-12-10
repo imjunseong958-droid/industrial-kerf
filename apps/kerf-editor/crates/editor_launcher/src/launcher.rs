@@ -1,38 +1,28 @@
 //! The project launcher: what opens with no project. Kerf's mark and one
-//! question, the ways to begin (a new project, one from a shared preset, a
-//! folder, a clone from GitHub), and the projects opened before. Making and
-//! cloning run as the bridge's project tasks, on a thread of their own,
-//! polled until they end. Settings opens over it as over a project's
-//! window, with no project: what answers in the conversation, its key, how
-//! the editor looks, its keys.
+//! question, the ways to begin (New Project or Open Folder…), and recent
+//! projects with staggered entrance motion. Settings opens over it as over
+//! a project's window.
 //!
-//! It works from the keyboard as well: Tab and Shift-Tab go from control to
-//! control, Up and Down choose among the recent projects, Return does what
-//! the page is for (Create, Clone, or opening the project chosen), Esc
-//! puts the form away. Opened from an editor (New Project…), it can be
-//! given up: its Cancel, or Esc with no form open, closes it and the
-//! editor comes back.
+//! Full keyboard navigation: Tab and Shift-Tab move across controls, Up and
+//! Down pick among recent projects, Return creates or opens, and Esc puts
+//! the form away (or returns to the editor behind it).
 
 mod details;
 mod form;
 mod keys;
 mod plan;
-mod preset;
-mod preset_rows;
 mod recent;
 mod tasks;
 
-pub use details::{github_account, tools_hint};
 pub use form::field;
 pub use keys::{
     launcher_escape, Back, Choose, ChosenDown, ChosenUp, Earlier, Later, LauncherEscape,
     NextControl, Press, PreviousControl,
 };
 pub(crate) use plan::home_relative;
-pub use plan::{clone_problem, details_problem, git_address, Plan};
+pub use plan::{details_problem, Plan};
 pub(crate) use recent::ago;
 
-use crate::presets::{self, Picked};
 use crate::settings::{Page, SettingsEvent, SettingsView};
 use details::RATES;
 use editor_session::commands::{RunCommand, WORKSPACE};
@@ -45,35 +35,73 @@ use editor_ui::theme::{self, radius, text};
 use editor_ui::ui;
 use form::Format;
 use gpui::{
-    div, img, prelude::*, px, AnimationExt, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, MouseButton, PathPromptOptions, PromptButton, PromptLevel, SharedString,
+    div, img, prelude::*, px, AnimationExt, App, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, MouseButton, PathPromptOptions, PromptButton, PromptLevel, SharedString,
     Subscription, Task, Window,
 };
-use kerf_bridge::{GitTools, TaskStatus};
 use keys::{bind_keys, Stop};
 use plan::{default_location, folder_of, untitled};
-use preset::PresetPage;
 use recent::Recent;
-use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tasks::TASK_POLL;
+
+/// What a file/folder chooser answered.
+pub enum Picked {
+    /// Paths whose names are UTF-8 text (see [`path_refusal`]).
+    Paths(Vec<PathBuf>),
+    /// Cancelled.
+    Nothing,
+    /// No chooser could open, and why.
+    Failed(String),
+    /// What was chosen cannot be named to the bridge ([`path_refusal`]).
+    Unusable(String),
+}
+
+/// Why Kerf cannot use `path`: the bridge takes paths as text, so a name
+/// that is not UTF-8 cannot be sent to it. None for any other path.
+pub fn path_refusal(path: &Path) -> Option<String> {
+    path.to_str().is_none().then(|| {
+        format!(
+            "Kerf cannot use “{}”: its name is not UTF-8",
+            path.display()
+        )
+    })
+}
+
+fn picked(paths: Vec<PathBuf>) -> Picked {
+    match paths.iter().find_map(|path| path_refusal(path)) {
+        Some(refusal) => Picked::Unusable(refusal),
+        None if paths.is_empty() => Picked::Nothing,
+        None => Picked::Paths(paths),
+    }
+}
+
+/// Asks the system's file chooser for files or a folder.
+pub fn choose_paths(
+    cx: &App,
+    options: PathPromptOptions,
+) -> impl std::future::Future<Output = Picked> + 'static + use<> {
+    let asked = cx.prompt_for_paths(options);
+    async move {
+        match asked.await {
+            Ok(Ok(Some(paths))) => picked(paths),
+            Ok(Err(error)) => Picked::Failed(error.to_string()),
+            _ => Picked::Nothing,
+        }
+    }
+}
 
 pub enum LauncherEvent {
     /// Open `project`; `starts` when the folder was no project yet, so its
-    /// media comes in with it. `warnings` are what making or cloning it
-    /// warned of, said in its window once it is open: what opens it hands
-    /// them to `kerf_editor::app::warn_when_open` first.
+    /// media comes in with it. `warnings` are shown once open.
     Open {
         project: PathBuf,
         starts: bool,
         warnings: Vec<String>,
     },
-    /// Given up (its Cancel, or Esc with no form open), when it was opened
-    /// from an editor ([`LauncherView::over_editor`]): its window goes and
-    /// the editor's comes back.
+    /// Given up (Cancel or Esc with no form open) when opened over an editor.
     Cancel,
 }
 
@@ -81,12 +109,10 @@ pub enum LauncherEvent {
 const COLUMN: f32 = 640.0;
 const TOP: f32 = 88.0;
 
-/// What is being begun, below the ways to begin.
+/// What is being begun below the ways to begin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mode {
     New,
-    Preset,
-    Clone,
 }
 
 impl Mode {
@@ -94,39 +120,25 @@ impl Mode {
     pub fn wire(self) -> &'static str {
         match self {
             Mode::New => "new",
-            Mode::Preset => "preset",
-            Mode::Clone => "clone",
         }
     }
 
     pub fn from_wire(wire: &str) -> Option<Mode> {
-        [Mode::New, Mode::Preset, Mode::Clone]
-            .into_iter()
-            .find(|mode| mode.wire() == wire)
+        (wire == "new").then_some(Mode::New)
     }
 }
 
 pub struct LauncherView {
     prefs: Prefs,
-    /// The kerfd the editor was started with: a project made from a preset
-    /// imports its media with it, and the window opened keeps it.
     kerfd: Option<PathBuf>,
     focus_handle: FocusHandle,
     mode: Option<Mode>,
     name: Entity<TextInput>,
     location: Entity<TextInput>,
-    url: Entity<TextInput>,
-    remote: Entity<TextInput>,
     format: Format,
     rate: &'static str,
-    /// Frame rate and Sharing are shown.
+    /// Frame rate disclosure is open.
     details: bool,
-    git: bool,
-    github: bool,
-    /// What the bridge found to share with.
-    tools: Option<GitTools>,
-    tools_error: Option<String>,
-    preset: PresetPage,
     recent: Vec<Recent>,
     /// The recent project Up and Down are on.
     recent_chosen: usize,
@@ -134,34 +146,22 @@ pub struct LauncherView {
     busy: Option<SharedString>,
     /// Why the last thing asked could not be done.
     problem: Option<SharedString>,
-    /// Settings while open over the launcher, and how many times it has
-    /// been opened.
+    /// Settings while open over the launcher, and open count for animation id.
     settings: Option<(Entity<SettingsView>, u64)>,
     settings_opened: u64,
-    /// What Settings works on here: a session with no project.
+    /// Project-less session used by Settings over the launcher.
     session: Option<Entity<Session>>,
-    /// Opened from an editor (New Project…): it can be given up, by its
-    /// Cancel or Esc, and the editor comes back.
+    /// Opened from an editor (New Project…): Cancel and Esc return to it.
     over_editor: bool,
-    /// The controls the keyboard goes to, each with its own focus for as
-    /// long as the launcher is (a preset's slots, from when they come);
-    /// the order Tab goes in is worked out from what shows.
     stops: HashMap<Stop, FocusHandle>,
-    /// The controls on screen in the order Tab goes, each with its focus,
-    /// as last drawn ([`Self::arrange`]).
     order: Vec<(Stop, FocusHandle)>,
     _task: Option<Task<()>>,
-    _tools: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<LauncherEvent> for LauncherView {}
 
 impl LauncherView {
-    /// The launcher, as it was left (its way, template, frame rate and
-    /// Details, from `prefs`), with the kerfd the editor was started with
-    /// ([`editor_session::session::started_kerfd`]) unless [`Self::with_kerfd`] says
-    /// another.
     pub fn new(prefs: Prefs, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let kerfd = editor_session::session::started_kerfd(cx);
         bind_keys(cx);
@@ -177,30 +177,17 @@ impl LauncherView {
             input.set_text(home_relative(&location), cx);
             input
         });
-        let url = cx.new(|cx| TextInput::new(cx, "https://github.com/you/film.git"));
-        let remote =
-            cx.new(|cx| TextInput::new(cx, "Or push to a remote: git@github.com:you/film.git"));
         let mut subscriptions = Vec::new();
-        for input in [&name, &location_input, &url, &remote] {
+        for input in [&name, &location_input] {
             subscriptions.push(cx.subscribe_in(input, window, Self::input_event));
             let handle = input.read(cx).focus_handle(cx);
             subscriptions.push(cx.on_focus(&handle, window, |_, _, cx| cx.notify()));
             subscriptions.push(cx.on_blur(&handle, window, |_, _, cx| cx.notify()));
         }
-        // A remote typed turns sharing on.
-        subscriptions.push(
-            cx.subscribe(&remote, |this, remote, event: &InputEvent, cx| {
-                if *event == InputEvent::Changed && !remote.read(cx).text().trim().is_empty() {
-                    this.git = true;
-                }
-            }),
-        );
         subscriptions
             .push(cx.observe_global::<editor_session::session::UpdateGlobal>(|_, cx| cx.notify()));
 
-        // The recent projects show at once by their folders; their names,
-        // branches and presets follow, since finding them reads files and
-        // asks Git.
+        // Recent projects show immediately by folder name; document titles load off-thread.
         let recent = prefs
             .recent
             .iter()
@@ -208,42 +195,23 @@ impl LauncherView {
             .collect();
         let paths = prefs.recent.clone();
         let inspecting = cx.background_executor().spawn(async move {
-            let recent = paths
+            paths
                 .iter()
                 .map(|path| Recent::inspected(path))
-                .collect::<Vec<_>>();
-            let presets = presets::presets_in(&paths);
-            (recent, presets)
+                .collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (inspected, choices) = inspecting.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let inspected = inspecting.await;
+            let _ = this.update(cx, |this, cx| {
                 this.recent = inspected
                     .into_iter()
                     .filter(|recent| this.prefs.recent.contains(&recent.path))
                     .collect();
                 this.recent_chosen = this.recent_chosen.min(this.recent.len().saturating_sub(1));
-                this.preset.choices = choices;
-                // Left on From Preset: the first preset found is read at once.
-                if this.mode == Some(Mode::Preset) && this.preset.path.is_none() {
-                    this.load_choice(0, window, cx);
-                }
                 cx.notify();
             });
         })
         .detach();
-
-        // What can share a project: Git, Git LFS, and a signed-in GitHub CLI.
-        let tools = kerf_bridge::Task::start(json!({"type": "tools"}));
-        let looking = cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(TASK_POLL).await;
-            let status = tools.status();
-            if matches!(status, TaskStatus::Running { .. }) {
-                continue;
-            }
-            let _ = this.update(cx, |this, cx| this.found_tools(status, cx));
-            break;
-        });
 
         let mode = Mode::from_wire(&prefs.launcher_way);
         let format = Format::ALL
@@ -257,16 +225,16 @@ impl LauncherView {
             .unwrap_or("30");
         let details = prefs.launcher_details;
         let focus_handle = cx.focus_handle();
-        // Each control the keys go to has its focus from the start; a
-        // preset's slots have theirs as they come.
         let stops = Stop::FIXED
             .into_iter()
             .map(|stop| (stop, cx.focus_handle()))
             .collect();
         match mode {
-            Some(Mode::New) => name.read(cx).focus(window),
-            Some(Mode::Clone) => url.read(cx).focus(window),
-            _ => window.focus(&focus_handle),
+            Some(Mode::New) => {
+                let name_focus = name.focus_handle(cx);
+                window.focus(&name_focus, cx);
+            }
+            None => window.focus(&focus_handle, cx),
         }
         Self {
             prefs,
@@ -275,16 +243,9 @@ impl LauncherView {
             mode,
             name,
             location: location_input,
-            url,
-            remote,
             format,
             rate,
             details,
-            git: false,
-            github: false,
-            tools: None,
-            tools_error: None,
-            preset: PresetPage::default(),
             recent,
             recent_chosen: 0,
             busy: None,
@@ -296,14 +257,10 @@ impl LauncherView {
             stops,
             order: Vec::new(),
             _task: None,
-            _tools: Some(looking),
             _subscriptions: subscriptions,
         }
     }
 
-    /// The kerfd a project made from a preset imports its media with, and
-    /// the window opened keeps: the one the window that opened the launcher
-    /// has. None keeps the one the editor was started with.
     pub fn with_kerfd(mut self, kerfd: Option<PathBuf>) -> Self {
         if kerfd.is_some() {
             self.kerfd = kerfd;
@@ -311,35 +268,26 @@ impl LauncherView {
         self
     }
 
-    /// Opened from an editor (New Project…): it has Cancel, and Esc with
-    /// no form open gives it up too
-    /// ([`LauncherEvent::Cancel`]). The launcher the editor starts with
-    /// has neither.
     pub fn over_editor(mut self) -> Self {
         self.over_editor = true;
         self
     }
 
-    /// Gives the launcher up, back to the editor behind it.
     fn cancel(&mut self, cx: &mut Context<Self>) {
         if self.over_editor {
             cx.emit(LauncherEvent::Cancel);
         }
     }
 
-    /// The kerfd it was given.
     pub fn kerfd(&self) -> Option<&Path> {
         self.kerfd.as_deref()
     }
 
-    /// Says why something asked of the launcher could not be done (a
-    /// kerf:// link that could not be followed).
     pub fn say(&mut self, problem: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.problem = Some(problem.into());
         cx.notify();
     }
 
-    /// Opens Settings over the launcher on `page`, or goes to `page` in it.
     pub fn show_settings(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((settings, _)) = &self.settings {
             settings.update(cx, |settings, cx| settings.show_page(page, cx));
@@ -363,7 +311,8 @@ impl LauncherView {
             },
         )
         .detach();
-        window.focus(&settings.focus_handle(cx));
+        let settings_focus = settings.focus_handle(cx);
+        window.focus(&settings_focus, cx);
         self.settings_opened += 1;
         self.settings = Some((settings, self.settings_opened));
         cx.notify();
@@ -371,15 +320,12 @@ impl LauncherView {
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = None;
-        // What Settings saved, for the projects listed here; a keymap
-        // chosen there cleared the launcher's keys.
         self.prefs.refresh();
         bind_keys(cx);
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
-    /// The window's commands that mean something with no project.
     fn command(&mut self, action: &RunCommand, window: &mut Window, cx: &mut Context<Self>) {
         match action.id.as_ref() {
             "app.preferences" if self.settings.is_some() => self.close_settings(window, cx),
@@ -395,10 +341,6 @@ impl LauncherView {
         }
     }
 
-    /// Settings over the dimmed launcher, rising into its middle as it
-    /// does over a project's window.
-    /// Settings over the launcher, placed as the workspace places it
-    /// ([`ui::modal_bounds`]): at most its size, else the window less a margin.
     fn settings_over(&self, window: &Window) -> Option<gpui::AnyElement> {
         let (settings, opened) = self.settings.as_ref()?;
         let (width, height) = crate::settings::MOST;
@@ -459,9 +401,6 @@ impl LauncherView {
         }
     }
 
-    /// Esc: the form goes, and the keyboard is on the launcher again; with
-    /// none open, a launcher opened from an editor gives it back
-    /// ([`launcher_escape`]).
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match launcher_escape(self.mode.is_some(), self.busy.is_some(), self.over_editor) {
             LauncherEscape::PutFormAway => {
@@ -471,11 +410,10 @@ impl LauncherView {
             LauncherEscape::GiveBack => return self.cancel(cx),
             LauncherEscape::Nothing => {}
         }
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
-    /// Keeps how the launcher was left, for the next time it opens.
     fn remember(&mut self, way: Option<Mode>) {
         self.prefs.refresh();
         self.prefs.launcher_way = way.map(Mode::wire).unwrap_or_default().to_owned();
@@ -485,8 +423,6 @@ impl LauncherView {
         self.prefs.save();
     }
 
-    /// Opens `project`; `starts` unless said is whether it is no project
-    /// yet. `warnings` are said in its window once it is open.
     fn open(
         &mut self,
         project: PathBuf,
@@ -502,13 +438,11 @@ impl LauncherView {
         });
     }
 
-    /// Open Folder…: a project opens; a folder that is no project yet is
-    /// asked about first, and once started its media comes in.
     fn open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
-        let chosen = presets::choose_paths(
+        let chosen = choose_paths(
             cx,
             PathPromptOptions {
                 files: false,
@@ -554,8 +488,6 @@ impl LauncherView {
         .detach();
     }
 
-    /// "“X” is not a project yet. Start one here, with its media?" for a
-    /// folder with no project.kerf: Start (0) or Cancel. None for a project.
     fn ask_to_start(
         &mut self,
         folder: PathBuf,
@@ -574,8 +506,6 @@ impl LauncherView {
         ))
     }
 
-    /// The launcher's head: Kerf's mark, Settings…, and Cancel when an editor
-    /// is behind it.
     fn head(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
         div()
             .flex()
@@ -594,8 +524,6 @@ impl LauncherView {
                         })),
                 ),
             )
-            // From an editor it can be given up, and the
-            // project open there comes back.
             .when(self.over_editor, |head| {
                 head.child(
                     self.ring(
@@ -642,7 +570,7 @@ impl Render for LauncherView {
                     .child(ui::label("What are we making?", text::DISPLAY, theme::ink()).mt(px(20.0)))
                     .child(
                         ui::label(
-                            "A project is a folder: its project.kerf, its media and its presets. Kerf keeps it as you work.",
+                            "A project is a folder with its project.kerf and media. Kerf keeps it as you work.",
                             text::BODY,
                             theme::ink3(),
                         )
@@ -652,13 +580,10 @@ impl Render for LauncherView {
                     .children(form)
                     .children(self.status())
                     .child(self.recent_list(window, cx))
-                    // It comes up into place once, as the launcher shows.
                     .with_animation("launcher-rise", motion::animation(theme::motion::RISE), |column, t| {
                         column.opacity(t).relative().top(px(theme::motion::PAGE_RISE * (1.0 - t)))
                     }),
             );
-        // The window's commands answer here too: ⌘, opens Settings. The
-        // launcher's own keys answer only under it, not in Settings.
         div()
             .key_context(WORKSPACE)
             .on_action(cx.listener(Self::command))
@@ -679,10 +604,7 @@ impl Render for LauncherView {
     }
 }
 
-// ---------------------------------------------------------------- pieces
-
-/// A row of a list coming in `index` places after the first: it waits
-/// [`theme::motion::POP_STAGGER`] for each, then fades up over `pop`.
+/// A row of a list coming in `index` places after the first.
 fn staggered(index: usize) -> gpui::Animation {
     let delay = theme::motion::POP_STAGGER * index.min(12) as u32;
     let whole = delay + theme::motion::POP;

@@ -1,23 +1,11 @@
-//! Export: the toolbar's split button and its menu. The button's main part
-//! renders the quality chosen in one press (the master, or a draft, an
-//! H.264 review copy into the project's deliveries/); File ▸
-//! Export… renders that quality where kerfd puts it, at full size or as a
-//! preview. The chevron opens the menu under it: the two
-//! qualities to choose between and Render preview; Preflight, the last QC
-//! pass's checks, each failed one with Ask Kerf while the window takes it
-//! ([`crate::finish::can_ask`]); Render master and the
-//! captions; under them the queue, newest first: what renders, what waits,
-//! and what is done. Esc or a press anywhere else puts it away.
-//!
-//! The master goes where the project keeps it to go ([`master_request`]):
-//! deliveries/ as `<project>_master`, ProRes 422 HQ, unless the person's
-//! settings name another folder, file name or codec for the project. The
-//! menu says so: where one press puts the chosen quality, and what the
-//! master is made as.
+//! Export: the toolbar's split button and its popover. The button's main part
+//! renders the chosen quality in one press (Master or Draft into deliveries/);
+//! the chevron opens the popover to switch quality, render a preview or
+//! master, export SRT/VTT captions, and monitor/cancel/reveal jobs in the
+//! render queue. Esc or clicking outside dismisses it.
 
-use crate::finish::{AskKerf, Preflight};
 use editor_session::commands::RunCommand;
-use editor_session::session::{BridgeEvent, Session};
+use editor_session::session::Session;
 use editor_state::delivery::{
     export_of, export_request, master_makes, master_request, request, shown_folder, Quality,
 };
@@ -28,10 +16,10 @@ use editor_ui::icons::Icon;
 use editor_ui::theme::{self, height, radius, text};
 use editor_ui::ui;
 use gpui::{
-    actions, div, prelude::*, px, AnyElement, App, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, FontWeight, KeyBinding, Rgba, SharedString, Subscription, Window,
+    actions, div, prelude::*, px, App, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    FontWeight, KeyBinding, Rgba, SharedString, Subscription, Window,
 };
-use kerf_bridge::{CaptionsRequest, Command, Event};
+use kerf_bridge::{CaptionsRequest, Command};
 use serde_json::Value;
 use std::path::Path;
 
@@ -46,9 +34,7 @@ const QUEUE_MOST: f32 = 280.0;
 const ASIDE_MOST: f32 = 200.0;
 
 /// What Export's menu says beside its title: where one press of the
-/// toolbar's Export puts `quality` in `project` ("Into deliveries/", "Into
-/// masters/" for a master the project keeps there). None where kerfd puts
-/// renders.
+/// toolbar's Export puts `quality` in `project` ("Into deliveries/").
 pub fn export_into(
     quality: Quality,
     project: Option<&Path>,
@@ -65,8 +51,7 @@ pub fn export_into(
 }
 
 /// Renders the project's master where it is kept to go ([`request`]),
-/// leaving "Export started (Master)" in Activity. Export's Render master
-/// and Finish's Export Master call it; false when it was not sent.
+/// leaving "Export started (Master)" in Activity.
 pub fn render_master(session: &mut Session) -> bool {
     let command = request(
         session.project.as_deref(),
@@ -103,29 +88,17 @@ pub struct ExportView {
 
 impl EventEmitter<ExportEvent> for ExportView {}
 
-/// What a press on a Preflight row does (Run QC, or Ask Kerf).
-type PreflightPress = Box<dyn Fn(&mut ExportView, &mut Window, &mut Context<ExportView>)>;
-
 impl ExportView {
     pub fn new(session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         bind_close(cx);
-        // Only what the queue and the checks say is drawn again, not every event.
-        let subscriptions = vec![
-            cx.subscribe(&session, |_, _, change: &Change, cx| {
-                if matches!(change, Change::Renders | Change::Connection) {
-                    cx.notify();
-                }
-            }),
-            cx.subscribe(&session, |_, _, event: &BridgeEvent, cx| {
-                if matches!(*event.0, Event::Check(_)) {
-                    cx.notify();
-                }
-            }),
-        ];
-        // It takes the keys, so Esc is its own and not the window's.
+        let subscriptions = vec![cx.subscribe(&session, |_, _, change: &Change, cx| {
+            if matches!(change, Change::Renders | Change::Connection) {
+                cx.notify();
+            }
+        })];
         let focus_handle = cx.focus_handle();
         let previous_focus = window.focused(cx);
-        window.focus(&focus_handle);
+        window.focus(&focus_handle, cx);
         Self {
             session,
             focus_handle,
@@ -136,13 +109,11 @@ impl ExportView {
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(previous) = self.previous_focus.take() {
-            window.focus(&previous);
+            window.focus(&previous, cx);
         }
         cx.emit(ExportEvent::Dismiss);
     }
 
-    /// File ▸ Export… renders and puts the menu away; the rest go on to
-    /// the window.
     fn command(&mut self, action: &RunCommand, window: &mut Window, cx: &mut Context<Self>) {
         if action.id.as_ref() == "file.export" {
             self.dismiss(window, cx);
@@ -150,16 +121,11 @@ impl ExportView {
         cx.propagate();
     }
 
-    /// The button's main part renders the chosen quality and puts the
-    /// menu away; the window renders it.
     fn export_chosen(&mut self, _: &ExportChosen, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss(window, cx);
         cx.propagate();
     }
 
-    /// One row of the menu: its words, what it makes or why it cannot be
-    /// done now, a check where it is the one chosen. `press` runs on a
-    /// press while it can be done.
     #[expect(
         clippy::too_many_arguments,
         reason = "each argument is a distinct part of the row"
@@ -210,8 +176,6 @@ impl ExportView {
             })
     }
 
-    /// Master and Draft: the one chosen is what the button renders. The
-    /// master says what it is made as (`master`: [`master_makes`]).
     fn qualities(&self, master: &str, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let chosen = self.session.read(cx).export_quality;
         Quality::ALL
@@ -272,197 +236,6 @@ impl ExportView {
             )
             .child(format("export-srt", "SRT", "srt"))
             .child(format("export-vtt", "VTT", "vtt"))
-    }
-
-    /// One row of Preflight: its dot, its words, and at its end what a
-    /// passed check allows or, accented, what a press does.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each argument is a distinct part of the row"
-    )]
-    fn preflight_row(
-        &self,
-        id: impl Into<ElementId>,
-        dot: Option<Rgba>,
-        words: SharedString,
-        ink: Rgba,
-        aside: Option<(SharedString, bool)>,
-        tip: Option<SharedString>,
-        press: Option<PreflightPress>,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let row = div()
-            .id(id.into())
-            .mx(px(theme::space::S6))
-            .px(px(theme::space::S8))
-            .h(px(height::H28))
-            .flex()
-            .items_center()
-            .gap(px(theme::space::S8))
-            .rounded(px(radius::CONTROL))
-            .child(
-                div()
-                    .size(px(14.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .children(dot.map(|color| ui::dot(color, 7.0))),
-            )
-            .child(ui::line(words, text::CONTROL, ink).flex_1().min_w_0())
-            .children(aside.map(|(words, accent)| {
-                if accent {
-                    ui::line(words, text::CONTROL_STRONG, theme::accent_ink()).flex_none()
-                } else {
-                    ui::line(words, text::META, theme::ink3())
-                        .flex_none()
-                        .max_w(px(ASIDE_MOST))
-                }
-            }));
-        let row = match press {
-            Some(press) => row
-                .cursor_pointer()
-                .hover(|style| style.bg(theme::popup_hover()))
-                .on_click(cx.listener(move |this, _, window, cx| press(this, window, cx))),
-            None => row,
-        };
-        ui::tip_on(row, tip.map(ui::Tip::new)).into_any_element()
-    }
-
-    /// Preflight: the last QC pass's checks, every failed one first (each
-    /// with Ask Kerf while the window can fill the composer: `can_ask`),
-    /// then passed ones with what they allow; or that none ran yet, that
-    /// one runs, or why the last one failed. `qc` is why QC cannot run now.
-    fn preflight(
-        &self,
-        preflight: &Preflight,
-        qc: Option<SharedString>,
-        can_ask: bool,
-        cx: &Context<Self>,
-    ) -> Vec<AnyElement> {
-        let run_qc = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-            // Dispatched from here, where the window hears it, before the
-            // keys go back.
-            window.dispatch_action(Box::new(RunCommand::new("qc.run")), cx);
-            this.dismiss(window, cx);
-        };
-        let mut rows = vec![div()
-            .px(px(theme::space::S16 - 2.0))
-            .h(px(height::H24))
-            .flex()
-            .items_center()
-            .child(ui::label("Preflight", text::META_STRONG, theme::ink3()))
-            .into_any_element()];
-        if let Some(progress) = preflight.checking {
-            rows.push(self.preflight_row(
-                "export-preflight-running",
-                None,
-                format!("Checking… {}%", (progress.clamp(0.0, 1.0) * 100.0).floor()).into(),
-                theme::dis(),
-                None,
-                None,
-                None,
-                cx,
-            ));
-        }
-        if !preflight.checked && preflight.checking.is_none() {
-            rows.push(self.preflight_row(
-                "export-preflight-run",
-                Some(theme::dis()),
-                "Not checked yet".into(),
-                if qc.is_none() {
-                    theme::ink()
-                } else {
-                    theme::dis()
-                },
-                Some(("Run QC".into(), qc.is_none())),
-                qc.clone(),
-                qc.is_none().then(|| Box::new(run_qc) as Box<_>),
-                cx,
-            ));
-        }
-        if let Some(failed) = preflight.failed.as_deref() {
-            let words = if failed.trim().is_empty() {
-                "The last check failed".to_owned()
-            } else {
-                format!("The last check failed: {failed}")
-            };
-            rows.push(self.preflight_row(
-                "export-preflight-failed",
-                None,
-                words.into(),
-                theme::warn(),
-                Some(("Run again".into(), qc.is_none())),
-                qc.clone(),
-                qc.is_none().then(|| Box::new(run_qc) as Box<_>),
-                cx,
-            ));
-        }
-        for (index, row) in preflight.rows.iter().enumerate() {
-            let id = ElementId::named_usize("export-preflight-row", index);
-            let dot = Some(if row.passed {
-                theme::pos()
-            } else {
-                theme::warn()
-            });
-            let element = match row.ask.clone().filter(|_| can_ask) {
-                Some(ask) => {
-                    let words: SharedString = ask.into();
-                    let asked = words.clone();
-                    self.preflight_row(
-                        id,
-                        dot,
-                        row.label.clone().into(),
-                        theme::ink(),
-                        Some(("Ask Kerf".into(), true)),
-                        Some(words),
-                        Some(Box::new(
-                            move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                                // Put away first, so the keys it gives back
-                                // are not taken from the composer after.
-                                this.dismiss(window, cx);
-                                window.dispatch_action(
-                                    Box::new(AskKerf {
-                                        words: asked.clone(),
-                                    }),
-                                    cx,
-                                );
-                            },
-                        )),
-                        cx,
-                    )
-                }
-                None => self.preflight_row(
-                    id,
-                    dot,
-                    row.label.clone().into(),
-                    theme::ink(),
-                    row.limit.clone().map(|limit| (limit.into(), false)),
-                    None,
-                    None,
-                    cx,
-                ),
-            };
-            rows.push(element);
-        }
-        if preflight.hidden > 0 {
-            let words = if preflight.hidden == 1 {
-                "1 more check failed".to_owned()
-            } else {
-                format!("{} more checks failed", preflight.hidden)
-            };
-            rows.push(self.preflight_row(
-                "export-preflight-more",
-                Some(theme::warn()),
-                words.into(),
-                theme::ink2(),
-                None,
-                None,
-                None,
-                cx,
-            ));
-        }
-        rows
     }
 
     fn job(&self, index: usize, job: &RenderJob, cx: &Context<Self>) -> impl IntoElement + use<> {
@@ -553,8 +326,7 @@ impl ExportView {
 }
 
 impl Render for ExportView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // What can be done now, as the registry says it.
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let states = {
             let cloud = editor_session::session::cloud(cx).cloned();
             self.session.read(cx).command_states(cloud.as_ref())
@@ -562,14 +334,10 @@ impl Render for ExportView {
         let reason = |id: &str| unavailable(&states, id);
         let preview_reason = reason("sequence.renderPreview");
         let master_reason = reason("export.master");
-        let preflight = crate::finish::preflight(&self.session, cx);
-        let can_ask = crate::finish::can_ask(window, cx);
-        let preflight = self.preflight(&preflight, reason("qc.run"), can_ask, cx);
         let session = self.session.read(cx);
         let enabled = session.state.connection == editor_state::store::Connection::Connected;
         let jobs: Vec<RenderJob> = session.state.renders.iter().rev().cloned().collect();
         let active = jobs.iter().filter(|job| job.is_active()).count();
-        // Where the master goes and what it is made as, as the project keeps it.
         let project = session.project.clone();
         let kept = project
             .as_deref()
@@ -584,14 +352,10 @@ impl Render for ExportView {
             .on_action(cx.listener(|this, _: &Close, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(Self::command))
             .on_action(cx.listener(Self::export_chosen))
-            // A press anywhere else puts it away, and does nothing more: a
-            // press on Export closes it rather than opening it again.
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
                 this.dismiss(window, cx);
             }))
-            // What lies under it (the picture, which plays on a press) has
-            // none of its presses.
             .occlude()
             .w(px(WIDTH))
             .flex()
@@ -629,8 +393,6 @@ impl Render for ExportView {
                     Some(false),
                     preview_reason.is_none(),
                     |this, window, cx| {
-                        // Dispatched from here, where the window hears it, before
-                        // the keys go back.
                         window.dispatch_action(
                             Box::new(RunCommand::new("sequence.renderPreview")),
                             cx,
@@ -641,8 +403,6 @@ impl Render for ExportView {
                 ),
             )
             .child(div().my(px(theme::space::S6)).child(ui::hairline(true)))
-            .children(preflight)
-            .child(div().my(px(theme::space::S6)).child(ui::hairline(true)))
             .child(
                 self.row(
                     "export-render-master",
@@ -652,7 +412,6 @@ impl Render for ExportView {
                         .unwrap_or_else(|| master.clone().into()),
                     None,
                     master_reason.is_none(),
-                    // It stays open: the queue below shows the render come in.
                     |this, _, cx| {
                         this.session.update(cx, |session, cx| {
                             render_master(session);
@@ -708,8 +467,6 @@ impl Render for ExportView {
     }
 }
 
-/// Why command `id` cannot run, as `states` (`Session::command_states`)
-/// says; None when it can.
 fn unavailable(states: &Value, id: &str) -> Option<SharedString> {
     states
         .get(id)
@@ -717,7 +474,6 @@ fn unavailable(states: &Value, id: &str) -> Option<SharedString> {
         .map(|reason| SharedString::from(reason.to_owned()))
 }
 
-/// What a job is called: its name, else what it renders.
 fn job_name(job: &RenderJob) -> SharedString {
     if !job.name.trim().is_empty() {
         return job.name.clone().into();
@@ -732,7 +488,6 @@ fn job_name(job: &RenderJob) -> SharedString {
     .into()
 }
 
-/// What a job's status says, and in what colour: amber while it renders.
 fn job_status(job: &RenderJob) -> (SharedString, Rgba) {
     match &job.status {
         RenderStatus::Queued => ("Waiting".into(), theme::ink2()),
@@ -743,16 +498,13 @@ fn job_status(job: &RenderJob) -> (SharedString, Rgba) {
         RenderStatus::Completed => ("Done".into(), theme::pos()),
         RenderStatus::Failed => ("Failed".into(), theme::neg()),
         RenderStatus::Cancelled => ("Cancelled".into(), theme::ink3()),
-        // A status a newer kerfd has: shown by its name.
         other @ RenderStatus::Other(_) => (other.as_str().to_owned().into(), theme::ink3()),
     }
 }
 
-/// Esc puts the popover away, before the window's own Esc (Reject
-/// Proposal) has it. Binding a keymap clears this, so it is bound again
-/// whenever it is missing.
+/// Esc puts the popover away, before the window's own Esc has it.
 pub fn bind_close(cx: &mut App) {
-    if !editor_launcher::settings::escape_bound(cx, &Close) {
+    if !crate::settings::escape_bound(cx, &Close) {
         cx.bind_keys([KeyBinding::new("escape", Close, Some(CONTEXT))]);
     }
 }
