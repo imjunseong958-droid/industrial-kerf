@@ -1,6 +1,5 @@
-//! The font database: bundled fonts (always available, also on the web), the optional
-//! [`CRAFT_FONTS`] (present when built with `CRAFT_FONTS_DIR`, also on the web) plus fonts
-//! discovered by [`FontSource`]s (system font folders on native platforms).
+//! The font database: bundled fonts (always available, also on the web) plus fonts discovered by
+//! [`FontSource`]s (system font folders on native platforms).
 //!
 //! Faces are addressed by [`FaceId`] (an index that never changes for the life of the process).
 //! [`resolve`] maps a family + style name (as stored in projects) to a face and the synthetic
@@ -9,7 +8,7 @@
 //! a style can name a weight by number ("900 Italic"). Unknown families fall back to Inter.
 //!
 //! [`face_for_cluster`] picks the face a grapheme cluster is drawn in when the requested face lacks
-//! it: emoji go to a colour emoji face, everything else to the bundled faces, the craft-fonts and
+//! it: emoji go to a colour emoji face, everything else to the bundled faces and
 //! then any installed face that has it. Which characters a face has is read from its `cmap` alone
 //! ([`Face::covers`]), so looking does not load every installed font.
 
@@ -32,16 +31,6 @@ pub static INTER_ITALIC: &[u8] = include_bytes!("../fonts/Inter-Italic.ttf");
 pub static JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../fonts/JetBrainsMono-Regular.ttf");
 pub static NOTO_SERIF_REGULAR: &[u8] = include_bytes!("../fonts/NotoSerif-Regular.ttf");
 
-/// One font of the optional craft-fonts build input, which `build.rs` lists in [`CRAFT_FONTS`]
-/// (empty unless built with `CRAFT_FONTS_DIR`; see storytold/craft-fonts `docs/integration.md`).
-pub struct CraftFont {
-    pub family: &'static str,
-    pub style: &'static str,
-    /// The ISO 15924 scripts it is meant for, such as `"Jpan"`.
-    pub scripts: &'static [&'static str],
-    pub bytes: &'static [u8],
-}
-
 /// A variable-font axis by OpenType tag (`wght`, `wdth`, ...) and the value to set it to.
 pub type Axis = ([u8; 4], f32);
 
@@ -54,12 +43,6 @@ pub type FaceId = usize;
 
 /// The family new text starts in.
 pub const DEFAULT_FAMILY: &str = "Inter";
-
-/// The origin given to faces from [`CRAFT_FONTS`].
-pub const CRAFT_ORIGIN: &str = "craft-fonts";
-
-// Defines `CRAFT_FONTS: &[CraftFont]` (see `build.rs`).
-include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
 
 /// An axis a variable font has, on the scale it has it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -604,18 +587,19 @@ const BUNDLED: [&[u8]; 7] = [
 ];
 
 impl Db {
-    /// The bundled faces, then the craft-fonts: before anything a [`FontSource`] finds, so that
-    /// an installed copy of the same family and style is the one skipped as a duplicate.
+    /// The bundled faces, before anything a [`FontSource`] finds, so that an installed copy of the same family and style is the one skipped as a duplicate.
     fn built_in() -> Db {
         let mut db = Db {
             faces: Vec::new(),
             scanned: false,
         };
-        let bundled = BUNDLED.iter().map(|&bytes| (bytes, "bundled"));
-        let craft = CRAFT_FONTS.iter().map(|f| (f.bytes, CRAFT_ORIGIN));
-        for (bytes, origin) in bundled.chain(craft) {
+        for &bytes in BUNDLED.iter() {
             for names in read_faces_bytes(bytes) {
-                db.add(FaceInfo::from_names(names, FaceData::Static(bytes), origin));
+                db.add(FaceInfo::from_names(
+                    names,
+                    FaceData::Static(bytes),
+                    "bundled",
+                ));
             }
         }
         db
@@ -1334,7 +1318,7 @@ fn fallback_rank(family: &str, color: bool, serif: bool) -> usize {
     200
 }
 
-/// The installed and other registered faces (not bundled, not craft-fonts) by family, in the
+/// The installed and other registered faces (not bundled) by family, in the
 /// order they are looked through for what a serif or sans face lacks.
 fn fallback_families(serif: bool) -> Arc<Vec<Vec<FaceId>>> {
     type Order = (usize, Option<Arc<Vec<Vec<FaceId>>>>);
@@ -1349,11 +1333,10 @@ fn fallback_families(serif: bool) -> Arc<Vec<Vec<FaceId>>> {
     }
     let mut families: std::collections::BTreeMap<(u8, usize, String), Vec<FaceId>> =
         Default::default();
-    for f in faces.iter().filter(|f| {
-        f.info.origin != "bundled"
-            && f.info.origin != CRAFT_ORIGIN
-            && !is_placeholder(&f.info.family)
-    }) {
+    for f in faces
+        .iter()
+        .filter(|f| f.info.origin != "bundled" && !is_placeholder(&f.info.family))
+    {
         // Project-local fonts (`.kerf/fonts/`, `fonts/`) rank ahead of OS system fallbacks.
         let tier = u8::from(f.info.origin != "project");
         let key = (
@@ -1399,8 +1382,7 @@ fn fallback_cache() -> &'static Mutex<FallbackCache> {
 /// The face a grapheme cluster is drawn in when its text is set in `prefer`, at `want` (the
 /// weight and slant the text asks for). `prefer` itself when it has every character of the cluster
 /// (joiners and variation selectors aside), except that an emoji goes to a colour emoji face first.
-/// Otherwise the first face with all of them: the bundled faces, the craft-fonts (Mincho for serif
-/// text, Gothic otherwise, nearest weight), then installed faces, family by family (`FALLBACK_SANS`
+/// Otherwise the first face with all of them: the bundled faces, then installed faces, family by family (`FALLBACK_SANS`
 /// or `FALLBACK_SERIF` first), each family's face nearest `want`. The system font folders are
 /// scanned the first time an installed face is needed. When no face has all of the cluster, the
 /// first that has its first character; when none has that, `prefer`.
@@ -1476,22 +1458,6 @@ fn search(
         }
     }
     let serif = is_serif(&p.info.family);
-    let mut craft: Vec<&Arc<Face>> = faces
-        .iter()
-        .filter(|f| f.info.origin == CRAFT_ORIGIN)
-        .collect();
-    craft.sort_by_key(|f| {
-        (
-            is_serif(&f.info.family) != serif,
-            f.info.italic != italic,
-            f.info.weight.abs_diff(weight),
-        )
-    });
-    for f in craft {
-        if consider(f) {
-            return f.id;
-        }
-    }
     if !system_scanned() {
         scan_system();
     }
