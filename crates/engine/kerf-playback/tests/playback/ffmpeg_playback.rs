@@ -559,7 +559,10 @@ fn composited_play_goes_on_from_the_frame_showing() {
     let showing = next_frame(&session, |time| time.abs() < 1e-6).timeline_time;
     session.play().expect("play");
     let played = next_frame(&session, |_| true).timeline_time;
-    assert!(played > showing, "played {played} after the seek showed {showing}");
+    assert!(
+        played > showing,
+        "played {played} after the seek showed {showing}"
+    );
 
     // Paused: the last frame to arrive before it says so is the one showing.
     session.pause().expect("pause");
@@ -575,7 +578,10 @@ fn composited_play_goes_on_from_the_frame_showing() {
     }
     session.play().expect("play again");
     let played = next_frame(&session, |_| true).timeline_time;
-    assert!(played > showing, "played {played} after the pause showed {showing}");
+    assert!(
+        played > showing,
+        "played {played} after the pause showed {showing}"
+    );
 }
 
 #[test]

@@ -945,7 +945,10 @@ impl Worker {
         // The composited picture showing, a paused seek's or the last played before a pause,
         // is not drawn or shown again: playing goes on after it, as it does after each frame
         // it shows. Started over from the beginning, the playhead is before it: forgotten.
-        let now = self.drawn.as_ref().map(|drawn| drawn.index_at(self.position));
+        let now = self
+            .drawn
+            .as_ref()
+            .map(|drawn| drawn.index_at(self.position));
         let showing = self
             .drawn_shown
             .filter(|shown| now.is_some_and(|now| *shown <= now));
