@@ -34,6 +34,8 @@ ffmpeg-next = { workspace = true, features = [
 ] }
 kerf-text = { path = "../../core/kerf-text" }
 kerf-lang = { path = "../../core/kerf-lang" }
+# A render model's answer (`.kpb2`) is written the way a server writes one, to be drawn.
+kerf-generate-api = { path = "../../core/kerf-generate-api" }
 tempfile.workspace = true
 
 [lints]

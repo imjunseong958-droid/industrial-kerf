@@ -3261,6 +3261,16 @@ impl Drawing {
         let (cw, ch) = output_size(sequence.width, sequence.height, scale);
         let run = shape.past.unwrap_or_else(|| SourceRun::new(time, (cw, ch)));
         Some(Some(match &plan.source {
+            // Frames a render model made are float linear light already: they go up as the
+            // working picture they are, 32 bits a component, with nothing to convert.
+            Source::Media { picture } if self.pictures.made_by_a_model(*picture) => {
+                let (w, h) = shape.source;
+                let size = (w as u32, h as u32);
+                let Some(made) = self.pictures.picture(*picture, time, size) else {
+                    return Some(None);
+                };
+                frame.image(&made)
+            }
             Source::Media { picture } => {
                 let (w, h) = shape.source;
                 let size = (w as u32, h as u32);

@@ -1,10 +1,12 @@
 //! Media decoding via libav (`ffmpeg-next`): video footage frames, stereo audio,
-//! and embedded still images (PNG/JPEG/WebP).
+//! and embedded still images (PNG/JPEG/WebP); and, with no libav, the float frames of a
+//! render model's answer ([`packets`]).
 //!
 //! Isolating libav bindings in this leaf crate keeps `kerf-compose` free of direct
 //! `ffmpeg-next` dependencies while sharing a single decoder/sound cache.
 
 pub mod footage;
+pub mod packets;
 pub mod sound;
 
 /// A picture file's size and its texels (PNG, JPEG, or WebP), four RGBA8 bytes per pixel

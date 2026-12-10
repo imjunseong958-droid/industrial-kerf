@@ -773,6 +773,14 @@ impl NativeCheck<'_> {
             return Some("masks on a nested sequence");
         }
         match &clip.content {
+            // A `.kpb2` answer is floats no native decoder reads: the compositor draws it.
+            Content::Media { media, .. }
+                if self.project.media(media.as_str()).is_some_and(|media| {
+                    media.video.is_some() && kerf_model::making::names_packets(&media.path)
+                }) =>
+            {
+                return Some("frames a render model made")
+            }
             Content::Media { media, .. }
                 if self
                     .project

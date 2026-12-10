@@ -960,6 +960,34 @@ fn a_document_is_streamed_live_through_a_render_model() {
     let inspected: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
     assert_eq!(inspected["frames"], 12);
     assert_eq!(inspected["hashes"], "verified");
+
+    // What the model made is footage: a media of the file plays its frames, each the one
+    // the model answered in that place, with nothing to say against the file.
+    let cut = directory.join("cut.kerf");
+    let text = concat!(
+        "kerf 1\nproject name=\"t\"\n",
+        "media m path=\"made.kpb2\" rate=24 dur=12f video=320x180 bits=16 color=linear709\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n",
+    );
+    std::fs::write(&cut, text).unwrap();
+    let drawn = |at: &str| {
+        let picture = directory.join(format!("{at}.png"));
+        let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+            .env("KERF_GPU", "0")
+            .args(["frame", cut.to_str().unwrap(), "--at", at, "--out"])
+            .arg(&picture)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("kerf runs");
+        assert!(output.status.success(), "{output:?}");
+        let said: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(said["problems"], serde_json::json!([]), "{said}");
+        std::fs::read(picture).unwrap()
+    };
+    // Frames 2 and 3 are one shot, which nothing moves in; frame 4 is the camera after it.
+    assert!(drawn("2f") == drawn("3f"), "one shot's frames differ");
+    assert!(drawn("3f") != drawn("4f"), "the cut does not show");
 }
 
 /// A media whose own file is named `.kpb2` is made by a `render` step into `{out}` as

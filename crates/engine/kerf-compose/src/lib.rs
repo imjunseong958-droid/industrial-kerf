@@ -8,6 +8,7 @@ mod disk;
 mod domains;
 mod draw;
 pub(crate) use kerf_decode::footage;
+pub(crate) use kerf_decode::packets;
 mod frames;
 mod worldsheet;
 pub(crate) use kerf_decode::sound;

@@ -1142,3 +1142,121 @@ fn a_manifest_is_refused_early_only_when_clearly_too_long() {
     assert!(refused.contains("would be about"), "{refused}");
     assert_eq!(std::fs::read_dir(folder.path()).expect("it").count(), 0);
 }
+
+/// What a render model answers a packed file with, as the reference server does: the file's
+/// frames, size and each frame's Stream C, and an `hdr_linear_rgb` that is `footage_rgb` byte
+/// for byte wherever the policy holds the model to it, and light of the model's own elsewhere,
+/// some of it brighter than white and some below black.
+fn answered(packed: &Container<'_>) -> Vec<u8> {
+    use kerf_generate_api::kpb2::{encode, Data, TensorOut};
+    use kerf_generate_api::posterior::{Continuity, Dtype};
+    let manifest: Kpb2Manifest = packed.manifest_as().expect("a manifest");
+    let [width, height] = manifest.size;
+    let footage = packed.tensor("footage_rgb").expect("footage_rgb");
+    let footage = footage.data.expect("bytes");
+    let precision = packed.tensor("precision").expect("precision");
+    let mut made = Vec::with_capacity(footage.len());
+    let mut confidence = Vec::with_capacity(footage.len() / 3);
+    for (pixel, seen) in footage.as_chunks::<6>().0.iter().enumerate() {
+        let threshold = manifest.stream_c[pixel / (width * height) as usize]
+            .policy
+            .preserve_observed_min_precision
+            .expect("a frame that holds the model to what is observed");
+        let known = precision.float(pixel).expect("a precision");
+        if f64::from(known) >= threshold {
+            made.extend_from_slice(seen);
+            confidence.extend_from_slice(&f16_from_f32(1.0).to_le_bytes());
+        } else {
+            for light in [2.5f32, 0.125, -0.25] {
+                made.extend_from_slice(&f16_from_f32(light).to_le_bytes());
+            }
+            confidence.extend_from_slice(&f16_from_f32(0.25).to_le_bytes());
+        }
+    }
+    let shape = |channels| [manifest.frames, height, width, channels];
+    let tensors = [
+        TensorOut {
+            name: "hdr_linear_rgb",
+            dtype: Dtype::F16,
+            shape: shape(3),
+            data: Data::Inline(&made),
+        },
+        TensorOut {
+            name: "confidence",
+            dtype: Dtype::F16,
+            shape: shape(1),
+            data: Data::Inline(&confidence),
+        },
+    ];
+    let said = kerf_generate_api::kpb2::manifest_object(&manifest).expect("an object");
+    encode(Kind::File, 0, Continuity::Continuous, said, &tensors, true).expect("a file")
+}
+
+/// A render model's answer used as footage is the answer: read as a media's frames, before
+/// anything is done to them, every pixel the model was held to is the `footage_rgb` it was
+/// sent, bit for bit, in the bytes and in the floats the compositor is handed; and what the
+/// model made of the rest, above white and below black, is as it made it.
+#[test]
+fn an_answer_read_as_footage_is_the_footage_wherever_the_model_was_held_to_it() {
+    use kerf_decode::packets::PacketFootage;
+    use kerf_generate_api::kpb2::{verify_posterior_consistency, EVERY_OBSERVED_PIXEL};
+    let holdout = HoldoutOptions {
+        anchors: Anchors::Near(2),
+        seed: 7,
+        keep_ratio: 0.75,
+        patch: 8,
+        ..HoldoutOptions::default()
+    };
+    let mut asked = options(Some(holdout));
+    asked.packets.policy.preserve_observed_min_precision = Some(EVERY_OBSERVED_PIXEL);
+    let (bytes, _) = packed(&scene(""), &asked);
+    let sent = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+    let folder = tempfile::tempdir().expect("a folder");
+    let path = folder.path().join("answer.kpb2");
+    std::fs::write(&path, answered(&sent)).expect("written");
+    let path = path.to_str().expect("a path");
+
+    let footage = PacketFootage::open(path).expect("an answer is footage");
+    assert_eq!((footage.frames(), footage.size()), (6, (64, 36)));
+    assert_eq!(footage.rate(), Some(Rate::FPS_24));
+    let (mut held, mut free) = (0, 0);
+    for frame in 0..6usize {
+        let seen = slice(&sent, "footage_rgb", frame);
+        let precision: Vec<f32> = words(slice(&sent, "precision", frame))
+            .into_iter()
+            .map(f32::from_bits)
+            .collect();
+        let read = footage.frame_bytes(frame as i64).expect("a frame");
+        held += verify_posterior_consistency(seen, &precision, EVERY_OBSERVED_PIXEL, &read)
+            .expect("observed pixels are the footage's");
+        let floats = footage.rgba(frame as i64).expect("a frame");
+        assert_eq!(floats.len(), 64 * 36 * 4);
+        for (pixel, light) in floats.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(light[3], 1.0, "a made frame is opaque");
+            let back: Vec<u8> = light[..3]
+                .iter()
+                .flat_map(|value| f16_from_f32(*value).to_le_bytes())
+                .collect();
+            if precision[pixel] > 0.0 {
+                assert_eq!(back, seen[pixel * 6..pixel * 6 + 6], "pixel {pixel}");
+            } else {
+                assert_eq!(light[..3], [2.5, 0.125, -0.25], "pixel {pixel}");
+                free += 1;
+            }
+        }
+    }
+    assert!(held > 2000 && free > 2000, "{held} held, {free} made");
+    let past = footage.frame_bytes(6).expect_err("past the last");
+    assert!(past.contains("it has 6 frames"), "{past}");
+
+    // The packets a model is sent hold no frames one made: they are no footage.
+    let request = folder.path().join("request.kpb2");
+    std::fs::write(&request, &bytes).expect("written");
+    let refused = PacketFootage::open(request.to_str().expect("a path"))
+        .err()
+        .expect("packets with no answer are refused");
+    assert!(
+        refused.contains("it holds what a render model is sent, not the frames one made"),
+        "{refused}"
+    );
+}
