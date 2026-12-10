@@ -234,7 +234,8 @@ the JSON file (`KERF_GENERATION_CACHE=off` disables provider model caching).
 
 ### Posterior v2 (real-time render models & `.kpb2` datasets)
 
-Providers marked `"protocol": "posterior-v2"` speak Kerf's model-agnostic
+Providers marked `"protocol": "posterior-v2"` (the **Render model** switch in
+Settings → Generation) speak Kerf's model-agnostic
 real-time rendering and training-packet protocol using the same API-key setup:
 
 ```bash
@@ -250,6 +251,12 @@ kerf posterior stream shot.kerf --frames 0..48,12..24 --chunk 4 -o made.kpb2
 `kerf posterior pack` runs offline with no provider or network (`--holdout`
 generates cross-time reprojection training targets). Pass `--provider <name>`
 when multiple Posterior v2 providers are configured.
+
+An agent asks the same of `produce`: `export_kpb` with `kpb2` writes what `pack`
+writes, with the same settings and checks, to a `.kpb2` path inside the project;
+with `kpb2.live` it streams, as `stream` does, at most 33 frames, only in `auto`
+and counted against its `previews`. A script sends one transaction with
+`Project.submit()` and reads with `Project.observe()` (`kerf tx`, `kerf observe`).
 
 ### Reference server (`services/kerf-gen`)
 

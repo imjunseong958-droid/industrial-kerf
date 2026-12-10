@@ -166,7 +166,7 @@ fn with_op(
 fn render_op(given: &Map<String, Value>) -> &'static str {
     if given.contains_key("handoff") {
         "handoff"
-    } else if given.contains_key("bundle") {
+    } else if given.contains_key("bundle") || given.contains_key("kpb2") {
         "export_kpb"
     } else if given.contains_key("job") {
         "job"

@@ -7,12 +7,11 @@ use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use kerf_engine::compose::Accel;
 use kerf_engine::render::kpb2::{
-    pack, Anchors, HoldoutOptions, PackOptions, PacketOptions, Packets,
+    pack, parse_frames, parse_holdout, parse_policy, HoldoutOptions, PackOptions, PacketOptions,
 };
 use kerf_generate::api::kpb2::{self, Container, Kind, Kpb2Manifest, TensorView};
-use kerf_generate::api::posterior::{tensor_spec, Mode, PosteriorPolicy};
-use kerf_generate::api::session::Outcome;
-use kerf_generate::live::{self, Ask, LiveOptions, Made, OracleContext};
+use kerf_generate::api::posterior::{tensor_spec, PosteriorPolicy};
+use kerf_generate::live::LiveOptions;
 use kerf_generate::posterior::{client, probe, ProbeOptions};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -143,42 +142,9 @@ pub enum PosteriorAction {
     },
 }
 
-/// `a..b` or `a..=b` as the frames from a up to, not with, the end.
+/// `--frames`, as [`parse_frames`] reads it.
 fn frames(said: &str) -> Result<std::ops::Range<i64>> {
-    let wrong =
-        || anyhow::anyhow!("`--frames` is `a..b` or `a..=b`, as 0..24, and `{said}` is not");
-    let (first, last) = said.split_once("..").ok_or_else(wrong)?;
-    let (last, past) = match last.strip_prefix('=') {
-        Some(last) => (last, 1),
-        None => (last, 0),
-    };
-    let first: i64 = first.trim().parse().map_err(|_| wrong())?;
-    let last: i64 = last.trim().parse().map_err(|_| wrong())?;
-    Ok(first..last + past)
-}
-
-/// `a..b` ranges joined by commas, as the frames of `whole` a playhead asks for in turn.
-fn asks(said: &str, whole: &std::ops::Range<i64>) -> Result<Vec<i64>> {
-    let mut asked = Vec::new();
-    for part in said
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-    {
-        let range = frames(part)?;
-        if !range.is_empty() && (range.start < whole.start || range.end > whole.end) {
-            bail!(
-                "frames {part} are not all of the sequence: its frames are {}..{}",
-                whole.start,
-                whole.end
-            );
-        }
-        asked.extend(range);
-    }
-    if asked.is_empty() {
-        bail!("`--frames {said}` asks for no frame");
-    }
-    Ok(asked)
+    parse_frames(said, "--frames").map_err(anyhow::Error::msg)
 }
 
 /// Where `path` is, however it is spelled: the part of it that exists resolved (links, `..`),
@@ -254,74 +220,14 @@ fn refuse_clash(
     Ok(())
 }
 
-/// A mode by its name, or a whole policy as JSON.
+/// `--policy`, as [`parse_policy`] reads it.
 fn policy(said: &str) -> Result<PosteriorPolicy> {
-    let policy = if said.trim_start().starts_with('{') {
-        serde_json::from_str(said).context("`--policy` is not a policy")?
-    } else {
-        let mode: Mode = serde_json::from_value(Value::String(said.trim().to_owned()))
-            .context("`--policy` is a mode or a policy as JSON")?;
-        PosteriorPolicy {
-            mode,
-            ..PosteriorPolicy::default()
-        }
-    };
-    if policy.mode == Mode::Unknown {
-        bail!("`--policy {said}` asks for no mode this Kerf knows");
-    }
-    Ok(policy)
+    parse_policy(said, "--policy").map_err(anyhow::Error::msg)
 }
 
-/// `anchors=…,seed=…,exposure=…,patch=…`, each optional.
+/// `--holdout`, as [`parse_holdout`] reads it.
 fn holdout(said: &str) -> Result<HoldoutOptions> {
-    let mut options = HoldoutOptions::default();
-    let mut nearest_said = false;
-    for part in said
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-    {
-        let (key, value) = part
-            .split_once('=')
-            .with_context(|| format!("`--holdout` takes `key=value`s, and `{part}` is not one"))?;
-        let number = || format!("`--holdout {key}=` is a number, and `{value}` is not");
-        match key {
-            "anchors" => {
-                options.anchors = match value.strip_prefix("near") {
-                    Some(reach) => Anchors::Near(reach.parse().with_context(number)?),
-                    None => Anchors::Frames(
-                        value
-                            .split('+')
-                            .map(|frame| frame.trim().parse::<u32>())
-                            .collect::<std::result::Result<_, _>>()
-                            .with_context(|| {
-                                format!("`anchors={value}` is `nearN`, or frames of the file joined by `+`")
-                            })?,
-                    ),
-                };
-            }
-            "nearest" => {
-                options.nearest = value.parse().with_context(number)?;
-                nearest_said = true;
-                if options.nearest == 0 {
-                    bail!("`--holdout nearest=` is 1 or more: how many anchors observe a target");
-                }
-            }
-            "seed" => options.seed = value.parse().with_context(number)?,
-            "exposure" => options.keep_ratio = value.parse().with_context(number)?,
-            "patch" => options.patch = value.parse().with_context(number)?,
-            _ => bail!(
-                "`--holdout` has no `{key}`: it takes anchors, nearest, seed, exposure and patch"
-            ),
-        }
-    }
-    if nearest_said && matches!(options.anchors, Anchors::Near(_)) {
-        bail!(
-            "`--holdout nearest=` is for anchors listed as frames (`anchors=0+8+16`): with \
-             `anchors=nearN` every frame is observed from the N on each side of it"
-        );
-    }
-    Ok(options)
+    parse_holdout(said, "--holdout").map_err(anyhow::Error::msg)
 }
 
 /// Frame `k` of a tensor of a file of `frames` frames.
@@ -387,7 +293,7 @@ fn consistency(read: &Container<'_>, manifest: &Kpb2Manifest) -> Result<Value> {
 }
 
 /// `kerf posterior stream`: the frames `said_frames` of the document `project`, streamed
-/// through the provider's model, those made written to `out`.
+/// through the provider's model ([`kerf_tools::posterior::stream`]), those made written to `out`.
 fn stream(
     project: &std::path::Path,
     packet_options: &PacketOptions,
@@ -400,109 +306,29 @@ fn stream(
     let (project, catalog, _) =
         kerf_engine::render::still::load_project_document_with_catalog(&document)?;
     refuse_clash(&document, &project, out)?;
-    let name = out
-        .file_name()
-        .with_context(|| format!("{} names no file", out.display()))?;
-    if let Ok(there) = std::fs::metadata(out) {
-        let mut magic = [0u8; 4];
-        let is_kpb2 = there.is_file()
-            && std::fs::File::open(out)
-                .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut magic))
-                .is_ok()
-            && magic == Kind::File.magic();
-        if !(is_kpb2 || (there.is_file() && there.len() == 0)) {
-            bail!(
-                "{} is there and is not a .kpb2 file: the frames are written over a .kpb2 file alone",
-                out.display()
-            );
-        }
-    }
-    let mut packets =
-        Packets::new(&project, &catalog, packet_options).map_err(anyhow::Error::msg)?;
-    let whole = packets.frames();
-    let asked = match said_frames {
-        Some(said) => asks(said, &whole)?,
-        None => whole.clone().collect(),
-    };
-    let sequence = match packet_options.sequence.as_deref() {
-        Some(id) => project.sequence(id),
-        None => project.sequences.first(),
-    }
-    .map(|sequence| sequence.id.clone())
-    .context("the project has no such sequence")?;
-    let client = client(provider).map_err(anyhow::Error::msg)?;
-    let size = packets.size();
-    let asks: Vec<Ask> = asked.iter().copied().map(Ask::play).collect();
-    let mut made = Vec::new();
-    let report = live::drive(
-        &client,
+    // Everything that needs no provider is checked before its settings and key are read.
+    let prepared = kerf_tools::posterior::prepare(
         &project,
-        &sequence,
-        size,
-        &asks,
-        &mut |frame| packets.request(frame),
-        options,
-        &OracleContext::default(),
-        &mut |delivery, stream_c| {
-            if let Outcome::Made(response) = &delivery.outcome {
-                made.push(Made {
-                    frame: delivery.sent.tag,
-                    stream_c: stream_c.clone(),
-                    response: response.clone(),
-                });
-            }
-        },
+        &catalog,
+        packet_options,
+        said_frames,
+        "--frames",
+        out,
     )
     .map_err(anyhow::Error::msg)?;
-    let dropped: Vec<Value> = report
-        .frames
-        .iter()
-        .filter_map(|frame| {
-            let why = frame.dropped.as_ref()?;
-            Some(json!({"frame": frame.frame, "why": why}))
-        })
-        .collect();
-    let mut said = serde_json::to_value(&report)?;
-    said["made"] = json!(made.len());
-    said["dropped"] = json!(dropped.len());
-    if made.is_empty() {
-        crate::say!("{}", serde_json::to_string_pretty(&said)?);
-        let why = dropped
-            .first()
-            .and_then(|first| first["why"].as_str())
-            .unwrap_or("none was asked for");
-        bail!("the model made no frame: {why}");
+    let client = client(provider).map_err(anyhow::Error::msg)?;
+    match kerf_tools::posterior::stream(prepared, &project, &client, options, out) {
+        Ok(said) => {
+            crate::say!("{}", serde_json::to_string_pretty(&said)?);
+            Ok(())
+        }
+        Err(not) => {
+            if let Some(said) = not.said {
+                crate::say!("{}", serde_json::to_string_pretty(&said)?);
+            }
+            bail!("{}", not.why)
+        }
     }
-    let mut extra = serde_json::Map::new();
-    extra.insert(
-        "kerf_stream".to_owned(),
-        json!({
-            "model": report.model,
-            "frames": made.iter().map(|frame| frame.frame).collect::<Vec<_>>(),
-            "dropped": dropped,
-        }),
-    );
-    // Written beside `out` and named as it when whole: a failed write leaves what was there.
-    let partial = out.with_file_name(format!(
-        ".{}.{}.partial",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let written = std::fs::File::create(&partial)
-        .map_err(|error| error.to_string())
-        .and_then(|file| {
-            let mut file = std::io::BufWriter::new(file);
-            live::write_made(&mut file, size, &made, extra)?;
-            std::io::Write::flush(&mut file).map_err(|error| error.to_string())
-        })
-        .and_then(|()| std::fs::rename(&partial, out).map_err(|error| error.to_string()));
-    if let Err(why) = written {
-        let _ = std::fs::remove_file(&partial);
-        bail!("cannot write {}: {why}", out.display());
-    }
-    said["out"] = json!(out);
-    crate::say!("{}", serde_json::to_string_pretty(&said)?);
-    Ok(())
 }
 
 fn size(said: &str) -> Result<[u32; 2]> {

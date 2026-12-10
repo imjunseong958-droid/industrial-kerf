@@ -151,3 +151,267 @@ fn a_script_the_agent_runs_is_given_no_provider_key() {
     assert_eq!(environment["KERF_TEST_PLAIN"], "kept", "{environment}");
     assert!(environment["KERF_ACTING_AS"].is_string(), "{environment}");
 }
+
+/// Kerf's generation server, `services/kerf-gen`, with its fake model, on a free port of this
+/// machine, with a key it takes; stopped when it is dropped. `None` where there is no Python.
+struct GenerationServer {
+    child: std::process::Child,
+    url: String,
+    key: String,
+}
+
+impl GenerationServer {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test starts the server it speaks to, and kills it when it is done with it"
+    )]
+    fn start(data: &std::path::Path) -> Option<Self> {
+        use std::io::BufRead;
+        let script =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../services/kerf-gen/kerf-gen");
+        let python = |words: &[&str]| {
+            let mut command = Command::new("python3");
+            command.arg(&script).args(words).arg("--data").arg(data);
+            command
+        };
+        let Ok(added) = python(&["key", "add"]).output() else {
+            eprintln!("skipping: no python3 to run the generation server");
+            return None;
+        };
+        assert!(added.status.success(), "{added:?}");
+        let key = String::from_utf8(added.stdout).unwrap().trim().to_owned();
+        let mut child = python(&["serve", "--listen", "127.0.0.1:0", "--model", "fake"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the server starts");
+        let mut first = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut first)
+            .unwrap();
+        let url = first
+            .trim()
+            .strip_prefix("listening on ")
+            .unwrap_or_else(|| panic!("the server said {first:?}"))
+            .to_owned();
+        Some(Self { child, url, key })
+    }
+}
+
+impl Drop for GenerationServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// What kerf-mcp, started on `directory` with `environment`, answers each of `calls` of its
+/// tools, in order: each the `tools/call` result's JSON body, and all it printed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "kerf-mcp under test, talked to over its pipes and waited on"
+)]
+fn answers(
+    directory: &std::path::Path,
+    environment: &[(&str, &str)],
+    calls: &[Value],
+) -> (Vec<Value>, String) {
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/kerfd");
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_kerf-mcp"));
+    mcp.arg("--dir")
+        .arg(directory)
+        .env("KERFD_BIN", &kerfd)
+        .env("KERF_AGENT", directory.join("no-agent.json"))
+        .env("KERF_GPU", "0")
+        .env_remove("KERF_GENERATION_KEY")
+        .env_remove("RUST_LOG");
+    for (name, value) in environment {
+        mcp.env(name, value);
+    }
+    let mut mcp = mcp
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = mcp.stdin.take().unwrap();
+    for message in [
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"stdio-test","version":"0"}}}"#.to_owned(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_owned(),
+    ]
+    .into_iter()
+    .chain(calls.iter().enumerate().map(|(k, call)| {
+        serde_json::json!({"jsonrpc": "2.0", "id": k + 1, "method": "tools/call",
+            "params": call})
+        .to_string()
+    })) {
+        writeln!(input, "{message}").unwrap();
+    }
+    drop(input);
+    let output = mcp.wait_with_output().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let printed = format!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    let bodies = (1..=calls.len())
+        .map(|id| {
+            let answer: Value = stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|answer| answer["id"] == id)
+                .unwrap_or_else(|| panic!("no answer {id}: {printed}"));
+            let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str(text).unwrap_or_else(|_| serde_json::json!({"text": text}))
+        })
+        .collect();
+    (bodies, printed)
+}
+
+/// `produce` `export_kpb` with `kpb2.live` streams a sequence's frames through the person's
+/// Posterior v2 render model, as `kerf posterior stream` does, and writes the frames it made as
+/// a `.kpb2` file: only where the person lets an agent run previews on its own, never more frames than a
+/// preview makes, and with the key in no answer, and nothing written, where the server does
+/// not take it.
+#[test]
+fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
+    let folder = tempfile::TempDir::new().unwrap();
+    let Some(server) = GenerationServer::start(&folder.path().join("server")) else {
+        return;
+    };
+    let directory = folder.path().join("project");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("project.kerf"),
+        concat!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=32x18 audio=48000\n",
+            "  track V1 video\n    clip room gen=mesh@1 at=0f dur=8f role=shell\n",
+            "      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
+            "  track V2 video\n    clip key gen=light@1 at=0f dur=8f\n",
+            "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
+        ),
+    )
+    .unwrap();
+    let settings = folder.path().join("generation.json");
+    std::fs::write(
+        &settings,
+        format!(
+            r#"{{"providers": {{"live": {{"url": "{}", "protocol": "posterior-v2"}}}}}}"#,
+            server.url
+        ),
+    )
+    .unwrap();
+    let settings = settings.to_str().unwrap().to_owned();
+    let cache = folder.path().join("cache").to_str().unwrap().to_owned();
+    let stream = |frames: &str| {
+        serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+            "kpb2": {"out": "assets/live.kpb2", "frames": frames, "live": {"chunk": 4}}}})
+    };
+    let out = directory.join("assets/live.kpb2");
+    let call = |mode: &str, key: &str, asked: Value| {
+        let (mut said, printed) = answers(
+            &directory,
+            &[
+                ("KERF_GENERATION", settings.as_str()),
+                ("KERF_GENERATION_CACHE", cache.as_str()),
+                ("KERF_GENERATION_KEY", key),
+                ("KERF_SECRETS", "off"),
+                ("KERF_AGENT_PERMISSIONS", mode),
+            ],
+            &[asked],
+        );
+        (said.remove(0), printed)
+    };
+
+    // Asked of the person, as a preview is, where they keep the agent's calls for review.
+    let (said, printed) = call("ask", &server.key, stream("0..4"));
+    assert_eq!(said["ok"], false, "{printed}");
+    assert_eq!(said["error"]["code"], "PERMISSIONS", "{printed}");
+    assert!(!out.exists());
+
+    // No more frames than a preview makes, refused before the server is asked.
+    let (said, printed) = call("auto", &server.key, stream("0..8,0..8,0..8,0..8,0..8"));
+    assert_eq!(said["error"]["code"], "INVALID_ARGUMENTS", "{printed}");
+    assert!(
+        said["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("more than the 33"),
+        "{printed}"
+    );
+
+    // A key the server does not take: said, never shown, and nothing written.
+    let wrong = "kg_not-the-servers-key";
+    let (said, printed) = call("auto", wrong, stream("0..4"));
+    assert_eq!(said["ok"], false, "{printed}");
+    assert!(
+        said["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not take the key"),
+        "{printed}"
+    );
+    assert!(!printed.contains(wrong), "{printed}");
+    assert!(!out.exists());
+
+    let (said, printed) = call("auto", &server.key, stream("0..4,2..6"));
+    assert_eq!(said["ok"], true, "{printed}");
+    assert!(!printed.contains(&server.key), "{printed}");
+    let streamed = &said["result"]["live"];
+    let frames: Vec<i64> = streamed["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|frame| frame["frame"].as_i64().unwrap())
+        .collect();
+    assert_eq!(frames, [0, 1, 2, 3, 2, 3, 4, 5], "{printed}");
+    assert_eq!(streamed["made"], 8, "{printed}");
+    assert_eq!(streamed["out"], "assets/live.kpb2", "{printed}");
+    let written = std::fs::read(&out).unwrap();
+    assert_eq!(&written[..4], b"KPB2");
+
+    // What is refused without the provider spends no preview and makes no folder: with one
+    // preview allowed, the stream after a refused one still runs.
+    let one = folder.path().join("one-preview.json");
+    std::fs::write(&one, r#"{"permissions": "auto", "previews": 1}"#).unwrap();
+    let (said, printed) = answers(
+        &directory,
+        &[
+            ("KERF_GENERATION", settings.as_str()),
+            ("KERF_GENERATION_CACHE", cache.as_str()),
+            ("KERF_GENERATION_KEY", server.key.as_str()),
+            ("KERF_SECRETS", "off"),
+            ("KERF_AGENT", one.to_str().unwrap()),
+        ],
+        &[
+            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+                "kpb2": {"out": "never/made/x.kpb2", "scale": 2.0, "live": {}}}}),
+            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+                "kpb2": {"out": "assets/once.kpb2", "frames": "0..2", "live": {"chunk": 1}}}}),
+        ],
+    );
+    assert_eq!(said[0]["error"]["code"], "INVALID_ARGUMENTS", "{printed}");
+    assert!(!directory.join("never").exists(), "{printed}");
+    assert_eq!(said[1]["ok"], true, "{printed}");
+    assert_eq!(said[1]["result"]["live"]["made"], 2, "{printed}");
+
+    // Settings with no Posterior v2 server: said by the file's name, not where it is.
+    let bare = folder.path().join("bare").join("generation.json");
+    std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+    std::fs::write(&bare, r#"{"providers": {}}"#).unwrap();
+    let (said, printed) = answers(
+        &directory,
+        &[
+            ("KERF_GENERATION", bare.to_str().unwrap()),
+            ("KERF_SECRETS", "off"),
+            ("KERF_AGENT_PERMISSIONS", "auto"),
+        ],
+        &[
+            serde_json::json!({"name": "produce", "arguments": {"op": "export_kpb",
+            "kpb2": {"out": "assets/none.kpb2", "frames": "0..2", "live": {}}}}),
+        ],
+    );
+    let message = said[0]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("generation.json"), "{printed}");
+    assert!(
+        !printed.contains(folder.path().join("bare").to_str().unwrap()),
+        "{printed}"
+    );
+    assert!(!directory.join("assets/none.kpb2").exists());
+}

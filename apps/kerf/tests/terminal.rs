@@ -1017,6 +1017,26 @@ fn a_document_is_packed_as_posterior_v2_from_a_terminal() {
     let (_, said, ok) = pack(&["--holdout", "anchors=0+3,nearest=0", "-o", out]);
     assert!(!ok);
     assert!(said.contains("is 1 or more"), "{said}");
+    // Each refusal names the flag it is of.
+    let (_, said, ok) = pack(&["--holdout", "seed=x", "-o", out]);
+    assert!(!ok);
+    assert!(said.contains("`--holdout seed=` is a number"), "{said}");
+    let (_, said, ok) = pack(&["--frames", "two", "-o", out]);
+    assert!(!ok);
+    assert!(said.contains("`--frames` is `a..b` or `a..=b`"), "{said}");
+    // A stream's frames are checked before the provider's settings are read: none here.
+    let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .env("KERF_GPU", "0")
+        .env("KERF_SECRETS", "off")
+        .env("KERF_GENERATION", directory.join("no-generation.json"))
+        .args(["posterior", "stream", document.to_str().unwrap(), "--cpu"])
+        .args(["--frames", "0..0", "-o", out])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("kerf runs");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(said.contains("`--frames 0..0` asks for no frame"), "{said}");
     let (_, said, ok) = pack(&["-o", document.to_str().unwrap()]);
     assert!(!ok);
     assert!(said.contains("which the document is or names"), "{said}");
@@ -1384,10 +1404,11 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
             "look",
             "scene-project",
             "scene-vdtm",
-            "world-block"
+            "world-block",
+            "tx-observe"
         ])
     );
-    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"picture\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\", \"look\", \"scene-project\", \"scene-vdtm\", \"world-block\")".to_owned());
+    says("REQUIRES = (\"errors-json\", \"proposals-json\", \"index\", \"picture\", \"scene\", \"worker\", \"view-written\", \"edit-view\", \"scene-png\", \"view-lines\", \"view-pose-keys\", \"look\", \"scene-project\", \"scene-vdtm\", \"world-block\", \"tx-observe\")".to_owned());
 }
 
 #[test]

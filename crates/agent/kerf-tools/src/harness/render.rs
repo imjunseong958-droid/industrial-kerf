@@ -1,14 +1,90 @@
 //! `render`: the sequence, a range of it, or what a pending proposal would make, rendered to a
 //! file by a job; or written whole as a timeline file another editor opens.
 
-use super::tools::{input, BundleInput, RenderInput};
+use super::tools::{input, BundleInput, Kpb2Input, LiveInput, RenderInput};
 use super::{program, program_position};
 use crate::{engine_error, Begins, KerfMcpRouter, McpCode, McpError};
+use kerf_engine::render::kpb2::{
+    pack, parse_frames, parse_holdout, parse_policy, PackOptions, PacketOptions,
+};
 use kerf_engine::render::still::{write_multipass_bundle_with_catalog, MultipassBundleSpec};
+use kerf_generate::api::posterior::PosteriorPolicy;
+use kerf_generate::live::LiveOptions;
 use kerf_model::Time;
 use kerf_runtime::{ErrorCode, RenderJob, RenderQuality, RenderRange, RenderStatus};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+
+/// The most frames one `.kpb2` file `produce` writes holds: as many as a `.kpb` bundle.
+const MAX_KPB2_FRAMES: i64 = 4096;
+
+/// The most frames one `kpb2.live` stream sends a render model: as many as a neural preview
+/// makes (4k + 1 frames of up to 2 s at 16 fps).
+const MAX_STREAM_FRAMES: usize = 33;
+
+/// The folders made for a file a call writes: taken away again, where empty, unless the call
+/// [`kept`](Self::kept) them, so a refused call leaves no folder behind.
+struct MadeFolders(Vec<PathBuf>);
+
+impl MadeFolders {
+    fn kept(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for MadeFolders {
+    fn drop(&mut self) {
+        // The deepest first; a folder something was written into stays.
+        for folder in self.0.iter().rev() {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
+}
+
+/// The folder `out` is written in, made where it is not there yet.
+fn make_parent(out: &Path) -> Result<MadeFolders, McpError> {
+    let mut missing = Vec::new();
+    let mut at = out.parent();
+    while let Some(folder) = at.filter(|folder| !folder.as_os_str().is_empty() && !folder.exists())
+    {
+        missing.push(folder.to_path_buf());
+        at = folder.parent();
+    }
+    missing.reverse();
+    let made = MadeFolders(missing);
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    }
+    Ok(made)
+}
+
+/// `why`, of a file `out` at `rel` in the project, naming it as the agent did.
+fn as_named(why: String, out: &Path, rel: &str) -> String {
+    why.replace(&out.display().to_string(), rel)
+}
+
+/// The policy `said` as `field.policy`: a mode or a whole policy, read as `kerf posterior pack`
+/// reads `--policy`; the default where none is said.
+fn policy_of(field: &str, said: Option<&Value>) -> Result<PosteriorPolicy, McpError> {
+    let named = format!("{field}.policy");
+    let refused = |why: String| McpError::new(McpCode::InvalidArguments, why);
+    match said {
+        None => Ok(PosteriorPolicy::default()),
+        Some(Value::String(said)) => parse_policy(said, &named).map_err(refused),
+        Some(said @ Value::Object(_)) => parse_policy(&said.to_string(), &named).map_err(refused),
+        Some(_) => Err(refused(format!("`{named}` is a mode or a policy object"))),
+    }
+}
+
+/// `why` the person's generation settings refused, naming their file without its folder.
+fn settings_said(why: String) -> String {
+    let file = kerf_generate::Generator::default_file();
+    match file.file_name() {
+        Some(name) => why.replace(&file.display().to_string(), &name.to_string_lossy()),
+        None => why,
+    }
+}
 
 impl KerfMcpRouter {
     /// Start a render job of the project, or of a pending proposal, in the
@@ -316,8 +392,226 @@ impl KerfMcpRouter {
         Ok(result)
     }
 
+    /// Write the frames of a sequence of the project, or of what a pending proposal would make,
+    /// as a Posterior v2 `.kpb2` file: by the one packer `kerf posterior pack` writes with, its
+    /// options read as that command reads them. The file is placed as a `.kpb` bundle is, and
+    /// written over only where a `.kpb2` file or an empty one is there.
+    fn render_kpb2(
+        &self,
+        asked: &Kpb2Input,
+        sequence: Option<&str>,
+        proposal: Option<&str>,
+    ) -> Result<Value, McpError> {
+        let invalid = |field: &str, why: String| {
+            McpError::new(McpCode::InvalidArguments, format!("`kpb2.{field}`: {why}"))
+        };
+        let (rel, out_path) = self.kpb2_out("kpb2", &asked.out)?;
+        let policy = policy_of("kpb2", asked.policy.as_ref())?;
+        let refused = |why: String| McpError::new(McpCode::InvalidArguments, why);
+        let frames = asked
+            .frames
+            .as_deref()
+            .map(|said| parse_frames(said, "kpb2.frames"))
+            .transpose()
+            .map_err(refused)?;
+        let holdout = asked
+            .holdout
+            .as_deref()
+            .map(|said| parse_holdout(said, "kpb2.holdout"))
+            .transpose()
+            .map_err(refused)?;
+        let catalog = self.catalog();
+        let (revision, project) = self.project_at(proposal)?;
+        let mut resolved = project;
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        let seq = program(&resolved, sequence)?;
+        let seq_id = seq.id.to_string();
+        // As many frames as a `.kpb` bundle takes in one call.
+        let count = match &frames {
+            Some(range) => range.end.saturating_sub(range.start),
+            None => seq.rate.frames_floor(seq.duration()).max(1),
+        };
+        if count > MAX_KPB2_FRAMES {
+            return Err(invalid(
+                "frames",
+                format!("{count} frames are more than the {MAX_KPB2_FRAMES} one file takes here"),
+            ));
+        }
+        let options = PackOptions {
+            packets: PacketOptions {
+                sequence: Some(seq_id.clone()),
+                scale: asked.scale.unwrap_or(1.0),
+                policy,
+                metres_per_frame_height: asked.metres_per_frame_height.unwrap_or(1.0),
+                accel: kerf_engine::compose::Accel::Settled,
+            },
+            frames,
+            holdout,
+        };
+        // Made for the file, and taken away again where the packer refuses.
+        let folders = make_parent(&out_path)?;
+        let report = pack(&resolved, &catalog, &options, &out_path).map_err(|why| {
+            McpError::new(McpCode::InvalidArguments, as_named(why, &out_path, rel))
+        })?;
+        folders.kept();
+        let mut kpb2 = serde_json::to_value(&report)
+            .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+        kpb2["path"] = json!(rel);
+        let mut result = json!({
+            "sequence": seq_id,
+            "revision": revision,
+            "kpb2": kpb2,
+        });
+        if let Some(proposal) = proposal {
+            result["proposal"] = json!(proposal);
+        }
+        Ok(result)
+    }
+
+    /// Where a `.kpb2` file `produce` writes as `field.out` goes: a project-relative `.kpb2`
+    /// path, placed as a `.kpb` bundle is.
+    fn kpb2_out<'a>(&self, field: &str, out: &'a str) -> Result<(&'a str, PathBuf), McpError> {
+        let rel = out.trim();
+        if rel.is_empty() || !rel.to_ascii_lowercase().ends_with(".kpb2") {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!("`{field}.out` must be a project-relative `.kpb2` path"),
+            ));
+        }
+        let out_path = super::projection::validate_safe_output_path(
+            &self.dir,
+            &self.dir,
+            &format!("{field}.out"),
+            Path::new(rel),
+            &["kpb2"],
+        )?;
+        Ok((rel, out_path))
+    }
+
+    /// Stream frames of a sequence of the project, or of what a pending proposal would make,
+    /// live through a Posterior v2 render model of the person's generation settings, as
+    /// `kerf posterior stream` streams them ([`crate::posterior::stream`]), and write those the
+    /// model made as a `.kpb2` file. It sends the project's frames to the provider with the
+    /// person's key, as a neural `preview` does, so it runs as one does: only where the person
+    /// lets an agent run previews on its own (`auto`), counted against the same allowance, and
+    /// of no more frames than one preview makes. The key is in no answer or error.
+    fn posterior_stream(
+        &self,
+        asked: &Kpb2Input,
+        live: &LiveInput,
+        sequence: Option<&str>,
+        proposal: Option<&str>,
+    ) -> Result<Value, McpError> {
+        let invalid = |field: &str, why: String| {
+            McpError::new(McpCode::InvalidArguments, format!("`kpb2.{field}`: {why}"))
+        };
+        if asked.holdout.is_some() {
+            return Err(invalid(
+                "holdout",
+                "a frame the model makes is no training data to hold out of; `holdout` is for a packed file, without `live`".to_owned(),
+            ));
+        }
+        let (rel, out_path) = self.kpb2_out("kpb2", &asked.out)?;
+        let policy = policy_of("kpb2", asked.policy.as_ref())?;
+        let catalog = self.catalog();
+        let (revision, project) = self.project_at(proposal)?;
+        let mut resolved = project;
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        let seq = program(&resolved, sequence)?;
+        let seq_id = seq.id.to_string();
+        // Refused in a mode that keeps previews for the person, before anything is drawn.
+        self.authorize_preview(false)?;
+        let whole = 0..seq.rate.frames_floor(seq.duration()).max(1);
+        let count = match asked.frames.as_deref() {
+            Some(frames) => crate::posterior::asks(frames, &whole, "kpb2.frames")
+                .map_err(|why| McpError::new(McpCode::InvalidArguments, why))?
+                .len(),
+            None => whole.clone().count(),
+        };
+        if count > MAX_STREAM_FRAMES {
+            return Err(invalid(
+                "frames",
+                format!(
+                    "{count} frames are more than the {MAX_STREAM_FRAMES} one stream sends here, \
+                     as many as a neural preview makes"
+                ),
+            ));
+        }
+        // All that needs no provider, checked: the sequence, scale, frame height, frames and
+        // the file written over.
+        let prepared = crate::posterior::prepare(
+            &resolved,
+            &catalog,
+            &PacketOptions {
+                sequence: Some(seq_id.clone()),
+                scale: asked.scale.unwrap_or(1.0),
+                policy,
+                metres_per_frame_height: asked.metres_per_frame_height.unwrap_or(1.0),
+                accel: kerf_engine::compose::Accel::Settled,
+            },
+            asked.frames.as_deref(),
+            "kpb2.frames",
+            &out_path,
+        )
+        .map_err(|why| McpError::new(McpCode::InvalidArguments, as_named(why, &out_path, rel)))?;
+        let client = kerf_generate::posterior::client(live.provider.as_deref())
+            .map_err(|why| McpError::new(McpCode::HandlerFailed, settings_said(why)))?;
+        let folders = make_parent(&out_path)?;
+        // The slot is taken last, just before the provider is asked, as `preview` takes it.
+        self.authorize_preview(true)?;
+        let streamed = crate::posterior::stream(
+            prepared,
+            &resolved,
+            &client,
+            &LiveOptions {
+                model: live.model.clone(),
+                chunk: live.chunk,
+                prompt: live.prompt.clone(),
+                ..LiveOptions::default()
+            },
+            &out_path,
+        )
+        .map_err(|not| McpError::new(McpCode::HandlerFailed, as_named(not.why, &out_path, rel)))?;
+        folders.kept();
+        let mut streamed = streamed;
+        streamed["out"] = json!(rel);
+        let mut result = json!({
+            "sequence": seq_id,
+            "revision": revision,
+            "live": streamed,
+        });
+        if let Some(proposal) = proposal {
+            result["proposal"] = json!(proposal);
+        }
+        Ok(result)
+    }
+
     pub(crate) fn render(&self, arguments: Value) -> Result<Value, McpError> {
         let input: RenderInput = input(arguments)?;
+        if let Some(ref kpb2) = input.kpb2 {
+            if input.bundle.is_some()
+                || input.handoff.is_some()
+                || input.job.is_some()
+                || input.cancel
+                || input.quality.is_some()
+                || input.from.is_some()
+                || input.to.is_some()
+            {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`kpb2` writes a Posterior v2 `.kpb2` file; it takes no bundle, handoff, job, quality, or range (its `frames` say which)",
+                ));
+            }
+            if let Some(ref live) = kpb2.live {
+                return self.posterior_stream(
+                    kpb2,
+                    live,
+                    input.sequence.as_deref(),
+                    input.proposal.as_deref(),
+                );
+            }
+            return self.render_kpb2(kpb2, input.sequence.as_deref(), input.proposal.as_deref());
+        }
         if let Some(ref bundle) = input.bundle {
             if input.handoff.is_some()
                 || input.job.is_some()

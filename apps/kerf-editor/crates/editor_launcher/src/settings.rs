@@ -30,7 +30,7 @@ use gpui::{
 };
 use kerf_bridge::event::{CloudAccess, CloudStatus, ListedModel};
 use kerf_bridge::{About, Command, CrashReports, Event};
-use kerf_generate::settings::{ProviderSettings, Settings as Generation};
+use kerf_generate::settings::{Protocol, ProviderSettings, Settings as Generation};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -179,6 +179,8 @@ pub struct SettingsView {
     server_key: Entity<TextInput>,
     /// What checking or saving the server came to, and whether it failed.
     server_status: Option<(SharedString, bool)>,
+    /// Whether the server typed is a render model's: it speaks Posterior v2.
+    server_renders: bool,
     /// Asking the server which models it reaches, dropped (and so let go)
     /// with the answer.
     checking: Option<Task<()>>,
@@ -312,6 +314,7 @@ impl SettingsView {
             server_url,
             server_key,
             server_status: None,
+            server_renders: false,
             checking: None,
             servers,
             servers_status,
@@ -902,14 +905,32 @@ impl SettingsView {
                 .read(cx)
                 .kept_secret(&kerf_generate::secret_name(&name))
         });
-        let asked = cx
-            .background_executor()
-            .spawn(async move { kerf_generate::ask_models(&url, key.as_deref()) });
+        let renders = self.server_renders;
+        if renders && key.is_none() {
+            self.server_status = Some((
+                "A render model's server is asked with its key: type one".into(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        let asked = cx.background_executor().spawn(async move {
+            match (renders, key) {
+                // What the server says it serves, as `kerf posterior check` asks it.
+                (true, Some(key)) => {
+                    kerf_generate::posterior::PosteriorClient::new(&name, &url, &key)
+                        .capabilities()
+                        .map(|serves| render_models_words(&serves))
+                }
+                (_, key) => kerf_generate::ask_models(&url, key.as_deref())
+                    .map(|models| connected_words(&models)),
+            }
+        });
         self.checking = Some(cx.spawn(async move |this, cx| {
             let answer = asked.await;
             let _ = this.update(cx, |this, cx| {
                 this.server_status = Some(match answer {
-                    Ok(models) => (connected_words(&models).into(), false),
+                    Ok(words) => (words.into(), false),
                     Err(why) => (why.into(), true),
                 });
                 this.checking = None;
@@ -932,8 +953,13 @@ impl SettingsView {
             }
         };
         let file = kerf_generate::Generator::default_file();
+        let protocol = match self.server_renders {
+            true => Protocol::PosteriorV2,
+            false => Protocol::Generation,
+        };
         let written = Generation::read(&file).and_then(|mut settings| {
             settings.set_endpoint(&name, &url)?;
+            settings.set_protocol(&name, protocol)?;
             settings
                 .write(&file)
                 .map_err(|error| format!("{} could not be written: {error}", home_relative(&file)))
@@ -976,6 +1002,16 @@ impl SettingsView {
             .update(cx, |input, cx| input.set_text(url.to_owned(), cx));
         self.server_key
             .update(cx, |input, cx| input.set_text(String::new(), cx));
+        self.server_renders = self
+            .generation
+            .as_ref()
+            .is_ok_and(|settings| settings.protocol(name) == Protocol::PosteriorV2);
+        self.server_status = None;
+        cx.notify();
+    }
+
+    fn set_server_renders(&mut self, on: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.server_renders = on;
         self.server_status = None;
         cx.notify();
     }
@@ -1034,6 +1070,11 @@ impl SettingsView {
             Ok(settings) => {
                 for (index, (name, provider)) in settings.providers().enumerate() {
                     let (kind, what) = match provider {
+                        ProviderSettings::Endpoint { url }
+                            if settings.protocol(name) == Protocol::PosteriorV2 =>
+                        {
+                            ("Render model", url.clone())
+                        }
                         ProviderSettings::Endpoint { url } => ("Server", url.clone()),
                         ProviderSettings::Command { run, .. } => ("Program", run.join(" ")),
                     };
@@ -1153,7 +1194,20 @@ impl SettingsView {
                 providers,
             ),
             text_row("Server name", "What a step names its models by where two servers have one", &self.server_name),
-            text_row("Server URL", "A server that speaks the Kerf generation API", &self.server_url),
+            text_row("Server URL", "A server that speaks the Kerf generation API, or a render model's", &self.server_url),
+            row(
+                "Render model",
+                Some("On for a server that makes frames from what Kerf draws (Posterior v2)".into()),
+                Some(
+                    ui::switch(
+                        "settings-generation-renders",
+                        self.server_renders,
+                        Self::chooser(cx, Self::set_server_renders),
+                    )
+                    .into_any_element(),
+                ),
+                Vec::new(),
+            ),
             text_row(
                 "API key",
                 "Kept in your system keychain; KERF_GENERATION_KEY is used when none is kept",
@@ -1161,7 +1215,7 @@ impl SettingsView {
             ),
             row(
                 "Connection",
-                Some("Asks the server which models it reaches, with the key typed or the one kept".into()),
+                Some("Asks the server what it reaches, with the key typed or the one kept".into()),
                 Some(server_buttons.into_any_element()),
                 status.into_iter().collect(),
             ),
@@ -2711,6 +2765,37 @@ pub fn connected_words(models: &[kerf_generate::api::NamedModel]) -> String {
                 .map(|model| model.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
+        ),
+    }
+}
+
+/// What Check Connection says of a render model's server that answered: its models, and how
+/// many frames each takes at once.
+pub fn render_models_words(serves: &kerf_generate::api::posterior::Capabilities) -> String {
+    let models: Vec<String> = serves
+        .models
+        .iter()
+        .map(|model| {
+            let chunks: Vec<String> = model
+                .supported_chunk_frames
+                .iter()
+                .map(u32::to_string)
+                .collect();
+            match chunks.as_slice() {
+                [] => model.name.clone(),
+                chunks => format!("{} ({} frames at once)", model.name, chunks.join(", ")),
+            }
+        })
+        .collect();
+    match models.as_slice() {
+        [] => format!(
+            "Connected: Posterior v{}, with no render model yet",
+            serves.posterior
+        ),
+        models => format!(
+            "Connected: Posterior v{}, rendering with {}",
+            serves.posterior,
+            models.join("; ")
         ),
     }
 }

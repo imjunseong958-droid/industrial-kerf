@@ -10996,6 +10996,29 @@ fn a_fields_whole_schema_is_read_on_demand() {
         keys["schema"]["items"]["properties"]["at"].is_object(),
         "{keys}"
     );
+    // A field described on asking is its type and description alone, however shallow.
+    let produce = router
+        .list_tools()
+        .into_iter()
+        .find(|tool| tool.name == "produce")
+        .unwrap();
+    let kpb2 = &produce.input_schema["properties"]["kpb2"];
+    assert_eq!(kpb2["type"], "object", "{kpb2}");
+    assert!(kpb2["description"].is_string(), "{kpb2}");
+    assert_eq!(kpb2.as_object().unwrap().len(), 2, "{kpb2}");
+    let whole = ok(
+        &router,
+        "observe",
+        json!({"op": "catalog", "help": "produce.kpb2"}),
+    );
+    assert!(
+        whole["schema"]["properties"]["live"]["properties"]["chunk"].is_object(),
+        "{whole}"
+    );
+    assert!(
+        whole["schema"].get("x-described-on-asking").is_none(),
+        "{whole}"
+    );
     for wrong in ["solve.nothing", "look.proxy"] {
         let refused = error(&router, "observe", json!({"op": "catalog", "help": wrong}));
         assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{wrong}: {refused}");
@@ -12819,5 +12842,162 @@ fn a_tool_never_writes_its_output_through_a_second_name_of_a_kept_file() {
     assert_eq!(
         std::fs::read_to_string(dir.path().join("project.kerf")).unwrap(),
         scene_document(0.0)
+    );
+}
+
+/// `produce` `export_kpb` with `kpb2` writes the `.kpb2` file `kerf posterior pack` writes, by
+/// the one packer with its options read as that command reads them: byte for byte what the
+/// packer makes of the same options, its policy in every frame and its holdout held to. It refuses what the command
+/// refuses, and a file where a `.kpb` bundle may not be written: outside the project, hidden,
+/// over a file of its media, or over a file that is not a `.kpb2` file.
+#[test]
+fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
+    use kerf_engine::render::kpb2::{pack, parse_holdout, PackOptions, PacketOptions};
+    use kerf_generate::api::kpb2::{verify_cross_time_holdout, Container, Kind, Kpb2Manifest};
+    use kerf_generate::api::posterior::{Mode, PosteriorPolicy};
+
+    let dir = TempDir::new().unwrap();
+    let text = concat!(
+        "kerf 1\nproject name=\"t\"\n",
+        "media m1 path=\"plate.kpb2\" rate=24 dur=00:00:01:00 audio=2ch@48000\n",
+        "sequence s1 rate=24 size=32x18 audio=48000\n",
+        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=6f role=shell\n",
+        "      set kind=room width=4 length=4 height=2.5 z=1.0\n",
+        "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=6f\n",
+        "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x={0f:-0.1 5f:0.1}\n",
+        "  track V3 video\n    clip key gen=light@1 at=0f dur=6f\n",
+        "      set kind=directional x=1 y=-1 z=0.5\n",
+    );
+    std::fs::write(dir.path().join("project.kerf"), text).unwrap();
+    std::fs::write(dir.path().join("plate.kpb2"), b"").unwrap();
+    std::fs::write(dir.path().join("notes.kpb2"), b"not a kpb2 file").unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+
+    let holdout = "anchors=near1,seed=3,exposure=0.75,patch=4";
+    let produced = ok(
+        &router,
+        "produce",
+        json!({"op": "export_kpb", "kpb2": {
+            "out": "assets/shot.kpb2",
+            "frames": "0..=4",
+            "scale": 0.5,
+            "policy": {"mode": "relight", "preserve_observed_min_precision": 0.5},
+            "holdout": holdout,
+        }}),
+    );
+    assert_eq!(produced["sequence"], "s1", "{produced}");
+    assert_eq!(produced["kpb2"]["path"], "assets/shot.kpb2", "{produced}");
+    assert_eq!(produced["kpb2"]["frames"], 5, "{produced}");
+    assert_eq!(produced["kpb2"]["size"], json!([16, 9]), "{produced}");
+    let written = std::fs::read(dir.path().join("assets/shot.kpb2")).unwrap();
+    let read = Container::parse(&written, Kind::File).unwrap();
+    read.verify_hashes().unwrap();
+    let manifest: Kpb2Manifest = read.manifest_as().unwrap();
+    assert_eq!(manifest.frames, 5);
+    let policy = PosteriorPolicy {
+        mode: Mode::Relight,
+        preserve_observed_min_precision: Some(0.5),
+        ..PosteriorPolicy::default()
+    };
+    assert!(manifest.stream_c.iter().all(|c| c.policy == policy));
+    verify_cross_time_holdout(&read).unwrap();
+
+    // The packer itself, given the same options, makes the same bytes.
+    let elsewhere = TempDir::new().unwrap();
+    let packed = elsewhere.path().join("shot.kpb2");
+    let catalog = kerf_model::Catalog::builtin();
+    let project = kerf_lang::parse_document(text, catalog).unwrap().project;
+    pack(
+        &project,
+        catalog,
+        &PackOptions {
+            packets: PacketOptions {
+                sequence: Some("s1".to_owned()),
+                scale: 0.5,
+                policy,
+                ..PacketOptions::default()
+            },
+            frames: Some(0..5),
+            holdout: Some(parse_holdout(holdout, "holdout").unwrap()),
+        },
+        &packed,
+    )
+    .unwrap();
+    assert!(std::fs::read(&packed).unwrap() == written);
+
+    for (kpb2, why) in [
+        (
+            json!({"out": "assets/a.kpb2", "policy": "dream"}),
+            "no mode this Kerf knows",
+        ),
+        (
+            json!({"out": "assets/a.kpb2", "policy": {"mode": "dream"}}),
+            "no mode this Kerf knows",
+        ),
+        (
+            json!({"out": "assets/a.kpb2", "holdout": "anchors=near2,nearest=1"}),
+            "for anchors listed as frames",
+        ),
+        (
+            json!({"out": "assets/a.kpb2", "holdout": "anchors=0+3,nearest=0"}),
+            "is 1 or more",
+        ),
+        (
+            json!({"out": "assets/a.kpb2", "frames": "0..100"}),
+            "its frames are 0..6",
+        ),
+        // Refused by the packer itself: the folders made for the file are taken away.
+        (
+            json!({"out": "new/deep/a.kpb2", "frames": "0..100"}),
+            "its frames are 0..6",
+        ),
+        (
+            json!({"out": "assets/a.kpb2", "frames": "two"}),
+            "`a..b` or `a..=b`",
+        ),
+        (
+            json!({"out": "assets/a.kpb2", "scale": 2.0}),
+            "from 1/16 to 1",
+        ),
+        (json!({"out": "assets/a.kpb"}), "`.kpb2` path"),
+        (json!({"out": "../a.kpb2"}), "kpb2.out"),
+        (json!({"out": ".kerf/cache/a.kpb2"}), "hidden"),
+        (json!({"out": "plate.kpb2"}), "kpb2.out"),
+        (json!({"out": "notes.kpb2"}), "is not a .kpb2 file"),
+    ] {
+        let refused = error(
+            &router,
+            "produce",
+            json!({"op": "export_kpb", "kpb2": kpb2}),
+        );
+        assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{kpb2}: {refused}");
+        assert!(
+            refused["message"].as_str().unwrap().contains(why),
+            "{kpb2}: {refused}"
+        );
+    }
+    // The op writes one file: a `bundle` or a `kpb2`, never neither or both.
+    for asked in [
+        json!({"op": "export_kpb"}),
+        json!({"op": "export_kpb", "kpb2": {"out": "assets/a.kpb2"}, "bundle": {"out": "a.kpb"}}),
+    ] {
+        let refused = error(&router, "produce", asked.clone());
+        assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{asked}: {refused}");
+        assert!(
+            refused["message"].as_str().unwrap().contains("one of them"),
+            "{asked}: {refused}"
+        );
+    }
+    assert!(!dir.path().join("assets/a.kpb2").exists());
+    assert!(!dir.path().join("new").exists());
+    assert_eq!(std::fs::read(dir.path().join("plate.kpb2")).unwrap(), b"");
+    assert_eq!(
+        std::fs::read(dir.path().join("notes.kpb2")).unwrap(),
+        b"not a kpb2 file"
+    );
+    assert_eq!(
+        router.runtime().get_state().unwrap().revision,
+        produced["revision"]
     );
 }

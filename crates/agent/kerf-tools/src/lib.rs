@@ -11,6 +11,7 @@ mod making;
 mod media_facts;
 mod mesh_camera;
 pub mod neural_preview;
+pub mod posterior;
 pub use kerf_protocol::permissions;
 mod presets;
 pub mod script;

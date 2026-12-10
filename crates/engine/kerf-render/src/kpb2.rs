@@ -543,6 +543,107 @@ pub struct PackOptions {
     pub holdout: Option<HoldoutOptions>,
 }
 
+/// The frames `said` names: `a..b` (from frame a up to, not with, b) or `a..=b`. How a pack's
+/// frames are said wherever one is asked for, a terminal's `--frames` or an agent's tool; a
+/// refusal names what was asked as `named` (`--frames`, `kpb2.frames`).
+pub fn parse_frames(said: &str, named: &str) -> Result<std::ops::Range<i64>, String> {
+    let wrong = || format!("`{named}` is `a..b` or `a..=b`, as 0..24, and `{said}` is not");
+    let (first, last) = said.split_once("..").ok_or_else(wrong)?;
+    let (last, past) = match last.strip_prefix('=') {
+        Some(last) => (last, 1),
+        None => (last, 0),
+    };
+    let first: i64 = first.trim().parse().map_err(|_| wrong())?;
+    let last: i64 = last.trim().parse().map_err(|_| wrong())?;
+    let end = last.checked_add(past).ok_or_else(wrong)?;
+    Ok(first..end)
+}
+
+/// What every frame asks of the model, as `said`: a mode by its name (`forward`, `inverse`,
+/// `relight`, `harmonize`, `complete`, `compose_4d`), or a whole policy as JSON. A policy of a
+/// mode this Kerf does not know is refused: it would be asked of no model. A refusal names what
+/// was asked as `named` (`--policy`, `kpb2.policy`).
+pub fn parse_policy(said: &str, named: &str) -> Result<PosteriorPolicy, String> {
+    let policy = if said.trim_start().starts_with('{') {
+        serde_json::from_str(said).map_err(|error| format!("`{named}` is not a policy: {error}"))?
+    } else {
+        let mode: kerf_generate_api::posterior::Mode =
+            serde_json::from_value(Value::String(said.trim().to_owned()))
+                .map_err(|_| format!("`{named}` is a mode or a policy as JSON"))?;
+        PosteriorPolicy {
+            mode,
+            ..PosteriorPolicy::default()
+        }
+    };
+    if policy.mode == kerf_generate_api::posterior::Mode::Unknown {
+        return Err(format!("`{named} {said}` asks for no mode this Kerf knows"));
+    }
+    Ok(policy)
+}
+
+/// The holdout `said`: `anchors=…,nearest=…,seed=…,exposure=…,patch=…`, each optional and
+/// comma-separated: the anchors as `nearN` (every frame a target, observed from up to N frames
+/// on each side) or as frames of the file joined by `+` (those shown as themselves, each other
+/// frame observed from the `nearest` of them nearest it), `exposure` the share of patches left
+/// observed ([`HoldoutOptions::keep_ratio`]) and `patch` a patch's side in pixels. Empty is
+/// every default. A refusal names what was asked as `named` (`--holdout`, `kpb2.holdout`).
+pub fn parse_holdout(said: &str, named: &str) -> Result<HoldoutOptions, String> {
+    let mut options = HoldoutOptions::default();
+    let mut nearest_said = false;
+    for part in said
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        let (key, value) = part
+            .split_once('=')
+            .ok_or_else(|| format!("`{named}` takes `key=value`s, and `{part}` is not one"))?;
+        let number = || format!("`{named} {key}=` is a number, and `{value}` is not");
+        match key {
+            "anchors" => {
+                options.anchors = match value.strip_prefix("near") {
+                    Some(reach) => Anchors::Near(reach.parse().map_err(|_| number())?),
+                    None => Anchors::Frames(
+                        value
+                            .split('+')
+                            .map(|frame| frame.trim().parse::<u32>())
+                            .collect::<Result<_, _>>()
+                            .map_err(|_| {
+                                format!(
+                                    "`anchors={value}` is `nearN`, or frames of the file joined by `+`"
+                                )
+                            })?,
+                    ),
+                };
+            }
+            "nearest" => {
+                options.nearest = value.parse().map_err(|_| number())?;
+                nearest_said = true;
+                if options.nearest == 0 {
+                    return Err(format!(
+                        "`{named} nearest=` is 1 or more: how many anchors observe a target"
+                    ));
+                }
+            }
+            "seed" => options.seed = value.parse().map_err(|_| number())?,
+            "exposure" => options.keep_ratio = value.parse().map_err(|_| number())?,
+            "patch" => options.patch = value.parse().map_err(|_| number())?,
+            _ => {
+                return Err(format!(
+                    "`{named}` has no `{key}`: it takes anchors, nearest, seed, exposure and patch"
+                ))
+            }
+        }
+    }
+    if nearest_said && matches!(options.anchors, Anchors::Near(_)) {
+        return Err(format!(
+            "`{named} nearest=` is for anchors listed as frames (`anchors=0+8+16`): with \
+             `anchors=nearN` every frame is observed from the N on each side of it"
+        ));
+    }
+    Ok(options)
+}
+
 /// What [`pack`] wrote.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct PackReport {
