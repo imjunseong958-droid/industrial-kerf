@@ -175,7 +175,13 @@ impl ChatView {
                 column
             }
         };
-        body.with_animation(id, motion::animation(scene::APPEAR), |turn, t| {
+        // Coming in together, the request leads and Kerf's answer follows
+        // it by `ANSWER_AFTER`.
+        let after = match turn.speaker() {
+            Speaker::You => std::time::Duration::ZERO,
+            Speaker::Kerf => scene::ANSWER_AFTER,
+        };
+        body.with_animation(id, arriving(after), |turn, t| {
             turn.opacity(t).mt(px(scene::APPEAR_RISE * (1.0 - t)))
         })
         .into_any_element()
@@ -430,6 +436,15 @@ impl ChatView {
         }
         column
     }
+}
+
+/// A turn coming in over `APPEAR`, on the one curve, once it has waited
+/// `after`; at once under Reduce Motion.
+fn arriving(after: std::time::Duration) -> gpui::Animation {
+    let whole = scene::APPEAR + after;
+    let waits = after.as_secs_f32() / whole.as_secs_f32();
+    gpui::Animation::new(motion::duration(whole).max(std::time::Duration::from_millis(1)))
+        .with_easing(move |t| motion::ease(((t - waits) / (1.0 - waits)).clamp(0.0, 1.0)))
 }
 
 /// Words that do something when pressed: a fold, Copy, Ask again. `on` is

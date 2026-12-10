@@ -109,10 +109,12 @@ impl Workspace {
             .w(px(width))
             .h(px(height))
             .relative()
-            .rounded(px(theme::radius::CARD))
+            .rounded(px(theme::radius::PANEL))
             .overflow_hidden()
             .border_1()
             .border_color(theme::line())
+            // The monitor is what the room is for: the deepest shadow in it.
+            .shadow(theme::lift(24.0))
             .when(stage_shows < 1.0, |panel| panel.opacity(stage_shows))
             .child(self.stage.clone())
             // Where the stage is, for a frame to fly from,

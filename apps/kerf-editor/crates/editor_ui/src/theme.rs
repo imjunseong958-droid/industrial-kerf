@@ -26,7 +26,7 @@ pub fn card() -> Rgba {
 }
 /// The folders and conversations, a step up from the room.
 pub fn sidebar() -> Rgba {
-    rgb(0x1e1e1e)
+    rgb(0x1a1a1a)
 }
 /// Hover fill, segmented track, proposal card, composer.
 pub fn raised() -> Rgba {
@@ -264,6 +264,19 @@ pub mod cut {
     }
 }
 
+/// The shadow under what floats in the room (the sidebar's card, a
+/// proposal's, the composer), `depth` points deep, under the light its top
+/// edge catches: depth here is a step of brightness and a soft shadow,
+/// never a blur of what is behind.
+pub fn lift(depth: f32) -> Vec<gpui::BoxShadow> {
+    use gpui::{px, BoxShadow, Hsla};
+    vec![
+        BoxShadow::new(px(0.0), px(depth / 2.0), Hsla::from(rgba(0x00000059)))
+            .blur_radius(px(depth * 1.5)),
+        BoxShadow::new(px(0.0), px(1.0), Hsla::from(rgba(0xffffff12))).inset(),
+    ]
+}
+
 /// A colour with its alpha replaced by `alpha` (0..1).
 pub fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
     Rgba {
@@ -339,10 +352,14 @@ pub use editor_state::tokens::{
 // ---------------------------------------------------------- radii and spacing
 
 pub mod radius {
-    pub const SMALL: f32 = 4.0;
-    pub const CONTROL: f32 = 6.0;
-    pub const CARD: f32 = 8.0;
-    pub const PANEL: f32 = 12.0;
+    pub const SMALL: f32 = 6.0;
+    pub const CONTROL: f32 = 8.0;
+    pub const CARD: f32 = 12.0;
+    pub const PANEL: f32 = 16.0;
+    /// The sidebar's card, a proposal's card.
+    pub const SHEET: f32 = 14.0;
+    /// The composer's box: a line of words with round ends.
+    pub const COMPOSER: f32 = 22.0;
 }
 
 pub mod space {
@@ -382,11 +399,17 @@ pub mod motion {
     /// The window's regions moving to a new arrangement (the stage growing).
     pub const STAGE: Duration = ms(850);
     /// A pane opened or closed by hand: the sidebar, the panel, the Media band.
-    pub const PANEL: Duration = ms(420);
+    pub const PANEL: Duration = ms(380);
+    /// The sidebar put away: going is quicker than coming.
+    pub const SIDEBAR_AWAY: Duration = ms(260);
+    /// A button going down under a press; it comes back over `HOVER`.
+    pub const PRESS: Duration = ms(90);
     /// Falling back or coming forward: dims.
     pub const SETTLE: Duration = ms(420);
     /// A thing fading in where it is.
-    pub const APPEAR: Duration = ms(320);
+    pub const APPEAR: Duration = ms(360);
+    /// How long Kerf's answer waits after the request over it as both come in.
+    pub const ANSWER_AFTER: Duration = ms(60);
     /// A thing moving up into place.
     pub const RISE: Duration = ms(620);
     /// Settings' pages and a shot's graph coming up into the room.
@@ -457,7 +480,7 @@ pub mod motion {
     /// Points Settings' pages come up.
     pub const PAGE_RISE: f32 = 16.0;
     /// Points a message rises as it fades in.
-    pub const APPEAR_RISE: f32 = 6.0;
+    pub const APPEAR_RISE: f32 = 10.0;
     /// The light's tail, a share of the way round.
     pub const EDGE_TAIL: f32 = 0.22;
     /// Points the light is wide, outside the picture's edge.
@@ -532,14 +555,16 @@ pub mod motion {
     /// title is drawn: it moves in steps, not every frame.
     pub const TITLE_SHIMMER_STEPS: u32 = 66;
 
-    /// The one easing curve: cubic-bezier(.22, 1, .36, 1).
-    pub const EASE: (f32, f32, f32, f32) = (0.22, 1.0, 0.36, 1.0);
+    /// The one easing curve: cubic-bezier(.32, .72, 0, 1).
+    pub const EASE: (f32, f32, f32, f32) = (0.32, 0.72, 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------- layout
 
 pub mod layout {
-    pub const TOOLBAR: f32 = 40.0;
+    pub const TOOLBAR: f32 = 48.0;
+    /// How far the sidebar's card and the monitor's stand in from the window's edge.
+    pub const INSET: f32 = 8.0;
     /// The size a window opens at when no other window gives it one.
     pub const WINDOW: (f32, f32) = (1500.0, 940.0);
     /// The least a window shrinks to.
@@ -553,8 +578,8 @@ pub mod layout {
     /// first left edge (their middle 16 in), and where the toolbar's first
     /// control starts after them. The buttons stand on the middle of the
     /// toolbar's height.
-    pub const WINDOW_BUTTONS_LEFT: f32 = 9.0;
-    pub const WINDOW_BUTTONS_ROOM: f32 = 76.0;
+    pub const WINDOW_BUTTONS_LEFT: f32 = 18.0;
+    pub const WINDOW_BUTTONS_ROOM: f32 = 84.0;
     /// The window buttons' height, to stand them on the toolbar's middle.
     pub const WINDOW_BUTTON: f32 = 14.0;
     pub const SIDEBAR: f32 = editor_state::tokens::layout::SIDEBAR;

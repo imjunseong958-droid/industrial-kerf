@@ -127,6 +127,36 @@ struct CardFacts {
     count: usize,
     /// A first cut's timeline, its picture at the card's top.
     first_cut: Option<Timeline>,
+    /// The clips it changes that have a picture, at the card's top: what
+    /// each is called, what happens to it, and its poster once it has come.
+    strip: Vec<StripFrame>,
+}
+
+/// One clip a proposal changes, as the card's strip shows it.
+struct StripFrame {
+    name: String,
+    /// What happens to it, on its picture ("−38f", "new", "removed").
+    plate: String,
+    poster: Option<std::sync::Arc<gpui::RenderImage>>,
+}
+
+/// The most clips a card's strip shows, and the widest one is drawn (a
+/// strip of one or two does not fill the card).
+const STRIP_MOST: usize = 4;
+const STRIP_FRAME_MOST: f32 = 200.0;
+
+/// What a strip's frame says happens to its clip: by how much it moves or
+/// is trimmed, that it is new or removed, else what of it changed
+/// ("effects"), and never nothing.
+pub fn strip_plate(row: &(String, String, String)) -> String {
+    let (_, target, shift) = row;
+    if !shift.is_empty() {
+        shift.clone()
+    } else if !target.is_empty() && !target.starts_with('→') {
+        target.clone()
+    } else {
+        "changed".to_owned()
+    }
 }
 
 impl ChatView {
@@ -237,37 +267,27 @@ impl ChatView {
             return self.settled_card(proposal, cx);
         }
         let mut facts = self.card_facts(proposal, cx);
+        // One quiet sheet: the pictures of what it changes lead, and the
+        // only colour on it is its primary button's.
         let mut card = div()
             .relative()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(theme::space::S12))
             .p(px(14.0))
-            .rounded(px(theme::radius::CARD))
-            .bg(theme::raised())
+            .rounded(px(theme::radius::PANEL))
+            .bg(theme::card())
             .border_1()
-            .border_color(if facts.stale {
-                theme::line()
-            } else {
-                theme::with_alpha(theme::pos(), 0.45)
-            });
+            .border_color(theme::line())
+            .shadow(theme::lift(12.0));
         if let Some(cut) = &facts.first_cut {
             let state = self.picture_state(&facts.id, cx);
             card = card.child(self.cut_picture(&facts.id, cut, state, window, cx));
+        } else if !facts.strip.is_empty() {
+            card = card.child(strip(std::mem::take(&mut facts.strip)));
         }
         if pinned {
-            card = card
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(-1.0))
-                        .top(px(12.0))
-                        .bottom(px(12.0))
-                        .w(px(2.0))
-                        .rounded_full()
-                        .bg(theme::accent()),
-                )
-                .child(ui::label("Pinned proposal", text::META, theme::ink3()));
+            card = card.child(ui::label("Pinned proposal", text::META, theme::ink3()));
         }
         card = card
             .child(card_title(&facts, cx))
@@ -370,6 +390,38 @@ impl ChatView {
         // A colour change on one clip is said in a line of its own.
         let colour =
             timeline.and_then(|proposed| colour_change(session.timeline(), proposed, &changes));
+        // The clips it changes that show a picture, in time order.
+        let strip: Vec<StripFrame> = timeline
+            .map(|proposed| {
+                let mut shown: Vec<_> = changes
+                    .iter()
+                    .filter(|change| !change.transition)
+                    .filter_map(|change| {
+                        let source = [proposed, session.timeline()]
+                            .into_iter()
+                            .flat_map(|timeline| timeline.tracks.iter())
+                            .flat_map(|track| track.clips.iter())
+                            .find(|clip| clip.id == change.clip)
+                            .and_then(|clip| clip.source_id.as_deref())
+                            .filter(|source| !source.is_empty())?;
+                        Some((
+                            change.span().0,
+                            StripFrame {
+                                name: change.name.clone(),
+                                plate: strip_plate(&change.row(fps)),
+                                poster: session.artwork.poster(source),
+                            },
+                        ))
+                    })
+                    .collect();
+                shown.sort_by(|a, b| a.0.total_cmp(&b.0));
+                shown
+                    .into_iter()
+                    .take(STRIP_MOST)
+                    .map(|(_, frame)| frame)
+                    .collect()
+            })
+            .unwrap_or_default();
         let rows: Vec<(String, String, String)> = if changes.is_empty() {
             // Without its timeline, the script's lines say what it does, in words.
             version
@@ -449,6 +501,7 @@ impl ChatView {
             script_open,
             count,
             first_cut,
+            strip,
         }
     }
 
@@ -526,15 +579,28 @@ impl ChatView {
         let reject = id.clone();
         let preview = shown_id.clone();
         let forward = id.clone();
+        // Accept and Reject lead; what only looks (Preview, Watch) is
+        // quieter, at the row's end.
+        let reject_button = ui::button(ElementId::Name(format!("reject-{id}").into()), "Reject")
+            .tooltip("Reject")
+            .key(
+                self.key_of("proposal.reject", cx)
+                    .unwrap_or_else(|| "Esc".to_owned()),
+            )
+            .reason("Connect to start editing")
+            .disabled(!connected)
+            .on_click({
+                let session = self.session.clone();
+                move |_, _, cx| session.update(cx, |session, _| session.reject(&reject))
+            });
         div()
             .flex()
             .flex_wrap()
+            .items_center()
             .gap(px(theme::space::S8))
             .when(!stale, |row| {
                 let mut button =
                     ui::button(ElementId::Name(format!("accept-{id}").into()), "Accept")
-                        .small()
-                        .icon(Icon::Check)
                         .tooltip("Accept")
                         .reason("Connect to start editing")
                         .disabled(!connected);
@@ -552,7 +618,6 @@ impl ChatView {
                     ElementId::Name(format!("forward-{id}").into()),
                     "Bring forward",
                 )
-                .small()
                 .tooltip("Out of date · run it again on the edit as it is…")
                 .reason("Connect to start editing")
                 .disabled(!connected)
@@ -562,6 +627,8 @@ impl ChatView {
                 });
                 row.child(if pinned { button.primary() } else { button })
             })
+            .child(reject_button)
+            .child(div().flex_1())
             .when_some(watch, |row, segments| {
                 let session = self.session.clone();
                 let proposal = shown_id.clone();
@@ -569,11 +636,11 @@ impl ChatView {
                 row.child(
                     ui::button(
                         ElementId::Name(format!("watch-{id}").into()),
-                        format!("Watch what changed · {seconds} s"),
+                        format!("Watch · {seconds} s"),
                     )
-                    .small()
+                    .ghost()
                     .icon(Icon::Eye)
-                    .tooltip("Plays only what this proposal changes")
+                    .tooltip("Watch what changed · plays only what this proposal changes")
                     .reason("Connect to start editing")
                     .disabled(!connected)
                     .on_click(move |_, window, cx| {
@@ -594,7 +661,7 @@ impl ChatView {
                         "Preview"
                     },
                 )
-                .small()
+                .ghost()
                 .icon(if preview_shown {
                     Icon::Check
                 } else {
@@ -619,22 +686,6 @@ impl ChatView {
                         }
                     }
                 }),
-            )
-            .child(
-                ui::button(ElementId::Name(format!("reject-{id}").into()), "Reject")
-                    .small()
-                    .ghost()
-                    .tooltip("Reject")
-                    .key(
-                        self.key_of("proposal.reject", cx)
-                            .unwrap_or_else(|| "Esc".to_owned()),
-                    )
-                    .reason("Connect to start editing")
-                    .disabled(!connected)
-                    .on_click({
-                        let session = self.session.clone();
-                        move |_, _, cx| session.update(cx, |session, _| session.reject(&reject))
-                    }),
             )
     }
 
@@ -780,15 +831,10 @@ fn card_title(facts: &CardFacts, cx: &Context<ChatView>) -> gpui::Div {
         .items_start()
         .gap(px(theme::space::S8))
         .child(
-            div()
-                .pt(px(theme::space::S2))
-                .child(Icon::Film.view(16.0, theme::pos())),
-        )
-        .child(
             // Pressed, the title opens or closes the card's changes.
             ui::label(
                 script_summary(&facts.version.script, facts.version.version),
-                text::BODY_NAME,
+                text::TITLE,
                 theme::ink(),
             )
             .id(ElementId::Name(format!("title-{id}").into()))
@@ -803,6 +849,49 @@ fn card_title(facts: &CardFacts, cx: &Context<ChatView>) -> gpui::Div {
         .when(facts.stale, |row| {
             row.child(ui::chip("Out of date", theme::warn()))
         })
+}
+
+/// The clips a proposal changes, side by side at its card's top: each its
+/// poster (its ground until one comes) with what happens to it on a plate
+/// at its foot, and its name under it.
+fn strip(frames: Vec<StripFrame>) -> gpui::Div {
+    div()
+        .flex()
+        .gap(px(theme::space::S6))
+        .children(frames.into_iter().map(|frame| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .max_w(px(STRIP_FRAME_MOST))
+                .flex()
+                .flex_col()
+                .gap(px(theme::space::S6))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .aspect_ratio(16.0 / 9.0)
+                        .rounded(px(theme::radius::CONTROL))
+                        .overflow_hidden()
+                        .bg(theme::cut::ground())
+                        .when_some(frame.poster, |picture, poster| {
+                            picture
+                                .child(super::picture::poster_layer(poster, theme::radius::CONTROL))
+                        })
+                        .child(
+                            theme::type_style(div(), text::MONO_SMALL)
+                                .absolute()
+                                .left(px(theme::space::S6))
+                                .bottom(px(theme::space::S6))
+                                .px(px(5.0))
+                                .rounded(px(theme::radius::SMALL))
+                                .bg(theme::cut::length_plate())
+                                .text_color(theme::accent_text())
+                                .child(frame.plate),
+                        ),
+                )
+                .child(ui::line(frame.name, text::META, theme::ink2()))
+        }))
 }
 
 /// A card's changes, unfolded, fading in over `FADE`: a row a clip (its
@@ -821,7 +910,9 @@ fn change_rows(
                 .flex()
                 .items_center()
                 .gap(px(theme::space::S12))
-                .h(px(24.0))
+                .h(px(theme::height::H32))
+                .border_t_1()
+                .border_color(theme::line())
                 .child(
                     ui::line(name, text::CONTROL, theme::ink())
                         .flex_1()

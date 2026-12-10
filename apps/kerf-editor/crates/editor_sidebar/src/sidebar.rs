@@ -353,8 +353,10 @@ impl SidebarView {
 
     /// The sidebar's head, as tall as the toolbar beside it: Hide sidebar.
     fn head(window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        // The card stands `INSET` in from the window's top, and its head is
+        // as much shorter, so what is in it is on the toolbar's middle.
         div()
-            .h(px(layout::TOOLBAR))
+            .h(px(layout::TOOLBAR - layout::INSET * 2.0))
             .flex_none()
             .flex()
             .items_center()
@@ -404,14 +406,19 @@ impl Render for SidebarView {
         let foot = self.foot(account_title, account_below, cx);
         let edge = self.edge(cx);
 
-        div()
+        // A card standing in the room, `INSET` in from the window's edges,
+        // not a band against its side.
+        let card = div()
             .size_full()
             .relative()
             .flex()
             .flex_col()
+            .overflow_hidden()
+            .rounded(px(theme::radius::SHEET))
             .bg(theme::sidebar())
-            .border_r_1()
+            .border_1()
             .border_color(theme::line())
+            .shadow(theme::lift(16.0))
             .key_context(CONTEXT)
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
@@ -433,7 +440,14 @@ impl Render for SidebarView {
                 )
             })
             .child(foot)
+            .on_mouse_down(MouseButton::Right, |_, _, _| {});
+        div()
+            .size_full()
+            .relative()
+            .pt(px(layout::INSET))
+            .pb(px(layout::INSET))
+            .pl(px(layout::INSET))
+            .child(card)
             .child(edge)
-            .on_mouse_down(MouseButton::Right, |_, _, _| {})
     }
 }

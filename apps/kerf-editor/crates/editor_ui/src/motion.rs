@@ -207,7 +207,7 @@ fn follow_system() {
         });
 }
 
-/// The one easing curve, cubic-bezier(.22, 1, .36, 1), at `t` in 0..1.
+/// The one easing curve, cubic-bezier(.32, .72, 0, 1), at `t` in 0..1.
 pub fn ease(t: f32) -> f32 {
     let (x1, y1, x2, y2) = motion::EASE;
     cubic_bezier(x1, y1, x2, y2, t)
