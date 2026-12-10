@@ -942,7 +942,18 @@ impl Worker {
         self.decode_cursor = self.position;
         self.decode_queue.clear();
         self.stop_decoder();
+        // The composited picture showing, a paused seek's or the last played before a pause,
+        // is not drawn or shown again: playing goes on after it, as it does after each frame
+        // it shows. Started over from the beginning, the playhead is before it: forgotten.
+        let now = self
+            .drawn
+            .as_ref()
+            .map(|drawn| drawn.index_at(self.position));
+        let showing = self
+            .drawn_shown
+            .filter(|shown| now.is_some_and(|now| *shown <= now));
         self.reset_drawn();
+        self.drawn_shown = showing;
         self.preview_requested = false;
         self.set_state(PlaybackState::Playing);
         self.emit_clock(true);
