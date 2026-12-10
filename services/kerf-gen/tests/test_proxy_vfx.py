@@ -1595,7 +1595,7 @@ class ProxyVfxTest(unittest.TestCase):
         py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "sdk", "python"))
         if py_root not in sys.path:
             sys.path.insert(0, py_root)
-        from kerf.glb import Scene3D
+        from kpy.glb import Scene3D
         sc = Scene3D()
         sc.box((1.0, 1.0, 1.0), pos=(5.0, 2.0, -3.0), scale=(2.0, 1.0, 1.0))
         loaded_m = proxy_vfx.read_glb_mesh(sc.to_glb_bytes())
@@ -1663,7 +1663,7 @@ class ProxyVfxTest(unittest.TestCase):
                 httpd.server_close()
 
     def test_python_sdk_world_project_glb_and_vision_regressions(self):
-        """Regression tests for kerf.world, kerf.project, kerf.glb, and kerf.vision fixes."""
+        """Regression tests for kpy.world, kpy.project, kpy.glb, and kpy.vision fixes."""
         import sys
         import numpy as np
         from PIL import Image
@@ -1671,7 +1671,7 @@ class ProxyVfxTest(unittest.TestCase):
         py_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "sdk", "python"))
         if py_root not in sys.path:
             sys.path.insert(0, py_root)
-        from kerf import Material, Project, Scene3D, World, extract_instance_crop
+        from kpy import Material, Project, Scene3D, World, extract_instance_crop
 
         # 1. project.py quotes literal parenthesized titles & generates unique IDs across sequences.
         p = Project("multi_seq_test")
@@ -1713,7 +1713,7 @@ class ProxyVfxTest(unittest.TestCase):
         radial_dot = (pts[:, 0] * nrm[:, 0] + pts[:, 2] * nrm[:, 2]).mean()
         self.assertGreater(float(radial_dot), 0.35, f"descending-Y lathe normals flipped inward: {radial_dot}")
 
-        from kerf.project import _find_kerf_bin
+        from kpy.project import _find_kerf_bin
         try:
             _find_kerf_bin()
         except FileNotFoundError:
