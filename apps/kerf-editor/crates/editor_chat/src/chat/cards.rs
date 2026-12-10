@@ -400,6 +400,8 @@ impl ChatView {
                         let source = [proposed, session.timeline()]
                             .into_iter()
                             .flat_map(|timeline| timeline.tracks.iter())
+                            // A sound has no picture to show.
+                            .filter(|track| track.kind == model::TrackKind::Video)
                             .flat_map(|track| track.clips.iter())
                             .find(|clip| clip.id == change.clip)
                             .and_then(|clip| clip.source_id.as_deref())
