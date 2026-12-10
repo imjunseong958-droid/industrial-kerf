@@ -108,9 +108,11 @@ fn what_is_nearer_covers_what_is_further_whichever_track_it_is_on() {
     // The higher track is further away, so the lower one shows.
     assert_eq!(pixel(&frame(&tracks("1", "0"), 3), 160, 90), [255, 0, 0]);
     assert_eq!(pixel(&frame(&tracks("0", "1"), 3), 160, 90), [0, 0, 255]);
-    // A flat clip between breaks the run: what is above it stays above.
+    // A flat clip between does not part them: it is over the nearer, which is under it, and the
+    // further, over it, is behind the nearer still.
     let broken = "  track V1 video\n    clip c1 gen=solid@1 at=0f dur=24f\n      set color=#ff0000 scale=0.5 three_d=true z=0\n  track V2 video\n    clip f gen=solid@1 at=0f dur=24f\n      set color=#00ff00 scale=0.25\n  track V3 video\n    clip c2 gen=solid@1 at=0f dur=24f\n      set color=#0000ff scale=0.25 three_d=true z=5\n";
-    assert_eq!(pixel(&frame(broken, 3), 160, 90), [0, 0, 255]);
+    assert_eq!(pixel(&frame(broken, 3), 160, 90), [0, 255, 0]);
+    assert_eq!(pixel(&frame(broken, 3), 100, 90), [255, 0, 0]);
 }
 
 #[test]
@@ -2008,7 +2010,8 @@ const FLAT: &str =
 /// An adjustment that takes the color out of what is under it.
 const GREYS: &str = "  track V2 video\n    clip greys gen=adjustment@1 at=0f dur=24f\n      fx kernel.fx@1 stdlib=\"grade.basic\" p2=0\n";
 
-const BOTH: [Accel; 2] = [Accel::Never, Accel::Auto];
+/// On the CPU, and on the GPU where there is one.
+const BOTH: [Accel; 2] = [Accel::Never, Accel::Always];
 
 #[test]
 fn a_flat_layer_between_clips_in_depth_does_not_part_them() {
@@ -2202,7 +2205,7 @@ fn a_flat_layer_that_draws_nothing_leaves_clips_in_depth_as_they_were() {
                 .filter(|(a, b)| (0..3).any(|k| a[k].abs_diff(b[k]) > 2))
                 .count();
             assert!(
-                off <= 4 * (320 + 180),
+                off <= 600,
                 "{accel:?}, round {round}: {off} pixels differ, {squares:?} parted under {under}"
             );
         }
