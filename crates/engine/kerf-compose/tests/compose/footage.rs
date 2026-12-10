@@ -1,7 +1,7 @@
 //! Media the compositor reads: a frame drawn again, at another size or by
 //! another layer, is the same picture.
 
-use kerf_compose::{ComposeOptions, Compositor, Frame};
+use kerf_compose::{ComposeOptions, Compositor, Frame, Pass};
 use kerf_lang::parse_document;
 use kerf_model::{Catalog, Rate};
 use std::path::Path;
@@ -34,6 +34,10 @@ fn bars(dir: &Path) -> String {
 }
 
 fn compositor(dir: &Path, tracks: &str) -> Compositor {
+    compositor_of(dir, tracks, Pass::Picture)
+}
+
+fn compositor_of(dir: &Path, tracks: &str, pass: Pass) -> Compositor {
     let text = format!(
         "kerf 1\nproject name=\"t\"\n\
          media m path=\"{}\" rate=24 dur=24f video=64x36\n\
@@ -49,6 +53,7 @@ fn compositor(dir: &Path, tracks: &str) -> Compositor {
         &ComposeOptions {
             sequence: None,
             captions: false,
+            pass,
             ..Default::default()
         },
     )
@@ -181,4 +186,29 @@ fn a_sound_clip_draws_the_track_it_names() {
     let (first, last) = (columns[0], columns[columns.len() - 1]);
     let along = |x: u32| (f64::from(x) - 160.0 + 153.0) / 306.0;
     assert!(along(first) > 0.2 && along(last) < 0.4, "{columns:?}");
+}
+
+/// Where each clip is drawn in its one color, media that is nowhere clear is only its shape:
+/// it is drawn as it would be from its decoded frames, and no frame of its file is read.
+#[test]
+fn media_that_is_nowhere_clear_is_drawn_by_its_id_without_its_file_being_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = concat!(
+        "  track V1 video\n",
+        "    clip c1 media=m src=0f at=0f dur=24f\n",
+        "      set scale=0.6\n      set x=0.1\n      set rotation=20\n",
+        "      mask k1 ellipse=0.5,0.5,0.4,0.3\n",
+    );
+    // An effect may say where its clip is from what the picture shows, so a clip with one is
+    // still drawn from its decoded frames.
+    let decoded = format!("{clip}      fx kernel.fx@1 stdlib=\"grade.basic\" p2=0\n");
+    let at = Rate::FPS_24.time_of(5);
+    let read = compositor_of(dir.path(), &decoded, Pass::Ids).frame(at, 1.0);
+    assert!(read.rgba.as_chunks::<4>().0.iter().any(|px| px[..3] != [0; 3]));
+
+    let unread = compositor_of(dir.path(), clip, Pass::Ids);
+    std::fs::remove_file(dir.path().join("bars.mp4")).unwrap();
+    assert_eq!(unread.frame(at, 1.0).rgba, read.rgba);
+    assert_eq!(unread.frame(at, 0.5).rgba.len(), 32 * 18 * 4);
+    assert!(unread.problems().is_empty());
 }
