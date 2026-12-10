@@ -469,128 +469,10 @@ impl Expression {
         })
     }
 
-    /// Lower to an FFmpeg `eval` expression string of clip time `tau`, or `None` if it calls
-    /// `noise(...)` or an audio-reactive function (`audio`/`bass`/`mid`/`high`/`onset`).
-    pub fn to_ffmpeg(&self, tau: &str) -> Option<String> {
-        let shifted = if self.offset == 0.0 {
-            self.node.clone()
-        } else {
-            substitute(&self.node, self.offset)
-        };
-        let mut expr = node_to_ffmpeg(&shifted, tau)?;
-        if let Some(min) = self.range.0 {
-            expr = format!("max({},{expr})", ff_num(min));
-        }
-        if let Some(max) = self.range.1 {
-            expr = format!("min({},{expr})", ff_num(max));
-        }
-        Some(expr)
-    }
-
     /// Whether it gives the same number at every time.
     pub fn is_constant(&self) -> bool {
         !reads_time(&self.node) && !reads_audio(&self.node)
     }
-}
-
-fn ff_num(v: f64) -> String {
-    let v = if v == 0.0 { 0.0 } else { v };
-    format!("{v:.6}")
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_owned()
-}
-
-fn node_to_ffmpeg(node: &Node, tau: &str) -> Option<String> {
-    Some(match node {
-        Node::Number(n) if *n == std::f64::consts::PI => "PI".to_owned(),
-        Node::Number(n) => ff_num(*n),
-        Node::Time => format!("({tau})"),
-        Node::Audio(..) => return None,
-        Node::Neg(inner) => format!("(-({}))", node_to_ffmpeg(inner, tau)?),
-        Node::Op(op, l, r) => format!(
-            "({}{op}{})",
-            node_to_ffmpeg(l, tau)?,
-            node_to_ffmpeg(r, tau)?
-        ),
-        Node::Call(func, args) => {
-            let a = |i: usize| node_to_ffmpeg(&args[i], tau);
-            match func {
-                Function::Sin => format!("sin({})", a(0)?),
-                Function::Cos => format!("cos({})", a(0)?),
-                Function::Abs => format!("abs({})", a(0)?),
-                Function::Floor => format!("floor({})", a(0)?),
-                Function::Min => format!("min({},{})", a(0)?, a(1)?),
-                Function::Max => format!("max({},{})", a(0)?, a(1)?),
-                Function::Noise => return None,
-                Function::Exp => format!("exp(clip({},-50,50))", a(0)?),
-                Function::Pow => format!("pow({},{})", a(0)?, a(1)?),
-                Function::Sqrt => format!("sqrt(max({},0))", a(0)?),
-                Function::Clamp => {
-                    let (x, lo, hi) = (a(0)?, a(1)?, a(2)?);
-                    format!("clip({x},min({lo},{hi}),max({lo},{hi}))")
-                }
-                Function::Fract => {
-                    let x = a(0)?;
-                    format!("(({x})-floor({x}))")
-                }
-                Function::Mod => {
-                    let (x, y) = (a(0)?, a(1)?);
-                    format!("if(gt(abs({y}),1e-12),(({x})-({y})*floor(({x})/({y}))),0)")
-                }
-                Function::Sign => {
-                    let x = a(0)?;
-                    format!("(gt({x},0)-lt({x},0))")
-                }
-                Function::Step => {
-                    let (e, x) = (a(0)?, a(1)?);
-                    format!("gte({x},{e})")
-                }
-                Function::Smoothstep => {
-                    let (e0, e1, x) = (a(0)?, a(1)?, a(2)?);
-                    let u = format!("clip((({x})-({e0}))/(({e1})-({e0})),0,1)");
-                    format!("if(gt(abs(({e1})-({e0})),1e-12),({u}*{u}*(3-2*{u})),gte({x},{e0}))")
-                }
-                Function::Lerp => {
-                    let (x0, x1, u) = (a(0)?, a(1)?, a(2)?);
-                    format!("(({x0})+(({x1})-({x0}))*({u}))")
-                }
-                Function::Beat => {
-                    let (t_expr, bpm) = (a(0)?, a(1)?);
-                    let q = format!("(({t_expr})*({bpm})/60)");
-                    format!("if(gt({bpm},0),(({q})-floor({q})),0)")
-                }
-                Function::Pulse => {
-                    let (t_expr, bpm, decay) = (a(0)?, a(1)?, a(2)?);
-                    let period = format!("(60/({bpm}))");
-                    let u = format!("(({t_expr})-({period})*floor(({t_expr})/({period})))");
-                    format!("if(gte({t_expr},0)*gt({bpm},0),exp(-max({decay},0)*({u})),0)")
-                }
-                Function::Spring => {
-                    let (dt, freq, damp) = (a(0)?, a(1)?, a(2)?);
-                    let w0 = format!("(2*PI*max({freq},0.01))");
-                    let z = format!("max({damp},0)");
-                    let under = {
-                        let s = format!("sqrt(max(1-{z}*{z},1e-12))");
-                        let wd = format!("({w0}*{s})");
-                        format!(
-                            "(exp(-{z}*{w0}*({dt}))*(cos({wd}*({dt}))+({z}/{s})*sin({wd}*({dt}))))"
-                        )
-                    };
-                    let crit = format!("(exp(-{w0}*({dt}))*(1+{w0}*({dt})))");
-                    let over = {
-                        let s = format!("sqrt(max({z}*{z}-1,1e-12))");
-                        format!(
-                            "(0.5*((1+{z}/{s})*exp(-({z}-{s})*{w0}*({dt}))+(1-{z}/{s})*exp(-({z}+{s})*{w0}*({dt}))))"
-                        )
-                    };
-                    format!(
-                        "if(lt({dt},0),0,if(lt({z},0.999999),{under},if(lte({z},1.000001),{crit},{over})))"
-                    )
-                }
-            }
-        }
-    })
 }
 
 fn reads_time(node: &Node) -> bool {
@@ -1093,7 +975,7 @@ mod tests {
     }
 
     #[test]
-    fn kinetic_functions_keyframe_lowering_and_ffmpeg_emit_match_reference() {
+    fn kinetic_functions_and_keyframe_lowering_match_reference() {
         use crate::{Param, Value};
         // Causal damped harmonic oscillator: 0 before trigger, 1 at dt=0, underdamped overshoot.
         let sp = Expression::parse("spring(t - 0.5, 4, 0.25)").unwrap();
@@ -1159,16 +1041,6 @@ mod tests {
                 "at {step}: actual={actual} expected={expected}"
             );
         }
-
-        // FFmpeg lowering supports pulse/beat/spring/clamp and rejects noise.
-        assert!(pl.to_ffmpeg("t").is_some_and(|s| s.contains("exp(")));
-        assert!(sp
-            .to_ffmpeg("t")
-            .is_some_and(|s| s.contains("exp(") && s.contains("cos(")));
-        assert!(Expression::parse("noise(t)")
-            .unwrap()
-            .to_ffmpeg("t")
-            .is_none());
     }
 
     #[test]
@@ -1187,7 +1059,6 @@ mod tests {
             assert_eq!(Expression::parse(printed).unwrap(), expr);
             assert!(expr.reads_audio());
             assert!(!expr.is_constant());
-            assert!(expr.to_ffmpeg("t").is_none());
         }
 
         // Invalid track id or syntax is rejected.

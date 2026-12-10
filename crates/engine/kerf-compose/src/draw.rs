@@ -21,13 +21,13 @@ use crate::footage::{frame_count, ClipSource, Pictures};
 use crate::{domains, frames};
 use crate::{Accel, ComposeError, ComposeOptions, Frame, Pass, PassOutput};
 use kerf_color::HdrOutput;
-use kerf_core::program::canvas;
 use kerf_draw::blend::{composite, composite_placed, composite_placed_ewa, composite_smeared};
 use kerf_draw::effect::Files;
 use kerf_draw::source::{premultiplied, PictureSource, SourceRun};
 use kerf_draw::text::{self, Justify, Text};
 use kerf_draw::{mask, Affine, Affine3, Blend, Image, Rect, Vec2};
 use kerf_geom::place::{fitted, Camera, Geometry, Lens, Parent, Rigid, Taken};
+use kerf_model::program::canvas;
 use kerf_model::{
     Catalog, Clip, Content, Domain, Effect, FxDef, Id, Media, MotionPath, Param, ParamType, Params,
     PastEnd, Project, Rate, Rgba, Sequence, Time, TimeMap, Track, TrackKind, Value,

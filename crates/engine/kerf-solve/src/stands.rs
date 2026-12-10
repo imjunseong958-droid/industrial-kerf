@@ -658,7 +658,7 @@ pub fn standing_with_catalog(
     sequence: Option<&str>,
     at: &[Time],
 ) -> Result<Standing> {
-    let target = kerf_core::program::program_sequence(project, sequence)?;
+    let target = kerf_model::program::program_sequence(project, sequence)?;
     let compositor = Compositor::new(
         project,
         catalog,

@@ -2,7 +2,7 @@ use crate::loudness::{peak_and_rms, LoudnessMeter, LEVEL_FLOOR_DB};
 use crate::mix::{Mixer, Resampler, CHANNELS};
 use crate::timeline::PlaybackTimeline;
 use crate::{ClockSource, Levels, PlaybackError};
-use kerf_core::program::SAMPLE_RATE;
+use kerf_audio::RATE as SAMPLE_RATE;
 use kerf_model::Id;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};

@@ -14,9 +14,9 @@ pub enum EngineError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
     #[error(transparent)]
-    Program(#[from] kerf_core::program::ProgramError),
+    Program(#[from] kerf_model::program::ProgramError),
     #[error(transparent)]
-    Compose(#[from] kerf_core::ComposeError),
+    Compose(#[from] kerf_model::program::ComposeError),
     #[error("ffmpeg failed ({code}): {stderr}")]
     Ffmpeg { code: i32, stderr: String },
     /// The project has no media by this id.

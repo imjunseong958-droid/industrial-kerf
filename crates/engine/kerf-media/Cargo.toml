@@ -7,7 +7,6 @@ publish.workspace = true
 description = "FFmpeg process supervision, hardware encoder probing, media indexing, and proxy generation"
 
 [dependencies]
-kerf-core = { path = "../../core/kerf-core" }
 kerf-generate-api = { path = "../../core/kerf-generate-api" }
 kerf-lang = { path = "../../core/kerf-lang" }
 kerf-model = { path = "../../core/kerf-model" }

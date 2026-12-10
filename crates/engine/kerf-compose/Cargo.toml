@@ -9,7 +9,6 @@ description = "Kerf's compositor: a sequence drawn frame by frame in linear ligh
 [dependencies]
 kerf-audio = { path = "../../compute/kerf-audio" }
 kerf-color = { path = "../../core/kerf-color" }
-kerf-core = { path = "../../core/kerf-core" }
 kerf-decode = { path = "../kerf-decode" }
 kerf-draw = { path = "../../compute/kerf-draw" }
 kerf-geom = { path = "../../core/kerf-geom" }

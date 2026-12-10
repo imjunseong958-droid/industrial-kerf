@@ -2,7 +2,7 @@
 //! level of its own, `y[n] = x[n] + Σ decayᵢ · x[n − delayᵢ]`, a delay of `ms` being
 //! `⌊ms · 48⌋` samples.
 
-use super::{printed, Processor};
+use super::Processor;
 use crate::RATE;
 
 /// Which effect the echoes are.
@@ -58,9 +58,9 @@ impl Echo {
     }
 }
 
-/// Samples in a delay of `ms` milliseconds, as FFmpeg counts them.
+/// Samples in a delay of `ms` milliseconds: whole ones, the part of one left off.
 fn samples(ms: f64) -> usize {
-    (printed(ms) * f64::from(RATE) / 1000.0) as usize
+    (ms * f64::from(RATE) / 1000.0) as usize
 }
 
 impl Processor for Echo {
@@ -76,7 +76,7 @@ impl Processor for Echo {
                     (1..=6)
                         .map(|index| (time * f64::from(index), feedback.powi(index) * mix))
                         .filter(|(at, level)| *at <= 90_000.0 && *level >= 0.01)
-                        .map(|(at, level)| (samples(at), printed(level))),
+                        .map(|(at, level)| (samples(at), level)),
                 );
             }
             Echoes::Reverb => {
@@ -88,7 +88,7 @@ impl Processor for Echo {
                         .extend([1.0, 1.7, 2.3, 3.1, 4.3, 5.9].iter().map(|step: &f64| {
                             (
                                 samples(base * step),
-                                printed(mix * (0.8 + size * 0.15).powf(step * 2.0)),
+                                mix * (0.8 + size * 0.15).powf(step * 2.0),
                             )
                         }));
                 }

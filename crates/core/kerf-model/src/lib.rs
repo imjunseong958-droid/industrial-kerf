@@ -16,6 +16,7 @@ pub mod making;
 pub mod model;
 pub mod ops;
 mod path;
+pub mod program;
 pub mod speed;
 pub mod time;
 pub mod time_map;

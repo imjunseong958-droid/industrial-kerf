@@ -21,11 +21,15 @@ mod drawn;
 mod libav;
 mod loudness;
 mod mix;
+mod preview;
 mod timeline;
 
 pub use drawn::{drawing_settled, Drawers, OnFrame};
 pub use loudness::LEVEL_FLOOR_DB;
 pub use mix::live_mix;
+pub use preview::{
+    FindingSeverity, PreviewMode, PreviewPlan, PreviewRange, PreviewReason, MAX_PREVIEW_REASONS,
+};
 
 pub use timeline::{
     preview_plan, preview_plan_for, preview_plan_for_with_catalog, preview_plan_of, CaptionCue,

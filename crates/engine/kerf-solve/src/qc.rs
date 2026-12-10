@@ -25,8 +25,8 @@ use kerf_compose::{ComposeOptions, Compositor};
 use kerf_model::{Rate, Time};
 use serde::{Deserialize, Serialize};
 
-use kerf_core::program::rate_arg;
 use kerf_media::error::{EngineError, Result};
+use kerf_media::process::ffmpeg::rate_arg;
 use kerf_media::process::ffmpeg::{resolve_ffmpeg_bin, tail};
 use kerf_media::process::sidecar::{CancellationToken, Sidecar};
 
@@ -170,7 +170,7 @@ pub fn picture_qc_with_progress(
     if cancellation.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
-    let target = kerf_core::program::program_sequence(project, sequence)?;
+    let target = kerf_model::program::program_sequence(project, sequence)?;
     let rate = target.rate;
     let duration = target.duration();
     if !duration.is_positive() {

@@ -1,7 +1,7 @@
+use crate::preview::{FindingSeverity, PreviewMode, PreviewPlan, PreviewRange, PreviewReason};
 use crate::PlaybackError;
 use kerf_compose::CompiledWorldsheet;
-use kerf_core::preview::{FindingSeverity, PreviewMode, PreviewPlan, PreviewRange, PreviewReason};
-use kerf_core::program::ProgramError;
+use kerf_model::program::ProgramError;
 use kerf_model::{
     Catalog, Clip, Content, Domain, Effect, Id, Mask, Param, Project, Rate, Sequence, Time,
     TimeChain, TimeMap, TrackKind, Value,
@@ -529,7 +529,7 @@ impl Flattener<'_> {
                             effects: Vec::new(),
                             masks,
                             layer: video.map_or((0, 0), |video| (video.width, video.height)),
-                            seed: kerf_core::raster::seed(clip.id.as_str()),
+                            seed: kerf_model::program::seed(clip.id.as_str()),
                             span: (place(lo), place(hi)),
                             plays: TimeChain::new(self.holders.clone(), map.into_owned()),
                         });
@@ -650,8 +650,8 @@ pub fn preview_plan_of(compiled: &CompiledWorldsheet) -> PreviewPlan {
 }
 
 fn plan(mode: PreviewMode, mut reasons: Vec<PreviewReason>) -> PreviewPlan {
-    let reasons_truncated = reasons.len() > kerf_core::preview::MAX_PREVIEW_REASONS;
-    reasons.truncate(kerf_core::preview::MAX_PREVIEW_REASONS);
+    let reasons_truncated = reasons.len() > crate::preview::MAX_PREVIEW_REASONS;
+    reasons.truncate(crate::preview::MAX_PREVIEW_REASONS);
     PreviewPlan {
         mode,
         range: None,

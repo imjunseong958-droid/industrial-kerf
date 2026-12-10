@@ -113,7 +113,7 @@ impl Biquad {
 }
 
 /// `audio.eq3`: a low shelf at 250 Hz, a bell an octave wide at 1 kHz, a high shelf at 4 kHz.
-/// A band whose gain is 0 all through is left out, as FFmpeg's lowering leaves it out.
+/// A band whose gain is 0 all through is left out.
 pub(crate) struct Eq3 {
     bands: [Option<Biquad>; 3],
 }

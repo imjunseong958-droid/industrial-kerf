@@ -9,7 +9,6 @@ description = "4D inverse solvers (adjoint fit, cage fit, camera tracking and sa
 [dependencies]
 kerf-color = { path = "../../core/kerf-color" }
 kerf-compose = { path = "../kerf-compose" }
-kerf-core = { path = "../../core/kerf-core" }
 kerf-geom = { path = "../../core/kerf-geom" }
 kerf-lang = { path = "../../core/kerf-lang" }
 kerf-media = { path = "../kerf-media" }

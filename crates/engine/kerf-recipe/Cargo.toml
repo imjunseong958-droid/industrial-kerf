@@ -8,7 +8,6 @@ description = "Multi-step render/generate/join recipe DAG planner, runner, and t
 
 [dependencies]
 kerf-compose = { path = "../kerf-compose" }
-kerf-core = { path = "../../core/kerf-core" }
 kerf-generate-api = { path = "../../core/kerf-generate-api" }
 kerf-lang = { path = "../../core/kerf-lang" }
 kerf-media = { path = "../kerf-media" }
