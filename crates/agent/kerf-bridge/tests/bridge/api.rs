@@ -51,10 +51,8 @@ fn what_is_no_command_or_cannot_be_taken_is_refused_and_the_rest_goes_on() {
     for refused in [
         json!("refresh"),
         json!({"type": "no_such_command"}),
-        json!({"type": "edit", "ops": "not a list", "revision": 0}),
         json!({"type": "seek", "position": -1.0}),
         json!({"type": "agent", "text": "   "}),
-        json!({"type": "agent_versions", "text": "Tighten the open", "count": 0}),
     ] {
         assert!(!send(&mut bridge, &refused), "took {refused}");
     }
@@ -79,8 +77,6 @@ fn what_is_no_command_or_cannot_be_taken_is_refused_and_the_rest_goes_on() {
         }
     };
     assert_eq!(state["snapshot"]["revision"], 0, "{state}");
-    // No `scope_signal` was asked for, so there is no signal frame to take.
-    assert!(bridge.signal().is_none());
 }
 
 #[test]
@@ -215,10 +211,9 @@ fn a_bridge_let_go_leaves_none_of_the_threads_it_started_at_work() {
         assert!(send(&mut bridge, &json!({"type": "models"})));
     }
     for command in [
-        json!({"type": "preset_library"}),
-        json!({"type": "loudness"}),
-        json!({"type": "check"}),
-        json!({"type": "collab_status"}),
+        json!({"type": "cloud_refresh"}),
+        json!({"type": "render_queue"}),
+        json!({"type": "refresh"}),
         json!({"type": "conversations", "action": "list"}),
     ] {
         assert!(send(&mut bridge, &command), "{command}");
@@ -729,13 +724,13 @@ fn a_turn_on_codex_reaches_the_chat_and_the_next_goes_on_in_its_thread() {
 }
 
 /// What reaches the editor of an agent's ask, made in test `test` with `why`: the answer
-/// kerf-mcp gives the agent's `make` (its `result`), the card's `agent_ask`, and the ask the
-/// conversation keeps. None in the process that runs `test` in a process of its own.
+/// kerf-mcp gives the agent's `make` (its `result`), and the ask the conversation keeps.
+/// None in the process that runs `test` in a process of its own.
 #[cfg(unix)]
 fn asked_through_claude_code(
     test: &str,
     why: &str,
-) -> Option<(serde_json::Value, serde_json::Value, serde_json::Value)> {
+) -> Option<(serde_json::Value, serde_json::Value)> {
     let named = std::env::temp_dir()
         .join(format!(
             "kq-{}-{}",
@@ -815,23 +810,19 @@ fn asked_through_claude_code(
             }
         }
     };
-    let card = events
-        .into_iter()
-        .find(|event| event["type"] == "agent_ask")
-        .expect("a card was asked for");
     let kept = kept["items"][1]["asks"][0].clone();
-    Some((answered["result"].clone(), card, kept))
+    Some((answered["result"].clone(), kept))
 }
 
-/// An agent's ask reaches the editor in the parts kerf-mcp wrote its words from, on the
-/// card's `agent_ask` and in the conversation that keeps it: the editor shows those, and does
+/// An agent's ask reaches the editor in the parts kerf-mcp wrote its words from, in the
+/// conversation that keeps it: the editor shows those, and does
 /// not read them back out of words worded for the agent.
 #[cfg(unix)]
 #[test]
 fn an_agents_ask_reaches_the_editor_in_its_parts() {
     // A why whose second line reads like a step is the agent's words all the same.
     let why = "the wider look you wanted\n1. keeps the window's light";
-    let Some((asked, card, kept)) =
+    let Some((asked, kept)) =
         asked_through_claude_code("api::an_agents_ask_reaches_the_editor_in_its_parts", why)
     else {
         return;
@@ -841,7 +832,8 @@ fn an_agents_ask_reaches_the_editor_in_its_parts() {
         steps.as_array().is_some_and(|steps| !steps.is_empty()),
         "{asked}"
     );
-    for ask in [&card, &kept] {
+    {
+        let ask = &kept;
         assert_eq!(ask["media"], "m1", "{ask}");
         assert_eq!(ask["take"], 1, "{ask}");
         assert_eq!(ask["why"], why, "{ask}");
@@ -856,12 +848,13 @@ fn an_agents_ask_reaches_the_editor_in_its_parts() {
 #[test]
 fn a_long_ask_reaches_the_editor_cut_short() {
     let why = "the window's light falls across the wall and stays there, ".repeat(100);
-    let Some((asked, card, kept)) =
+    let Some((asked, kept)) =
         asked_through_claude_code("api::a_long_ask_reaches_the_editor_cut_short", &why)
     else {
         return;
     };
-    for ask in [&card, &kept] {
+    {
+        let ask = &kept;
         let text = ask["text"].as_str().unwrap();
         let cut = text.strip_suffix('…').expect("the words are cut short");
         assert!(asked["ask"].as_str().unwrap().starts_with(cut), "{ask}");
@@ -987,298 +980,6 @@ fn mid_turn_steer_thinking_and_failed_tool_reason_flow_through_claude_code() {
     assert_eq!(items[2]["failedSteps"], json!([0]));
 }
 
-#[test]
-fn pick_clip_ids_pass_z_occlusion_and_drag_box_fit_3d_round_trip() {
-    use kerf_bridge::event::{Fit3dEvent, Fit3dStatus};
-    use kerf_bridge::{pick_clip_at, plan_fit_3d, Command, Event, Fit3dSpec};
-
-    // 1. Wire JSON round-trip for PickClip & Fit3d commands and events.
-    let pick_cmd = Command::PickClip {
-        x: 0.42,
-        y: 0.58,
-        at: 1.25,
-    };
-    let pick_json = serde_json::to_value(&pick_cmd).unwrap();
-    assert_eq!(pick_json["type"], "pick_clip");
-    assert_eq!(
-        serde_json::from_value::<Command>(pick_json).unwrap(),
-        pick_cmd
-    );
-
-    let fit_cmd = Command::Fit3d {
-        clip: "v1".to_owned(),
-        bbox: [0.3, 0.25, 0.7, 0.75],
-        mesh: Some("box".to_owned()),
-        keyframes: Some(3),
-        from: Some(0.0),
-        to: Some(0.5),
-        revision: 4,
-    };
-    let fit_json = serde_json::to_value(&fit_cmd).unwrap();
-    assert_eq!(fit_json["type"], "fit_3d");
-    assert_eq!(fit_json["box"], json!([0.3, 0.25, 0.7, 0.75]));
-    assert_eq!(
-        serde_json::from_value::<Command>(fit_json).unwrap(),
-        fit_cmd
-    );
-
-    let ev_pick = Event::PickedClip {
-        clip: Some("box_l".to_owned()),
-        x: 0.3,
-        y: 0.5,
-        at: 0.2,
-    };
-    assert_eq!(
-        serde_json::from_value::<Event>(serde_json::to_value(&ev_pick).unwrap()).unwrap(),
-        ev_pick
-    );
-    let ev_fit = Event::Fit3d(Fit3dEvent {
-        status: Fit3dStatus::Ready,
-        clip: "v1".to_owned(),
-        mesh_clip: Some("m3d1".to_owned()),
-        mean_iou: Some(0.87),
-        homography_stabilized: false,
-        interior_flow_active: true,
-        elapsed_ms: Some(120.5),
-        message: None,
-    });
-    assert_eq!(
-        serde_json::from_value::<Event>(serde_json::to_value(&ev_fit).unwrap()).unwrap(),
-        ev_fit
-    );
-
-    // 2. O(1) `Pass::Ids` pixel picking: non-overlapping left/right meshes, empty corner, and
-    //    z-buffered depth occlusion (near mesh wins over far mesh even when declared on a lower track).
-    let doc = "\
-kerf 1
-
-sequence s1 size=320x180 rate=24
-  track V1 video
-    clip box_l gen=mesh@1 at=0f dur=2s
-      set kind=box width=0.55 height=0.55 length=0.55 x=-0.65 y=0 z=2.5
-  track V2 video
-    clip front_b gen=mesh@1 at=0f dur=2s
-      set kind=box width=0.40 height=0.40 length=0.40 x=0 y=0 z=1.6
-  track V3 video
-    clip box_r gen=mesh@1 at=0f dur=2s
-      set kind=box width=0.55 height=0.55 length=0.55 x=0.65 y=0 z=2.5
-  track V4 video
-    clip back_b gen=mesh@1 at=0f dur=2s
-      set kind=box width=0.90 height=0.90 length=0.90 x=0 y=0 z=4.2
-";
-    let catalog = kerf_model::Catalog::builtin();
-    let project = kerf_lang::parse_document(doc, catalog)
-        .expect("parse 3D pick project")
-        .project;
-    assert_eq!(
-        pick_clip_at(&project, 0.2, 0.27, 0.5).unwrap().as_deref(),
-        Some("box_l")
-    );
-    assert_eq!(
-        pick_clip_at(&project, 0.2, 0.73, 0.5).unwrap().as_deref(),
-        Some("box_r")
-    );
-    assert_eq!(
-        pick_clip_at(&project, 0.2, 0.5, 0.5).unwrap().as_deref(),
-        Some("front_b"),
-        "nearer 3D mesh must win z-buffered IDs picking over farther mesh on upper track"
-    );
-    assert_eq!(pick_clip_at(&project, 0.2, 0.02, 0.02).unwrap(), None);
-
-    // 3. Zero-model drag-box `plan_fit_3d`: spawns a new `gen=mesh@1` proxy on `V_3d` over a
-    //    bright moving subject against a dark background, fits its 4D pose, and produces a valid
-    //    edit script that applies cleanly to the project with zero diagnostics.
-    let fit_doc = "\
-kerf 1
-
-sequence s1 size=320x180 rate=24
-  track V1 video
-    clip bg gen=solid@1 at=0f dur=1s
-      set color=#101418
-  track V2 video
-    clip subj gen=shape@1 at=0f dur=1s
-      set kind=rect width=0.22 height=0.36 fill=#f2a63a x={0f:-0.08 12f:0.08} y=0.04
-";
-    let fit_proj = kerf_lang::parse_document(fit_doc, catalog)
-        .expect("parse fit_3d test project")
-        .project;
-    let tmp = tempfile::tempdir().unwrap();
-    let plan = plan_fit_3d(
-        &fit_proj,
-        tmp.path(),
-        &Fit3dSpec {
-            clip: "subj",
-            bbox: [0.30, 0.28, 0.56, 0.78],
-            mesh: Some("box"),
-            keyframes: Some(3),
-            from: Some(0.0),
-            to: Some(0.5),
-        },
-    )
-    .expect("plan_fit_3d succeeds");
-    assert_eq!(plan.mesh_clip, "m3d1");
-    assert!(
-        plan.mean_iou > 0.50,
-        "expected strong zero-model 4D fit IoU > 0.50, got {}",
-        plan.mean_iou
-    );
-    assert!(plan.full_script.contains("gen=mesh@1"));
-    let applied = kerf_lang::apply_script(&fit_proj, catalog, &plan.full_script)
-        .expect("generated Fit 3D script applies cleanly");
-    assert!(
-        applied.project.sequences[0]
-            .tracks
-            .iter()
-            .flat_map(|t| &t.clips)
-            .any(|c| c.id.as_str() == "m3d1"),
-        "applied script must add fitted mesh clip m3d1"
-    );
-}
-
-#[test]
-fn track_camera_bridge_wire_round_trip_and_plan() {
-    use kerf_bridge::event::{TrackCameraEvent, TrackCameraStatus};
-    use kerf_bridge::{plan_track_camera, Command, Event, TrackCameraRequest};
-    use kerf_engine::analysis::camera_track::CameraTrackRegime;
-
-    // 1. Wire JSON round-trip for Command::TrackCamera and Event::TrackCamera.
-    let cmd = Command::TrackCamera {
-        from: Some(0.0),
-        to: Some(1.0),
-        max_frames: Some(12),
-        fov: Some(40.0),
-        exclude_bbox: Some([0.2, 0.2, 0.6, 0.8]),
-        revision: 3,
-    };
-    let wire = serde_json::to_value(&cmd).unwrap();
-    assert_eq!(wire["type"], "track_camera");
-    assert_eq!(cmd.kind(), "track_camera");
-    let decoded: Command = serde_json::from_value(wire).unwrap();
-    assert_eq!(decoded.kind(), "track_camera");
-
-    let ev = Event::TrackCamera(TrackCameraEvent {
-        status: TrackCameraStatus::Ready,
-        camera_clips: vec!["cam1".to_owned(), "cam2".to_owned(), "cam3".to_owned()],
-        regime: Some("pure_rotation".to_owned()),
-        fov_deg: Some(40.0),
-        keyframes: Some(10),
-        mean_reproj_px: Some(0.21),
-        shots: Some(3),
-        shot_groups: Some(2),
-        cuts_detected: Some(2),
-        elapsed_ms: Some(180.0),
-        message: None,
-    });
-    let ev_wire = serde_json::to_value(&ev).unwrap();
-    assert_eq!(ev_wire["type"], "track_camera");
-    assert_eq!(ev_wire["status"], "ready");
-    assert_eq!(
-        ev_wire["cameraClips"],
-        serde_json::json!(["cam1", "cam2", "cam3"])
-    );
-    assert_eq!(ev_wire["shots"], 3);
-    assert_eq!(ev_wire["shotGroups"], 2);
-    let ev_back: Event = serde_json::from_value(ev_wire).unwrap();
-    assert_eq!(ev_back, ev);
-
-    // Legacy payloads without `cameraClips` / `shotGroups` remain readable.
-    let legacy: Event = serde_json::from_value(serde_json::json!({
-        "type": "track_camera",
-        "status": "ready",
-        "cameraClip": "cam1",
-        "shots": 1
-    }))
-    .unwrap();
-    assert_eq!(
-        legacy,
-        Event::TrackCamera(TrackCameraEvent {
-            status: TrackCameraStatus::Ready,
-            camera_clips: vec!["cam1".to_owned()],
-            shots: Some(1),
-            ..TrackCameraEvent::default()
-        })
-    );
-
-    // 2. End-to-end `plan_track_camera` on a 2D scene: a grid of flat shapes sliding as one,
-    //    through a lens that is named, which is a camera going sideways past them and not one
-    //    that turns (a turn would bend their spacing).
-    let mut doc = String::from(
-        "kerf 1\nsequence s1 size=320x180 rate=24\n  track V_bg video\n    clip bg gen=solid@1 at=0f dur=1s\n      set color=#182430\n",
-    );
-    let cols = [
-        "#e05544", "#44cc77", "#eeaa33", "#5588ee", "#dd55bb", "#44ddee",
-    ];
-    for idx in 0..12usize {
-        let gx = (idx % 4) as f64;
-        let gy = (idx / 4) as f64;
-        let x0 = -0.34 + gx * 0.22;
-        let x1 = x0 - 0.06;
-        let y0 = -0.28 + gy * 0.28;
-        let col = cols[idx % cols.len()];
-        doc.push_str(&format!(
-            "  track V{idx} video\n    clip sh{idx} gen=shape@1 at=0f dur=1s\n      set kind=rect width=0.08 height=0.10 fill={col} x={{0f:{x0:.3} 23f:{x1:.3}}} y={y0:.3}\n"
-        ));
-    }
-    let catalog = kerf_model::Catalog::builtin();
-    let project = kerf_lang::parse_document(&doc, catalog)
-        .expect("parse track_camera bridge test project")
-        .project;
-    let tmp = tempfile::tempdir().unwrap();
-    let plan = plan_track_camera(
-        &project,
-        tmp.path(),
-        &TrackCameraRequest {
-            from: Some(0.0),
-            to: Some(0.95),
-            max_frames: Some(10),
-            fov: Some(40.0),
-            exclude_bbox: None,
-        },
-    )
-    .expect("plan_track_camera succeeds");
-    assert_eq!(plan.camera_clips, vec!["cam1"]);
-    assert_eq!(plan.shots, 1);
-    assert_eq!(plan.shot_groups, 1);
-    assert_eq!(plan.regime, CameraTrackRegime::ParallaxSe3);
-    assert!(
-        plan.mean_reproj_px < 1.0,
-        "expected sub-pixel reprojection, got {}",
-        plan.mean_reproj_px
-    );
-    assert!(plan.full_script.contains("gen=camera@1"));
-    let applied = kerf_lang::apply_script(&project, catalog, &plan.full_script)
-        .expect("generated Track Camera script applies cleanly");
-    let cam_clip = applied.project.sequences[0]
-        .tracks
-        .iter()
-        .flat_map(|t| &t.clips)
-        .find(|c| c.id.as_str() == "cam1")
-        .expect("applied script must add tracked camera clip cam1");
-    let kerf_model::Content::Generator { params, .. } = &cam_clip.content else {
-        panic!("cam1 is a camera");
-    };
-    let went = |name: &str| {
-        let at = |seconds: f64| {
-            cam_clip
-                .props
-                .get(name)
-                .or_else(|| params.get(name))
-                .and_then(|p| {
-                    p.value_at(kerf_model::Time::from_seconds(seconds).unwrap())
-                        .as_number()
-                })
-                .unwrap_or(0.0)
-        };
-        at(0.9) - at(0.0)
-    };
-    let (x, pan) = (went("x"), went("pan"));
-    assert!(
-        x > 0.02,
-        "shapes sliding left must yield a camera going right, got {x}"
-    );
-    assert!(pan.abs() < 0.5, "and not one that turns, got {pan}");
-}
-
 /// The `kerf-bridge` program on a project, with what it writes read a line at a time.
 struct Served {
     program: std::process::Child,
@@ -1390,7 +1091,10 @@ fn the_bridge_is_served_to_another_program_as_lines_of_json() {
         json!({ "hello": { "wire": kerf_bridge::WIRE_VERSION, "kerf": env!("CARGO_PKG_VERSION") } })
     );
 
-    served.say(r#"{"hello":{"wire":1}}"#);
+    served.say(&format!(
+        r#"{{"hello":{{"wire":{}}}}}"#,
+        kerf_bridge::WIRE_VERSION
+    ));
     served.say("not json");
     served.say(r#"{"id":"a","command":{"type":"no_such_command"}}"#);
     served.say(r#"{"id":5,"command":{"type":"seek","position":-1.0,"scrub":false}}"#);
@@ -1466,18 +1170,21 @@ fn the_bridge_is_served_to_another_program_as_lines_of_json() {
 }
 
 /// A program written against another version of the wire is told so and the bridge ends,
-/// rather than going on being misread.
+/// rather than going on being misread: one of the version before this one, whose commands
+/// and events this one no longer has all of, and one of a version to come.
 #[test]
 fn a_program_of_another_wire_version_is_told_so_and_the_bridge_ends() {
     let project = Project::new();
-    let mut served = Served::on(&project);
-    let theirs = kerf_bridge::WIRE_VERSION + 1;
-    served.say(&format!(r#"{{"id":1,"hello":{{"wire":{theirs}}}}}"#));
-    let (mismatch, _) = served.next(|line| line.get("error").is_some());
-    assert_eq!(mismatch["error"]["code"], "WIRE_MISMATCH");
-    assert_eq!(mismatch["error"]["id"], 1);
-    // It ends of its own accord, its input still open.
-    assert_eq!(served.ended(), Some(1));
+    assert_eq!(kerf_bridge::WIRE_VERSION, 2);
+    for theirs in [1, kerf_bridge::WIRE_VERSION + 1] {
+        let mut served = Served::on(&project);
+        served.say(&format!(r#"{{"id":1,"hello":{{"wire":{theirs}}}}}"#));
+        let (mismatch, _) = served.next(|line| line.get("error").is_some());
+        assert_eq!(mismatch["error"]["code"], "WIRE_MISMATCH", "{theirs}");
+        assert_eq!(mismatch["error"]["id"], 1);
+        // It ends of its own accord, its input still open.
+        assert_eq!(served.ended(), Some(1), "{theirs}");
+    }
 
     // And a folder that is not there is not made into a project.
     let missing = project.0.join("no-such-project");

@@ -1,6 +1,6 @@
 //! Shared projects through the editor's bridge with real kerfd daemons: two
-//! clones of one bare repository standing in for GitHub, synced by hand
-//! and live, and a project started from a preset by the launcher.
+//! clones of one bare repository standing in for GitHub, synced live, and a
+//! project started from a preset by the launcher.
 //!
 //! These need Unix sockets (kerfd), git, and ffmpeg for the media parts.
 
@@ -222,8 +222,7 @@ impl Editor {
         }
     }
 
-    /// Wait for a sync or other collaboration command to finish; its
-    /// report.
+    /// Wait for a live sync to finish; its report.
     fn finished(&mut self, what: &str) -> Value {
         let event = self.expect(what, Duration::from_secs(60), |event| {
             event["type"] == "collab_sync"
@@ -231,11 +230,6 @@ impl Editor {
         });
         assert_eq!(event["stage"], "done", "{what}: {event}");
         event["report"].clone()
-    }
-
-    fn sync(&mut self, what: &str) -> Value {
-        self.send(json!({"type": "collab_sync"}));
-        self.finished(what)
     }
 
     /// A state, published at any time so far or within `timeout`, whose
@@ -264,8 +258,8 @@ fn edit(directory: &Path, key: &str, script: &str) {
 }
 
 #[test]
-fn two_editors_share_a_project_by_hand_and_live() {
-    if !hermetic("two_editors_share_a_project_by_hand_and_live") {
+fn two_editors_share_a_project_live() {
+    if !hermetic("two_editors_share_a_project_live") {
         return;
     }
     let root = Root::new("sync");
@@ -290,7 +284,7 @@ fn two_editors_share_a_project_by_hand_and_live() {
     let mut alice = Editor::open(&alice_dir);
     let mut bob = Editor::open(&bob_dir);
 
-    alice.send(json!({"type": "collab_status"}));
+    // The status comes on its own as the project opens, live sync off.
     let status = alice.expect("the status", Duration::from_secs(10), |event| {
         event["type"] == "collab"
     });
@@ -301,17 +295,30 @@ fn two_editors_share_a_project_by_hand_and_live() {
     // Opening a shared project makes plain git merge it structurally too.
     assert!(sh(&alice_dir, &["config", "merge.kerf.driver"]).contains("merge-driver"));
 
-    // A sync commits, merges, and pushes.
+    // Live sync commits, merges, and pushes an edit a few seconds after it is made.
+    alice.send(json!({"type": "collab_live", "enabled": true, "interval": 2}));
+    alice.expect("live sync on", Duration::from_secs(10), |event| {
+        event["type"] == "collab" && event["status"]["live"] == true
+    });
     edit(&alice_dir, "a1", "marker add at=0f as=intro");
-    let report = alice.sync("Alice's first sync");
-    assert!(report["committed"].is_string(), "{report}");
+    let report = loop {
+        let report = alice.finished("Alice's first sync");
+        if report["committed"].is_string() {
+            break report;
+        }
+    };
     assert_eq!(report["pushed"], true, "{report}");
     assert_eq!(
         sh(&remote, &["log", "-1", "--format=%s", "main"]),
         sh(&alice_dir, &["log", "-1", "--format=%s"])
     );
 
-    let report = bob.sync("Bob's first sync");
+    // Turned on at Bob's, it brings in what Alice pushed...
+    bob.send(json!({"type": "collab_live", "enabled": true, "interval": 2}));
+    bob.expect("live sync on", Duration::from_secs(10), |event| {
+        event["type"] == "collab" && event["status"]["live"] == true
+    });
+    let report = bob.finished("Bob's first sync");
     assert_eq!(report["incoming"].as_array().unwrap().len(), 1, "{report}");
     assert!(
         !report["summary"].as_array().unwrap().is_empty(),
@@ -323,13 +330,8 @@ fn two_editors_share_a_project_by_hand_and_live() {
         Duration::from_secs(10),
     );
 
-    // Live sync brings Alice's next edit to Bob without asking...
-    bob.send(json!({"type": "collab_live", "enabled": true, "interval": 2}));
-    bob.expect("live sync on", Duration::from_secs(10), |event| {
-        event["type"] == "collab" && event["status"]["live"] == true
-    });
+    // ...and Alice's next edit without asking...
     edit(&alice_dir, "a2", "marker add at=24f as=outro");
-    alice.sync("Alice's second sync");
     bob.document_with(
         "Alice's second marker, live",
         "marker outro ",
@@ -355,11 +357,10 @@ fn two_editors_share_a_project_by_hand_and_live() {
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    alice.sync("Alice pulls Bob's edit");
     alice.document_with(
         "Bob's marker at Alice's",
         "marker bobs ",
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     );
 
     // A live sync that keeps failing says so once, and leaves no stage
@@ -395,15 +396,6 @@ fn two_editors_share_a_project_by_hand_and_live() {
     }
     bob.send(json!({"type": "collab_live", "enabled": false}));
 
-    // Branches: commit, switch, and come back.
-    alice.send(json!({"type": "collab_branch", "name": "alice/color", "create": true}));
-    let report = alice.finished("a new branch");
-    assert_eq!(report["branch"], "alice/color", "{report}");
-    assert_eq!(git::branch(&alice_dir).as_deref(), Some("alice/color"));
-    alice.send(json!({"type": "collab_commit", "message": "Nothing yet"}));
-    let report = alice.finished("an empty commit");
-    assert!(report["committed"].is_null(), "{report}");
-
     // Media imported into a shared project is copied into media/ by
     // content, and travels with the next sync.
     if has_ffmpeg() {
@@ -423,9 +415,15 @@ fn two_editors_share_a_project_by_hand_and_live() {
             fs::read(alice_dir.join(copy)).unwrap(),
             fs::read(&outside).unwrap()
         );
-        let report = alice.sync("Alice shares the media");
-        assert_eq!(report["pushed"], true, "{report}");
-        assert!(sh(&remote, &["ls-tree", "-r", "--name-only", "alice/color"]).contains(copy));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !sh(&remote, &["ls-tree", "-r", "--name-only", "main"]).contains(copy) {
+            alice.drain();
+            assert!(
+                Instant::now() < deadline,
+                "live sync did not share the media"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 }
 

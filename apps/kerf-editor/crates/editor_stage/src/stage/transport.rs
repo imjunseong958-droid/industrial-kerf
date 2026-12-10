@@ -107,8 +107,7 @@ impl StageView {
     /// render first): asked of the registry again only when what it is
     /// asked about changes, not on every frame played.
     pub(super) fn follow_transport(&mut self, cx: &mut Context<Self>) {
-        let mut context = self.session.read(cx).command_context_typed();
-        context.playhead_frame = 0;
+        let context = self.session.read(cx).command_context_typed();
         if self
             .transport_asked
             .as_ref()

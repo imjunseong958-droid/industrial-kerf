@@ -10,7 +10,6 @@ description = "Nonblocking editor bridge: commands in, events out, over kerfd an
 # API keys in the OS's own store, the one kerf and kerf-mcp read too.
 kerf-secrets = { path = "../../core/kerf-secrets" }
 kerf-core = { path = "../../core/kerf-core" }
-kerf-color = { path = "../../core/kerf-color" }
 kerf-compose = { path = "../../engine/kerf-compose" }
 kerf-lang = { path = "../../core/kerf-lang" }
 kerf-model = { path = "../../core/kerf-model" }
@@ -21,14 +20,11 @@ kerf-playback = { path = "../../engine/kerf-playback" }
 kerf-providers = { path = "../kerf-providers" }
 kerf-cloud = { path = "../kerf-cloud" }
 kerf-collab = { path = "../../core/kerf-collab" }
-kerf-qc = { path = "../kerf-qc" }
 kerf-tools = { path = "../kerf-tools" }
 kerf-mcp = { package = "kerf-mcp-server", path = "../kerf-mcp-server" }
 kerf-engine = { path = "../../engine/kerf-engine", default-features = false }
 # What reaches the person's models: the providers of their generation.json.
 kerf-generate = { path = "../kerf-generate" }
-# A shot's graph, read and changed as an agent's tools read and change it.
-kerf-shots = { path = "../kerf-shots" }
 # The editor waits on the bridge for events and frames (`Wake`) rather than
 # asking on a timer.
 async-channel.workspace = true

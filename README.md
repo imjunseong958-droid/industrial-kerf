@@ -121,7 +121,7 @@ and `kerf run <script.py>` (Python SDK).
 For scripts and external tools:
 - `kerf contract` prints the JSON version and capability contract (`kerf contract kernel --python` regenerates the Python SDK's kernel catalog).
 - `--json` (on `kerf proposals`, `kerf accept`, `kerf reject`, and `kerf catalog`) and `--errors json` (on any command) emit machine-readable JSON.
-- `kerf-bridge --dir <project>` (`cargo build -p kerf-bridge`) exposes the editor's line-delimited JSON command/event wire on stdio (`kerf-bridge --wire` prints the handshake; see `fixtures/protocol/bridge-v1`).
+- `kerf-bridge --dir <project>` (`cargo build -p kerf-bridge`) exposes the editor's line-delimited JSON command/event wire on stdio (`kerf-bridge --wire` prints the handshake; see `fixtures/protocol/bridge-v2`).
 
 ## Agents and MCP
 

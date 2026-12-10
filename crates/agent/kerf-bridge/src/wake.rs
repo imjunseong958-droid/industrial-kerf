@@ -5,9 +5,9 @@ use crate::Event;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
 /// Rung when the bridge has something for whoever empties it: an event put on its queue,
-/// or a new playback or signal frame kept. Rings that come while nobody waits are heard as
+/// or a new playback frame kept. Rings that come while nobody waits are heard as
 /// one, so whoever waits takes everything there is ([`crate::Bridge::poll`] until `None`,
-/// [`crate::Bridge::frame`], [`crate::Bridge::signal`]) each time it wakes. A clone rings
+/// [`crate::Bridge::frame`]) each time it wakes. A clone rings
 /// and waits on the same bell.
 #[derive(Clone)]
 pub struct Wake {

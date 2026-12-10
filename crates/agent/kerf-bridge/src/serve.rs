@@ -5,13 +5,13 @@
 //! The first line out says what is spoken, before any project is read:
 //!
 //! ```text
-//! {"hello":{"wire":1,"kerf":"0.1.7"}}
+//! {"hello":{"wire":2,"kerf":"0.1.7"}}
 //! ```
 //!
 //! Then each line in is one of
 //!
 //! ```text
-//! {"hello":{"wire":1}}                 what the other side was written against
+//! {"hello":{"wire":2}}                 what the other side was written against
 //! {"command":{"type":"refresh"}}       a command, as `Command` writes it
 //! {"id":7,"command":{...}}             the same, named by the sender
 //! ```
@@ -28,8 +28,8 @@
 //! was. `taken` says a command is the bridge's to do; what it did is said by the events
 //! that follow, as it is to the editor. Commands are taken in the order they came, but for
 //! those that stop or move what is running (`abort`, `preview_stop`, `preview_exit`,
-//! `media_make_cancel`, `seek`, `play`, `pause`), which are taken as they are read, ahead
-//! of any that wait for room. An `error` here is about a line, not about the project
+//! `seek`, `play`, `pause`), which are taken as they are read, ahead of any that wait for
+//! room. An `error` here is about a line, not about the project
 //! (those are `error` events), and carries the line's number, and its `id` where the line
 //! said one:
 //!
@@ -47,9 +47,9 @@
 //! reads the first line out and checks it itself need send none.
 //!
 //! What is spoken is [`WIRE_VERSION`](crate::WIRE_VERSION) and nothing else: every command
-//! and event is one filed in `fixtures/protocol/bridge-v1`, in an envelope. Playback's
-//! frames and the scopes' are pixels, kept beside the events for a window in this process
-//! ([`Bridge::frame`], [`Bridge::signal`]), and are not on this wire.
+//! and event is one filed in `fixtures/protocol/bridge-v2`, in an envelope. Playback's
+//! frames are pixels, kept beside the events for a window in this process
+//! ([`Bridge::frame`]), and are not on this wire.
 //!
 //! The bridge ends when its input does, once the commands it has read are taken or
 //! refused: it does not wait for what they do, which is said by events, so a program keeps
@@ -156,7 +156,6 @@ pub fn serve(
         // Pixels are not on this wire: taken so that none is held for a reader that never
         // comes.
         let _ = bridge.frame();
-        let _ = bridge.signal();
         let mut heard = true;
         while let Some(event) = bridge.poll() {
             // An event that does not write as JSON is none on this wire, and takes no number.
@@ -221,7 +220,6 @@ fn acts_at_once(command: &Command) -> bool {
         Command::Abort
             | Command::PreviewStop
             | Command::PreviewExit
-            | Command::MediaMakeCancel { .. }
             | Command::Seek { .. }
             | Command::Play
             | Command::Pause

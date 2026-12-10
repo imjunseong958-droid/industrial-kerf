@@ -1296,18 +1296,10 @@ fn the_error_bar_reads_as_a_person_does() {
 
 #[test]
 fn what_a_view_answers_in_place_stays_out_of_the_error_bar() {
-    for command in [
-        CommandName::MediaMake,
-        CommandName::TakesRead,
-        CommandName::RecipeEdit,
-        CommandName::ShotPicture,
-    ] {
-        assert!(!kept_in_bar(Some(&command)), "{command}");
-    }
+    assert!(!kept_in_bar(Some(&CommandName::MediaMake)));
     assert!(kept_in_bar(None));
     for command in [
         CommandName::Agent,
-        CommandName::Edit,
         CommandName::Forward,
         CommandName::Conversation,
     ] {

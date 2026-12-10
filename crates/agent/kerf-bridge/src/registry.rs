@@ -9,7 +9,7 @@
 //! carried out by the frontend; the registry still owns their metadata and
 //! enabled state.
 
-use kerf_protocol::{EditOp, ProjectionStatus, RenderQuality, TrimSide};
+use kerf_protocol::{ProjectionStatus, RenderQuality};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -43,7 +43,6 @@ pub enum Menu {
     Markers,
     Playback,
     View,
-    Collaborate,
     Window,
     Help,
 }
@@ -56,7 +55,6 @@ pub const MENUS: &[Menu] = &[
     Menu::Markers,
     Menu::Playback,
     Menu::View,
-    Menu::Collaborate,
     Menu::Window,
     Menu::Help,
 ];
@@ -69,20 +67,10 @@ pub struct Context {
     pub revision: u64,
     pub can_undo: bool,
     pub can_redo: bool,
-    pub selection: Option<Selection>,
-    /// The playhead, in frames of the sequence.
-    pub playhead_frame: i64,
     /// Native playback cannot show the sequence; a rendered preview is needed.
     pub preview_required: bool,
     /// A preview render can be started now.
     pub preview_renderable: bool,
-    pub video_tracks: u32,
-    pub audio_tracks: u32,
-    /// The media chosen in the bin, as the range a source edit places.
-    pub source: Option<SourceRange>,
-    /// The tracks a source edit places the media on: the first unlocked
-    /// track of each kind the media has.
-    pub source_targets: Vec<String>,
     /// The agent's pending proposal.
     pub proposal: Option<ProposalState>,
     /// The agent is working on a request.
@@ -94,37 +82,6 @@ pub struct Context {
     /// Diverged when project.kerf changed outside Kerf since the editor
     /// last wrote it.
     pub projection_status: Option<ProjectionStatus>,
-    /// Active sequence id (first sequence when absent).
-    pub sequence: Option<String>,
-    /// Where the project stands against its Git repository; absent until
-    /// the first status arrives.
-    pub collab: Option<CollabState>,
-}
-
-/// The project's Git standing, as the bridge's `collab` status reports it,
-/// with what the editor knows besides.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct CollabState {
-    /// The project folder is the top of a Git work tree.
-    pub repository: bool,
-    pub branch: Option<String>,
-    /// The branch this one pulls from and pushes to, as `origin/main`.
-    pub upstream: Option<String>,
-    pub remote: Option<String>,
-    pub ahead: u32,
-    pub behind: u32,
-    /// Project files differ from the last commit.
-    pub changed: bool,
-    /// A merge is in progress with unresolved paths.
-    pub conflicted: bool,
-    pub branches: Vec<String>,
-    /// Live sync is on.
-    pub live: bool,
-    /// A sync, commit, branch switch, or publish is running.
-    pub busy: bool,
-    /// Media the project uses from outside its folder.
-    pub external_media: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -133,34 +90,6 @@ pub struct ProposalState {
     pub id: String,
     /// Why it cannot be accepted as it is, such as being out of date.
     pub blocked: Option<String>,
-}
-
-/// A range of media for a source edit.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct SourceRange {
-    pub media: String,
-    /// The in point, in frames of the media.
-    pub in_frame: i64,
-    /// The length of the range, in frames of the sequence.
-    pub duration_frames: i64,
-}
-
-/// The selected clip, in frames of the sequence.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct Selection {
-    pub clip: String,
-    /// The kind of its track: `video`, `audio`, or `subtitle`.
-    pub track: String,
-    pub start_frame: i64,
-    pub duration_frames: i64,
-    /// The clip it follows in time, when it follows one.
-    pub follows: Option<String>,
-    /// Its shot, which Attach to Its Shot has it follow: the clip of the first
-    /// video track that plays where it starts, or failing one the next there,
-    /// or the last. None for a clip that is on that track itself.
-    pub shot: Option<String>,
 }
 
 type Check = fn(&Context) -> Result<(), &'static str>;
@@ -195,7 +124,6 @@ impl Command {
 }
 
 const OFFLINE: &str = "Waiting for the project connection";
-const NO_SELECTION: &str = "Select a clip first";
 
 fn always(_: &Context) -> Result<(), &'static str> {
     Ok(())
@@ -207,15 +135,6 @@ fn connected(context: &Context) -> Result<(), &'static str> {
     } else {
         Err(OFFLINE)
     }
-}
-
-fn selected(context: &Context) -> Result<&Selection, &'static str> {
-    connected(context)?;
-    context.selection.as_ref().ok_or(NO_SELECTION)
-}
-
-fn has_selection(context: &Context) -> Result<(), &'static str> {
-    selected(context).map(|_| ())
 }
 
 fn can_undo(context: &Context) -> Result<(), &'static str> {
@@ -236,41 +155,6 @@ fn can_redo(context: &Context) -> Result<(), &'static str> {
     }
 }
 
-fn can_split(context: &Context) -> Result<(), &'static str> {
-    let selection = selected(context)?;
-    let at = context.playhead_frame;
-    if at > selection.start_frame && at < selection.start_frame + selection.duration_frames {
-        Ok(())
-    } else {
-        Err("Move the playhead inside the selected clip")
-    }
-}
-
-fn can_attach(context: &Context) -> Result<(), &'static str> {
-    let selection = selected(context)?;
-    match (&selection.shot, &selection.follows) {
-        (None, _) => Err("It is on the first video track, where the shots are"),
-        (Some(shot), Some(follows)) if shot == follows => Err("It follows its shot already"),
-        _ => Ok(()),
-    }
-}
-
-fn can_detach(context: &Context) -> Result<(), &'static str> {
-    if selected(context)?.follows.is_some() {
-        Ok(())
-    } else {
-        Err("It follows no clip")
-    }
-}
-
-fn has_video_selection(context: &Context) -> Result<(), &'static str> {
-    if selected(context)?.track == "video" {
-        Ok(())
-    } else {
-        Err("Select a video clip")
-    }
-}
-
 fn can_render_preview(context: &Context) -> Result<(), &'static str> {
     connected(context)?;
     if context.preview_renderable {
@@ -279,18 +163,6 @@ fn can_render_preview(context: &Context) -> Result<(), &'static str> {
         Err("A preview cannot be rendered right now")
     } else {
         Err("The timeline plays without a rendered preview")
-    }
-}
-
-fn can_edit_source(context: &Context) -> Result<(), &'static str> {
-    connected(context)?;
-    match &context.source {
-        None => Err("Select media in the bin"),
-        Some(range) if range.duration_frames <= 0 => Err("The media has no length"),
-        Some(_) if context.source_targets.is_empty() => {
-            Err("Add an unlocked track for the source media")
-        }
-        Some(_) => Ok(()),
     }
 }
 
@@ -367,108 +239,8 @@ fn can_play(context: &Context) -> Result<(), &'static str> {
     }
 }
 
-const NOT_SHARED: &str = "Share the project with Git first (Collaborate → Publish to GitHub…)";
-const SYNCING: &str = "A sync is running";
-const DIVERGED: &str = "project.kerf changed on disk: load it or keep the editor's version first";
-
 fn diverged(context: &Context) -> bool {
     context.projection_status == Some(ProjectionStatus::Diverged)
-}
-
-fn collab(context: &Context) -> Result<&CollabState, &'static str> {
-    connected(context)?;
-    context
-        .collab
-        .as_ref()
-        .ok_or("Reading the project's Git status")
-}
-
-fn shared(context: &Context) -> Result<&CollabState, &'static str> {
-    let collab = collab(context)?;
-    if collab.repository {
-        Ok(collab)
-    } else {
-        Err(NOT_SHARED)
-    }
-}
-
-/// A shared project with no Git operation running or merge left open.
-fn idle(context: &Context) -> Result<&CollabState, &'static str> {
-    let collab = shared(context)?;
-    if collab.busy {
-        Err(SYNCING)
-    } else if collab.conflicted {
-        Err("Finish the merge in progress with git first")
-    } else {
-        Ok(collab)
-    }
-}
-
-fn can_sync(context: &Context) -> Result<(), &'static str> {
-    idle(context)?;
-    if diverged(context) {
-        Err(DIVERGED)
-    } else {
-        Ok(())
-    }
-}
-
-fn can_live(context: &Context) -> Result<(), &'static str> {
-    shared(context).map(|_| ())
-}
-
-fn can_commit(context: &Context) -> Result<(), &'static str> {
-    if idle(context)?.changed {
-        Ok(())
-    } else {
-        Err("Nothing to commit")
-    }
-}
-
-fn can_switch(context: &Context) -> Result<(), &'static str> {
-    can_sync(context)?;
-    let collab = shared(context)?;
-    if collab
-        .branches
-        .iter()
-        .any(|branch| Some(branch) != collab.branch.as_ref())
-    {
-        Ok(())
-    } else {
-        Err("There are no other branches")
-    }
-}
-
-/// The bridge pushes the branch, then opens the pull request with `gh`, or
-/// GitHub's page for starting one when `gh` is not installed.
-fn can_open_pull_request(context: &Context) -> Result<(), &'static str> {
-    if idle(context)?.remote.is_some() {
-        Ok(())
-    } else {
-        Err("Publish the project to GitHub first")
-    }
-}
-
-fn can_publish(context: &Context) -> Result<(), &'static str> {
-    let collab = collab(context)?;
-    if collab.busy {
-        Err(SYNCING)
-    } else if collab.remote.is_some() {
-        Err("The project is already published")
-    } else {
-        Ok(())
-    }
-}
-
-fn can_consolidate(context: &Context) -> Result<(), &'static str> {
-    let collab = collab(context)?;
-    if collab.busy {
-        Err(SYNCING)
-    } else if collab.external_media == 0 {
-        Err("All media is inside the project folder")
-    } else {
-        Ok(())
-    }
 }
 
 fn is_diverged(context: &Context) -> Result<(), &'static str> {
@@ -572,30 +344,6 @@ pub static COMMANDS: &[Command] = &[
         ),
         &["Ctrl+E"],
     ),
-    params(
-        menu(
-            command("file.exportPreset", "Export Editing Preset…", connected),
-            Menu::File,
-            2,
-        ),
-        r#"{"path": string}"#,
-    ),
-    params(
-        menu(
-            command("file.applyPreset", "Import Editing Preset…", connected),
-            Menu::File,
-            2,
-        ),
-        r#"{"path": string, "bindings": object, "texts": object}"#,
-    ),
-    params(
-        menu(
-            command("preset.save", "Save Current as Preset…", connected),
-            Menu::File,
-            2,
-        ),
-        r#"{"name": string, "replace": bool}"#,
-    ),
     menu(
         command("file.refresh", "Refresh Project", connected),
         Menu::File,
@@ -612,70 +360,6 @@ pub static COMMANDS: &[Command] = &[
     keys(
         menu(command("edit.redo", "Redo", can_redo), Menu::Edit, 0),
         &["Ctrl+Shift+Z", "Ctrl+Y"],
-    ),
-    keys(
-        timeline(params(
-            menu(
-                command("clip.delete", "Delete", has_selection),
-                Menu::Edit,
-                1,
-            ),
-            r#"{"clip": string}"#,
-        )),
-        &["Delete", "Backspace"],
-    ),
-    keys(
-        timeline(params(
-            menu(
-                command("clip.rippleDelete", "Ripple Delete", has_selection),
-                Menu::Edit,
-                1,
-            ),
-            r#"{"clip": string}"#,
-        )),
-        &["Shift+Delete", "Shift+Backspace"],
-    ),
-    // What Ripple Delete refuses when closing the gap would cut a clip on
-    // another track: the clip's time comes out of every track.
-    timeline(params(
-        menu(
-            command("clip.extract", "Extract", has_selection),
-            Menu::Edit,
-            1,
-        ),
-        r#"{"clip": string}"#,
-    )),
-    keys(
-        timeline(params(
-            menu(
-                command("clip.split", "Split at Playhead", can_split),
-                Menu::Edit,
-                1,
-            ),
-            r#"{"clip": string, "at": frame}"#,
-        )),
-        &["S"],
-    ),
-    frontend(menu(
-        command("clip.focusRegion", "Focus Region…", has_video_selection),
-        Menu::Edit,
-        2,
-    )),
-    // Offered on a clip that has no path, where it can start one.
-    frontend(command(
-        "clip.startPath",
-        "Start Motion Path",
-        has_video_selection,
-    )),
-    // The searches of the bin and of the effects browser; each brings its
-    // panel forward first.
-    keys(
-        frontend(menu(
-            command("bin.search", "Find in Bin", always),
-            Menu::Edit,
-            2,
-        )),
-        &["Ctrl+F"],
     ),
     keys(
         frontend(menu(
@@ -724,54 +408,6 @@ pub static COMMANDS: &[Command] = &[
         r#"{"proposal"?: string}"#,
     ),
     menu(command("ai.stop", "Stop Kerf", agent_busy), Menu::Clip, 1),
-    // A clip that follows its shot moves when the shot does, and a ripple edit
-    // passes under it: a title over the shot, music under a scene from its
-    // first shot on. `to` names another clip to follow than the shot.
-    timeline(params(
-        menu(
-            command("clip.attach", "Attach to Its Shot", can_attach),
-            Menu::Clip,
-            2,
-        ),
-        r#"{"clip": string, "to": string}"#,
-    )),
-    timeline(params(
-        menu(command("clip.detach", "Detach", can_detach), Menu::Clip, 2),
-        r#"{"clip": string}"#,
-    )),
-    keys(
-        params(
-            menu(
-                command("source.insert", "Insert", can_edit_source),
-                Menu::Clip,
-                0,
-            ),
-            r#"{"media": string, "sourceIn": frame, "frames": int, "at": frame, "tracks": [string]}"#,
-        ),
-        &[","],
-    ),
-    keys(
-        params(
-            menu(
-                command("source.overwrite", "Overwrite", can_edit_source),
-                Menu::Clip,
-                0,
-            ),
-            r#"{"media": string, "sourceIn": frame, "frames": int, "at": frame, "tracks": [string]}"#,
-        ),
-        &["."],
-    ),
-    keys(
-        timeline(params(
-            menu(
-                command("marker.add", "Add Marker", connected),
-                Menu::Markers,
-                1,
-            ),
-            r#"{"at": frame, "name": string}"#,
-        )),
-        &["M"],
-    ),
     menu(
         command(
             "sequence.renderPreview",
@@ -781,101 +417,8 @@ pub static COMMANDS: &[Command] = &[
         Menu::Sequence,
         0,
     ),
-    params(
-        menu(
-            command("sequence.addVideoTrack", "Add Video Track", connected),
-            Menu::Sequence,
-            1,
-        ),
-        r#"{"name": string}"#,
-    ),
-    params(
-        menu(
-            command("sequence.addAudioTrack", "Add Audio Track", connected),
-            Menu::Sequence,
-            1,
-        ),
-        r#"{"name": string}"#,
-    ),
-    params(
-        command("sequence.setFormat", "Set Frame Size", connected),
-        r#"{"width": int, "height": int}"#,
-    ),
-    params(
-        command("clip.move", "Move Clip", connected),
-        r#"{"clip": string, "frames": int}"#,
-    ),
-    params(
-        command("clip.trim", "Trim Clip", connected),
-        r#"{"clip": string, "edge": "in" | "out", "frames": int, "ripple": bool}"#,
-    ),
-    params(
-        command("clip.roll", "Roll Edit", connected),
-        r#"{"clip": string, "frames": int}"#,
-    ),
-    params(
-        command("clip.slip", "Slip Clip", connected),
-        r#"{"clip": string, "frames": int}"#,
-    ),
-    params(
-        command("clip.slide", "Slide Clip", connected),
-        r#"{"clip": string, "frames": int}"#,
-    ),
-    params(
-        command("track.set", "Set Track", connected),
-        r#"{"track": string, "locked": bool, "muted": bool, "enabled": bool}"#,
-    ),
-    params(
-        command("media.replace", "Replace Media…", connected),
-        r#"{"media": string, "path": string}"#,
-    ),
-    params(
-        command("media.make", "Make…", connected),
-        r#"{"media": string, "confirmed": bool}"#,
-    ),
-    params(
-        command("media.makeCancel", "Stop Making", connected),
-        r#"{"media": string}"#,
-    ),
     command("projection.import", "Load from Disk", is_diverged),
     command("projection.repair", "Keep Editor Version", is_diverged),
-    command("collab.status", "Refresh Sync Status", connected),
-    checkable(keys(
-        frontend(menu(
-            command("sequence.snap", "Snap", always),
-            Menu::Sequence,
-            2,
-        )),
-        &["Shift+S"],
-    )),
-    checkable(keys(
-        timeline(frontend(command(
-            "tool.selection",
-            "Selection Tool",
-            always,
-        ))),
-        &["V"],
-    )),
-    checkable(keys(
-        timeline(frontend(command("tool.razor", "Razor Tool", always))),
-        &["C"],
-    )),
-    checkable(keys(
-        timeline(frontend(command("tool.ripple", "Ripple Edit Tool", always))),
-        &["B"],
-    )),
-    checkable(keys(
-        timeline(frontend(command("tool.roll", "Rolling Edit Tool", always))),
-        &["N"],
-    )),
-    checkable(keys(
-        timeline(frontend(command("tool.slip", "Slip Tool", always))),
-        &["Y"],
-    )),
-    checkable(keys(
-        timeline(frontend(command("tool.slide", "Slide Tool", always))),
-        &["U"],
-    )),
     keys(
         timeline(frontend(menu(
             command("playback.toggle", "Play / Pause", can_play),
@@ -924,8 +467,7 @@ pub static COMMANDS: &[Command] = &[
         )),
         &["Ctrl+L"],
     )),
-    // The program's in and out marks; the Source monitor's are
-    // `source.markIn` and `source.markOut`, on the same keys there.
+    // The program's in and out marks.
     keys(
         timeline(frontend(menu(
             command("mark.in", "Mark In", connected),
@@ -950,34 +492,6 @@ pub static COMMANDS: &[Command] = &[
         ))),
         &["Ctrl+Shift+X"],
     ),
-    // Add Marker (M) is `marker.add`; Snap (⇧S) is `sequence.snap`.
-    keys(
-        timeline(frontend(menu(
-            command("timeline.addTrack", "Add Track…", connected),
-            Menu::Sequence,
-            1,
-        ))),
-        &["Ctrl+Shift+T"],
-    ),
-    // The toolbar's two formats, as its segments name them; each asks
-    // `sequence.setFormat` for its size.
-    keys(
-        frontend(menu(
-            command("sequence.setFormat.169", "Landscape 16:9", always),
-            Menu::Sequence,
-            3,
-        )),
-        &["Alt+1"],
-    ),
-    keys(
-        frontend(menu(
-            command("sequence.setFormat.916", "Vertical 9:16", always),
-            Menu::Sequence,
-            3,
-        )),
-        &["Alt+2"],
-    ),
-    menu(command("qc.run", "Run QC", connected), Menu::Sequence, 3),
     // The window's panes: the folders, and the panel beside the conversation.
     checkable(keys(
         frontend(menu(
@@ -994,22 +508,6 @@ pub static COMMANDS: &[Command] = &[
             0,
         )),
         &["Ctrl+Alt+P"],
-    )),
-    checkable(keys(
-        frontend(menu(
-            command("view.timeline", "Timeline", always),
-            Menu::View,
-            0,
-        )),
-        &["Ctrl+Alt+T"],
-    )),
-    checkable(keys(
-        frontend(menu(
-            command("view.followKerf", "Follow Kerf", always),
-            Menu::View,
-            0,
-        )),
-        &["Ctrl+Alt+F"],
     )),
     // The program viewer's switches.
     checkable(keys(
@@ -1028,100 +526,6 @@ pub static COMMANDS: &[Command] = &[
         )),
         &["Shift+Z"],
     ),
-    frontend(menu(
-        command("view.fitTracks", "Fit Tracks to Panel", always),
-        Menu::View,
-        1,
-    )),
-    frontend(menu(
-        command("view.resetTrackHeights", "Reset Track Heights", always),
-        Menu::View,
-        1,
-    )),
-    // The bin between its grid of thumbnails and its list.
-    keys(
-        frontend(menu(
-            command("bin.toggleView", "Switch Bin View", always),
-            Menu::View,
-            3,
-        )),
-        &["Ctrl+Alt+2"],
-    ),
-    params(
-        menu(
-            command("collab.sync", "Sync Now", can_sync),
-            Menu::Collaborate,
-            0,
-        ),
-        r#"{"message": string}"#,
-    ),
-    checkable(params(
-        menu(
-            command("collab.live", "Live Sync", can_live),
-            Menu::Collaborate,
-            0,
-        ),
-        r#"{"enabled": bool, "interval": int}"#,
-    )),
-    params(
-        menu(
-            command("collab.commit", "Commit…", can_commit),
-            Menu::Collaborate,
-            1,
-        ),
-        r#"{"message": string}"#,
-    ),
-    params(
-        menu(
-            command("collab.newBranch", "New Branch…", can_sync),
-            Menu::Collaborate,
-            1,
-        ),
-        r#"{"name": string}"#,
-    ),
-    // The editor gives it a submenu of the other branches.
-    params(
-        menu(
-            command("collab.switchBranch", "Switch Branch", can_switch),
-            Menu::Collaborate,
-            1,
-        ),
-        r#"{"name": string}"#,
-    ),
-    params(
-        menu(
-            command(
-                "collab.pullRequest",
-                "Open Pull Request…",
-                can_open_pull_request,
-            ),
-            Menu::Collaborate,
-            1,
-        ),
-        r#"{"title": string, "body": string}"#,
-    ),
-    params(
-        menu(
-            command("collab.publish", "Publish to GitHub…", can_publish),
-            Menu::Collaborate,
-            2,
-        ),
-        r#"{"remote": string, "github": {"name": string, "private": bool}}"#,
-    ),
-    menu(
-        command("collab.consolidate", "Consolidate Media", can_consolidate),
-        Menu::Collaborate,
-        2,
-    ),
-    // The sheets over the conversation; the same command opens and closes one.
-    checkable(keys(
-        frontend(menu(
-            command("window.project", "Media", always),
-            Menu::Window,
-            1,
-        )),
-        &["Ctrl+1"],
-    )),
     // Kerf's conversation is always open: this puts the keys in its composer.
     // Ask Kerf is Ctrl+J.
     keys(
@@ -1164,9 +568,7 @@ pub static KEYMAPS: &[Keymap] = &[
         overrides: &[
             ("file.import", &["Ctrl+I"]),
             ("export.master", &["Ctrl+M"]),
-            ("clip.split", &["Ctrl+K"]),
             ("sequence.renderPreview", &["Return"]),
-            ("sequence.snap", &["S"]),
         ],
     },
     Keymap {
@@ -1174,20 +576,7 @@ pub static KEYMAPS: &[Keymap] = &[
         label: "Final Cut Pro",
         overrides: &[
             ("file.import", &["Ctrl+I"]),
-            // Delete ripples in Final Cut Pro; Shift+Delete leaves a gap.
-            ("clip.delete", &["Shift+Delete", "Shift+Backspace"]),
-            ("clip.rippleDelete", &["Delete", "Backspace"]),
-            ("clip.split", &["Ctrl+B"]),
             ("sequence.renderPreview", &["Meta+R"]),
-            ("source.insert", &["W"]),
-            ("source.overwrite", &["D"]),
-            ("sequence.snap", &["N"]),
-            ("tool.selection", &["A"]),
-            ("tool.razor", &["B"]),
-            ("tool.ripple", &[]),
-            ("tool.roll", &[]),
-            ("tool.slip", &[]),
-            ("tool.slide", &[]),
         ],
     },
 ];
@@ -1262,8 +651,8 @@ pub fn states(context: &Context) -> Value {
 }
 
 /// The bridge command an engine action resolves to. Parameters that are
-/// given take the place of the context: `clip.delete {"clip": "c3"}` needs
-/// no selection.
+/// given take the place of the context: `proposal.accept {"proposal": "p3"}`
+/// needs no open proposal.
 pub fn run(id: &str, context: &Context, params: &Value) -> Result<crate::Command, String> {
     use crate::Command as BridgeCommand;
     let command = find(id).ok_or_else(|| format!("unknown command `{id}`"))?;
@@ -1277,27 +666,6 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<crate::Command
         connected(context)?;
     }
     let revision = context.revision;
-    let edit = |op: EditOp| BridgeCommand::Edit {
-        ops: vec![op],
-        revision,
-    };
-    let clip = || match params.string("clip") {
-        Some(clip) => Ok(clip),
-        None => selected(context)
-            .map(|selection| selection.clip.clone())
-            .map_err(String::from),
-    };
-    let track = |kind: &str, label: &str, count: u32| {
-        let name = params
-            .string("name")
-            .unwrap_or_else(|| format!("{label} {}", count + 1));
-        edit(EditOp::AddTrack {
-            kind: kind.into(),
-            id: None,
-            name: Some(name),
-            sequence: context.sequence.clone(),
-        })
-    };
     Ok(match id {
         "file.import" => BridgeCommand::Import {
             path: params.require_string("path")?,
@@ -1312,127 +680,17 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<crate::Command
             ..crate::queue::ExportRequest::default()
         }),
         "file.refresh" => BridgeCommand::Refresh,
-        "file.exportPreset" => BridgeCommand::PresetExport {
-            path: params.require_string("path")?,
-        },
-        "file.applyPreset" => BridgeCommand::PresetApply {
-            path: params.require_string("path")?,
-            bindings: params
-                .get("bindings")
-                .filter(|v| v.is_object())
-                .cloned()
-                .ok_or("preset bindings must be an object")?,
-            texts: params
-                .get("texts")
-                .filter(|v| v.is_object())
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-            revision,
-        },
         "edit.undo" => BridgeCommand::Undo { revision },
         "edit.redo" => BridgeCommand::Redo { revision },
-        "clip.delete" => edit(EditOp::Delete {
-            clips: vec![clip()?],
-        }),
-        "clip.rippleDelete" => edit(EditOp::RippleDelete {
-            clips: vec![clip()?],
-        }),
-        "clip.extract" => edit(EditOp::Extract {
-            clips: vec![clip()?],
-        }),
-        "clip.attach" => edit(EditOp::Attach {
-            clips: vec![clip()?],
-            to: match params.string("to") {
-                Some(to) => to,
-                None => selected(context)?
-                    .shot
-                    .clone()
-                    .ok_or("there is no shot for it to follow")?,
-            },
-        }),
-        "clip.detach" => edit(EditOp::Detach {
-            clips: vec![clip()?],
-        }),
-        "clip.split" => edit(EditOp::Split {
-            clip: clip()?,
-            at: params.int("at")?.unwrap_or(context.playhead_frame),
-            tail: None,
-        }),
-        "marker.add" => edit(EditOp::AddMarker {
-            at: params.int("at")?.unwrap_or(context.playhead_frame),
-            frames: 0,
-            id: None,
-            name: params.string("name"),
-            color: None,
-            note: None,
-            sequence: context.sequence.clone(),
-        }),
         "sequence.renderPreview" => BridgeCommand::Preview {
             proposal_id: None,
             start: None,
             duration: None,
         },
-        "sequence.addVideoTrack" => track("video", "Video", context.video_tracks),
-        "sequence.addAudioTrack" => track("audio", "Audio", context.audio_tracks),
-        "sequence.setFormat" => edit(EditOp::SetSequence {
-            width: Some(params.require_size("width")?),
-            height: Some(params.require_size("height")?),
-            name: None,
-            rate: None,
-            sample_rate: None,
-            color: None,
-            start: None,
-            sequence: context.sequence.clone(),
-        }),
-        "clip.move" => edit(EditOp::Move {
-            clip: params.require_string("clip")?,
-            frames: params.require_int("frames")?,
-            track: None,
-        }),
-        "clip.trim" => edit(EditOp::Trim {
-            clip: params.require_string("clip")?,
-            edge: match params.require_string("edge")?.as_str() {
-                "in" => TrimSide::In,
-                "out" => TrimSide::Out,
-                other => return Err(format!("unknown trim edge `{other}`")),
-            },
-            frames: params.require_int("frames")?,
-            ripple: params.bool("ripple")?.unwrap_or(false),
-        }),
-        "clip.roll" => edit(EditOp::Roll {
-            clip: params.require_string("clip")?,
-            frames: params.require_int("frames")?,
-            alone: params.bool("alone")?.unwrap_or(false),
-        }),
-        "clip.slip" => edit(EditOp::Slip {
-            clip: params.require_string("clip")?,
-            frames: params.require_int("frames")?,
-        }),
-        "clip.slide" => edit(EditOp::Slide {
-            clip: params.require_string("clip")?,
-            frames: params.require_int("frames")?,
-        }),
-        "track.set" => edit(EditOp::SetTrack {
-            track: params.require_string("track")?,
-            sequence: context.sequence.clone(),
-            name: params.string("name"),
-            bus: params.string("bus"),
-            enabled: params.bool("enabled")?,
-            locked: params.bool("locked")?,
-            muted: params.bool("muted")?,
-            // An empty role gives the track back its kind's own.
-            role: params.string("role").map(|role| role.trim().to_string()),
-            sync_locked: params.bool("syncLocked")?,
-        }),
         "export.master" => BridgeCommand::Export(crate::queue::ExportRequest {
             quality: RenderQuality::Master,
             ..crate::queue::ExportRequest::default()
         }),
-        "qc.run" => BridgeCommand::Check {
-            sequence: params
-                .trimmed("sequence")
-                .or_else(|| context.sequence.clone()),
-        },
         "proposal.accept" | "proposal.reject" | "proposal.forward" => {
             let proposal_id = match params.string("proposal") {
                 Some(id) => id,
@@ -1454,149 +712,10 @@ pub fn run(id: &str, context: &Context, params: &Value) -> Result<crate::Command
             }
         }
         "ai.stop" => BridgeCommand::Abort,
-        "media.replace" => BridgeCommand::MediaReplace {
-            media: params.require_string("media")?,
-            path: params.require_string("path")?,
-        },
-        "media.make" => BridgeCommand::MediaMake {
-            media: params.require_string("media")?,
-            confirmed: params.bool("confirmed")?.unwrap_or(false),
-            rolls: match params.int("rolls")? {
-                None | Some(1) => None,
-                Some(rolls @ 2..=16) => Some(rolls as u32),
-                Some(_) => return Err("`rolls` is how many takes to make, 1 to 16".to_owned()),
-            },
-        },
-        "media.makeCancel" => BridgeCommand::MediaMakeCancel {
-            media: params.require_string("media")?,
-        },
-        "preset.save" => BridgeCommand::PresetSave {
-            name: params.require_trimmed("name")?,
-            replace: params.bool("replace")?.unwrap_or(false),
-        },
         "projection.import" => BridgeCommand::ProjectionImport,
         "projection.repair" => BridgeCommand::ProjectionRepair,
-        "collab.status" => BridgeCommand::CollabStatus,
-        "collab.sync" => BridgeCommand::CollabSync {
-            message: params.trimmed("message"),
-        },
-        "collab.live" => BridgeCommand::CollabLive {
-            enabled: match params.bool("enabled")? {
-                Some(enabled) => enabled,
-                None => !context.collab.as_ref().is_some_and(|collab| collab.live),
-            },
-            interval: params
-                .int("interval")?
-                .map(|seconds| {
-                    u32::try_from(seconds)
-                        .ok()
-                        .filter(|seconds| *seconds > 0)
-                        .map(f64::from)
-                        .ok_or(
-                            "parameter `interval` must be a positive number of seconds".to_string(),
-                        )
-                })
-                .transpose()?,
-        },
-        "collab.commit" => BridgeCommand::CollabCommit {
-            message: params.require_trimmed("message")?,
-        },
-        "collab.newBranch" | "collab.switchBranch" => BridgeCommand::CollabBranch {
-            name: branch_name(&params.require_trimmed("name")?)?,
-            create: id == "collab.newBranch",
-        },
-        "collab.pullRequest" => BridgeCommand::CollabPullRequest {
-            title: params.require_trimmed("title")?,
-            body: params.trimmed("body"),
-        },
-        "collab.publish" => BridgeCommand::CollabPublish {
-            remote: params.trimmed("remote"),
-            github: match params.get("github") {
-                None => None,
-                Some(Value::Object(github)) => Some(kerf_collab::scaffold::GitHubRepository {
-                    name: github
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty())
-                        .map(String::from),
-                    private: github
-                        .get("private")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true),
-                }),
-                Some(_) => return Err("parameter `github` must be an object".into()),
-            },
-        },
-        "collab.consolidate" => BridgeCommand::CollabConsolidate,
-        "source.insert" | "source.overwrite" => {
-            let range = context.source.clone().unwrap_or_default();
-            let media = params.string("media").unwrap_or(range.media);
-            let source_in = params.int("sourceIn")?.unwrap_or(range.in_frame);
-            let frames = params.int("frames")?.unwrap_or(range.duration_frames);
-            let at = params.int("at")?.unwrap_or(context.playhead_frame);
-            let tracks = match params.get("tracks") {
-                Some(tracks) => serde_json::from_value(tracks.clone())
-                    .map_err(|_| "parameter `tracks` must be a list of track ids".to_string())?,
-                None => context.source_targets.clone(),
-            };
-            if media.is_empty() || frames <= 0 || tracks.is_empty() {
-                return Err("a source edit needs media, a length, and tracks".into());
-            }
-            let (media, generator, ids, sequence, mode) = (
-                Some(media),
-                None,
-                Vec::new(),
-                context.sequence.clone(),
-                None,
-            );
-            edit(if id == "source.insert" {
-                EditOp::Insert {
-                    media,
-                    source_in,
-                    generator,
-                    frames,
-                    at,
-                    tracks,
-                    ids,
-                    sequence,
-                    mode,
-                }
-            } else {
-                EditOp::Overwrite {
-                    media,
-                    source_in,
-                    generator,
-                    frames,
-                    at,
-                    tracks,
-                    ids,
-                    sequence,
-                    mode,
-                }
-            })
-        }
         _ => return Err(format!("`{id}` has no engine request")),
     })
-}
-
-/// `name` when Git accepts it as a branch name.
-fn branch_name(name: &str) -> Result<String, String> {
-    let refused = name.starts_with(['-', '/', '.'])
-        || name.ends_with(['/', '.'])
-        || name.ends_with(".lock")
-        || name.contains("..")
-        || name.contains("//")
-        || name.contains("@{")
-        || name == "@"
-        || name
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c));
-    if refused {
-        Err(format!("`{name}` is not a valid branch name"))
-    } else {
-        Ok(name.to_string())
-    }
 }
 
 /// A command's parameters: a JSON object, or null for none.
@@ -1630,50 +749,6 @@ impl<'a> Params<'a> {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| format!("missing string parameter `{name}`"))
     }
-
-    /// The text without surrounding whitespace; none when that leaves nothing.
-    fn trimmed(&self, name: &str) -> Option<String> {
-        self.string(name)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    }
-
-    fn require_trimmed(&self, name: &str) -> Result<String, String> {
-        self.trimmed(name)
-            .ok_or_else(|| format!("missing string parameter `{name}`"))
-    }
-
-    fn int(&self, name: &str) -> Result<Option<i64>, String> {
-        self.get(name)
-            .map(|value| {
-                value
-                    .as_i64()
-                    .ok_or_else(|| format!("parameter `{name}` must be an integer"))
-            })
-            .transpose()
-    }
-
-    fn bool(&self, name: &str) -> Result<Option<bool>, String> {
-        self.get(name)
-            .map(|value| {
-                value
-                    .as_bool()
-                    .ok_or_else(|| format!("parameter `{name}` must be true or false"))
-            })
-            .transpose()
-    }
-
-    fn require_int(&self, name: &str) -> Result<i64, String> {
-        self.int(name)?
-            .ok_or_else(|| format!("missing integer parameter `{name}`"))
-    }
-
-    fn require_size(&self, name: &str) -> Result<u32, String> {
-        u32::try_from(self.require_int(name)?)
-            .ok()
-            .filter(|size| *size >= 2)
-            .ok_or_else(|| format!("parameter `{name}` must be at least 2"))
-    }
 }
 
 #[cfg(test)]
@@ -1692,64 +767,6 @@ mod tests {
                 assert!(find(id).is_some(), "{} binds unknown {id}", keymap.id);
             }
         }
-    }
-
-    #[test]
-    fn a_clip_attaches_to_its_shot_and_detaches_from_what_it_follows() {
-        let with = |follows: Option<&str>, shot: Option<&str>| Context {
-            connected: true,
-            selection: Some(Selection {
-                clip: "t1".into(),
-                track: "video".into(),
-                follows: follows.map(str::to_owned),
-                shot: shot.map(str::to_owned),
-                ..Selection::default()
-            }),
-            ..Context::default()
-        };
-        let state = |context: &Context, id: &str| find(id).unwrap().enabled(context);
-        let edit = |context: &Context, id: &str, params: Value| match run(id, context, &params) {
-            Ok(crate::Command::Edit { ops, .. }) => ops,
-            other => panic!("{other:?}"),
-        };
-        // Over a shot and following nothing: it can follow the shot, and has nothing to let go.
-        let loose = with(None, Some("c1"));
-        assert_eq!(state(&loose, "clip.attach"), Ok(()));
-        assert_eq!(state(&loose, "clip.detach"), Err("It follows no clip"));
-        assert_eq!(
-            edit(&loose, "clip.attach", json!({})),
-            [EditOp::Attach {
-                clips: vec!["t1".into()],
-                to: "c1".into()
-            }]
-        );
-        // Another clip than its shot, where one is named.
-        assert_eq!(
-            edit(&loose, "clip.attach", json!({"to": "c7"})),
-            [EditOp::Attach {
-                clips: vec!["t1".into()],
-                to: "c7".into()
-            }]
-        );
-        // Following its shot: it can only let go.
-        let following = with(Some("c1"), Some("c1"));
-        assert_eq!(
-            state(&following, "clip.attach"),
-            Err("It follows its shot already")
-        );
-        assert_eq!(
-            edit(&following, "clip.detach", json!({})),
-            [EditOp::Detach {
-                clips: vec!["t1".into()]
-            }]
-        );
-        // Following another clip than the one under it now: it can follow that one instead.
-        assert_eq!(state(&with(Some("c1"), Some("c2")), "clip.attach"), Ok(()));
-        // On the shots' own track there is no shot for it.
-        assert_eq!(
-            state(&with(None, None), "clip.attach"),
-            Err("It is on the first video track, where the shots are")
-        );
     }
 
     #[test]

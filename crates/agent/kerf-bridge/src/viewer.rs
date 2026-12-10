@@ -3,14 +3,12 @@
 //! levels said as events.
 
 pub(crate) mod live;
-pub(crate) mod neural;
 pub(crate) mod preview;
-pub(crate) mod three_d;
 
 use crate::event::{Preview, PreviewSide, PreviewStatus};
 use crate::wake::Outbox;
 use crate::{emit, error, meter, Command, Event, MediaProject, PendingSeek, Shared};
-use kerf_model::{Id, Project};
+use kerf_model::Project;
 use kerf_playback::{PlaybackConfig, PlaybackEvent, PlaybackFrame, PlaybackSession, PlaybackState};
 use preview::{discard_preview, discard_previews, sweep_previews};
 use std::path::PathBuf;
@@ -100,20 +98,6 @@ impl PlaybackStats {
     }
 }
 
-/// Canonical wire name and compositor [`kerf_model::Pass`] for a live viewer G-buffer pass.
-/// Maps `"depth"` to [`kerf_model::Pass::Relative`] so the 8-bit live viewport auto-stretches
-/// depth across `[0..255]` instead of appearing nearly black at realistic camera distances.
-pub fn parse_viewer_pass(name: &str) -> (&'static str, kerf_model::Pass) {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "clay" => ("clay", kerf_model::Pass::Clay),
-        "depth" | "relative" => ("depth", kerf_model::Pass::Relative),
-        "normals" => ("normals", kerf_model::Pass::Normals),
-        "ids" => ("ids", kerf_model::Pass::Ids),
-        "motion" => ("motion", kerf_model::Pass::Motion),
-        _ => ("picture", kerf_model::Pass::Picture),
-    }
-}
-
 /// Play what the viewer shows until the bridge closes: the program, or a rendered preview in
 /// its place, each as it is put in the media slot.
 pub(crate) fn media_worker(rx: Receiver<Command>, tx: Outbox, shared: Arc<Shared>) {
@@ -123,10 +107,7 @@ pub(crate) fn media_worker(rx: Receiver<Command>, tx: Outbox, shared: Arc<Shared
         position: 0.0,
         playing: false,
         volume: 1.0,
-        solo: Vec::new(),
         native: false,
-        pass: kerf_model::Pass::Picture,
-        current_project: None,
     };
     let mut swept = Instant::now();
     let mut meter = meter::Meter::default();
@@ -135,7 +116,7 @@ pub(crate) fn media_worker(rx: Receiver<Command>, tx: Outbox, shared: Arc<Shared
         // `play` never starts from the stale playhead and flushes the audio buffer mid-stream.
         player.apply_seek(&tx, &shared);
         for command in rx.try_iter() {
-            player.command(command, &tx, &shared);
+            player.command(command, &tx);
         }
         // What waits in the slot becomes what is shown with the slot held,
         // so `preview_exit` finds a preview in one place or the other.
@@ -182,16 +163,8 @@ struct Player {
     position: f64,
     playing: bool,
     volume: f32,
-    /// The tracks heard alone, kept across sessions; the program's own
-    /// sessions only, as a rendered preview has none of its tracks.
-    solo: Vec<Id>,
     /// What plays is the program itself, not a rendered preview of it.
     native: bool,
-    /// Active live G-buffer pass when showing the native program (`Picture` by default).
-    pass: kerf_model::Pass,
-    /// Most recent native program project, and what it shows, so changing `pass` reopens it
-    /// cleanly in place.
-    current_project: Option<(Project, Shows)>,
 }
 
 /// What the viewer shows of a project: whether it is a rendered preview, and the proposal it
@@ -240,38 +213,11 @@ fn take_waiting(shared: &Shared) -> Option<(Project, Shows, Option<PathBuf>)> {
 }
 
 impl Player {
-    /// Carry out `solo`, `play`, `pause`, `volume` or `viewer_pass` on the session playing; what
-    /// it sets carries over to the next session.
-    fn command(&mut self, command: Command, tx: &Outbox, shared: &Shared) {
-        if let Command::ViewerPass { pass } = command {
-            let (canon, parsed) = parse_viewer_pass(&pass);
-            emit(
-                tx,
-                Event::ViewerPass {
-                    pass: canon.to_owned(),
-                },
-            );
-            if parsed != self.pass {
-                self.pass = parsed;
-                if self.native
-                    && let Some((project, shows)) = self.current_project.clone()
-                {
-                    self.show(project, shows, None, tx, shared);
-                }
-            }
-            return;
-        }
+    /// Carry out `play`, `pause` or `volume` on the session playing; what it sets carries
+    /// over to the next session.
+    fn command(&mut self, command: Command, tx: &Outbox) {
         let handle = self.session.as_ref().map(PlaybackSession::handle);
         let result = match command {
-            Command::Solo { tracks } => {
-                self.solo = tracks
-                    .iter()
-                    .filter_map(|track| Id::new(track).ok())
-                    .collect();
-                handle
-                    .filter(|_| self.native)
-                    .map(|handle| handle.set_solo(self.solo.clone()))
-            }
             Command::Play => {
                 self.playing = true;
                 handle.map(|handle| handle.play())
@@ -305,9 +251,6 @@ impl Player {
     ) -> bool {
         let rendered = shows.rendered;
         self.native = !rendered;
-        if !rendered {
-            self.current_project = Some((project.clone(), shows.clone()));
-        }
         // A proposal previewed live says which proposal, and which side, every status of it.
         let live = |status: PreviewStatus, message: Option<String>| Preview {
             status,
@@ -345,12 +288,7 @@ impl Player {
             .map(|reason| reason.message.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        let pass = if rendered {
-            kerf_model::Pass::Picture
-        } else {
-            self.pass
-        };
-        let composited = !rendered && (plan.composited() || pass != kerf_model::Pass::Picture);
+        let composited = !rendered && plan.composited();
         if !rendered && !plan.native_exact() && !composited {
             self.session = None;
             self.playing = false;
@@ -384,20 +322,13 @@ impl Player {
                 live(PreviewStatus::Ready, None)
             }),
         );
-        self.open(project, composited, pass, tx, shared);
+        self.open(project, composited, tx, shared);
         true
     }
 
-    /// Open a playback session of `project` where the last one was, at its volume, with the
-    /// tracks heard alone, and playing if it played.
-    fn open(
-        &mut self,
-        project: Project,
-        composited: bool,
-        pass: kerf_model::Pass,
-        tx: &Outbox,
-        shared: &Shared,
-    ) {
+    /// Open a playback session of `project` where the last one was, at its volume, and
+    /// playing if it played.
+    fn open(&mut self, project: Project, composited: bool, tx: &Outbox, shared: &Shared) {
         let active_seq = if self.native {
             shared.active_sequence()
         } else {
@@ -410,7 +341,6 @@ impl Player {
             PlaybackConfig::default()
                 .with_frame_size(size.0, size.1)
                 .with_composited(composited)
-                .with_pass(pass)
                 .with_sequence(active_seq)
                 .with_drawers(shared.drawers.clone())
                 .with_catalog(shared.catalog()),
@@ -424,9 +354,6 @@ impl Player {
                     }
                 };
                 carried("volume", session.handle().set_volume(self.volume));
-                if self.native && !self.solo.is_empty() {
-                    carried("solo", session.handle().set_solo(self.solo.clone()));
-                }
                 carried("position", session.handle().seek(self.position));
                 if self.playing {
                     carried("playing", session.handle().play());
@@ -486,7 +413,6 @@ impl Player {
                     PlaybackEvent::Clock(clock) => {
                         self.stats.clock(clock.dropped);
                         self.position = clock.position;
-                        shared.neural.set_playhead(clock.position);
                         // Replaceable: the next clock comes soon.
                         let _ = tx.try_send(Event::Clock {
                             position: clock.position,

@@ -1,10 +1,9 @@
 //! The session: the bridge's events applied to the editor's state, the commands it sends, and what the model reads.
 
 use crate::support::{
-    apply, clip, command, event, preview, snapshot, snapshot_timeline, source, texts,
-    timeline_value,
+    apply, clip, command, event, preview, snapshot, snapshot_timeline, source, timeline_value,
 };
-use kerf_bridge::event::{PresetInspection, PreviewSide};
+use kerf_bridge::event::PreviewSide;
 use kerf_bridge::CommandName;
 use kerf_editor::changes::clip_changes;
 use kerf_editor::chat::try_asking;
@@ -15,10 +14,9 @@ use kerf_editor::model::{
 use kerf_editor::names;
 use kerf_editor::names::{source_names, without_content_hash};
 use kerf_editor::session::{
-    activity_of, activity_of_command, cutting_status, live_previewable, nearer_frame,
-    newest_change, preview_request, preview_span, scrubs_from, sent_unconnected, shot_of,
-    source_range, stands_in, ActivityLog, LoopSpan, ACTIVITY_KEPT, LOOP_SLACK, REEL_MOST_RENDERED,
-    SCRUB_AHEAD, SCRUB_SETTLE,
+    activity_of, cutting_status, live_previewable, nearer_frame, newest_change, preview_request,
+    preview_span, scrubs_from, sent_unconnected, stands_in, ActivityLog, LoopSpan, ACTIVITY_KEPT,
+    LOOP_SLACK, REEL_MOST_RENDERED, SCRUB_AHEAD, SCRUB_SETTLE,
 };
 use kerf_editor::store::{
     making_status, next_steps, Badge, Change, Connection, EditorState, Making, MediaActivity,
@@ -256,125 +254,7 @@ fn a_making_waiting_its_turn_is_queued_until_it_runs() {
     assert!(state.makings.is_empty());
 }
 
-#[test]
-fn media_info_and_indexes_are_kept_and_go_with_a_relink() {
-    let mut state = state_with_media();
-    state.apply(&event(
-        json!({"type": "media_info", "media": {"a": {"pixFmt": "yuva420p"}}}),
-    ));
-    state.apply(&event(
-        json!({"type": "media_info", "media": {"t": {"codec": "pcm"}}}),
-    ));
-    assert_eq!(state.media_info["a"]["pixFmt"], "yuva420p");
-    assert_eq!(state.media_info.len(), 2);
-    state.index_asked.insert("a".into());
-    state.apply(&event(
-        json!({"type": "media_index", "media": "a", "cuts": [1.0]}),
-    ));
-    assert!(state.media_indexes.contains_key("a") && state.index_asked.is_empty());
-    // A refusal is said on the Index page, not over the window.
-    let notices = state.notices.len();
-    state.apply(&event(
-        json!({"type": "error", "command": "media_index", "media": "t", "message": "No sound"}),
-    ));
-    assert_eq!(state.media_index_errors["t"], "No sound");
-    assert_eq!(state.notices.len(), notices);
-    // The same file again keeps them; another file lets them go.
-    let mut timeline = snapshot_timeline();
-    state.apply(&event(
-        json!({"type": "state", "snapshot": {"timeline": timeline.clone()}}),
-    ));
-    assert!(state.media_indexes.contains_key("a"));
-    timeline["sources"][0]["path"] = json!("media/other.mov");
-    state.apply(&event(
-        json!({"type": "state", "snapshot": {"timeline": timeline}}),
-    ));
-    assert!(!state.media_indexes.contains_key("a"));
-    assert!(!state.media_info.contains_key("a"));
-    assert!(state.media_index_errors.contains_key("t"));
-}
-
-#[test]
-fn a_cast_says_what_wants_making_and_saving_says_so() {
-    let mut state = state_with_media();
-    let cast = json!({"type": "cast", "saved": false, "entries": [],
-                      "toMake": [{"media": "shot", "why": "cast Maya changed"}]});
-    state.apply(&event(cast.clone()));
-    assert_eq!(state.wants_making["shot"], "cast Maya changed");
-    assert!(state.notices.is_empty());
-    let saved = json!({"type": "cast", "saved": true, "entries": [],
-                       "toMake": [{"media": "shot", "why": "x"}, {"media": "m9", "why": "y"}]});
-    state.apply(&event(saved.clone()));
-    assert_eq!(
-        state.notices.last().unwrap().text,
-        "Saved the cast; shot, m9 want making again"
-    );
-    state.apply(&event(
-        json!({"type": "media_made", "media": "shot", "take": 2}),
-    ));
-    assert!(!state.wants_making.contains_key("shot"));
-    let none = json!({"type": "cast", "saved": true, "toMake": []});
-    assert_eq!(
-        kerf_editor::store::cast_saved(&event(none.clone())),
-        "Saved the cast; no shot wants making for it"
-    );
-    // What is wrong with a cast is said in its dialog.
-    let notices = state.notices.len();
-    state.apply(&event(
-        json!({"type": "error", "command": "cast", "message": "line 2: no name"}),
-    ));
-    assert_eq!(state.notices.len(), notices);
-}
-
-#[test]
-fn a_new_connection_asks_again() {
-    let mut state = state_with_media();
-    state.info_asked.insert("a".into());
-    state.index_asked.insert("a".into());
-    state.apply(&event(json!({"type": "connection", "status": "connected"})));
-    assert!(state.info_asked.is_empty() && state.index_asked.is_empty());
-}
-
 // --------------------------------------------------------------- activity
-
-#[test]
-fn makings_takes_and_carries_leave_activity_lines() {
-    let mut timeline = Timeline::from_value(&snapshot_timeline());
-    let mut shot = source("m4", "shots/m4.takes/002.mp4");
-    shot.steps = 2;
-    shot.takes = vec![kerf_editor::model::Take {
-        number: 1,
-        path: "shots/m4.takes/001.mp4".into(),
-        chosen: false,
-    }];
-    timeline.sources.push(shot);
-    let line = |value: Value| activity_of_command(&command(value), &timeline).map(|(_, text)| text);
-    assert_eq!(
-        line(json!({"type": "media_make", "media": "m4", "confirmed": true})).as_deref(),
-        Some("Making m4 from its steps in the document")
-    );
-    assert_eq!(
-        line(json!({"type": "media_make", "media": "m4", "confirmed": true, "rolls": 3}))
-            .as_deref(),
-        Some("Making 3 takes of m4 from its steps in the document")
-    );
-    // Asking for the plan is not a making.
-    assert_eq!(line(json!({"type": "media_make", "media": "m4"})), None);
-    assert_eq!(
-        line(json!({"type": "media_carry", "media": "m5", "confirmed": true})).as_deref(),
-        Some("Carrying the steps of m5 into the document")
-    );
-    assert_eq!(
-        line(json!({"type": "media_replace", "media": "m4", "path": "shots/m4.takes/001.mp4"}))
-            .as_deref(),
-        Some("Using take 1 of m4")
-    );
-    assert_eq!(
-        line(json!({"type": "media_replace", "media": "a", "path": "/home/me/b.mov"})).as_deref(),
-        Some("Replacing a with b.mov")
-    );
-    assert_eq!(line(json!({"type": "seek", "position": 1.0})), None);
-}
 
 #[test]
 fn the_work_row_says_the_step_kerf_is_on_beside_working() {
@@ -1168,57 +1048,6 @@ fn an_error_notice_stays_longer_than_the_rest() {
 
 // ---------------------------------------------------------------- the store
 
-fn notices(state: &EditorState) -> Vec<(String, bool)> {
-    state
-        .notices
-        .iter()
-        .map(|notice| (notice.text.clone(), notice.error))
-        .collect()
-}
-
-#[test]
-fn the_store_routes_preset_answers() {
-    let mut state = EditorState::default();
-    let preset = json!({"name": "Intro", "slots": []});
-    assert_eq!(
-        state.apply(&event(
-            json!({"type": "preset_inspect", "path": "/p/a.kerfpreset", "preset": preset})
-        )),
-        Change::Other
-    );
-    assert_eq!(
-        state.inspected_preset,
-        Some((
-            "/p/a.kerfpreset".to_owned(),
-            PresetInspection {
-                name: "Intro".into(),
-                ..PresetInspection::default()
-            }
-        ))
-    );
-    assert_eq!(
-        state.apply(&event(
-            json!({"type": "preset_applied", "path": "/p/a.kerfpreset", "proposal": "p1"})
-        )),
-        Change::Notice
-    );
-    state.saving_preset = Some("Intro".into());
-    assert_eq!(
-        state.apply(&event(
-            json!({"type": "preset_saved", "path": "presets/Intro.kerfpreset"})
-        )),
-        Change::Notice
-    );
-    assert_eq!(state.saving_preset, None);
-    assert_eq!(
-        notices(&state),
-        [
-            ("Preset proposal ready for review".to_owned(), false),
-            ("Saved preset presets/Intro.kerfpreset".to_owned(), false),
-        ]
-    );
-}
-
 #[test]
 fn project_warnings_wait_for_the_project_not_the_connecting() {
     let mut state = EditorState::default();
@@ -1360,7 +1189,6 @@ proptest! {
 #[test]
 fn while_kerfd_is_away_edits_and_playback_wait_and_reconnect_goes() {
     for waits in [
-        CommandName::Edit,
         CommandName::Seek,
         CommandName::Play,
         CommandName::Pause,
@@ -1377,7 +1205,7 @@ fn while_kerfd_is_away_edits_and_playback_wait_and_reconnect_goes() {
         CommandName::Conversations,
         CommandName::Agent,
         CommandName::PreviewStop,
-        CommandName::CollabSync,
+        CommandName::CollabLive,
         CommandName::CloudRefresh,
     ] {
         assert!(sent_unconnected(&goes), "{goes} should go");
@@ -1483,46 +1311,6 @@ fn each_take_of_a_making_starts_its_clock_afresh_with_no_line_yet() {
 }
 
 // ------------------------------------------------------------ Activity
-
-#[test]
-fn a_preset_saved_is_kept_in_activity_by_its_path() {
-    let mut state = EditorState::default();
-    assert!(state.take_logged().is_empty());
-    state.apply(&event(
-        json!({"type": "preset_saved", "path": "presets/Intro.kerfpreset"}),
-    ));
-    assert_eq!(
-        state.take_logged(),
-        vec![("preset", "presets/Intro.kerfpreset".to_owned())]
-    );
-    assert!(state.take_logged().is_empty(), "taken, it is gone");
-    assert_eq!(texts(&state), ["Saved preset presets/Intro.kerfpreset"]);
-}
-
-#[test]
-fn a_clip_s_shot_is_the_clip_of_the_first_video_track_where_it_starts() {
-    let clip = |id: &str, start: i64| {
-        json!({"id": id, "timelineStart": start as f64 / 24.0, "duration": 2.0,
-               "startFrame": start, "durationFrames": 48, "enabled": true})
-    };
-    let track = |id: &str, kind: &str, clips: Vec<Value>| json!({"id": id, "type": kind, "name": id, "enabled": true, "clips": clips});
-    let timeline = Timeline::from_value(&json!({"name": "Cut", "fps": 24.0, "duration": 8.0,
-    "tracks": [
-        track("V1", "video", vec![clip("c1", 0), clip("c2", 96)]),
-        track("V2", "video", vec![clip("t1", 12)]),
-        track("A1", "audio", vec![clip("m1", 60)]),
-    ]}));
-    // Over the first shot, and in the gap after it, where the next is its shot.
-    assert_eq!(shot_of(&timeline, "V2", 12).as_deref(), Some("c1"));
-    assert_eq!(shot_of(&timeline, "A1", 60).as_deref(), Some("c2"));
-    // After the last shot, the last; and a shot has none of its own.
-    assert_eq!(shot_of(&timeline, "V2", 400).as_deref(), Some("c2"));
-    assert_eq!(shot_of(&timeline, "V1", 12), None);
-    // A sequence of sound alone has no shots.
-    let sound = Timeline::from_value(&json!({"name": "Cut", "fps": 24.0, "duration": 8.0,
-        "tracks": [track("A1", "audio", vec![clip("m1", 0)])]}));
-    assert_eq!(shot_of(&sound, "A1", 0), None);
-}
 
 /// The registry's say on Render Preview and Play with the state as it is,
 /// told as the session tells it (`Session::command_context`).
@@ -1787,36 +1575,6 @@ fn a_still_chosen_in_the_bin_is_placed_for_five_seconds() {
     assert_eq!(STILL_SECONDS, 5.0);
     assert_eq!(still.placed_seconds(), 5.0);
     assert_eq!(video.placed_seconds(), 6.0);
-    assert_eq!(
-        source_range(&still, 24.0),
-        json!({"media": "logo", "inFrame": 0, "durationFrames": 120})
-    );
-    assert_eq!(source_range(&video, 25.0)["durationFrames"], json!(150));
-
-    // Insert and Overwrite (the keys, the tile's menu, a double-click and
-    // Return all run them) can place it, and place it for 5 s.
-    let context = json!({
-        "connected": true,
-        "source": source_range(&still, 24.0),
-        "sourceTargets": ["V1"],
-        "playheadFrame": 48,
-        "videoTracks": 1,
-    });
-    let states = kerf_bridge::commands_states(&context);
-    assert!(
-        states["source.insert"].is_null(),
-        "{}",
-        states["source.insert"]
-    );
-    assert!(states["source.overwrite"].is_null());
-    let run = kerf_bridge::commands_run(&json!({"command": "source.insert", "context": context}));
-    let request = &run["request"];
-    assert_eq!(request["type"], "edit", "{run}");
-    let op = &request["ops"][0];
-    assert_eq!(op["op"], "insert");
-    assert_eq!(op["media"], "logo");
-    assert_eq!(op["frames"], 120);
-    assert_eq!(op["at"], 48);
 }
 
 fn apply_all(state: &mut EditorState, events: &[Value]) -> Vec<Change> {
@@ -2256,12 +2014,6 @@ fn a_making_that_fails_stops_showing_and_is_said_where_it_was_asked() {
         state.notices.is_empty(),
         "the plan or the card says it, not a notice over the conversation"
     );
-    for command in ["recipe_edit", "shot_follow", "takes_read", "media_carry"] {
-        state.apply(&event(
-            json!({"type": "error", "command": command, "message": "refused"}),
-        ));
-    }
-    assert!(state.notices.is_empty());
     // Anything else is said over the conversation.
     state.apply(&event(
         json!({"type": "error", "command": "export", "message": "The output folder must exist"}),
@@ -2414,17 +2166,6 @@ fn a_notice_without_a_hold_keeps_the_windows() {
     assert_eq!(state.notices[1].held_for(hold, error_hold), error_hold);
 }
 
-#[test]
-fn a_cast_saved_is_held_long() {
-    let mut state = EditorState::default();
-    state.apply(&event(
-        json!({"type": "cast", "saved": true, "toMake": [{"media": "shot-2"}]}),
-    ));
-    let notice = state.notices.last().expect("a notice");
-    assert_eq!(notice.text, "Saved the cast; shot-2 wants making again");
-    assert_eq!(notice.hold, Some(motion::NOTICE_LONG_HOLD));
-}
-
 proptest! {
 
     #[test]
@@ -2473,23 +2214,4 @@ fn activity_says_what_an_export_made_and_keeps_nothing_empty() {
         activity_of(&event(json!({"type": "clock", "position": 2.0}))),
         None
     );
-}
-
-#[test]
-fn state_tracks_scope_signal_status() {
-    use kerf_bridge::event::SignalStatus;
-
-    let mut state = EditorState::default();
-    assert_eq!(state.scope_status, None);
-
-    state.apply(&event(json!({
-        "type": "preset_library",
-        "directory": "presets",
-        "presets": []
-    })));
-
-    state.apply(&event(json!({"type": "scope_signal", "status": "hdr"})));
-    assert_eq!(state.scope_status, Some(SignalStatus::Hdr));
-    state.apply(&event(json!({"type": "scope_signal", "status": "sdr"})));
-    assert_eq!(state.scope_status, Some(SignalStatus::Sdr));
 }

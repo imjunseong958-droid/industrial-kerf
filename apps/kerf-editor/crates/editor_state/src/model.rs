@@ -9,10 +9,8 @@
 //! default, a snapshot's field of the wrong type too, and a timeline that
 //! does not read is empty.
 
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
-
-pub use kerf_bridge::{EditKey, EditParam};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 pub use kerf_bridge::event::{
     Author, Conversation, ConversationAsk as Ask, ConversationItem as Turn, ConversationSummary,
@@ -752,70 +750,6 @@ pub fn focus_time(text: &str, fps: f64, start: f64) -> Option<f64> {
         text.parse::<f64>().ok()?
     };
     (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
-}
-
-/// Keys for a number drawn by hand, a value 0..1 at each frame: the first
-/// frame, the last, and between them only the frames where the line from
-/// the last key kept would pass a frame between by more than `within`.
-/// Each linear, its value to three places.
-pub fn signal_keys(drawn: &BTreeMap<i64, f64>, within: f64) -> Vec<EditKey> {
-    let frames: Vec<i64> = drawn.keys().copied().collect();
-    let Some(&first) = frames.first() else {
-        return Vec::new();
-    };
-    let value = |frame: i64| drawn.get(&frame).copied().unwrap_or(0.0);
-    let key = |frame: i64| EditKey {
-        at: frame,
-        value: json!((value(frame) * 1000.0).round() / 1000.0),
-        interp: Interp::Linear,
-    };
-    let mut keys = vec![key(first)];
-    let mut kept = 0;
-    for next in 2..frames.len() {
-        let (a, b) = (value(frames[kept]), value(frames[next]));
-        let span = (frames[next] - frames[kept]) as f64;
-        let misses = (kept + 1..next).any(|between| {
-            let on = a + (b - a) * (frames[between] - frames[kept]) as f64 / span;
-            (on - value(frames[between])).abs() > within
-        });
-        if misses {
-            kept = next - 1;
-            keys.push(key(frames[kept]));
-        }
-    }
-    if frames.len() > 1 {
-        keys.push(key(*frames.last().unwrap_or(&first)));
-    }
-    keys
-}
-
-/// Where a source's picture and sound land when it is put in (Insert,
-/// Overwrite): of each kind the source has, one track, never a locked one.
-/// When the person has chosen targets it is the first of that kind they
-/// targeted, and a kind with none targeted is left out; else it is the
-/// first unlocked track of that kind.
-pub fn source_targets(
-    timeline: &Timeline,
-    source: &Source,
-    chosen: Option<&[String]>,
-) -> Vec<String> {
-    let kinds = [
-        (TrackKind::Video, source.width.is_some()),
-        (TrackKind::Audio, source.has_audio),
-    ];
-    let mut targets = Vec::new();
-    for (kind, has) in kinds {
-        if !has {
-            continue;
-        }
-        let first = timeline.tracks.iter().find(|track| {
-            track.kind == kind
-                && !track.locked
-                && chosen.is_none_or(|chosen| chosen.contains(&track.id))
-        });
-        targets.extend(first.map(|track| track.id.clone()));
-    }
-    targets
 }
 
 /// The tracks targeted before the person chooses any: the first unlocked

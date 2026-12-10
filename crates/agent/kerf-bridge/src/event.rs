@@ -15,7 +15,7 @@
 //! read are left out. What only a reader takes ([`AgentUpdate::Other`],
 //! [`PreviewStatus::Other`]) is never sent.
 
-use crate::{CommandName, ShotOf};
+use crate::CommandName;
 use kerf_providers::as_said;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -24,29 +24,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub use kerf_cloud::{Access as CloudAccess, Account as CloudAccount};
-pub use kerf_collab::git::{Status as GitStatus, User as GitUser};
-pub use kerf_engine::{Loudness, MediaInfo, Peak, Tempo};
+pub use kerf_collab::git::Status as GitStatus;
 pub use kerf_mcp::harness::ListedModel;
-pub use kerf_mcp::{
-    Finding, InspectedMade, InspectedSlot, PresetInspection, Rect, Row, Severity, SlotClip,
-    SlotFit, Summary as CheckSummary,
-};
-pub use kerf_shots::takes::ClipReading;
 
-/// A shot's graph, as a `recipe` event lays it out: its nodes, each with what there is to
-/// say of one of its kind, and the edges of what each reads.
-pub mod graph {
-    pub use kerf_shots::graph::{
-        Edge, FileNode, Gives, Graph, JoinNode, Kind, Knob, Made, ModelNode, MovesNode, NamedNode,
-        Node, RenderNode, SequenceNode, SignalNode, Sound, TakeSaid, TakesNode, What,
-    };
-}
 pub use kerf_runtime::{
     Author, AuthorKind, ErrorCode, Interp, PendingProposal, ProjectionStatus, ProposalEntry,
     ProposalFreshness, ProposalStatus, ProposalVersion, RenderCodec, RenderQuality, RenderStatus,
-    TimelineView, ViewClip, ViewEffect, ViewFxDef, ViewKey, ViewMarker, ViewMask, ViewOutline,
-    ViewOutlineKey, ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake,
-    ViewTrack, ViewTrackKind, ViewTransition,
+    TimelineView, ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey,
+    ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack,
+    ViewTrackKind, ViewTransition,
 };
 
 /// An event from the bridge. Each [`Command`](crate::Command) says which events answer it.
@@ -123,34 +109,6 @@ pub enum Event {
         unit: String,
         conversation: Option<String>,
     },
-    /// A making the agent asks the person to run, as a card with Make: the media, how many
-    /// takes when more than one, the first take, and the plan as the person is asked about
-    /// it, in words and in parts, as [`ConversationAsk`] has them.
-    AgentAsk {
-        #[serde(default)]
-        media: String,
-        rolls: Option<u32>,
-        take: Option<u32>,
-        #[serde(default)]
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        why: Option<String>,
-        #[serde(
-            default,
-            deserialize_with = "texts",
-            skip_serializing_if = "Vec::is_empty"
-        )]
-        steps: Vec<String>,
-        #[serde(
-            default,
-            deserialize_with = "texts",
-            skip_serializing_if = "Vec::is_empty"
-        )]
-        notes: Vec<String>,
-        conversation: Option<String>,
-    },
-    /// How one of an `agent_versions` request's agents is going.
-    AgentVersion(AgentVersion),
     /// The person's models a recipe's `generate` can name, from the providers of their own
     /// generation file (`file`, and whether it `exists`), each as `look` lists it; `error`
     /// when the file does not read.
@@ -199,55 +157,13 @@ pub enum Event {
     Meter(MeterReading),
     /// The viewer's picture is of another program or preview now: drop the frame shown.
     ViewerReset,
-    /// Which live compositor G-buffer pass the stage viewer is drawing (`picture`, `clay`,
-    /// `depth`, `normals`, `ids`, `motion`).
-    ViewerPass {
-        #[serde(default)]
-        pass: String,
-    },
-    /// Answer to [`Command::PickClip`](crate::Command::PickClip): the clip under `(x, y)` in
-    /// `Pass::Ids` at `at` seconds, or `None` when empty background was clicked.
-    PickedClip {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        clip: Option<String>,
-        #[serde(default)]
-        x: f64,
-        #[serde(default)]
-        y: f64,
-        #[serde(default)]
-        at: f64,
-    },
-    /// Answer to [`Command::MeshHandles`](crate::Command::MeshHandles): the joints of the skin
-    /// of `clip`'s file at `at` seconds, in the order the file has them. None for a clip that
-    /// is no mesh of a file, for a file with no skin, and outside the clip. `clip`, `at`, and
-    /// `revision` are the command's own.
-    MeshHandles {
-        #[serde(default)]
-        clip: String,
-        #[serde(default)]
-        at: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        revision: Option<u64>,
-        #[serde(default)]
-        handles: Vec<MeshHandle>,
-    },
-    /// Status and telemetry for an interactive zero-model drag-box 4D fit (`Command::Fit3d`).
-    #[serde(rename = "fit_3d")]
-    Fit3d(Fit3dEvent),
-    /// Status and telemetry for zero-model visual odometry camera tracking (`Command::TrackCamera`).
-    #[serde(rename = "track_camera")]
-    TrackCamera(TrackCameraEvent),
     /// How the viewer's picture stands, and a viewer preview's render.
     Preview(Preview),
-    /// Live neural viewport preview status, latency, and warm-start telemetry.
-    NeuralPreview(NeuralPreview),
     /// How an effect, or a generator, looks on a clip: one per entry of `effect_previews`
     /// that has a picture.
     EffectPreview(EffectPreview),
 
     // ------------------------------------------------------------ finishing
-    /// Kerf's QC pass, as it goes and when it ends.
-    Check(Check),
     /// A render of the queue, or a captions file.
     Export(Export),
     /// kerfd's render jobs, oldest first: the queued, the running and the newest finished
@@ -257,64 +173,14 @@ pub enum Event {
         #[serde(default)]
         jobs: Vec<QueuedRender>,
     },
-    /// The programme measured to EBU R128, as it goes and when it ends.
-    Loudness(LoudnessEvent),
-    /// What media files say of themselves, by media id; `errors` names the files that
-    /// could not be read. It also comes on its own for media new to the editor (on
-    /// opening, after an import, a replace or a merge), naming only those, so merge each
-    /// into what is known.
-    MediaInfo {
-        #[serde(default)]
-        media: BTreeMap<String, MediaInfo>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        errors: BTreeMap<String, String>,
-    },
-    /// Where a media file cuts, pauses and is loudest.
-    MediaIndex(MediaIndexEvent),
-    /// Whether the sequence `scope_signal` was asked of has an HDR signal to draw: sent
-    /// when that changes.
-    ScopeSignal { status: SignalStatus },
     /// The Kerf Cloud account: at startup, and for each cloud command.
     Cloud(CloudStatus),
-
-    // ------------------------------------------------------------ presets
-    /// The program as a `.kerfpreset` document for the editor to write at `path`.
-    PresetExport {
-        #[serde(default)]
-        path: String,
-        #[serde(default)]
-        document: String,
-    },
-    /// What the preset file at `path` holds, as kerf-mcp's `look` says it.
-    PresetInspect {
-        #[serde(default)]
-        path: String,
-        #[serde(default)]
-        preset: PresetInspection,
-    },
-    /// The preset at `path` staged as a proposal, as kerf-mcp's `edit` says it; the state
-    /// follows.
-    PresetApplied {
-        #[serde(default)]
-        path: String,
-        #[serde(default)]
-        proposal: Value,
-    },
-    /// The project's preset library.
-    PresetLibrary(PresetLibrary),
-    /// The program saved as a preset, at `path` relative to the project.
-    PresetSaved {
-        #[serde(default)]
-        path: String,
-    },
 
     // ------------------------------------------------------------ media
     /// Media that cannot play as the project names them, or that collaborators do not
     /// get. Sent when it changes.
     MediaStatus(MediaStatus),
-    /// What `media_make` would run, for a person to read; nothing ran.
-    MediaMakePlan(MediaMakePlan),
-    /// A making under way, the editor's own or another program's: first with an empty
+    /// A making under way, the agent's or another program's: first with an empty
     /// `line` to say that the take began, then with each line its steps say.
     MediaMaking {
         #[serde(default)]
@@ -336,84 +202,16 @@ pub enum Event {
         #[serde(default)]
         media: String,
     },
-    /// What carrying a recipe file into the document would write: the recipe file as the
-    /// document names it, the lines of the edit, and what does not come with them, a line
-    /// each. Nothing was written.
-    MediaCarryPlan {
-        #[serde(default)]
-        media: String,
-        #[serde(default)]
-        recipe: String,
-        #[serde(default)]
-        script: Vec<String>,
-        #[serde(default)]
-        notes: Vec<String>,
-    },
-    /// A recipe carried into the document: how many takes are held to its steps now.
-    MediaCarried {
-        #[serde(default)]
-        media: String,
-        #[serde(default)]
-        recipe: String,
-        #[serde(default)]
-        held: usize,
-    },
-    /// How a media is made, as a graph of its steps.
-    Recipe(Recipe),
-    /// The picture a person points on to read a clip from footage: a PNG file, its size,
-    /// and the document revision it was drawn from.
-    ShotPicture {
-        #[serde(default)]
-        clip: String,
-        of: ShotOf,
-        #[serde(default)]
-        path: PathBuf,
-        #[serde(default)]
-        width: u32,
-        #[serde(default)]
-        height: u32,
-        #[serde(default)]
-        revision: u64,
-    },
-    /// A clip set from footage: how many frames it was followed through, how many of them
-    /// are keyframes, the frame it was lost on (`null` when it never was), and what to tell
-    /// the person.
-    ShotFollowed {
-        #[serde(default)]
-        clip: String,
-        of: ShotOf,
-        #[serde(default)]
-        frames: usize,
-        #[serde(default)]
-        keyframes: usize,
-        lost_at: Option<usize>,
-        #[serde(default)]
-        says: String,
-    },
-    /// One take of a media held to its guide, as it is read.
-    TakeRead(TakeRead),
-    /// A media's takes all read: which holds its guide best.
-    TakesRead(TakesRead),
-    /// The project's cast file, and the media whose shots want making as things stand.
-    Cast(Cast),
 
     // ------------------------------------------------------------ collaboration
     /// Where the project stands against its repository: sent when it changes, and on
-    /// `collab_status` and `collab_live`.
+    /// `collab_live`.
     Collab {
         #[serde(default)]
         status: CollabStatus,
     },
-    /// A sync or another collaboration command, as it goes and how it ended.
+    /// A sync of live sync, as it goes and how it ended.
     CollabSync(CollabSync),
-    /// The pull request opened (`created`), or the one the branch had, or GitHub's page to
-    /// open one.
-    CollabPullRequest {
-        #[serde(default)]
-        url: String,
-        #[serde(default)]
-        created: bool,
-    },
 
     /// An event of a type this build does not know, or without one. It is never sent;
     /// one read from JSON is this, so what a newer Kerf wrote still reads.
@@ -565,8 +363,8 @@ pub struct ErrorEvent {
     /// (`STEPS_NOT_CARRIED`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<ErrorCode>,
-    /// The command refused, by its `type` (`export`, `media_make`, `fx_add`, ...), or
-    /// what it is about (`agent`, `conversation`, `recipe`, `workflow`).
+    /// The command refused, by its `type` (`export`, `forward`, ...), or what it is about
+    /// (`agent`, `conversation`, `media_make`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<CommandName>,
     /// The render job that failed.
@@ -574,10 +372,6 @@ pub struct ErrorEvent {
     pub job_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub clip: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub of: Option<ShotOf>,
     /// The captions format asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
@@ -715,49 +509,6 @@ impl AgentState {
 pub struct NextStep {
     pub label: String,
     pub request: String,
-}
-
-/// One agent of an `agent_versions` request: `A`, `B` or `C`, and how it is going.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AgentVersion {
-    pub key: String,
-    #[serde(flatten)]
-    pub state: VersionState,
-}
-
-/// How a version is going, by `state`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "state",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum VersionState {
-    /// It began (with its `title`), its conversation began (`conversation`), or it started
-    /// a tool call (`status`, the tool's name): one of them each time.
-    Running {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        title: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        conversation: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        status: Option<String>,
-    },
-    /// It ended, with the proposal it staged (or `null`).
-    Done {
-        proposal_id: Option<String>,
-        message: Option<String>,
-    },
-    /// It failed: why, and the proposal it had staged (or `null`).
-    Failed {
-        proposal_id: Option<String>,
-        message: Option<String>,
-    },
-    /// It was stopped, with the proposal it had staged (or `null`).
-    Stopped {
-        proposal_id: Option<String>,
-        message: Option<String>,
-    },
 }
 
 /// A conversation as the sidebar lists it.
@@ -948,178 +699,6 @@ impl PreviewStatus {
     }
 }
 
-/// Status of the live neural viewport preview.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NeuralPreviewStatus {
-    #[default]
-    Off,
-    Rendering,
-    Ready,
-    Error,
-    #[serde(other)]
-    Other,
-}
-
-impl NeuralPreviewStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Rendering => "rendering",
-            Self::Ready => "ready",
-            Self::Error => "error",
-            Self::Other => "",
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// Live neural viewport preview state & server telemetry.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct NeuralPreview {
-    pub active: bool,
-    pub status: NeuralPreviewStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elapsed_ms: Option<f64>,
-    #[serde(default)]
-    pub warm_started: bool,
-    /// While off, rendering or failed, the decode that is chosen. Once ready, how the preview
-    /// decoded, as the server says, else as it was asked: none where the model takes no
-    /// `decode`, so was never asked one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decode_mode: Option<String>,
-    /// True when previewing a single playhead still frame (`Still`), false for clip mode (`Clip`).
-    #[serde(default)]
-    pub still: bool,
-    /// True when Background-Preserving 3D-Masked VACE is enabled (default `true`).
-    #[serde(default = "default_true")]
-    pub bg_preserve: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reference: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
-
-/// Lifecycle state of an interactive zero-model drag-box 4D fit (`Command::Fit3d`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Fit3dStatus {
-    #[default]
-    Idle,
-    Running,
-    Ready,
-    Error,
-}
-
-/// One joint of a skinned mesh clip's file, which a `handles` entry moves
-/// ([`Event::MeshHandles`]).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MeshHandle {
-    /// Its number among its skin's joints, which an entry may name it by.
-    pub index: usize,
-    /// What the file calls its node: empty where it calls it nothing.
-    pub name: String,
-    /// Where it is, in frame heights from the frame's middle: x right, y down, z away.
-    pub world: [f64; 3],
-    /// How far in that world one more of its entry's `dx`, of its `dy`, and of its `dz` moves
-    /// it, the clip being sized, turned, and parented as it is then.
-    pub axes: [[f64; 3]; 3],
-}
-
-/// Status & telemetry for `Command::Fit3d`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Fit3dEvent {
-    pub status: Fit3dStatus,
-    pub clip: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mesh_clip: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mean_iou: Option<f64>,
-    #[serde(default)]
-    pub homography_stabilized: bool,
-    #[serde(default)]
-    pub interior_flow_active: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elapsed_ms: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
-
-/// Lifecycle state of zero-model camera tracking (`Command::TrackCamera`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrackCameraStatus {
-    #[default]
-    Idle,
-    Running,
-    Ready,
-    Error,
-}
-
-/// Status & telemetry for `Command::TrackCamera`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(remote = "Self", default, rename_all = "camelCase")]
-pub struct TrackCameraEvent {
-    pub status: TrackCameraStatus,
-    /// All emitted shot camera clip ids in chronological order, the first shot's first. Left
-    /// out when empty.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub camera_clips: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub regime: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fov_deg: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keyframes: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mean_reproj_px: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub shots: Option<usize>,
-    /// Count of distinct `shot_group` visual-location ids across emitted shots.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub shot_groups: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cuts_detected: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub elapsed_ms: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
-
-impl Serialize for TrackCameraEvent {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        TrackCameraEvent::serialize(self, serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for TrackCameraEvent {
-    /// An event written before a track made a clip for each shot names its one clip as
-    /// `cameraClip` and has no `cameraClips`: it reads as that clip alone. Beside
-    /// `cameraClips`, as it was written since, `cameraClip` only said the first of them again.
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Value::deserialize(deserializer)?;
-        let mut event = TrackCameraEvent::deserialize(&value).map_err(serde::de::Error::custom)?;
-        let one = match value.get("cameraClip") {
-            Some(clip) => Option::<String>::deserialize(clip).map_err(serde::de::Error::custom)?,
-            None => None,
-        };
-        if event.camera_clips.is_empty() {
-            event.camera_clips.extend(one);
-        }
-        Ok(event)
-    }
-}
-
 /// How an effect looks: `width` by `height` RGBA pixels, base64 (padded), and the entry's
 /// key, else the request's (left out when neither has one).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1135,43 +714,6 @@ pub struct EffectPreview {
 }
 
 // ---------------------------------------------------------------- finishing
-
-/// Kerf's QC pass, by `status`. With a sequence asked for, findings on other sequences
-/// are left out and the rows counted again, and `sequence` says which; it is left out
-/// otherwise.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "status",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum Check {
-    /// How far it is, 0..1.
-    Running {
-        #[serde(default)]
-        progress: f64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// What it found: `valid` when nothing blocks delivery.
-    Done {
-        #[serde(default)]
-        valid: bool,
-        #[serde(default)]
-        findings: Vec<Finding>,
-        #[serde(default)]
-        summary: CheckSummary,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    /// Why it did not finish; also when it was cancelled, which closing the bridge does.
-    Failed {
-        #[serde(default)]
-        message: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-}
 
 /// An `export`: a captions file (which has `kind`), or a render of the queue.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1292,127 +834,7 @@ fn absent_is_empty<T: Default>() -> Option<T> {
     Some(T::default())
 }
 
-/// The programme's loudness, by `status`. `revision` is the document revision measured;
-/// `sequence` the sequence asked for, left out for the programme.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(
-    tag = "status",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum LoudnessEvent {
-    /// How far it is, 0..1.
-    Running {
-        #[serde(default)]
-        progress: f64,
-        #[serde(default)]
-        revision: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-    Ready(LoudnessReady),
-    /// Why it was not measured; `revision` is left out when the document could not be
-    /// read.
-    Failed {
-        #[serde(default)]
-        message: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        revision: Option<u64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sequence: Option<String>,
-    },
-}
-
-/// A measurement: [`Loudness`]'s fields (integrated in LUFS, lra in LU, truePeak `[l, r]`
-/// and truePeakMax in dBTP, shortTermMax, momentaryMax, the series `[[t, momentary,
-/// shortTerm]]` every 0.1 s, and the duration, silence as `null`), the target (-23 LUFS)
-/// and true-peak limit (-1 dBTP) it is held to, and when the loudest windows end (`null`
-/// when none was heard).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoudnessReady {
-    #[serde(flatten)]
-    pub loudness: Loudness,
-    pub target: f64,
-    pub limit: f64,
-    pub revision: u64,
-    pub short_term_max_at: Option<f64>,
-    pub momentary_max_at: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sequence: Option<String>,
-}
-
-/// Where a media file cuts, pauses and is loudest, in seconds from its first frame: the
-/// cuts, the shots they make, the pauses (`[start, end]`), the loudest moments in time
-/// order and with their level (dBFS), the sound's onsets, and its tempo when it has a
-/// steady beat (else `null`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MediaIndexEvent {
-    pub media: String,
-    pub duration: f64,
-    pub cuts: Vec<f64>,
-    pub ranges: Vec<IndexRange>,
-    pub silences: Vec<[f64; 2]>,
-    pub loudest: Vec<f64>,
-    pub peaks: Vec<Peak>,
-    pub onsets: Vec<f64>,
-    pub tempo: Option<Tempo>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub beats: Vec<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub kicks: Vec<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub snares: Vec<f64>,
-}
-
-/// A shot the cuts of a media make, in seconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct IndexRange {
-    pub start: f64,
-    pub end: f64,
-}
-
-/// Whether a sequence has an HDR signal for the scopes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SignalStatus {
-    Hdr,
-    Sdr,
-}
-
 // ---------------------------------------------------------------- presets
-
-/// The project's preset library: the folder new presets go in, and the presets (`presets/`,
-/// then `.kerf/presets` and the project folder, each in name order).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PresetLibrary {
-    pub directory: String,
-    pub presets: Vec<PresetEntry>,
-}
-
-/// A preset of the library: its file relative to the project, its name, its media slots
-/// and text slots (by clip id), and the media it makes from steps; or, for one that does
-/// not read, its file's stem as its name, no slots and the `error` (and no `made`). Who
-/// last changed it and when (ISO 8601) come from Git, both or neither.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PresetEntry {
-    pub path: String,
-    pub name: String,
-    pub slots: Vec<PresetSlot>,
-    pub texts: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub made: Option<Vec<PresetMade>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub author: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated: Option<String>,
-}
 
 /// A preset's media slot: how long, which streams, and how many of its clips use it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1463,94 +885,6 @@ pub struct MediaStatus {
     pub missing: Vec<String>,
     pub pointers: Vec<String>,
     pub external: Vec<String>,
-}
-
-/// What a making would run: `recipe` is empty (no file says how a media is made), `steps`
-/// are as they would be run (`command` holds them a line each), `notes` what its model has
-/// said it does not take, and the number and file of the (first) take they would write,
-/// and how many takes.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MediaMakePlan {
-    pub media: String,
-    pub recipe: String,
-    pub command: String,
-    pub steps: Vec<String>,
-    pub notes: Vec<String>,
-    pub take: u32,
-    pub file: String,
-    pub rolls: u32,
-}
-
-/// How a media is made: the graph kerf-shots' `graph::shown` lays out ([`graph::Graph`]:
-/// `media`, `recipe`, `document` when its steps are the document's own, `name`, `text`,
-/// `nodes`, `edges`, `error` and `cannot` when
-/// there is one, `notes`), with why the person's generation file does not read where it does
-/// not. After `recipe_edit` it has `edited: true`, and `added`, the line of the step added,
-/// when one was.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Recipe {
-    #[serde(flatten)]
-    pub graph: graph::Graph,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub models_error: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub edited: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub added: Option<usize>,
-}
-
-/// One take held to its guide: its number, file and whether the media is it; `overlap`,
-/// the mean over the guide's subjects of how much where the take has each and where the
-/// guide asked for it are the same (0..1, to four places); each subject's reading as
-/// kerf-shots' `takes::read` gives it ([`ClipReading`]: `{clip, overlap, off, size, frames,
-/// shown}`, or `{clip, overlap: 0, note}` for one the take has nothing of); and the
-/// document revision read.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TakeRead {
-    pub take: u32,
-    pub path: String,
-    pub chosen: bool,
-    #[serde(deserialize_with = "number")]
-    pub overlap: f64,
-    pub clips: Vec<ClipReading>,
-    pub media: String,
-    pub revision: u64,
-}
-
-/// A media's takes all read: the guide's sequence and clips, the take that holds it best
-/// (`null` when fewer than two were read or none holds it at all), what `overlap` means,
-/// and how many takes were read.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TakesRead {
-    pub sequence: String,
-    pub clips: Vec<String>,
-    pub best: Option<u32>,
-    pub says: String,
-    pub media: String,
-    pub revision: u64,
-    pub takes: usize,
-}
-
-/// The project's `cast.kerfcast`, its entries in the file's order, and the media whose
-/// shots want making as things stand; `saved` when `cast_set` wrote it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Cast {
-    pub entries: Vec<crate::CastEntry>,
-    pub to_make: Vec<CastToMake>,
-    pub saved: bool,
-}
-
-/// A media whose shot wants making, and why.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CastToMake {
-    pub media: String,
-    pub why: String,
 }
 
 // ---------------------------------------------------------------- collaboration
@@ -1641,12 +975,6 @@ impl SyncReport {
         self.rest.get("remote").and_then(Value::as_str)
     }
 
-    /// Say the remote a publish pushed to, `None` when its address could not be read; see
-    /// [`remote`](Self::remote).
-    pub(crate) fn say_remote(&mut self, remote: Option<String>) {
-        self.rest.insert("remote".to_owned(), remote.into());
-    }
-
     /// Say whether Git LFS files were downloaded. It is among the [`rest`](Self::rest), not a
     /// field, so that where JSON keeps the order it was written in (the editor's build) it is
     /// written after what kerfd said, as it always has been: a field would come before them.
@@ -1701,12 +1029,6 @@ impl From<Value> for Kept {
             _ => Self::Ours,
         }
     }
-}
-
-/// A float that serde_json wrote as `null` because it was not finite, read back as NaN so
-/// that it writes as `null` again.
-fn number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
-    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::NAN))
 }
 
 // ---------------------------------------------------------------- lenient reading

@@ -8,10 +8,8 @@ use crate::event::{CollabStatus, CollabSync, Event, SyncReport};
 use crate::wake::Outbox;
 use crate::{emit, key, media, Command, Shared};
 use kerf_collab::git::{self, CollabError};
-use kerf_collab::scaffold::{self, GitHubRepository, MEDIA_DIR, PRESETS_DIR};
-use kerf_runtime::{ErrorCode, RuntimeClient, RuntimeError, StateSnapshot};
+use kerf_runtime::{RuntimeClient, RuntimeError, StateSnapshot};
 use serde_json::Value;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
 use std::sync::atomic::Ordering;
@@ -58,32 +56,6 @@ fn text(error: CollabError) -> String {
 /// how), and what kerfd has to say beyond them is kept as it said it.
 fn kerfds_report(said: Value) -> SyncReport {
     serde_json::from_value(said).unwrap_or_default()
-}
-
-/// The commits on this branch that its remote's main branch lacks, oldest
-/// first, as a Markdown list: a pull request's description when none is
-/// given.
-pub(crate) fn branch_subjects(dir: &Path) -> String {
-    let (Some(remote), Some(main)) = (git::remote_name(dir), git::default_branch(dir)) else {
-        return String::new();
-    };
-    let range = format!("{remote}/{main}..HEAD");
-    git_text(
-        dir,
-        &["log", "--no-merges", "--reverse", "--format=%s", &range],
-    )
-    .map(|subjects| bullet_list(&subjects))
-    .unwrap_or_default()
-}
-
-fn bullet_list(lines: &str) -> String {
-    lines
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| format!("- {line}"))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn count(dir: &Path, range: &str) -> u32 {
@@ -150,7 +122,7 @@ struct Collab {
     client: Option<RuntimeClient>,
     gh: bool,
     /// Non-blocking startup probe for `gh` availability so slow external CLI/keychain lookups
-    /// never delay initial Git status or `collab_status` replies.
+    /// never delay the initial Git status.
     gh_probe: Option<Receiver<bool>>,
     live: bool,
     interval: Duration,
@@ -239,36 +211,18 @@ impl Collab {
     }
 
     fn handle(&mut self, command: Command) {
-        match command {
-            Command::CollabStatus => self.emit_status(true),
-            Command::CollabLive { enabled, interval } => {
-                self.live = enabled;
-                if let Some(seconds) = interval.filter(|seconds| seconds.is_finite()) {
-                    self.interval = Duration::from_secs_f64(seconds.clamp(2.0, 3600.0));
-                }
-                // The next failure is reported afresh, so the last one is
-                // cleared rather than left on the editor's sync chip.
-                if self.failure.take().is_some() {
-                    self.done(SyncReport::default());
-                }
-                self.next_cycle = Instant::now();
-                self.emit_status(true);
+        if let Command::CollabLive { enabled, interval } = command {
+            self.live = enabled;
+            if let Some(seconds) = interval.filter(|seconds| seconds.is_finite()) {
+                self.interval = Duration::from_secs_f64(seconds.clamp(2.0, 3600.0));
             }
-            Command::CollabSync { message } => {
-                self.manual(|collab| collab.sync(true, message.as_deref()));
+            // The next failure is reported afresh, so the last one is
+            // cleared rather than left on the editor's sync chip.
+            if self.failure.take().is_some() {
+                self.done(SyncReport::default());
             }
-            Command::CollabCommit { message } => self.manual(|collab| collab.commit(&message)),
-            Command::CollabBranch { name, create } => {
-                self.manual(|collab| collab.branch(&name, create));
-            }
-            Command::CollabPullRequest { title, body } => {
-                self.manual(|collab| collab.pull_request(&title, body.as_deref()));
-            }
-            Command::CollabPublish { remote, github } => {
-                self.manual(|collab| collab.publish(remote.as_deref(), github.as_ref()));
-            }
-            Command::CollabConsolidate => self.manual(Self::consolidate),
-            _ => {}
+            self.next_cycle = Instant::now();
+            self.emit_status(true);
         }
     }
 
@@ -344,24 +298,6 @@ impl Collab {
                 if self.failure.as_deref() != Some(message.as_str()) {
                     self.failed(&message);
                 }
-                self.failure = Some(message);
-            }
-        }
-        self.emit_status(false);
-    }
-
-    /// Run an operation someone asked for, reporting how it went every
-    /// time.
-    fn manual(&mut self, operation: impl FnOnce(&mut Self) -> Result<Option<SyncReport>, String>) {
-        self.emit_busy();
-        match operation(self) {
-            Ok(Some(report)) => {
-                self.failure = None;
-                self.done(report);
-            }
-            Ok(None) => {}
-            Err(message) => {
-                self.failed(&message);
                 self.failure = Some(message);
             }
         }
@@ -532,210 +468,6 @@ impl Collab {
         }
     }
 
-    /// A commit message describing how the project differs from the last
-    /// commit.
-    fn describe_changes(&mut self) -> String {
-        let catalog = self.shared.catalog();
-        let current = self
-            .client()
-            .ok()
-            .and_then(|client| client.get_document(false).ok())
-            .and_then(|(_, text)| kerf_runtime::parse_document_with_catalog(&text, &catalog).ok());
-        let committed = git::committed_document(&self.directory)
-            .and_then(|text| kerf_runtime::parse_document_with_catalog(&text, &catalog).ok());
-        match (committed, current) {
-            (Some(before), Some(after)) => {
-                git::commit_message(&kerf_collab::summarize(&before, &after))
-            }
-            _ => "Edit in Kerf".into(),
-        }
-    }
-
-    fn commit(&mut self, message: &str) -> Result<Option<SyncReport>, String> {
-        self.require_repository()?;
-        self.stage(CollabSync::Committing);
-        let message = match message.trim() {
-            "" => self.describe_changes(),
-            message => message.to_owned(),
-        };
-        let committed = git::commit(&self.directory, &message).map_err(text)?;
-        let mut report = SyncReport::default();
-        if committed.is_none() {
-            report.summary = vec!["Nothing to commit".to_owned()];
-        }
-        report.committed = committed;
-        Ok(Some(report))
-    }
-
-    fn branch(&mut self, name: &str, create: bool) -> Result<Option<SyncReport>, String> {
-        self.require_repository()?;
-        self.stage(CollabSync::Committing);
-        git::stage(&self.directory).map_err(text)?;
-        let client = self.client()?;
-        let (state, switched) = client
-            .collab_switch("ui", &key(), name.trim(), create, None)
-            .map_err(|error| self.lost(error))?;
-        self.synced = Some(state.revision);
-        let mut report = kerfds_report(switched);
-        // A switch leaves Git LFS files as pointers so it never waits on
-        // the network.
-        let downloaded = self.download(true)?;
-        report.say_downloaded(downloaded);
-        self.refresh(Some(&state), downloaded);
-        Ok(Some(report))
-    }
-
-    fn pull_request(
-        &mut self,
-        title: &str,
-        body: Option<&str>,
-    ) -> Result<Option<SyncReport>, String> {
-        self.require_repository()?;
-        let dir = self.directory.clone();
-        let status = git::status(&dir).map_err(text)?;
-        if status.remote.is_none() {
-            return Err(
-                "The project has no remote to open a pull request on; publish it first".into(),
-            );
-        }
-        let mut report = SyncReport::default();
-        if status.changed {
-            self.stage(CollabSync::Committing);
-            let message = self.describe_changes();
-            report.committed = git::commit(&dir, &message).map_err(text)?;
-        }
-        // The pull request needs the branch on the remote.
-        self.stage(CollabSync::Pushing);
-        report.pushed = git::push(&dir).map_err(text)?.pushed;
-        let body = match body.map(str::trim).filter(|body| !body.is_empty()) {
-            Some(body) => body.to_owned(),
-            None => branch_subjects(&dir),
-        };
-        let title = match title.trim() {
-            "" => status.branch.unwrap_or_else(|| "Changes from Kerf".into()),
-            title => title.to_owned(),
-        };
-        let request = git::pull_request(&dir, &title, &body).map_err(text)?;
-        emit(
-            &self.tx,
-            Event::CollabPullRequest {
-                url: request.url,
-                created: request.created,
-            },
-        );
-        Ok(Some(report))
-    }
-
-    fn publish(
-        &mut self,
-        remote: Option<&str>,
-        github: Option<&GitHubRepository>,
-    ) -> Result<Option<SyncReport>, String> {
-        let dir = self.directory.clone();
-        let tools = git::local_tools();
-        if !tools.git {
-            return Err("git is not installed".into());
-        }
-        if github.is_some() && !tools.gh_signed_in {
-            return Err(
-                "Publishing to GitHub needs the GitHub CLI (brew install gh, then gh auth login)"
-                    .into(),
-            );
-        }
-        let remote = remote.map(str::trim).filter(|remote| !remote.is_empty());
-        let name = dir
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Kerf project".into());
-        let first = !git::is_repository(&dir);
-        // Without a remote, publishing only makes the project a repository
-        // on this computer, which a repository already is.
-        if !first && remote.is_none() && github.is_none() && git::remote_name(&dir).is_none() {
-            return Err("Name a remote URL or a GitHub repository to publish to".into());
-        }
-        self.stage(CollabSync::Committing);
-        if first {
-            let io = |error: std::io::Error| error.to_string();
-            fs::create_dir_all(dir.join(MEDIA_DIR)).map_err(io)?;
-            fs::create_dir_all(dir.join(PRESETS_DIR)).map_err(io)?;
-            scaffold::prepare_repository_files(&dir, tools.git_lfs).map_err(io)?;
-            git::init(&dir).map_err(text)?;
-        }
-        self.ensure_driver();
-        let message = if first {
-            format!("Share {name}")
-        } else {
-            self.describe_changes()
-        };
-        let mut report = SyncReport {
-            committed: git::commit(&dir, &message).map_err(text)?,
-            ..SyncReport::default()
-        };
-        if let Some(github) = github {
-            self.stage(CollabSync::Pushing);
-            let slug = match github.name.as_deref().map(str::trim) {
-                Some(slug) if !slug.is_empty() => slug.to_owned(),
-                _ => scaffold::repository_slug(&name),
-            };
-            let url = git::create_github_repository(&dir, &slug, github.private).map_err(text)?;
-            report.say_remote(Some(url));
-            report.pushed = true;
-        } else {
-            if let Some(remote) = remote {
-                git::set_remote(&dir, remote).map_err(text)?;
-            }
-            let Some(remote_name) = git::remote_name(&dir) else {
-                // A repository on this computer only, as asked.
-                return Ok(Some(report));
-            };
-            self.stage(CollabSync::Pushing);
-            report.pushed = git::push(&dir).map_err(text)?.pushed;
-            report.say_remote(git_text(&dir, &["remote", "get-url", &remote_name]));
-        }
-        Ok(Some(report))
-    }
-
-    /// Copy media from outside the project into `media/` and relink it,
-    /// with one edit.
-    fn consolidate(&mut self) -> Result<Option<SyncReport>, String> {
-        let client = self.client()?;
-        let (_, document) = client
-            .get_document(false)
-            .map_err(|error| self.lost(error))?;
-        let catalog = self.shared.catalog();
-        let project = kerf_runtime::parse_document_with_catalog(&document, &catalog)
-            .map_err(|error| error.message)?;
-        let result = media::consolidate(&project, &self.directory, media::probe);
-        let report = SyncReport {
-            summary: result.summary(),
-            ..SyncReport::default()
-        };
-        if !result.relinks.is_empty() {
-            let script = result.script(&project);
-            let state = self.apply(&client, &script)?;
-            self.refresh(Some(&state), false);
-        }
-        Ok(Some(report))
-    }
-
-    /// Apply `script` on the current revision, trying again once when an
-    /// edit landed meanwhile (copying can take a while).
-    fn apply(&mut self, client: &RuntimeClient, script: &str) -> Result<StateSnapshot, String> {
-        let mut attempt = 0;
-        loop {
-            let revision = client
-                .get_state()
-                .map_err(|error| self.lost(error))?
-                .revision;
-            match client.apply_script_request("ui", &key(), script, revision) {
-                Err(error) if error.code == ErrorCode::RevisionConflict && attempt == 0 => {
-                    attempt += 1
-                }
-                result => return result.map_err(|error| self.lost(error)),
-            }
-        }
-    }
-
     /// Emit the `collab` status when it changed, or always when `force`.
     fn emit_status(&mut self, force: bool) {
         let dir = &self.directory;
@@ -761,19 +493,6 @@ impl Collab {
                 },
             );
             self.status = Some(status);
-        }
-    }
-
-    /// Show that an operation started, without asking git anything.
-    fn emit_busy(&mut self) {
-        if let Some(status) = &mut self.status {
-            status.busy = true;
-            emit(
-                &self.tx,
-                Event::Collab {
-                    status: status.clone(),
-                },
-            );
         }
     }
 }

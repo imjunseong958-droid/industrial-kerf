@@ -2,7 +2,6 @@
 //! kerfd runs, Kerf's tools served over MCP, termination signals, crash reports, the system
 //! keychain, the project launcher, the command registry and the catalog.
 
-use crate::event::{ViewFxDef, ViewParamDef};
 use crate::registry;
 use crate::tasks::{PresetCheck, ProjectInfo};
 use crate::{secrets, tasks, Command, SERVE_MCP};
@@ -210,11 +209,7 @@ pub fn preset_inspect(path: &Path, files: &[PathBuf]) -> Result<PresetCheck, Str
 
 // ---- command registry ----------------------------------------------------------
 
-pub use registry::{
-    CollabState as CommandCollabState, Context as CommandContext,
-    ProposalState as CommandProposalState, Selection as CommandSelection,
-    SourceRange as CommandSourceRange,
-};
+pub use registry::{Context as CommandContext, ProposalState as CommandProposalState};
 
 fn command_context(value: &Value) -> registry::Context {
     serde_json::from_value(value.clone()).unwrap_or_default()
@@ -240,12 +235,7 @@ pub fn commands_states_typed(
     registry::states_typed(context)
 }
 
-/// Resolve an engine command directly into a typed [`Command`] without a JSON round-trip.
-pub fn commands_resolve(id: &str, context: &Value, params: &Value) -> Result<Command, String> {
-    registry::run(id, &command_context(context), params)
-}
-
-/// Typed in-process version of [`commands_resolve`] taking [`CommandContext`] directly.
+/// The bridge command an engine command resolves to, in `context`, or why it does not run.
 pub fn commands_resolve_typed(
     id: &str,
     context: &CommandContext,
@@ -263,21 +253,4 @@ pub fn commands_run(invocation: &Value) -> Value {
         Ok(request) => json!({"request": request}),
         Err(error) => json!({"error": error}),
     }
-}
-
-/// Everything the catalog offers: picture effects and transitions, generators (`kind`
-/// `generator`, such as titles and solids) and sound effects (`domain` `audio`).
-pub fn fx_catalog_all() -> Vec<ViewFxDef> {
-    kerf_runtime::fx_catalog_all()
-}
-
-/// The properties a clip has by its track's type, which [`fx_catalog_all`] does not list:
-/// `video` and `audio`, as a timeline's `properties` carries them.
-pub fn clip_properties() -> BTreeMap<String, Vec<ViewParamDef>> {
-    kerf_runtime::clip_properties()
-}
-
-/// The built-in mask properties as `Catalog::mask_props()` defines them.
-pub fn mask_properties() -> Vec<ViewParamDef> {
-    kerf_runtime::mask_properties()
 }

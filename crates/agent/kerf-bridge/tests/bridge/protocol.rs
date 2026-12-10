@@ -1,9 +1,8 @@
 //! What the other suites leave out, through the editor's bridge and a real
 //! kerfd: the meter while a -23 dBFS tone plays and when the program ends,
-//! solo kept across a kerfd restart, keyframes kept through it, proposals
-//! waiting side by side and a revised version, a proposal previewed in place
-//! of the program, and titles placed by the generator insert op on a sequence
-//! whose frame rate was set while it was empty.
+//! keyframes kept across a kerfd restart, proposals
+//! waiting side by side and a revised version, and a proposal previewed in place
+//! of the program.
 //!
 //! Needs kerfd built beside this test (`cargo build -p kerfd --bin
 //! kerfd`) and FFmpeg; the tests that need media say so and pass without
@@ -307,15 +306,8 @@ fn loudest(reading: &Value, field: &str) -> f64 {
         .fold(f64::NEG_INFINITY, f64::max)
 }
 
-fn heard(readings: &[Value]) -> Vec<f64> {
-    readings[readings.len() / 2..]
-        .iter()
-        .map(|reading| loudest(reading, "peak"))
-        .collect()
-}
-
 #[test]
-fn the_meter_reads_a_tone_and_solo_holds_across_a_kerfd_restart() {
+fn the_meter_reads_a_tone_and_keys_hold_across_a_kerfd_restart() {
     let Some(project) = tone_project("meter") else {
         return;
     };
@@ -366,13 +358,16 @@ fn the_meter_reads_a_tone_and_solo_holds_across_a_kerfd_restart() {
     });
     editor.send(json!({"type": "pause"}));
 
-    // Keys as the Inspector writes them: frames from the clip's start.
-    editor.send(
-        json!({"type": "edit", "revision": opened["revision"], "ops": [{
-        "op": "set", "clip": "c1", "props": {"opacity": {"keys": [
-            {"at": 0, "value": 1.0, "interp": "linear"},
-            {"at": 24, "value": 0.25, "interp": "ease"}]}}}]}),
-    );
+    // Keys set on the project by another client of kerfd: frames from the clip's start.
+    RuntimeClient::new(&project.0)
+        .unwrap()
+        .apply_script_request(
+            "ui",
+            "keys",
+            "set c1 opacity={0f:1 24f:0.25:ease}",
+            opened["revision"].as_u64().unwrap(),
+        )
+        .unwrap();
     let keyed = editor.state("the keys", |snapshot| {
         snapshot["revision"].as_u64() > opened["revision"].as_u64()
     });
@@ -382,16 +377,7 @@ fn the_meter_reads_a_tone_and_solo_holds_across_a_kerfd_restart() {
     ]);
     assert_eq!(clip(&keyed, "c1")["props"]["opacity"], keys);
 
-    // Solo the silent track: nothing is heard.
-    editor.send(json!({"type": "solo", "tracks": ["A2"]}));
-    let (readings, _) = editor.play(1.5);
-    assert!(
-        heard(&readings).iter().all(|peak| *peak < -90.0),
-        "{readings:?}"
-    );
-
-    // kerfd goes away and comes back: the bridge keeps the solo, and the
-    // keys come back from the project kerfd wrote.
+    // kerfd goes away and comes back: the keys come back from the project kerfd wrote.
     drop(daemon);
     editor.expect("kerfd gone", |event| {
         event["type"] == "connection" && event["status"] == "disconnected"
@@ -407,24 +393,6 @@ fn the_meter_reads_a_tone_and_solo_holds_across_a_kerfd_restart() {
     assert!(fs::read_to_string(project.0.join("project.kerf"))
         .unwrap()
         .contains("set opacity={0f:1 24f:0.25:ease}"));
-    let (readings, _) = editor.play(1.5);
-    assert!(
-        heard(&readings).iter().all(|peak| *peak < -90.0),
-        "{readings:?}"
-    );
-    // The editor sends the solo again on reconnecting; hearing all again.
-    editor.send(json!({"type": "solo", "tracks": ["A2"]}));
-    let (readings, _) = editor.play(1.5);
-    assert!(
-        heard(&readings).iter().all(|peak| *peak < -90.0),
-        "{readings:?}"
-    );
-    editor.send(json!({"type": "solo", "tracks": []}));
-    let (readings, _) = editor.play(1.5);
-    assert!(
-        heard(&readings).iter().all(|peak| *peak > -25.0),
-        "{readings:?}"
-    );
     drop(editor);
     drop(daemon);
 }
@@ -1256,9 +1224,9 @@ fn rendered_preview(event: &Value, proposal: &str) -> bool {
 
 /// A proposal previewed live and the other previews take the viewer from each other, and
 /// what was taken says nothing more once it is: the rendered previews sent before it (wherever
-/// they had got to) say nothing at all, which would take the editor's preview from it; the
-/// neural preview goes off; a rendered preview or a stop sent after it ends it; and a leave or
-/// the neural preview sent before it has started keeps it from starting.
+/// they had got to) say nothing at all, which would take the editor's preview from it;
+/// a rendered preview or a stop sent after it ends it; and a leave
+/// sent before it has started keeps it from starting.
 #[test]
 fn a_live_preview_and_the_other_previews_take_the_viewer_from_each_other() {
     let Some(project) = tone_project("takes") else {
@@ -1319,28 +1287,10 @@ fn a_live_preview_and_the_other_previews_take_the_viewer_from_each_other() {
     editor.send(json!({"type": "preview_stop"}));
     editor.ended(&id);
 
-    // The neural preview goes off as a proposal is previewed live.
-    editor.forget("neural_preview");
-    editor.send(json!({"type": "neural_preview", "enabled": true}));
-    editor.send(json!({"type": "preview_live", "proposalId": id}));
-    editor.live(&id, "proposed");
-    let neural = editor.gather(1.0, |event| event["type"] == "neural_preview");
-    assert!(
-        neural
-            .last()
-            .is_some_and(|event| event["active"] == false && event["status"] == "off"),
-        "{neural:?}"
-    );
-    editor.send(json!({"type": "preview_exit"}));
-    editor.expect("the preview left", |event| {
-        event["type"] == "preview" && event["status"] == "exited"
-    });
-
-    // Left, or the neural preview asked for, straight after it was asked for: it never starts.
+    // Left straight after it was asked for: it never starts.
     for leave in [
         json!({"type": "preview_exit"}),
         json!({"type": "preview_stop"}),
-        json!({"type": "neural_preview", "enabled": true}),
         json!({"type": "preview_live"}),
     ] {
         editor.forget("preview");
@@ -1350,7 +1300,6 @@ fn a_live_preview_and_the_other_previews_take_the_viewer_from_each_other() {
             event["type"] == "preview" && !event["side"].is_null()
         });
         assert!(live.is_empty(), "{leave}: {live:?}");
-        editor.send(json!({"type": "neural_preview", "enabled": false}));
     }
 }
 
@@ -1403,138 +1352,6 @@ fn a_stop_or_exit_sent_straight_after_a_preview_keeps_it_from_showing() {
             "round {round}: {stop} sent {wait} ms after the preview left {after:?}"
         );
     }
-}
-
-fn track<'a>(snapshot: &'a Value, id: &str) -> &'a Value {
-    snapshot["timeline"]["tracks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|track| track["id"] == id)
-        .unwrap_or_else(|| panic!("no track {id}: {}", snapshot["document"]))
-}
-
-fn edit(editor: &mut Editor, snapshot: &Value, ops: Value, what: &str) -> Value {
-    editor.send(json!({"type": "edit", "revision": snapshot["revision"], "ops": ops}));
-    editor.state(what, |next| {
-        next["revision"].as_u64() > snapshot["revision"].as_u64()
-    })
-}
-
-#[test]
-fn titles_go_in_as_generators_on_a_sequence_whose_rate_was_set_while_empty() {
-    let project = Project::new("titles");
-    let mut editor = Editor::open(&project.0);
-    ready(&mut editor);
-    let empty = editor.state("the empty project", |_| true);
-    assert_eq!(empty["timeline"]["fps"], 30.0);
-
-    // While nothing is in it, the sequence takes a new rate, size and name.
-    let spot = edit(
-        &mut editor,
-        &empty,
-        json!([{"op": "set-sequence", "rate": {"num": 25, "den": 1},
-                "width": 640, "height": 360, "name": "Spot"}]),
-        "25 fps",
-    );
-    assert_eq!(spot["timeline"]["fps"], 25.0);
-    assert_eq!(spot["timeline"]["sequences"][0]["name"], "Spot");
-    assert!(spot["document"]
-        .as_str()
-        .unwrap()
-        .contains("sequence s1 name=\"Spot\" rate=25 size=640x360"));
-    let ntsc = edit(
-        &mut editor,
-        &spot,
-        json!([{"op": "set-sequence", "rate": "29.97"}]),
-        "29.97",
-    );
-    assert!((ntsc["timeline"]["fps"].as_f64().unwrap() - 30_000.0 / 1001.0).abs() < 1e-9);
-    let spot = edit(
-        &mut editor,
-        &ntsc,
-        json!([{"op": "set-sequence", "rate": 25}]),
-        "25 again",
-    );
-
-    // A title as the Titles browser adds it: a new track, and the
-    // generator over what is there, in one edit.
-    let titled = edit(
-        &mut editor,
-        &spot,
-        json!([
-            {"op": "add-track", "kind": "video", "id": "V2"},
-            {"op": "insert", "generator": {"fx": "title", "params": {"text": "Atlas Coffee", "size": 0.2}},
-             "at": 0, "frames": 50, "tracks": ["V2"], "mode": "overwrite"}
-        ]),
-        "the title",
-    );
-    let clips = track(&titled, "V2")["clips"].as_array().unwrap().clone();
-    assert_eq!(clips.len(), 1);
-    assert_eq!(clips[0]["durationFrames"], 50);
-    let document = titled["document"].as_str().unwrap();
-    assert!(
-        document.contains("gen=title@1") && document.contains("text=\"Atlas Coffee\""),
-        "{document}"
-    );
-    // A solid inserted before it ripples it along.
-    let solid = edit(
-        &mut editor,
-        &titled,
-        json!([{"op": "insert", "generator": {"fx": "solid", "params": {"color": "#ff0000"}},
-                "at": 0, "frames": 25, "tracks": ["V2"]}]),
-        "the solid",
-    );
-    let starts: Vec<&Value> = track(&solid, "V2")["clips"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|clip| &clip["startFrame"])
-        .collect();
-    assert_eq!(starts, [&json!(0), &json!(25)]);
-    assert!((solid["duration"].as_f64().unwrap() - 3.0).abs() < 1e-9);
-
-    // Refused: an effect as a generator, and a rate once there are clips.
-    editor.send(json!({"type": "edit", "revision": solid["revision"], "ops": [
-        {"op": "insert", "generator": {"fx": "kernel.fx"}, "at": 0, "frames": 25, "tracks": ["V2"]}]}));
-    let refused = editor.expect("an effect refused", |event| event["type"] == "error");
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .contains("not a generator"),
-        "{refused}"
-    );
-    editor.send(
-        json!({"type": "edit", "revision": solid["revision"], "ops": [
-        {"op": "set-sequence", "rate": 30}]}),
-    );
-    let refused = editor.expect("the rate refused", |event| event["type"] == "error");
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .ends_with(kerf_runtime::RATE_NEEDS_EMPTY),
-        "{refused}"
-    );
-
-    // Playback draws them: the solid red, then the title's white text.
-    let (red, width, height) = editor.frame_at(0.5);
-    assert_eq!((width, height), (640, 360));
-    assert!(red
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .step_by(97)
-        .all(|pixel| pixel[0] > 200 && pixel[1] < 40 && pixel[2] < 40));
-    let (text, _, _) = editor.frame_at(2.0);
-    let lit = text
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|pixel| pixel[..3].iter().all(|value| *value > 200))
-        .count();
-    assert!(lit > 0 && lit < text.len() / 16, "{lit}");
 }
 
 /// Half a second of 320x180 at 24 frames a second whose brightness says which frame it is:
@@ -1612,214 +1429,4 @@ fn an_effects_preview_is_of_the_frame_of_the_media_the_program_shows() {
             "on frame {frame} of the sequence, {light} light"
         );
     }
-}
-
-#[test]
-fn select_sequence_switches_active_timeline_over_kerfd() {
-    let project = Project::new("multiseq");
-    fs::write(
-        project.0.join("project.kerf"),
-        "kerf 1\nproject name=\"MultiSeq\"\n\
-         sequence s1 name=\"Main\" rate=24 size=1920x1080 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c1 gen=solid@1 at=0f dur=48f\n\
-         sequence s2 name=\"Vertical\" rate=30 size=1080x1920 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip c2 gen=solid@1 at=0f dur=90f\n",
-    )
-    .unwrap();
-    let mut editor = Editor::open(&project.0);
-    ready(&mut editor);
-    let initial = editor.state("first sequence s1", |snapshot| {
-        snapshot["timeline"]["sequence"] == "s1"
-    });
-    assert_eq!(initial["timeline"]["width"], 1920);
-    assert_eq!(
-        initial["timeline"]["sequences"].as_array().unwrap().len(),
-        2
-    );
-
-    // Switch active sequence to s2 over live kerfd.
-    editor.send(json!({"type": "select_sequence", "sequence": "s2"}));
-    let s2 = editor.state("second sequence s2", |snapshot| {
-        snapshot["timeline"]["sequence"] == "s2"
-    });
-    assert_eq!(s2["timeline"]["width"], 1080);
-    assert_eq!(s2["timeline"]["height"], 1920);
-    assert_eq!(s2["timeline"]["tracks"][0]["clips"][0]["id"], "c2");
-
-    // Subsequent edits while s2 is active stay projected on s2.
-    editor.send(json!({
-        "type": "edit",
-        "ops": [{"op": "set", "clip": "c2", "name": "Reel Intro"}],
-        "revision": s2["revision"]
-    }));
-    let edited = editor.state("edited clip stays on s2", |snapshot| {
-        snapshot["timeline"]["sequence"] == "s2"
-            && snapshot["timeline"]["tracks"][0]["clips"][0]["name"] == "Reel Intro"
-    });
-    assert_eq!(edited["timeline"]["width"], 1080);
-}
-
-/// A sheet bound to two joints under no node, `bottom` and `top`, as `cage.gltf` in `folder`
-/// with its bytes beside it. It is 0.5 across and 1 up, and each joint is at the left end of
-/// the edge that hangs on it.
-fn caged(folder: &Path) {
-    fn floats(values: &[f32]) -> Vec<u8> {
-        values
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect()
-    }
-    // Where the corners are, the joint each hangs on, how much of it, each joint's way back
-    // from where it is at rest, and the triangles.
-    let mut bytes = floats(&[0.0, -0.5, 0.0, 0.5, -0.5, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 0.0]);
-    bytes.extend([0u8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
-    bytes.extend(floats(&[1.0, 0.0, 0.0, 0.0].repeat(4)));
-    bytes.extend(floats(&[
-        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 0.0,
-        1.0, // bottom
-        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -0.5, 0.0,
-        1.0, // top
-    ]));
-    bytes.extend(
-        [0u16, 1, 3, 0, 3, 2]
-            .iter()
-            .flat_map(|index| index.to_le_bytes()),
-    );
-    fs::create_dir_all(folder).unwrap();
-    fs::write(folder.join("cage.bin"), &bytes).unwrap();
-    let gltf = json!({
-        "asset": {"version": "2.0"},
-        "scene": 0,
-        "scenes": [{"nodes": [0, 1, 2]}],
-        "nodes": [
-            {"mesh": 0, "skin": 0},
-            {"name": "bottom", "translation": [0.0, -0.5, 0.0]},
-            {"name": "top", "translation": [0.0, 0.5, 0.0]},
-        ],
-        "skins": [{"joints": [1, 2], "inverseBindMatrices": 3}],
-        "meshes": [{"primitives": [{
-            "attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2},
-            "indices": 4,
-        }]}],
-        "buffers": [{"uri": "cage.bin", "byteLength": bytes.len()}],
-        "bufferViews": [
-            {"buffer": 0, "byteOffset": 0, "byteLength": 48},
-            {"buffer": 0, "byteOffset": 48, "byteLength": 16},
-            {"buffer": 0, "byteOffset": 64, "byteLength": 64},
-            {"buffer": 0, "byteOffset": 128, "byteLength": 128},
-            {"buffer": 0, "byteOffset": 256, "byteLength": 12},
-        ],
-        "accessors": [
-            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
-            {"bufferView": 1, "componentType": 5121, "count": 4, "type": "VEC4"},
-            {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC4"},
-            {"bufferView": 3, "componentType": 5126, "count": 2, "type": "MAT4"},
-            {"bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR"},
-        ],
-    });
-    fs::write(folder.join("cage.gltf"), gltf.to_string()).unwrap();
-}
-
-/// The cage of a skinned mesh clip is asked for where its `handles` have it: each joint of its
-/// file's skin, as the document poses it at that revision; none for a mesh with no skin, and
-/// for a clip there is none of.
-#[test]
-fn a_skinned_mesh_s_handles_are_answered_as_the_document_poses_them() {
-    let project = Project::new("cagehandles");
-    caged(&project.0.join("assets"));
-    fs::write(
-        project.0.join("project.kerf"),
-        "kerf 1\nproject name=\"Cage\"\n\
-         sequence s1 rate=24 size=320x180 audio=48000\n\
-         \x20 track V1 video\n\
-         \x20   clip cage gen=mesh@1 at=0f dur=48f\n\
-         \x20     set file=\"assets/cage.gltf\" height=0.5 handles=\"1:0.1,-0.05,0\"\n\
-         \x20 track V2 video\n\
-         \x20   clip box gen=mesh@1 at=0f dur=48f\n\
-         \x20     set kind=box width=0.2 height=0.2 length=0.2\n",
-    )
-    .unwrap();
-    let mut editor = Editor::open(&project.0);
-    ready(&mut editor);
-    let opened = editor.state("the project", |snapshot| {
-        snapshot["document"].as_str().unwrap_or("").contains("cage")
-    });
-    // A time before the program is refused, as a seek to one is.
-    assert!(!crate::send(
-        &mut editor.bridge,
-        &json!({"type": "mesh_handles", "clip": "cage", "at": -1.0})
-    ));
-    let asked = |editor: &mut Editor, clip: &str, revision: &Value| {
-        editor
-            .send(json!({"type": "mesh_handles", "clip": clip, "at": 0.25, "revision": revision}));
-        let answer = editor.expect("the handles", |event| {
-            event["type"] == "mesh_handles"
-                && event["clip"] == clip
-                && &event["revision"] == revision
-        });
-        // The question comes back with its answer.
-        assert_eq!(answer["at"], 0.25, "{answer}");
-        answer["handles"].as_array().expect("handles").clone()
-    };
-    let near = |told: &Value, at: [f64; 3]| {
-        (0..3).all(|axis| (told[axis].as_f64().unwrap() - at[axis]).abs() < 1e-9)
-    };
-    // The sheet is 0.5 by 1 about its middle and half the frame tall: its left edge is an
-    // eighth of a frame height left of the frame's middle, and its joints a quarter below
-    // and above. Joint 1 is where its entry takes it from there: 0.1 right and 0.05 up.
-    let handles = asked(&mut editor, "cage", &opened["revision"]);
-    assert_eq!(handles.len(), 2, "{handles:?}");
-    assert_eq!(
-        (&handles[0]["index"], &handles[0]["name"]),
-        (&json!(0), &json!("bottom"))
-    );
-    assert_eq!(
-        (&handles[1]["index"], &handles[1]["name"]),
-        (&json!(1), &json!("top"))
-    );
-    assert!(
-        near(&handles[0]["world"], [-0.125, 0.25, 0.0]),
-        "{handles:?}"
-    );
-    assert!(
-        near(&handles[1]["world"], [-0.025, -0.3, 0.0]),
-        "{handles:?}"
-    );
-    // At `scale=1`, unturned, one more of `dx`, `dy`, `dz` is a frame height right, down, away.
-    for handle in &handles {
-        for (axis, way) in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-            .into_iter()
-            .enumerate()
-        {
-            assert!(near(&handle["axes"][axis], way), "{handle}");
-        }
-    }
-    // A mesh that is of no file has no skin, and a clip there is none of has nothing.
-    assert!(asked(&mut editor, "box", &opened["revision"]).is_empty());
-    assert!(asked(&mut editor, "nothing", &opened["revision"]).is_empty());
-
-    // The document moved on: the answer for its new revision is of its new handles.
-    editor.send(json!({
-        "type": "edit",
-        "ops": [{"op": "set", "clip": "cage",
-                 "props": {"handles": "1:0.1,-0.05,0 bottom:0,0,0.2"}}],
-        "revision": opened["revision"]
-    }));
-    let edited = editor.state("the handles written", |snapshot| {
-        snapshot["document"]
-            .as_str()
-            .unwrap_or("")
-            .contains("bottom:0,0,0.2")
-    });
-    let handles = asked(&mut editor, "cage", &edited["revision"]);
-    assert!(
-        near(&handles[0]["world"], [-0.125, 0.25, 0.2]),
-        "{handles:?}"
-    );
-    assert!(
-        near(&handles[1]["world"], [-0.025, -0.3, 0.0]),
-        "{handles:?}"
-    );
 }

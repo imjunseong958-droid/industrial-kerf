@@ -22,7 +22,6 @@ use gpui::{
     anchored, deferred, div, point, prelude::*, px, Anchor, AnimationExt, AnyElement, App, Context,
     Edges, ElementId, Focusable, Rgba, Window,
 };
-use kerf_bridge::event::CheckSummary;
 
 /// The most the composer's text grows to before it scrolls, in points.
 pub const COMPOSER_MOST: f32 = 110.0;
@@ -33,31 +32,6 @@ pub use editor_ui::theme::layout::COMPOSER_FOLDER_MOST as FOLDER_CHIP_MOST;
 /// The room over the composer a flight leaves from, and how far above the
 /// composer's top it starts.
 pub use editor_ui::theme::layout::{OVER_COMPOSER, OVER_COMPOSER_RISE};
-
-/// What a finished check's summary (`check {status: "done", summary:
-/// {rows}}`) offers to ask: "Fix the true peak" for each failing row with a
-/// name, with its timecode where it has one ("Fix the true peak at
-/// 00:00:04:12"): the words shown, and the request they fill the composer
-/// with. A time that is not finite is none, as JSON's `null`.
-pub fn check_suggestions(summary: &CheckSummary, fps: f64) -> Vec<(String, String)> {
-    summary
-        .rows
-        .iter()
-        .filter(|row| !row.passed)
-        .filter_map(|row| {
-            let name = row.name.trim();
-            let mut chars = name.chars();
-            let first = chars.next()?;
-            let lowered: String = first.to_lowercase().chain(chars).collect();
-            let label = format!("Fix the {lowered}");
-            let request = match row.at.filter(|at| at.is_finite()) {
-                Some(at) => format!("{label} at {}", model::timecode(at, fps)),
-                None => label.clone(),
-            };
-            Some((label, request))
-        })
-        .collect()
-}
 
 /// Where what comes from the conversation with no tile of its own leaves
 /// from, over a composer laid out at `composer`: a poster's room,
@@ -179,15 +153,14 @@ impl ChatView {
         let model = session.prefs.model().to_owned();
         let permissions = session.prefs.permissions;
         let context = session.state.context_shown().cloned();
-        // What to ask next: Kerf's next steps, then what the last check found
-        // failing; each fills the composer to be changed before it is sent.
-        let mut next: Vec<(String, String)> = session
+        // What to ask next: Kerf's next steps; each fills the composer to be
+        // changed before it is sent.
+        let next: Vec<(String, String)> = session
             .state
             .next_steps
             .iter()
             .map(|step| (step.label.clone(), step.request.clone()))
             .collect();
-        next.extend(self.fixes.iter().cloned());
         // With the stamp taken off (and a picture to stamp), its chip says so
         // with the live time, struck through; pressed, the time goes again.
         let unstamped = (!session.prefs.send_playhead && session.picture_open != Some(false))
