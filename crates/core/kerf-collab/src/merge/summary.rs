@@ -184,6 +184,7 @@ fn sequence_changes(before: &Sequence, after: &Sequence) -> Vec<String> {
     );
     differs(&mut fields, "color", &before.color, &after.color);
     differs(&mut fields, "start", &before.start, &after.start);
+    differs(&mut fields, "metres", &before.metres, &after.metres);
     fields
 }
 

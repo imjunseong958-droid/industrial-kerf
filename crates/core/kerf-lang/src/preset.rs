@@ -936,6 +936,7 @@ pub fn instantiate_with_ids(
                     sample_rate: Some(sequence.sample_rate),
                     color: Some(sequence.color),
                     start: Some((sequence.start, sequence.drop_frame)),
+                    metres: Some(sequence.metres),
                 },
             });
         } else {

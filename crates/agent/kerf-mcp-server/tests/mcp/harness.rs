@@ -12850,6 +12850,74 @@ fn a_tool_never_writes_its_output_through_a_second_name_of_a_kept_file() {
 /// packer makes of the same options, its policy in every frame and its holdout held to. It refuses what the command
 /// refuses, and a file where a `.kpb` bundle may not be written: outside the project, hidden,
 /// over a file of its media, or over a file that is not a `.kpb2` file.
+/// A render model's server the person has set up is told to an agent that looks at the models:
+/// by its provider's name, beside the models a `generate` line names and never among them,
+/// with nothing asked of the server and neither its key nor its address said.
+#[test]
+fn a_render_models_server_is_listed_beside_the_models_a_line_names() {
+    if !crate::alone("harness::a_render_models_server_is_listed_beside_the_models_a_line_names") {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=32x18 audio=48000\n",
+    )
+    .unwrap();
+    let file = dir.path().join("generation.json");
+    let shot = json!({"run": ["true", "{request}", "{out}"], "takes": {"about": "a shot", "size": [160, 90], "rate": 12}});
+    // A server no one listens at: listing it asks it nothing.
+    let studio = json!({"url": "http://127.0.0.1:9/studio-address", "protocol": "posterior-v2"});
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+    let looked = |providers: Value| {
+        std::fs::write(&file, json!({"providers": providers}).to_string()).unwrap();
+        kerf_generate::Generator::use_file(&file);
+        (
+            ok(
+                &router,
+                "observe",
+                json!({"op": "state", "include": ["models"]}),
+            ),
+            ok(&router, "look", json!({})),
+        )
+    };
+    kerf_generate::give_key("studio", Some("sk-studio-secret"));
+
+    let (plain_state, plain_overview) = looked(json!({"shot": shot}));
+    assert_eq!(plain_state["models"][0]["name"], "shot", "{plain_state}");
+    for plain in [&plain_state, &plain_overview] {
+        assert!(plain.get("renderModels").is_none(), "{plain}");
+    }
+
+    let (state, overview) = looked(json!({"shot": shot, "studio": studio}));
+    let listed = json!([{
+        "provider": "studio",
+        "protocol": "posterior-v2",
+        "renderModel": true,
+        "use": "produce op=export_kpb with kpb2.live (help: \"produce.kpb2\")",
+    }]);
+    for (with, plain) in [(&state, &plain_state), (&overview, &plain_overview)] {
+        assert_eq!(with["renderModels"], listed, "{with}");
+        // What was there is there as it was, to the byte.
+        assert_eq!(
+            with["models"].to_string(),
+            plain["models"].to_string(),
+            "{with}"
+        );
+        let said = with.to_string();
+        assert!(!said.contains("sk-studio-secret"), "{said}");
+        assert!(!said.contains("studio-address"), "{said}");
+    }
+
+    // A render model's server alone: no model a line names, and the server still told.
+    let (state, overview) = looked(json!({"studio": studio}));
+    assert_eq!(state["models"], json!([]), "{state}");
+    assert_eq!(state["renderModels"], listed, "{state}");
+    assert!(overview.get("models").is_none(), "{overview}");
+    assert_eq!(overview["renderModels"], listed, "{overview}");
+}
+
 #[test]
 fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
     use kerf_engine::render::kpb2::{pack, parse_holdout, PackOptions, PacketOptions};

@@ -716,6 +716,7 @@ enum Part {
         sample_rate: u32,
         color: kerf_model::ColorSpace,
         start: Time,
+        metres: Option<f64>,
         /// Its 4D world, each clip named as the edited project names it.
         world: Option<kerf_model::World>,
     },
@@ -779,6 +780,7 @@ fn parts(project: &Project, names: &Names) -> Parts {
                 sample_rate: sequence.sample_rate,
                 color: sequence.color,
                 start: sequence.start,
+                metres: sequence.metres,
                 world: sequence.world.clone().map(|mut world| {
                     world.ids_mut().for_each(|id| *id = names.now(id));
                     world

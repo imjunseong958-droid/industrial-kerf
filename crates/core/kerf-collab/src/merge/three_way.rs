@@ -201,6 +201,13 @@ pub(super) fn merge_sequence(
             clashes,
         ),
         start: pick("start", &base.start, &ours.start, &theirs.start, clashes),
+        metres: pick(
+            "metres",
+            &base.metres,
+            &ours.metres,
+            &theirs.metres,
+            clashes,
+        ),
         // Buses merge as one, since what one feeds depends on the others.
         buses: pick("buses", &base.buses, &ours.buses, &theirs.buses, clashes),
         // A world merges entry by entry once the clips are merged, which it must agree with

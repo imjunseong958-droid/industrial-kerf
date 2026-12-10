@@ -1901,6 +1901,7 @@ pub(crate) fn single_video_project(video_path: &Path) -> Result<Project> {
         sample_rate: 48_000,
         color: ColorSpace::Rec709,
         start: Time::ZERO,
+        metres: None,
         buses: Vec::new(),
         tracks: vec![track],
         markers: Vec::new(),

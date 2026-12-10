@@ -12,9 +12,10 @@
 //! tensor is the engine's `f32` bit for bit and an `f16`
 //! one its nearest half, as the catalog's dtype has it; nothing is clamped, encoded for a
 //! display or rescaled. The engine's world is in frame heights (`x` right, `y` down, `z` away);
-//! the catalog's is in metres, so each length is multiplied by
-//! [`PacketOptions::metres_per_frame_height`], 1 unless asked: a document says nothing of how
-//! large a frame height is. Where there is no surface, `depth` is `+inf` and every other float
+//! the catalog's is in metres, so each length is multiplied by how many metres a frame height
+//! is ([`Packets::metres_per_frame_height`]): what is asked
+//! ([`PacketOptions::metres_per_frame_height`]), else what the document's sequence says
+//! (`metres=` on its line), else 1. Where there is no surface, `depth` is `+inf` and every other float
 //! of the surface (its places, normal and motion) is NaN; a place at rest a mesh has none of is
 //! NaN too. `entity_id` is 0 there.
 //!
@@ -56,8 +57,9 @@ pub struct PacketOptions {
     pub scale: f64,
     /// What every frame asks of the model.
     pub policy: PosteriorPolicy,
-    /// How many metres a frame height is, for every length the catalog says in metres.
-    pub metres_per_frame_height: f64,
+    /// How many metres a frame height is, for every length the catalog says in metres; what
+    /// the sequence says when none, and 1 where it says nothing.
+    pub metres_per_frame_height: Option<f64>,
     /// Where the surfaces are measured: on the GPU where there is one ([`Accel::Settled`]), or
     /// on the CPU ([`Accel::Never`]). The picture is the CPU's either way.
     pub accel: Accel,
@@ -69,7 +71,7 @@ impl Default for PacketOptions {
             sequence: None,
             scale: 1.0,
             policy: PosteriorPolicy::default(),
-            metres_per_frame_height: 1.0,
+            metres_per_frame_height: None,
             accel: Accel::Settled,
         }
     }
@@ -83,6 +85,8 @@ pub struct Packets {
     /// Every mesh of the sequence, by its clip's id, as an `inst_id` ([`inst_ids`]).
     inst: HashMap<String, InstId>,
     options: PacketOptions,
+    /// How many metres a frame height is ([`Packets::metres_per_frame_height`]).
+    metres: f64,
     /// The frame sent last, and its shot.
     last: Option<(i64, String)>,
 }
@@ -136,9 +140,6 @@ impl Packets {
                 options.scale
             ));
         }
-        if !(options.metres_per_frame_height.is_finite() && options.metres_per_frame_height > 0.0) {
-            return Err("a frame height is a number of metres above 0".to_owned());
-        }
         let sequence = match options.sequence.as_deref() {
             Some(id) => project
                 .sequence(id)
@@ -149,6 +150,12 @@ impl Packets {
                 .ok_or("the project has no sequence")?,
         }
         .clone();
+        let metres = options
+            .metres_per_frame_height
+            .unwrap_or_else(|| sequence.metres_per_frame_height());
+        if !(metres.is_finite() && metres > 0.0) {
+            return Err("a frame height is a number of metres above 0".to_owned());
+        }
         let compositor = Compositor::new(
             project,
             catalog,
@@ -172,8 +179,15 @@ impl Packets {
             sequence,
             inst,
             options: options.clone(),
+            metres,
             last: None,
         })
+    }
+
+    /// How many metres a frame height is in every length these packets say: what was asked,
+    /// else what the sequence says, else 1.
+    pub fn metres_per_frame_height(&self) -> f64 {
+        self.metres
     }
 
     /// The width and height of every frame's tensors.
@@ -252,7 +266,7 @@ impl Packets {
     /// The tensors of Stream B the visibility buffer gives, `[1, H, W, C]`.
     fn geometry(&self, seen: &Seen) -> Vec<PacketTensor> {
         let size = self.size();
-        let metres = self.options.metres_per_frame_height as f32;
+        let metres = self.metres as f32;
         let pixels = seen.pixels();
         let (mut depth, mut world, mut canonical, mut normals, mut motion, mut ids) = (
             Vec::with_capacity(pixels),
@@ -297,7 +311,7 @@ impl Packets {
     /// Stream C of the frame `seen` is of, sent after the one this sent last.
     fn stream_c(&mut self, seen: &Seen) -> StreamC {
         let [width, height] = self.size();
-        let metres = self.options.metres_per_frame_height;
+        let metres = self.metres;
         let camera = &seen.scene.camera;
         let focal = camera.focal_norm * f64::from(height);
         let rotation = Quat::from_basis(camera.right, camera.down, camera.forward);
@@ -932,7 +946,7 @@ fn write_pack(
             "frames": [range.start, range.end],
             "rate": [packets.sequence.rate.num(), packets.sequence.rate.den()],
             "scale": options.packets.scale,
-            "metres_per_frame_height": options.packets.metres_per_frame_height,
+            "metres_per_frame_height": packets.metres_per_frame_height(),
             "pixels": "a pixel (x, y) is the square from x to x + 1 and y to y + 1. Stream A is the pixel's light. Stream B is of one point: of the pixel's four subsamples (at x + 0.25 or x + 0.75, y + 0.25 or y + 0.75) the one the visibility buffer chose, which a mesh covers; world_xyz is that point, depth its distance along the camera's forward axis. Unprojecting depth through the pixel's centre (x + 0.5, y + 0.5) misses the point by up to about 0.35 of a pixel; which subsample it is, the catalog has no tensor for",
             "sh_basis": "[1, y, z, x, xy, yz, 3z^2 - 1, xz, x^2 - y^2] of the world way the light comes from",
             "entities": packets.entities(),

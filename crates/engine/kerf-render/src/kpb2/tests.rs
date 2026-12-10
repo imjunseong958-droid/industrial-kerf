@@ -11,9 +11,14 @@ fn scene(more: &str) -> Project {
 
 /// [`scene`], with the tracks of `first` before all of its own.
 fn scene_after(first: &str, more: &str) -> Project {
+    scene_saying("", first, more)
+}
+
+/// [`scene_after`], with `keys` more on its sequence's line.
+fn scene_saying(keys: &str, first: &str, more: &str) -> Project {
     let text = format!(
         concat!(
-            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000{}\n",
             "{}",
             "  track V1 video\n    clip room gen=mesh@1 at=0f dur=6f role=shell\n",
             "      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
@@ -29,7 +34,7 @@ fn scene_after(first: &str, more: &str) -> Project {
             "      set x={{3f:0.02 5f:0.06}} pan={{3f:2 5f:6}} tilt=-4 fov=50\n",
             "{}"
         ),
-        first, more
+        keys, first, more
     );
     kerf_lang::parse_document(&text, Catalog::builtin())
         .unwrap_or_else(|errors| panic!("{errors:?}"))
@@ -180,6 +185,52 @@ fn a_packed_frame_holds_the_numbers_the_engine_computed() {
 }
 
 /// The entities of a packed file: each clip's `inst_id`.
+#[test]
+fn a_length_is_in_the_metres_the_document_says_unless_another_is_asked() {
+    let one_frame = |metres: Option<f64>| PackOptions {
+        packets: PacketOptions {
+            accel: Accel::Never,
+            metres_per_frame_height: metres,
+            ..PacketOptions::default()
+        },
+        frames: Some(0..1),
+        holdout: None,
+    };
+    // The camera's place, the depth of each pixel, and what the file says a frame height is.
+    let lengths = |project: &Project, metres: Option<f64>| {
+        let (bytes, _) = packed(project, &one_frame(metres));
+        let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+        let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
+        (
+            manifest.stream_c[0].camera.world_from_camera.translation_m,
+            slice(&file, "depth", 0).to_vec(),
+            manifest.extra["kerf"]["metres_per_frame_height"].clone(),
+        )
+    };
+    let unsaid = scene("");
+    let said = scene_saying(" metres=2", "", "");
+    let (eye, depth, metres) = lengths(&unsaid, None);
+    assert_eq!(metres, 1.0);
+    assert!(eye.iter().any(|place| *place != 0.0));
+
+    // Twice a length is the same bits with one more in the exponent, so the document's 2 is
+    // told apart from an asked 2 by nothing.
+    let (said_eye, said_depth, said_metres) = lengths(&said, None);
+    assert_eq!(said_metres, 2.0);
+    assert_eq!(said_eye, eye.map(|place| place * 2.0));
+    assert_ne!(said_depth, depth);
+    assert_eq!(
+        (said_eye, said_depth, said_metres),
+        lengths(&unsaid, Some(2.0))
+    );
+
+    // What is asked is what is told, whatever the document says.
+    assert_eq!(lengths(&said, Some(1.0)), (eye, depth, metres));
+    let (asked_eye, _, asked_metres) = lengths(&said, Some(4.0));
+    assert_eq!(asked_metres, 4.0);
+    assert_eq!(asked_eye, eye.map(|place| place * 4.0));
+}
+
 fn inst_ids_of(file: &[u8]) -> Vec<(String, u64)> {
     let file = Container::parse(file, Kind::File).expect("a .kpb2 file");
     let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
