@@ -784,6 +784,12 @@ mod posterior_v2 {
     /// A training file of three 4×2 frames whose frame 1 is held out, observed from frames 0
     /// and 2 as `source` says, with the pixel at index 6 of frame 1 hidden.
     fn holdout_file(source: &[i32], anchors: Vec<u32>) -> Vec<u8> {
+        holdout_file_saying(source, anchors, Some(kpb2::HOLDOUT_OBSERVATION_VERSION))
+    }
+
+    /// [`holdout_file`], its observations of `version`, or of none said, as a file written
+    /// before a holdout said what its observations are.
+    fn holdout_file_saying(source: &[i32], anchors: Vec<u32>, version: Option<u32>) -> Vec<u8> {
         let mut mask = vec![255u8; 3 * 8];
         mask[8 + 6] = 0;
         let manifest = Kpb2Manifest {
@@ -803,6 +809,7 @@ mod posterior_v2 {
                     seed: 7,
                     mask_tensor: Some("exposure_mask".into()),
                 },
+                observation_version: kpb2::HOLDOUT_OBSERVATION_VERSION,
             }),
             extra: Map::new(),
         };
@@ -814,11 +821,17 @@ mod posterior_v2 {
             shape: [3, 2, 4, channels],
             data: Data::Inline(data),
         };
+        let mut manifest = kpb2::manifest_object(&manifest).unwrap();
+        let holdout = manifest["cross_time_holdout"].as_object_mut().unwrap();
+        match version {
+            Some(version) => holdout.insert("observation_version".into(), version.into()),
+            None => holdout.remove("observation_version"),
+        };
         kpb2::encode(
             Kind::File,
             0,
             Continuity::Continuous,
-            kpb2::manifest_object(&manifest).unwrap(),
+            manifest,
             &[
                 tensor("target_rgb", Dtype::F16, 3, &target),
                 tensor("obs_source_frame", Dtype::I32, 1, &source),
@@ -861,6 +874,29 @@ mod posterior_v2 {
             said.contains("is hidden and still carries an observation"),
             "{said}"
         );
+    }
+
+    #[test]
+    fn a_holdout_whose_observations_are_of_another_version_is_refused() {
+        let mut source: Vec<i32> = vec![-1; 3 * 8];
+        source[8..16].copy_from_slice(&[0, 2, 0, 2, -1, 0, -1, 2]);
+        verify(&holdout_file(&source, vec![0, 2])).unwrap();
+        // A file of before says no version, and is of version 1: its precision is +inf where
+        // a pixel is observed, which is no precision here.
+        let before = holdout_file_saying(&source, vec![0, 2], None);
+        let manifest: Kpb2Manifest = Container::parse(&before, Kind::File)
+            .unwrap()
+            .manifest_as()
+            .unwrap();
+        assert_eq!(manifest.cross_time_holdout.unwrap().observation_version, 1);
+        let said = verify(&before).unwrap_err();
+        assert!(
+            said.contains("of version 1, and this Kerf reads version 2"),
+            "{said}"
+        );
+        let later = holdout_file_saying(&source, vec![0, 2], Some(3));
+        let said = verify(&later).unwrap_err();
+        assert!(said.contains("of version 3"), "{said}");
     }
 
     /// A reader that hands a body on in pieces of the sizes `pieces` says, over and over.

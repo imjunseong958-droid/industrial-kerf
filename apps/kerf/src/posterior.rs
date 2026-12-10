@@ -74,7 +74,11 @@ pub enum PosteriorAction {
         /// `anchors=0+8+16` (those frames shown as themselves, each other frame observed from
         /// the `nearest=2` of them nearest it), `seed=N`, `exposure=0.75` (the share of patches
         /// left observed) and `patch=16` (a patch's side in pixels), each optional,
-        /// comma-separated. Each frame's Stream C says its role, `target` or `anchor`.
+        /// comma-separated. Each frame's Stream C says its role, `target` or `anchor`. What a
+        /// target's anchors saw of a pixel is fused by how well each saw it: `precision` is the
+        /// sum of their weights, finite and 0 where none saw it, `footage_rgb` their colours'
+        /// mean by those weights, and `anisotropy` how finely, and along which way, they sampled
+        /// its surface (the file's manifest says each exactly).
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         holdout: Option<String>,
         /// How many metres a frame height is: the catalog's lengths are metres, and a
@@ -276,7 +280,7 @@ fn consistency(read: &Container<'_>, manifest: &Kpb2Manifest) -> Result<Value> {
             .stream_c
             .get(k as usize)
             .and_then(|c| c.policy.preserve_observed_min_precision)
-            .unwrap_or(f64::MIN_POSITIVE);
+            .unwrap_or(kpb2::EVERY_OBSERVED_PIXEL);
         observed += kpb2::verify_posterior_consistency(
             frame_of(&footage, manifest.frames, k)?,
             &known,

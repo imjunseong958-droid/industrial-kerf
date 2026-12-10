@@ -10,6 +10,7 @@ mod live_mix;
 mod media_index;
 mod models;
 mod placed;
+mod posterior_field;
 mod program_render;
 mod projection_specular;
 mod recipe_render;

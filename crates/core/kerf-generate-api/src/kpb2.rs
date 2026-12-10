@@ -774,10 +774,33 @@ pub struct CrossTimeHoldout {
     pub targets: Vec<HoldoutTarget>,
     /// The tensor of what each target frame truly looked like (`target_rgb`).
     pub target_tensor: String,
-    /// The tensor of which frame each pixel's observation came from (`obs_source_frame`).
+    /// The tensor of which frame each pixel's observation came from (`obs_source_frame`): of
+    /// the anchors it was fused from, the one that weighs most.
     pub source_tensor: String,
     pub exposure: PartialExposure,
+    /// What a target's observation is ([`HOLDOUT_OBSERVATION_VERSION`]). A file that does not
+    /// say is of version 1.
+    #[serde(default = "first_observation_version")]
+    pub observation_version: u32,
 }
+
+/// What a held-out frame's observation is, which [`verify_cross_time_holdout`] refuses any
+/// other of.
+///
+/// - 1: `precision` is `+inf` where a pixel is observed, and `footage_rgb` the colour of the
+///   one nearest anchor that saw it.
+/// - 2: `precision` is finite, the sum of the weights of the anchors that saw the pixel, and
+///   `footage_rgb` their colours' mean by those weights; `anisotropy` may be there.
+pub const HOLDOUT_OBSERVATION_VERSION: u32 = 2;
+
+fn first_observation_version() -> u32 {
+    1
+}
+
+/// The `min_precision` that holds a model to every observed pixel
+/// ([`verify_posterior_consistency`]): the least number above 0, which the precision of every
+/// observed pixel is at least, and that of an unobserved one, 0, is not.
+pub const EVERY_OBSERVED_PIXEL: f64 = f64::MIN_POSITIVE;
 
 /// A target frame `t` and the anchors `s`, each not `t`, it was observed from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -814,8 +837,11 @@ pub struct HoldoutReport {
 /// anchors, never from `t` itself; where an exposure mask hides a pixel, it carries no
 /// observation; and the target tensor is there, the size of the frames. The file's own word is
 /// not taken for it: where a pixel of `t` has no observation, or is hidden, its light
-/// (`direct_radiance`, which a model is always shown), its footage, its footage's alpha and its
-/// precision are each 0 where the file has them. What is wrong is the first pixel that is.
+/// (`direct_radiance`, which a model is always shown), its footage, its footage's alpha, its
+/// precision and its anisotropy are each 0 where the file has them; and where it has one, its
+/// precision, where the file has it, is finite and above 0. A file whose observations are of
+/// another version than [`HOLDOUT_OBSERVATION_VERSION`] is refused before any pixel is read.
+/// What is wrong is the first pixel that is.
 pub fn verify_cross_time_holdout(
     file: &Container<'_>,
 ) -> std::result::Result<HoldoutReport, String> {
@@ -824,6 +850,12 @@ pub fn verify_cross_time_holdout(
         .cross_time_holdout
         .as_ref()
         .ok_or("the file says no cross-time holdout")?;
+    if holdout.observation_version != HOLDOUT_OBSERVATION_VERSION {
+        return Err(format!(
+            "the holdout's observations are of version {}, and this Kerf reads version {HOLDOUT_OBSERVATION_VERSION}: its precision and footage do not mean what they do here, so pack the file again",
+            holdout.observation_version
+        ));
+    }
     let frames = manifest.frames;
     let [width, height] = manifest.size;
     let target = file
@@ -869,6 +901,7 @@ pub fn verify_cross_time_holdout(
         "footage_rgb",
         "footage_alpha",
         "precision",
+        "anisotropy",
     ] {
         let Some(view) = file.tensor(name) else {
             continue;
@@ -961,6 +994,15 @@ pub fn verify_cross_time_holdout(
                 return Err(format!(
                     "pixel ({column}, {row}) of target frame {t} is hidden and still carries an observation"
                 ));
+            }
+            if let Some((_, _, precision)) = carriers.iter().find(|(name, ..)| *name == "precision")
+            {
+                let known = precision.float(at).ok_or("`precision` has no bytes here")?;
+                if !(known.is_finite() && known > 0.0) {
+                    return Err(format!(
+                        "pixel ({column}, {row}) of target frame {t} is observed, and its `precision` is {known}, not a finite number above 0"
+                    ));
+                }
             }
             report.observed += 1;
         }
@@ -1228,8 +1270,10 @@ fn unreachable_entry(name: &str) -> Result<PacketData> {
 
 /// Check that a model kept what the policy says is observed: every pixel whose `precision` is
 /// `min_precision` or more is, in `made` (`hdr_linear_rgb`), the `footage_rgb` it was sent, bit
-/// for bit. Both are `f16` RGB of the same pixels, `precision` one `f32` a pixel. Gives back
-/// how many pixels were observed; what is wrong is the first pixel that is.
+/// for bit. Both are `f16` RGB of the same pixels, `precision` one `f32` a pixel, finite where
+/// Kerf wrote it: `min_precision` is a threshold on it, [`EVERY_OBSERVED_PIXEL`] for every
+/// pixel with any observation. Gives back how many pixels were held to; what is wrong is the
+/// first pixel that is.
 pub fn verify_posterior_consistency(
     footage_rgb: &[u8],
     precision: &[f32],

@@ -18,6 +18,12 @@ import struct
 import sys
 
 FORMAT_VERSION = 2
+# What a held-out frame's observation is: 2 is a finite `precision`, the sum of the weights of
+# the anchors that saw a pixel, and a `footage_rgb` that is their colours' mean by those weights.
+# A file that does not say is of version 1 (`precision` +inf, the nearest anchor's colour).
+HOLDOUT_OBSERVATION_VERSION = 2
+# The `preserve_observed_min_precision` that holds a model to every observed pixel.
+EVERY_OBSERVED_PIXEL = 2.2250738585072014e-308
 HEADER_LEN = 64
 ALIGN = 64
 MAX_MANIFEST_LEN = 64 << 20
@@ -412,12 +418,21 @@ def verify_cross_time_holdout(container):
     """Check a training file holds to its holdout, as Kerf checks it: every target frame `t` has
     anchors, none of them `t`, every pixel of `t` with an observation took it from an anchor and
     never from `t`, and a pixel the exposure mask hides carries none: where a pixel of `t` has no
-    observation its `direct_radiance`, `footage_rgb`, `footage_alpha` and `precision` are each 0.
+    observation its `direct_radiance`, `footage_rgb`, `footage_alpha`, `precision` and `anisotropy`
+    are each 0, and where it has one its `precision` is finite and above 0. A file whose
+    observations are of another version than `HOLDOUT_OBSERVATION_VERSION` is refused first.
     Gives back what it counted; raises `Kpb2Error` at the first pixel that is wrong."""
     manifest = container.manifest
     holdout = manifest.get("cross_time_holdout")
     if not holdout:
         raise Kpb2Error("the file says no cross-time holdout")
+    version = holdout.get("observation_version", 1) if isinstance(holdout, dict) else None
+    if isinstance(holdout, dict) and version != HOLDOUT_OBSERVATION_VERSION:
+        raise Kpb2Error(
+            f"the holdout's observations are of version {version}, and this Kerf reads version "
+            f"{HOLDOUT_OBSERVATION_VERSION}: its precision and footage do not mean what they do here, "
+            "so pack the file again"
+        )
     frames, size = manifest.get("frames"), manifest.get("size")
     if not _whole(frames) or not (isinstance(size, list) and len(size) == 2 and all(_whole(side) for side in size)):
         raise Kpb2Error("the file does not say how many frames it has and their size")
@@ -449,7 +464,7 @@ def verify_cross_time_holdout(container):
     # What carries an observation into a frame: none of it may be where a target frame's pixel
     # has no observation, whatever the source tensor says.
     carriers = []
-    for name in ("direct_radiance", "footage_rgb", "footage_alpha", "precision"):
+    for name in ("direct_radiance", "footage_rgb", "footage_alpha", "precision", "anisotropy"):
         entry = container.entry(name)
         if entry is None:
             continue
@@ -498,6 +513,12 @@ def verify_cross_time_holdout(container):
                 )
             if hidden:
                 raise Kpb2Error(f"pixel ({column}, {row}) of target frame {t} is hidden and still carries an observation")
+            for name, _, values in carriers:
+                if name == "precision" and not (math.isfinite(values[at]) and values[at] > 0):
+                    raise Kpb2Error(
+                        f"pixel ({column}, {row}) of target frame {t} is observed, and its `precision` "
+                        f"is {values[at]}, not a finite number above 0"
+                    )
             report["observed"] += 1
         report["targets"] += 1
     return report

@@ -3777,6 +3777,7 @@ dependencies = [
  "kerf-color",
  "kerf-compose",
  "kerf-core",
+ "kerf-generate-api",
  "kerf-lang",
  "kerf-media",
  "kerf-model",
