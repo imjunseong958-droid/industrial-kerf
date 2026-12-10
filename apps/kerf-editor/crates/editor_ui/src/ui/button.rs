@@ -6,6 +6,9 @@ use crate::theme::{self, height, radius, text};
 use gpui::{div, prelude::*, px, App, ClickEvent, ElementId, Rgba, SharedString, Window};
 use std::rc::Rc;
 
+/// How far toward the room a button's fill goes under a press.
+const PRESSED: f32 = 0.28;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     /// The one thing to do: the accent.
@@ -154,11 +157,18 @@ impl RenderOnce for Button {
         let state = control(&self.id, window, cx);
         let (fill, hover, ink, hover_ink, outline) = button_colours(self.kind);
         // The hover fades over HOVER; a greyed button has none.
-        let lit = if self.disabled {
-            0.0
+        let (lit, down) = if self.disabled {
+            (0.0, 0.0)
         } else {
-            state.read(cx).hover.sample(window)
+            let state = state.read(cx);
+            (state.hover.sample(window), state.press.sample(window))
         };
+        // Under a press it goes down: its fill a step toward the room.
+        let fill = theme::mix(
+            theme::mix(fill, hover, lit),
+            theme::surround(),
+            down * PRESSED,
+        );
         let ink = if self.disabled {
             theme::dis()
         } else {
@@ -175,7 +185,7 @@ impl RenderOnce for Button {
             .h(px(tall))
             .px(px(if self.small { 8.0 } else { 12.0 }))
             .rounded(px(radius::CONTROL))
-            .bg(theme::mix(fill, hover, lit))
+            .bg(fill)
             .text_color(ink)
             .whitespace_nowrap();
         if let Some(outline) = outline {

@@ -20,6 +20,8 @@ use std::time::Instant;
 pub struct Control {
     focus: FocusHandle,
     pub(super) hover: Tween,
+    /// How far down it is under a press of the pointer, 0..1.
+    pub(super) press: Tween,
     /// Enter or Space went down while it had the keys: coming up, they press it.
     armed: bool,
     pub(super) tip: TipState,
@@ -43,6 +45,7 @@ impl Control {
         Self {
             focus: cx.focus_handle().tab_stop(true),
             hover: Tween::at(0.0),
+            press: Tween::at(0.0),
             armed: false,
             tip: TipState::default(),
         }
@@ -52,6 +55,9 @@ impl Control {
     /// (`tipped`) waits to show, shows at once, or goes.
     fn set_hovered(&mut self, hovered: bool, tipped: bool, cx: &mut Context<Self>) {
         self.hover.go(if hovered { 1.0 } else { 0.0 }, scene::HOVER);
+        if !hovered {
+            self.set_pressed(false);
+        }
         self.tip.hovered = hovered;
         if !hovered || !tipped {
             self.hide_tip();
@@ -74,6 +80,16 @@ impl Control {
                 }
             });
         }));
+    }
+
+    /// The pointer went down on it or came up: it goes down over `PRESS`
+    /// and comes back over `HOVER`.
+    fn set_pressed(&mut self, pressed: bool) {
+        if pressed {
+            self.press.go(1.0, scene::PRESS);
+        } else {
+            self.press.go(0.0, scene::HOVER);
+        }
     }
 
     fn show_tip(&mut self, fade: bool, now: Instant) {
@@ -140,18 +156,27 @@ pub(super) fn hovered(
             also(*hovered, window, cx);
         }
     });
+    // A press takes it down, and puts its tip away, so the tip does not
+    // stand over what the press opens.
+    let press_state = state.clone();
+    let release_state = state.clone();
+    element = element
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            press_state.update(cx, |control, cx| {
+                control.set_pressed(true);
+                control.hide_tip();
+                cx.notify();
+            })
+        })
+        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+            release_state.update(cx, |control, cx| {
+                control.set_pressed(false);
+                cx.notify();
+            })
+        });
     let Some(tip) = tip else {
         return element;
     };
-    // A press puts the tip away, so it does not stand over what the press
-    // opens.
-    let press_state = state.clone();
-    element = element.on_mouse_down(MouseButton::Left, move |_, _, cx| {
-        press_state.update(cx, |control, cx| {
-            control.hide_tip();
-            cx.notify();
-        })
-    });
     // Where the control is, for the tip to stand by; and whether the
     // pointer is still over it as this frame has things, for a panel that
     // opened over it (its scrim) takes it away from under a still pointer.

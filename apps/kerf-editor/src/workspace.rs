@@ -324,8 +324,15 @@ impl Workspace {
         let shown = open && !self.sidebar_gives_way;
         self.sidebar
             .update(cx, |sidebar, cx| sidebar.set_shown(shown, cx));
-        self.sidebar_shown
-            .go(if open { 1.0 } else { 0.0 }, scene::PANEL);
+        // Going is quicker than coming.
+        self.sidebar_shown.go(
+            if open { 1.0 } else { 0.0 },
+            if open {
+                scene::PANEL
+            } else {
+                scene::SIDEBAR_AWAY
+            },
+        );
         self.session.update(cx, |session, _| {
             session.prefs.sidebar_open = open;
             session.save_prefs();

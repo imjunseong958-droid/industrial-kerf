@@ -120,7 +120,8 @@ impl ChatView {
     }
 
     /// The composer: what to ask next over it (unless Kerf works), what
-    /// waits to be asked, and the box with its chips.
+    /// waits to be asked, the box with its words and Send, and under the
+    /// box the line that says where a request goes and how.
     pub(super) fn composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let mut facts = self.composer_facts(window, cx);
         let next = std::mem::take(&mut facts.next);
@@ -136,7 +137,8 @@ impl ChatView {
             .when_some(queued, |column, queued| {
                 column.child(queued_row(&queued, cx))
             })
-            .child(self.composer_box(facts, cx))
+            .child(self.composer_box(&facts, cx))
+            .child(self.composer_chips(facts, cx))
             .into_any_element()
     }
 
@@ -215,8 +217,9 @@ impl ChatView {
     }
 
     /// The box: Shift-Tab in it goes round what Kerf does without asking;
-    /// the words, and its chips under them.
-    fn composer_box(&self, facts: ComposerFacts, cx: &Context<Self>) -> gpui::Div {
+    /// the words, and Send (with Stop while Kerf works) at their end, at
+    /// the foot of words of several lines.
+    fn composer_box(&self, facts: &ComposerFacts, cx: &Context<Self>) -> gpui::Div {
         let border = if facts.focused {
             theme::lineh()
         } else {
@@ -229,17 +232,31 @@ impl ChatView {
                 this.set_permissions(next, cx);
             }))
             .flex()
-            .flex_col()
+            .items_end()
             .gap(px(theme::space::S8))
-            .px(px(14.0))
-            .pt(px(12.0))
-            .pb(px(10.0))
-            .rounded(px(theme::radius::PANEL + 2.0))
-            .bg(theme::raised())
+            .pl(px(theme::space::S16))
+            .pr(px(BOX_PAD))
+            .py(px(BOX_PAD))
+            .rounded(px(theme::radius::COMPOSER))
+            .bg(theme::card())
             .border_1()
             .border_color(border)
-            .child(self.composer_field(facts.refused.clone()))
-            .child(self.composer_chips(facts, cx))
+            .shadow(theme::lift(16.0))
+            .child(
+                // One line of words stands on the middle of Send.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .py(px((SEND - text::BODY.line) / 2.0))
+                    .child(self.composer_field(facts.refused.clone())),
+            )
+            .child(composer_actions(
+                facts.busy,
+                facts.stopping,
+                facts.empty,
+                facts.refused.clone(),
+                cx,
+            ))
     }
 
     /// The words being written; refused, a hover over them says why.
@@ -257,14 +274,11 @@ impl ChatView {
         }
     }
 
-    /// The box's row of chips: the folder, the stamp taken off, the model,
-    /// what Kerf does without asking; then the context meter, and Send or
-    /// Stop.
+    /// The line under the box: the folder and the stamp taken off at its
+    /// start; at its end the model, what Kerf does without asking, and the
+    /// context meter.
     fn composer_chips(&self, facts: ComposerFacts, cx: &Context<Self>) -> gpui::Div {
         let ComposerFacts {
-            busy,
-            empty,
-            refused,
             unstamped,
             folder_words,
             folder_tip,
@@ -275,13 +289,14 @@ impl ChatView {
             mode_tone,
             mode_tip,
             context,
-            stopping,
             ..
         } = facts;
         div()
             .flex()
             .items_center()
             .gap(px(theme::space::S4))
+            .h(px(theme::height::H24))
+            .px(px(theme::space::S8))
             .child(self.menu_chip(
                 Menu::Folder,
                 "folder-chip",
@@ -292,6 +307,7 @@ impl ChatView {
             .when_some(unstamped, |row, timecode| {
                 row.child(stamp_chip(timecode, cx))
             })
+            .child(div().flex_1())
             .child(self.menu_chip(
                 Menu::Model,
                 "model-chip",
@@ -306,11 +322,9 @@ impl ChatView {
                 mode_tone,
                 cx,
             ))
-            .child(div().flex_1())
             .when_some(context, |row, context| {
                 row.child(self.context_meter(context, cx))
             })
-            .child(composer_actions(busy, stopping, empty, refused, cx))
     }
 
     /// A chip in the composer's row that opens its menu over it: its icon
@@ -493,7 +507,10 @@ impl ChatView {
             .flex()
             .justify_center()
             .px(px(24.0))
-            .pb(px(theme::space::S16))
+            // The line under the box is on the middle of the sidebar's foot.
+            .pb(px(
+                layout::INSET + (layout::SIDEBAR_FOOT - theme::height::H24) / 2.0
+            ))
             .child(
                 div()
                     .relative()
@@ -583,6 +600,11 @@ fn queued_row(queued: &str, cx: &Context<ChatView>) -> impl IntoElement + use<> 
         })
 }
 
+/// How wide and tall Send and Stop are, and how far in from the box's
+/// edge they stand.
+const SEND: f32 = 34.0;
+const BOX_PAD: f32 = 7.0;
+
 /// Composer primary actions: Send is always available (steering immediately by
 /// default while Kerf works), paired cleanly beside Stop while a turn runs.
 fn composer_actions(
@@ -600,7 +622,7 @@ fn composer_actions(
     };
     let send = div()
         .id("send")
-        .size(px(28.0))
+        .size(px(SEND))
         .flex()
         .items_center()
         .justify_center()
@@ -627,7 +649,7 @@ fn composer_actions(
 
     let stop = div()
         .id("stop")
-        .size(px(28.0))
+        .size(px(SEND))
         .flex()
         .items_center()
         .justify_center()
