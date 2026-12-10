@@ -1,17 +1,28 @@
-//! Colour spaces: RGB primaries (and the 3×3 matrices between them), named source colour spaces
-//! for "Interpret Footage ▸ Color Management", and the sequence working space.
+//! RGB primaries and the 3×3 matrices that move linear light between them, the source colour
+//! spaces a clip can be interpreted as (Interpret Footage ▸ Color Management), and the colour
+//! settings of a sequence.
 //!
-//! Every gamut here has a D65 white point, so conversions are a plain RGB→XYZ→RGB product with no
-//! chromatic adaptation. Matrices follow SMPTE RP 177 (derivation of the normalised primary
-//! matrix from chromaticities).
+//! All primaries here share the D65 white, so going from one RGB space to another is RGB → XYZ →
+//! RGB with no white-point adaptation in between. The RGB → XYZ matrix of a space is its
+//! normalised primary matrix, derived from the chromaticities as in SMPTE RP 177.
 
 use serde::{Deserialize, Serialize};
 
 use crate::log::LogCurve;
 
+/// A row-major 3×3 matrix.
 pub type Mat3 = [[f64; 3]; 3];
 
-pub const D65: [f64; 2] = [0.3127, 0.3290];
+/// CIE 1931 chromaticity of the D65 white point.
+pub const D65: [f64; 2] = [0.3127, 0.329];
+
+/// The identity [`Mat3`].
+pub const IDENTITY: Mat3 = diagonal(1.0);
+
+/// `k` times the identity.
+const fn diagonal(k: f64) -> Mat3 {
+    [[k, 0.0, 0.0], [0.0, k, 0.0], [0.0, 0.0, k]]
+}
 
 /// A set of RGB primaries (all D65).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -37,111 +48,115 @@ pub enum Gamut {
     FGamutC,
 }
 
+/// A chromaticity, for laying out the primaries table.
+const fn xy(x: f64, y: f64) -> [f64; 2] {
+    [x, y]
+}
+
 impl Gamut {
-    /// (x, y) of R, G, B. Sources: ITU-R BT.709-6, BT.2020-2, SMPTE EG 432-1 (P3), and the camera
-    /// vendors' documents listed in the crate README.
+    /// Chromaticities of the red, green and blue primaries. Taken from ITU-R BT.709-6 and
+    /// BT.2020-2, SMPTE EG 432-1 for P3, and for the camera gamuts the vendor documents the
+    /// crate README lists.
     pub fn primaries(self) -> [[f64; 2]; 3] {
+        use Gamut as G;
+        //            red                 green               blue
         match self {
-            Gamut::Bt709 => [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]],
-            Gamut::Bt2020 => [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]],
-            Gamut::P3D65 => [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]],
-            Gamut::SGamut3Cine => [[0.766, 0.275], [0.225, 0.800], [0.089, -0.087]],
-            Gamut::SGamut3 => [[0.730, 0.280], [0.140, 0.855], [0.100, -0.050]],
-            Gamut::VGamut => [[0.730, 0.280], [0.165, 0.840], [0.100, -0.030]],
-            Gamut::CinemaGamut => [[0.740, 0.270], [0.170, 1.140], [0.080, -0.100]],
-            Gamut::Awg3 => [[0.6840, 0.3130], [0.2210, 0.8480], [0.0861, -0.1020]],
-            Gamut::Awg4 => [[0.7347, 0.2653], [0.1424, 0.8576], [0.0991, -0.0308]],
-            Gamut::DGamut => [[0.71, 0.31], [0.21, 0.88], [0.09, -0.08]],
-            Gamut::FGamutC => [[0.7347, 0.2653], [0.0263, 0.9737], [0.1173, -0.0224]],
+            G::Bt709 => [xy(0.64, 0.33), xy(0.30, 0.60), xy(0.15, 0.06)],
+            G::Bt2020 => [xy(0.708, 0.292), xy(0.17, 0.797), xy(0.131, 0.046)],
+            G::P3D65 => [xy(0.68, 0.32), xy(0.265, 0.69), xy(0.15, 0.06)],
+            G::SGamut3Cine => [xy(0.766, 0.275), xy(0.225, 0.8), xy(0.089, -0.087)],
+            G::SGamut3 => [xy(0.73, 0.28), xy(0.14, 0.855), xy(0.1, -0.05)],
+            G::VGamut => [xy(0.73, 0.28), xy(0.165, 0.84), xy(0.1, -0.03)],
+            G::CinemaGamut => [xy(0.74, 0.27), xy(0.17, 1.14), xy(0.08, -0.1)],
+            G::Awg3 => [xy(0.684, 0.313), xy(0.221, 0.848), xy(0.0861, -0.102)],
+            G::Awg4 => [xy(0.7347, 0.2653), xy(0.1424, 0.8576), xy(0.0991, -0.0308)],
+            G::DGamut => [xy(0.71, 0.31), xy(0.21, 0.88), xy(0.09, -0.08)],
+            G::FGamutC => [xy(0.7347, 0.2653), xy(0.0263, 0.9737), xy(0.1173, -0.0224)],
         }
     }
 
-    /// RGB → CIE XYZ (normalised so white Y = 1).
+    /// Linear RGB to CIE XYZ, scaled so that RGB white has Y = 1.
     pub fn to_xyz(self) -> Mat3 {
         npm(self.primaries(), D65)
     }
 
-    /// Luminance weights (the Y row of [`Gamut::to_xyz`]).
+    /// How much each of R, G, B contributes to luminance: the Y row of [`Gamut::to_xyz`].
     pub fn luma(self) -> [f64; 3] {
-        self.to_xyz()[1]
+        let [_, y_row, _] = self.to_xyz();
+        y_row
     }
 }
 
-/// Normalised primary matrix (SMPTE RP 177).
-pub fn npm(p: [[f64; 2]; 3], w: [f64; 2]) -> Mat3 {
-    let xyz = |c: [f64; 2]| [c[0] / c[1], 1.0, (1.0 - c[0] - c[1]) / c[1]];
-    let (r, g, b) = (xyz(p[0]), xyz(p[1]), xyz(p[2]));
-    let m = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
-    let s = mul_vec(&inverse(&m), xyz(w));
-    [
-        [m[0][0] * s[0], m[0][1] * s[1], m[0][2] * s[2]],
-        [m[1][0] * s[0], m[1][1] * s[1], m[1][2] * s[2]],
-        [m[2][0] * s[0], m[2][1] * s[1], m[2][2] * s[2]],
-    ]
+/// XYZ of a chromaticity at unit luminance (Y = 1).
+fn unit_luminance_xyz([x, y]: [f64; 2]) -> [f64; 3] {
+    [x / y, 1.0, (1.0 - x - y) / y]
 }
 
-pub fn mul(a: &Mat3, b: &Mat3) -> Mat3 {
-    let mut o = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
-        }
+/// Normalised primary matrix (SMPTE RP 177): the RGB → XYZ matrix whose columns are the three
+/// primaries, each scaled so that R = G = B = 1 lands on the white point `white`.
+pub fn npm(primaries: [[f64; 2]; 3], white: [f64; 2]) -> Mat3 {
+    let [red, green, blue] = primaries.map(unit_luminance_xyz);
+    let mut columns: Mat3 = [[0.0; 3]; 3];
+    for row in 0..3 {
+        columns[row] = [red[row], green[row], blue[row]];
     }
-    o
+    // how much of each primary it takes to make white
+    let gains = mul_vec(&inverse(&columns), unit_luminance_xyz(white));
+    columns.map(|row| [row[0] * gains[0], row[1] * gains[1], row[2] * gains[2]])
 }
 
+/// The matrix product `lhs · rhs`.
+pub fn mul(lhs: &Mat3, rhs: &Mat3) -> Mat3 {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|col| (0..3).map(|k| lhs[row][k] * rhs[k][col]).sum())
+    })
+}
+
+/// The matrix-vector product `m · v`.
 pub fn mul_vec(m: &Mat3, v: [f64; 3]) -> [f64; 3] {
-    [
-        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
-    ]
+    m.map(|row| row[0] * v[0] + row[1] * v[1] + row[2] * v[2])
 }
 
+/// `p·s − q·r`, the determinant of the 2×2 matrix `[[p, q], [r, s]]`.
+#[inline]
+fn det2(p: f64, q: f64, r: f64, s: f64) -> f64 {
+    p * s - q * r
+}
+
+/// The inverse of `m` by the adjugate over the determinant (non-finite when `m` is singular).
 pub fn inverse(m: &Mat3) -> Mat3 {
     let [[a, b, c], [d, e, f], [g, h, i]] = *m;
-    let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
-    let k = 1.0 / det;
-    [
-        [
-            (e * i - f * h) * k,
-            (c * h - b * i) * k,
-            (b * f - c * e) * k,
-        ],
-        [
-            (f * g - d * i) * k,
-            (a * i - c * g) * k,
-            (c * d - a * f) * k,
-        ],
-        [
-            (d * h - e * g) * k,
-            (b * g - a * h) * k,
-            (a * e - b * d) * k,
-        ],
-    ]
+    // transposed cofactors
+    let adjugate = [
+        [det2(e, f, h, i), det2(c, b, i, h), det2(b, c, e, f)],
+        [det2(f, d, i, g), det2(a, c, g, i), det2(c, a, f, d)],
+        [det2(d, e, g, h), det2(b, a, h, g), det2(a, b, d, e)],
+    ];
+    let determinant = a * adjugate[0][0] - b * det2(d, f, g, i) + c * adjugate[2][0];
+    let reciprocal = 1.0 / determinant;
+    adjugate.map(|row| row.map(|v| v * reciprocal))
 }
-
-pub const IDENTITY: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 /// Linear RGB in `src` → linear RGB in `dst`.
 pub fn gamut_matrix(src: Gamut, dst: Gamut) -> Mat3 {
-    if src == dst {
-        return IDENTITY;
+    if src != dst {
+        let from_xyz = inverse(&dst.to_xyz());
+        mul(&from_xyz, &src.to_xyz())
+    } else {
+        IDENTITY
     }
-    mul(&inverse(&dst.to_xyz()), &src.to_xyz())
 }
 
+/// The matrix in single precision, for per-pixel use.
 pub fn to_f32(m: &Mat3) -> [[f32; 3]; 3] {
-    m.map(|r| r.map(|v| v as f32))
+    m.map(|row| row.map(|v| v as f32))
 }
 
+/// `m · c` in single precision.
 #[inline]
 pub fn apply3(m: &[[f32; 3]; 3], c: [f32; 3]) -> [f32; 3] {
-    [
-        m[0][0] * c[0] + m[0][1] * c[1] + m[0][2] * c[2],
-        m[1][0] * c[0] + m[1][1] * c[1] + m[1][2] * c[2],
-        m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2],
-    ]
+    let dot = |w: [f32; 3]| w[0] * c[0] + w[1] * c[1] + w[2] * c[2];
+    [dot(m[0]), dot(m[1]), dot(m[2])]
 }
 
 /// How a colour space's signal becomes light.
@@ -193,128 +208,201 @@ pub enum ColorSpace {
     Linear709,
 }
 
+/// Everything fixed about one [`ColorSpace`].
+struct SpaceRow {
+    space: ColorSpace,
+    /// Written to commands and project files; must never change.
+    id: &'static str,
+    /// Shown in the UI.
+    label: &'static str,
+    gamut: Gamut,
+    curve: Curve,
+}
+
+const fn row(
+    space: ColorSpace,
+    id: &'static str,
+    label: &'static str,
+    gamut: Gamut,
+    curve: Curve,
+) -> SpaceRow {
+    SpaceRow {
+        space,
+        id,
+        label,
+        gamut,
+        curve,
+    }
+}
+
+const SPACE_COUNT: usize = 19;
+
+/// One row per colour space, in declaration order (checked when [`ColorSpace::ALL`] is built).
+const SPACE_ROWS: [SpaceRow; SPACE_COUNT] = {
+    use ColorSpace as S;
+    use Curve::Log;
+    use Gamut as G;
+    use LogCurve as L;
+    [
+        row(S::Rec709, "rec709", "Rec. 709", G::Bt709, Curve::Sdr),
+        row(S::Srgb, "srgb", "sRGB", G::Bt709, Curve::Srgb),
+        row(S::Rec2020, "rec2020", "Rec. 2020", G::Bt2020, Curve::Sdr),
+        row(S::P3D65, "p3d65", "P3 D65", G::P3D65, Curve::Sdr),
+        row(
+            S::Rec2100Pq,
+            "rec2100-pq",
+            "Rec. 2100 PQ",
+            G::Bt2020,
+            Curve::Pq,
+        ),
+        row(
+            S::Rec2100Hlg,
+            "rec2100-hlg",
+            "Rec. 2100 HLG",
+            G::Bt2020,
+            Curve::Hlg,
+        ),
+        row(
+            S::SLog3SGamut3Cine,
+            "slog3-sgamut3cine",
+            "Sony S-Log3 / S-Gamut3.Cine",
+            G::SGamut3Cine,
+            Log(L::SLog3),
+        ),
+        row(
+            S::SLog3SGamut3,
+            "slog3-sgamut3",
+            "Sony S-Log3 / S-Gamut3",
+            G::SGamut3,
+            Log(L::SLog3),
+        ),
+        row(
+            S::VLogVGamut,
+            "vlog-vgamut",
+            "Panasonic V-Log / V-Gamut",
+            G::VGamut,
+            Log(L::VLog),
+        ),
+        row(
+            S::CLog2CinemaGamut,
+            "clog2-cinemagamut",
+            "Canon Log 2 / Cinema Gamut",
+            G::CinemaGamut,
+            Log(L::CLog2),
+        ),
+        row(
+            S::CLog3CinemaGamut,
+            "clog3-cinemagamut",
+            "Canon Log 3 / Cinema Gamut",
+            G::CinemaGamut,
+            Log(L::CLog3),
+        ),
+        row(
+            S::LogC3Awg3,
+            "logc3-awg3",
+            "ARRI LogC3 / ARRI Wide Gamut 3",
+            G::Awg3,
+            Log(L::LogC3),
+        ),
+        row(
+            S::LogC4Awg4,
+            "logc4-awg4",
+            "ARRI LogC4 / ARRI Wide Gamut 4",
+            G::Awg4,
+            Log(L::LogC4),
+        ),
+        row(
+            S::AppleLog,
+            "applelog",
+            "Apple Log / Rec. 2020",
+            G::Bt2020,
+            Log(L::AppleLog),
+        ),
+        row(
+            S::DLogDGamut,
+            "dlog-dgamut",
+            "DJI D-Log / D-Gamut",
+            G::DGamut,
+            Log(L::DLog),
+        ),
+        row(
+            S::FLogFGamut,
+            "flog-fgamut",
+            "Fujifilm F-Log / F-Gamut",
+            G::Bt2020,
+            Log(L::FLog),
+        ),
+        row(
+            S::FLog2FGamut,
+            "flog2-fgamut",
+            "Fujifilm F-Log2 / F-Gamut",
+            G::Bt2020,
+            Log(L::FLog2),
+        ),
+        row(
+            S::FLog2CFGamutC,
+            "flog2c-fgamutc",
+            "Fujifilm F-Log2 C / F-Gamut C",
+            G::FGamutC,
+            Log(L::FLog2),
+        ),
+        row(
+            S::Linear709,
+            "linear709",
+            "Linear (Rec. 709 primaries)",
+            G::Bt709,
+            Curve::Linear,
+        ),
+    ]
+};
+
 impl ColorSpace {
-    pub const ALL: [ColorSpace; 19] = [
-        ColorSpace::Rec709,
-        ColorSpace::Srgb,
-        ColorSpace::Rec2020,
-        ColorSpace::P3D65,
-        ColorSpace::Rec2100Pq,
-        ColorSpace::Rec2100Hlg,
-        ColorSpace::SLog3SGamut3Cine,
-        ColorSpace::SLog3SGamut3,
-        ColorSpace::VLogVGamut,
-        ColorSpace::CLog2CinemaGamut,
-        ColorSpace::CLog3CinemaGamut,
-        ColorSpace::LogC3Awg3,
-        ColorSpace::LogC4Awg4,
-        ColorSpace::AppleLog,
-        ColorSpace::DLogDGamut,
-        ColorSpace::FLogFGamut,
-        ColorSpace::FLog2FGamut,
-        ColorSpace::FLog2CFGamutC,
-        ColorSpace::Linear709,
-    ];
+    /// Every colour space, in declaration order.
+    pub const ALL: [ColorSpace; SPACE_COUNT] = {
+        let mut spaces = [ColorSpace::Rec709; SPACE_COUNT];
+        let mut k = 0;
+        while k < SPACE_COUNT {
+            assert!(
+                SPACE_ROWS[k].space as usize == k,
+                "SPACE_ROWS is out of order"
+            );
+            spaces[k] = SPACE_ROWS[k].space;
+            k += 1;
+        }
+        spaces
+    };
 
-    /// Stable id used in commands and project files.
-    /// The color space with this id, as a document writes it.
+    /// The colour space a document names by `id` (see [`ColorSpace::id`]).
     pub fn from_id(id: &str) -> Option<ColorSpace> {
-        ColorSpace::ALL.into_iter().find(|space| space.id() == id)
+        SPACE_ROWS.iter().find(|r| r.id == id).map(|r| r.space)
     }
 
+    /// The stable name commands and project files use for this colour space.
     pub fn id(self) -> &'static str {
-        match self {
-            ColorSpace::Rec709 => "rec709",
-            ColorSpace::Srgb => "srgb",
-            ColorSpace::Rec2020 => "rec2020",
-            ColorSpace::P3D65 => "p3d65",
-            ColorSpace::Rec2100Pq => "rec2100-pq",
-            ColorSpace::Rec2100Hlg => "rec2100-hlg",
-            ColorSpace::SLog3SGamut3Cine => "slog3-sgamut3cine",
-            ColorSpace::SLog3SGamut3 => "slog3-sgamut3",
-            ColorSpace::VLogVGamut => "vlog-vgamut",
-            ColorSpace::CLog2CinemaGamut => "clog2-cinemagamut",
-            ColorSpace::CLog3CinemaGamut => "clog3-cinemagamut",
-            ColorSpace::LogC3Awg3 => "logc3-awg3",
-            ColorSpace::LogC4Awg4 => "logc4-awg4",
-            ColorSpace::AppleLog => "applelog",
-            ColorSpace::DLogDGamut => "dlog-dgamut",
-            ColorSpace::FLogFGamut => "flog-fgamut",
-            ColorSpace::FLog2FGamut => "flog2-fgamut",
-            ColorSpace::FLog2CFGamutC => "flog2c-fgamutc",
-            ColorSpace::Linear709 => "linear709",
-        }
+        SPACE_ROWS[self as usize].id
     }
 
+    /// The name shown to people.
     pub fn label(self) -> &'static str {
-        match self {
-            ColorSpace::Rec709 => "Rec. 709",
-            ColorSpace::Srgb => "sRGB",
-            ColorSpace::Rec2020 => "Rec. 2020",
-            ColorSpace::P3D65 => "P3 D65",
-            ColorSpace::Rec2100Pq => "Rec. 2100 PQ",
-            ColorSpace::Rec2100Hlg => "Rec. 2100 HLG",
-            ColorSpace::SLog3SGamut3Cine => "Sony S-Log3 / S-Gamut3.Cine",
-            ColorSpace::SLog3SGamut3 => "Sony S-Log3 / S-Gamut3",
-            ColorSpace::VLogVGamut => "Panasonic V-Log / V-Gamut",
-            ColorSpace::CLog2CinemaGamut => "Canon Log 2 / Cinema Gamut",
-            ColorSpace::CLog3CinemaGamut => "Canon Log 3 / Cinema Gamut",
-            ColorSpace::LogC3Awg3 => "ARRI LogC3 / ARRI Wide Gamut 3",
-            ColorSpace::LogC4Awg4 => "ARRI LogC4 / ARRI Wide Gamut 4",
-            ColorSpace::AppleLog => "Apple Log / Rec. 2020",
-            ColorSpace::DLogDGamut => "DJI D-Log / D-Gamut",
-            ColorSpace::FLogFGamut => "Fujifilm F-Log / F-Gamut",
-            ColorSpace::FLog2FGamut => "Fujifilm F-Log2 / F-Gamut",
-            ColorSpace::FLog2CFGamutC => "Fujifilm F-Log2 C / F-Gamut C",
-            ColorSpace::Linear709 => "Linear (Rec. 709 primaries)",
-        }
+        SPACE_ROWS[self as usize].label
     }
 
+    /// The primaries of the source's linear light.
     pub fn gamut(self) -> Gamut {
-        match self {
-            ColorSpace::Rec709 | ColorSpace::Srgb | ColorSpace::Linear709 => Gamut::Bt709,
-            ColorSpace::Rec2020
-            | ColorSpace::Rec2100Pq
-            | ColorSpace::Rec2100Hlg
-            | ColorSpace::AppleLog
-            | ColorSpace::FLogFGamut
-            | ColorSpace::FLog2FGamut => Gamut::Bt2020,
-            ColorSpace::P3D65 => Gamut::P3D65,
-            ColorSpace::SLog3SGamut3Cine => Gamut::SGamut3Cine,
-            ColorSpace::SLog3SGamut3 => Gamut::SGamut3,
-            ColorSpace::VLogVGamut => Gamut::VGamut,
-            ColorSpace::CLog2CinemaGamut | ColorSpace::CLog3CinemaGamut => Gamut::CinemaGamut,
-            ColorSpace::LogC3Awg3 => Gamut::Awg3,
-            ColorSpace::LogC4Awg4 => Gamut::Awg4,
-            ColorSpace::DLogDGamut => Gamut::DGamut,
-            ColorSpace::FLog2CFGamutC => Gamut::FGamutC,
-        }
+        SPACE_ROWS[self as usize].gamut
     }
 
+    /// The transfer function of the source's signal.
     pub fn curve(self) -> Curve {
-        match self {
-            ColorSpace::Rec709 | ColorSpace::Rec2020 | ColorSpace::P3D65 => Curve::Sdr,
-            ColorSpace::Srgb => Curve::Srgb,
-            ColorSpace::Linear709 => Curve::Linear,
-            ColorSpace::Rec2100Pq => Curve::Pq,
-            ColorSpace::Rec2100Hlg => Curve::Hlg,
-            ColorSpace::SLog3SGamut3Cine | ColorSpace::SLog3SGamut3 => Curve::Log(LogCurve::SLog3),
-            ColorSpace::VLogVGamut => Curve::Log(LogCurve::VLog),
-            ColorSpace::CLog2CinemaGamut => Curve::Log(LogCurve::CLog2),
-            ColorSpace::CLog3CinemaGamut => Curve::Log(LogCurve::CLog3),
-            ColorSpace::LogC3Awg3 => Curve::Log(LogCurve::LogC3),
-            ColorSpace::LogC4Awg4 => Curve::Log(LogCurve::LogC4),
-            ColorSpace::AppleLog => Curve::Log(LogCurve::AppleLog),
-            ColorSpace::DLogDGamut => Curve::Log(LogCurve::DLog),
-            ColorSpace::FLogFGamut => Curve::Log(LogCurve::FLog),
-            ColorSpace::FLog2FGamut | ColorSpace::FLog2CFGamutC => Curve::Log(LogCurve::FLog2),
-        }
+        SPACE_ROWS[self as usize].curve
     }
 
-    /// Carries more than SDR range (needs tone mapping into an SDR working space).
+    /// Whether the source can exceed SDR white, so needs tone mapping into an SDR working space.
     pub fn is_hdr(self) -> bool {
-        matches!(self.curve(), Curve::Pq | Curve::Hlg | Curve::Log(_))
+        !matches!(self.curve(), Curve::Sdr | Curve::Srgb | Curve::Linear)
     }
+
+    /// Whether the source is camera log footage.
     pub fn is_log(self) -> bool {
         matches!(self.curve(), Curve::Log(_))
     }
@@ -330,19 +418,22 @@ pub enum WorkingSpace {
 }
 
 impl WorkingSpace {
+    /// The stable name project files use.
     pub fn id(self) -> &'static str {
         match self {
-            WorkingSpace::Rec709 => "rec709",
-            WorkingSpace::Rec2100Pq => "rec2100-pq",
-            WorkingSpace::Rec2100Hlg => "rec2100-hlg",
+            Self::Rec709 => "rec709",
+            Self::Rec2100Pq => "rec2100-pq",
+            Self::Rec2100Hlg => "rec2100-hlg",
         }
     }
+
+    /// Both Rec. 2100 spaces are HDR; Rec. 709 is not.
     pub fn is_hdr(self) -> bool {
-        self != WorkingSpace::Rec709
+        matches!(self, Self::Rec2100Pq | Self::Rec2100Hlg)
     }
 }
 
-/// Everything the renderer needs to know about a sequence's colour pipeline.
+/// A sequence's colour settings, as the renderer needs them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ColorPipeline {
     pub working: WorkingSpace,
@@ -353,18 +444,18 @@ pub struct ColorPipeline {
 }
 
 impl ColorPipeline {
+    /// A plain Rec. 709 sequence with automatic tone mapping on.
     pub const REC709: ColorPipeline = ColorPipeline {
         working: WorkingSpace::Rec709,
         wide_gamut: false,
         auto_tone_map: true,
     };
 
-    /// Linear primaries of the compositing space.
+    /// The primaries pictures are composited in: BT.2020 for HDR or wide-gamut sequences.
     pub fn working_gamut(&self) -> Gamut {
-        if self.working.is_hdr() || self.wide_gamut {
-            Gamut::Bt2020
-        } else {
-            Gamut::Bt709
+        match (self.working.is_hdr(), self.wide_gamut) {
+            (false, false) => Gamut::Bt709,
+            _ => Gamut::Bt2020,
         }
     }
 }
@@ -373,62 +464,56 @@ impl ColorPipeline {
 mod tests {
     use super::*;
 
+    fn assert_matrix_near(got: &Mat3, want: &Mat3, tolerance: f64) {
+        for (i, (g_row, w_row)) in got.iter().zip(want).enumerate() {
+            for (j, (g, w)) in g_row.iter().zip(w_row).enumerate() {
+                assert!((g - w).abs() < tolerance, "{i}{j}: {g}");
+            }
+        }
+    }
+
     #[test]
     fn bt709_npm_matches_published_matrix() {
-        // ITU-R BT.709 / sRGB RGB→XYZ (IEC 61966-2-1 rounds to 4 places).
-        let m = Gamut::Bt709.to_xyz();
-        let want = [
+        // IEC 61966-2-1 publishes the BT.709 / sRGB RGB→XYZ matrix to four places.
+        let published = [
             [0.4124, 0.3576, 0.1805],
             [0.2126, 0.7152, 0.0722],
             [0.0193, 0.1192, 0.9505],
         ];
-        for i in 0..3 {
-            for j in 0..3 {
-                assert!((m[i][j] - want[i][j]).abs() < 1e-4, "{i}{j}: {}", m[i][j]);
-            }
+        assert_matrix_near(&Gamut::Bt709.to_xyz(), &published, 1e-4);
+        // and BT.2020-2 table 4 its luma weights
+        let weights = Gamut::Bt2020.luma();
+        for (got, want) in weights.into_iter().zip([0.2627, 0.6780, 0.0593]) {
+            assert!((got - want).abs() < 1e-4);
         }
-        // BT.2020 luma coefficients (BT.2020-2 table 4).
-        let l = Gamut::Bt2020.luma();
-        assert!(
-            (l[0] - 0.2627).abs() < 1e-4
-                && (l[1] - 0.6780).abs() < 1e-4
-                && (l[2] - 0.0593).abs() < 1e-4
-        );
     }
 
     #[test]
     fn bt2020_to_709_matches_bt2087() {
-        // ITU-R BT.2087-0, linear BT.2020 → BT.709 (inverse of the published 709→2020 matrix).
-        let m = gamut_matrix(Gamut::Bt709, Gamut::Bt2020);
-        let want = [
+        // ITU-R BT.2087-0 gives linear BT.709 → BT.2020 to four places.
+        let bt2087 = [
             [0.6274, 0.3293, 0.0433],
             [0.0691, 0.9195, 0.0114],
             [0.0164, 0.0880, 0.8956],
         ];
-        for i in 0..3 {
-            for j in 0..3 {
-                assert!((m[i][j] - want[i][j]).abs() < 1e-4, "{i}{j}: {}", m[i][j]);
-            }
-        }
-        // white maps to white for every gamut pair
-        for a in [
+        assert_matrix_near(&gamut_matrix(Gamut::Bt709, Gamut::Bt2020), &bt2087, 1e-4);
+        // camera gamuts: white stays white, and there and back is the identity
+        let cameras = [
             Gamut::SGamut3Cine,
             Gamut::Awg4,
             Gamut::CinemaGamut,
             Gamut::DGamut,
             Gamut::VGamut,
-        ] {
-            let w = mul_vec(&gamut_matrix(a, Gamut::Bt709), [1.0, 1.0, 1.0]);
-            assert!(w.iter().all(|v| (v - 1.0).abs() < 1e-9), "{a:?}: {w:?}");
-            let back = mul(
-                &gamut_matrix(Gamut::Bt709, a),
-                &gamut_matrix(a, Gamut::Bt709),
+        ];
+        for cam in cameras {
+            let to_709 = gamut_matrix(cam, Gamut::Bt709);
+            let white = mul_vec(&to_709, [1.0; 3]);
+            assert!(
+                white.iter().all(|v| (v - 1.0).abs() < 1e-9),
+                "{cam:?}: {white:?}"
             );
-            for i in 0..3 {
-                for j in 0..3 {
-                    assert!((back[i][j] - IDENTITY[i][j]).abs() < 1e-9);
-                }
-            }
+            let round_trip = mul(&gamut_matrix(Gamut::Bt709, cam), &to_709);
+            assert_matrix_near(&round_trip, &IDENTITY, 1e-9);
         }
     }
 }

@@ -1,19 +1,34 @@
-//! Colour lookup tables: `.cube` (1D, 3D, or a 1D shaper followed by a 3D cube) and Autodesk
-//! `.3dl`, parse and write, with tetrahedral 3D interpolation.
+//! Lookup-table files: reading and writing `.cube` (a 1D table, a 3D cube, or a 1D shaper in
+//! front of a cube) and Autodesk `.3dl`, and evaluating them.
 //!
-//! * `.cube` follows the published "Cube LUT Specification 1.0" text format: `TITLE`,
-//!   `LUT_1D_SIZE` (2–65536), `LUT_3D_SIZE` (2–256), `DOMAIN_MIN`/`DOMAIN_MAX`, the legacy
-//!   `LUT_1D_INPUT_RANGE`/`LUT_3D_INPUT_RANGE`, `#` comments; data rows have red changing fastest.
-//!   A file with both sizes holds the 1D table first (a shaper), then the cube.
-//! * `.3dl` (Lustre/Flame): optional `3DMESH`/`Mesh <in> <out>` header, one line of input mesh
-//!   points (e.g. `0 64 … 1023`, which sets the input bit depth and need not be uniform), then
-//!   `n³` integer rows with **blue changing fastest**. The output bit depth comes from the header
-//!   or the largest value (10/12/14/16-bit).
+//! * `.cube` is the text format of the published Cube LUT Specification 1.0. Recognised
+//!   keywords: `TITLE`, `LUT_1D_SIZE` (2–65536), `LUT_3D_SIZE` (2–256), `DOMAIN_MIN` and
+//!   `DOMAIN_MAX`, and the older `LUT_1D_INPUT_RANGE` / `LUT_3D_INPUT_RANGE`; `#` starts a
+//!   comment and other keywords are skipped. Rows list red as the fastest-varying axis. When a
+//!   file gives both sizes, the 1D rows come first and act as a shaper for the cube.
+//! * `.3dl` (Lustre, Flame) may open with `3DMESH` and `Mesh <in bits> <out bits>`. Then comes
+//!   one line of input mesh points such as `0 64 … 1023`, which fixes the input bit depth and
+//!   may be unevenly spaced, then `n³` integer rows in which **blue** varies fastest. The output
+//!   depth is the header's, or else the smallest of 8/10/12/14/16 bits that holds every value.
 //!
-//! Interpolation: 1D tables linear per channel, 3D cubes tetrahedral (the cell is split into six
-//! tetrahedra along its main diagonal; exact for any affine LUT and continuous across cells).
+//! 1D tables interpolate linearly per channel. Cubes interpolate tetrahedrally: each cell is cut
+//! into the six tetrahedra that share its black-to-white diagonal, which reproduces any affine
+//! LUT exactly and is continuous from cell to cell.
 
 use std::fmt::Write as _;
+
+/// `a + (b − a)·t`.
+#[inline]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Where `v` falls between `lo` and `hi`, clamped to 0..1.
+#[inline]
+fn unit_position(v: f32, lo: f32, hi: f32) -> f32 {
+    let fraction = (v - lo) / (hi - lo);
+    fraction.clamp(0.0, 1.0)
+}
 
 /// A per-channel 1D table.
 #[derive(Clone, Debug, PartialEq)]
@@ -24,22 +39,26 @@ pub struct Lut1d {
 }
 
 impl Lut1d {
+    /// Number of entries.
     pub fn size(&self) -> usize {
         self.data.len()
     }
+
+    /// Looks each channel up in its own column, interpolating linearly.
     #[inline]
-    pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let n = self.data.len() - 1;
-        let mut o = [0.0; 3];
-        for c in 0..3 {
-            let t = ((rgb[c] - self.domain_min[c]) / (self.domain_max[c] - self.domain_min[c]))
-                .clamp(0.0, 1.0)
-                * n as f32;
-            let i = (t as usize).min(n.saturating_sub(1));
-            let f = t - i as f32;
-            o[c] = self.data[i][c] + (self.data[(i + 1).min(n)][c] - self.data[i][c]) * f;
-        }
-        o
+    pub fn apply(&self, color: [f32; 3]) -> [f32; 3] {
+        let last = self.data.len() - 1;
+        std::array::from_fn(|ch| {
+            let unit = unit_position(color[ch], self.domain_min[ch], self.domain_max[ch]);
+            let position = unit * last as f32;
+            let below = (position as usize).min(last.saturating_sub(1));
+            let above = (below + 1).min(last);
+            lerp(
+                self.data[below][ch],
+                self.data[above][ch],
+                position - below as f32,
+            )
+        })
     }
 }
 
@@ -53,6 +72,29 @@ pub struct Lut3d {
     pub data: Vec<[f32; 3]>,
 }
 
+/// The order of the three axes by decreasing fractional position inside a cell, which picks the
+/// tetrahedron the point lies in. Ties and NaNs resolve the way the comparisons fall.
+fn axes_by_fraction([fr, fg, fb]: [f32; 3]) -> [usize; 3] {
+    const R: usize = 0;
+    const G: usize = 1;
+    const B: usize = 2;
+    if fr > fg {
+        if fg > fb {
+            [R, G, B]
+        } else if fr > fb {
+            [R, B, G]
+        } else {
+            [B, R, G]
+        }
+    } else if fb > fg {
+        [B, G, R]
+    } else if fb > fr {
+        [G, B, R]
+    } else {
+        [G, R, B]
+    }
+}
+
 impl Lut3d {
     #[cfg(test)]
     pub fn identity(size: usize) -> Self {
@@ -61,14 +103,11 @@ impl Lut3d {
 
     /// Sample a colour transform on a `size³` grid over 0..1.
     pub fn from_fn(size: usize, f: impl Fn([f32; 3]) -> [f32; 3]) -> Self {
-        let n = (size - 1) as f32;
+        let steps = (size - 1) as f32;
         let mut data = Vec::with_capacity(size * size * size);
-        for b in 0..size {
-            for g in 0..size {
-                for r in 0..size {
-                    data.push(f([r as f32 / n, g as f32 / n, b as f32 / n]));
-                }
-            }
+        for index in 0..size * size * size {
+            let (r, g, b) = (index % size, (index / size) % size, index / (size * size));
+            data.push(f([r as f32 / steps, g as f32 / steps, b as f32 / steps]));
         }
         Lut3d {
             title: String::new(),
@@ -79,107 +118,82 @@ impl Lut3d {
         }
     }
 
+    /// The entry at grid point (`r`, `g`, `b`).
     #[inline]
     pub fn at(&self, r: usize, g: usize, b: usize) -> [f32; 3] {
-        self.data[r + g * self.size + b * self.size * self.size]
+        let n = self.size;
+        self.data[(b * n + g) * n + r]
     }
 
     #[cfg(test)]
     /// Parse a `.cube` file that contains a 3D table (a shaper, if present, is rejected; use
     /// [`Lut::parse_cube`] for those).
     pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
-        let l = Lut::parse_cube(text)?;
-        match (l.shaper, l.cube) {
-            (None, Some(c)) => Ok(c),
-            (Some(_), _) => Err("the file has a 1D shaper; load it as a Lut".into()),
-            (None, None) => Err("no 3D table".into()),
+        let lut = Lut::parse_cube(text)?;
+        if lut.shaper.is_some() {
+            return Err("the file has a 1D shaper; load it as a Lut".into());
         }
+        lut.cube.ok_or_else(|| "no 3D table".into())
     }
 
     #[cfg(test)]
     pub fn to_cube(&self) -> String {
-        Lut {
-            title: self.title.clone(),
-            shaper: None,
-            cube: Some(self.clone()),
-        }
-        .to_cube()
+        Lut::from_cube(self.clone()).to_cube()
     }
 
-    /// Normalised grid coordinate (0..size-1) of an input value.
+    /// The cell containing `rgb` (its lowest corner) and the position inside it, per axis.
     #[inline]
-    fn coord(&self, v: f32, c: usize) -> f32 {
-        ((v - self.domain_min[c]) / (self.domain_max[c] - self.domain_min[c])).clamp(0.0, 1.0)
-            * (self.size - 1) as f32
+    fn locate(&self, rgb: [f32; 3]) -> ([usize; 3], [f32; 3]) {
+        let steps = (self.size - 1) as f32;
+        let mut corner = [0usize; 3];
+        let mut fraction = [0f32; 3];
+        for axis in 0..3 {
+            let unit = unit_position(rgb[axis], self.domain_min[axis], self.domain_max[axis]);
+            let grid = unit * steps;
+            corner[axis] = (grid as usize).min(self.size - 2);
+            fraction[axis] = grid - corner[axis] as f32;
+        }
+        (corner, fraction)
     }
 
     /// Tetrahedral interpolation.
-    pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let n = self.size;
-        let (x, y, z) = (
-            self.coord(rgb[0], 0),
-            self.coord(rgb[1], 1),
-            self.coord(rgb[2], 2),
-        );
-        let (r0, g0, b0) = (
-            (x as usize).min(n - 2),
-            (y as usize).min(n - 2),
-            (z as usize).min(n - 2),
-        );
-        let (fr, fg, fb) = (x - r0 as f32, y - g0 as f32, z - b0 as f32);
-        let c = |dr: usize, dg: usize, db: usize| self.at(r0 + dr, g0 + dg, b0 + db);
-        let c000 = c(0, 0, 0);
-        let c111 = c(1, 1, 1);
-        // weights (w0 on c000, then the two intermediate corners, w3 on c111)
-        let (ca, cb, w) = if fr > fg {
-            if fg > fb {
-                (c(1, 0, 0), c(1, 1, 0), [1.0 - fr, fr - fg, fg - fb, fb])
-            } else if fr > fb {
-                (c(1, 0, 0), c(1, 0, 1), [1.0 - fr, fr - fb, fb - fg, fg])
-            } else {
-                (c(0, 0, 1), c(1, 0, 1), [1.0 - fb, fb - fr, fr - fg, fg])
-            }
-        } else if fb > fg {
-            (c(0, 0, 1), c(0, 1, 1), [1.0 - fb, fb - fg, fg - fr, fr])
-        } else if fb > fr {
-            (c(0, 1, 0), c(0, 1, 1), [1.0 - fg, fg - fb, fb - fr, fr])
-        } else {
-            (c(0, 1, 0), c(1, 1, 0), [1.0 - fg, fg - fr, fr - fb, fb])
-        };
-        let mut o = [0.0; 3];
-        for k in 0..3 {
-            o[k] = w[0] * c000[k] + w[1] * ca[k] + w[2] * cb[k] + w[3] * c111[k];
-        }
-        o
+    pub fn apply(&self, color: [f32; 3]) -> [f32; 3] {
+        let ([r, g, b], fraction) = self.locate(color);
+        let [first, second, third] = axes_by_fraction(fraction);
+        // walk from the cell's black corner to its white corner, one axis at a time
+        let mut step = [0usize; 3];
+        step[first] = 1;
+        let near = self.at(r + step[0], g + step[1], b + step[2]);
+        step[second] = 1;
+        let far = self.at(r + step[0], g + step[1], b + step[2]);
+        let black = self.at(r, g, b);
+        let white = self.at(r + 1, g + 1, b + 1);
+        let weights = [
+            1.0 - fraction[first],
+            fraction[first] - fraction[second],
+            fraction[second] - fraction[third],
+            fraction[third],
+        ];
+        std::array::from_fn(|k| {
+            weights[0] * black[k]
+                + weights[1] * near[k]
+                + weights[2] * far[k]
+                + weights[3] * white[k]
+        })
     }
 
     #[cfg(test)]
     /// Trilinear interpolation (kept for comparison; LUTs render tetrahedrally).
     pub fn apply_trilinear(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let n = self.size;
-        let (x, y, z) = (
-            self.coord(rgb[0], 0),
-            self.coord(rgb[1], 1),
-            self.coord(rgb[2], 2),
-        );
-        let (r0, g0, b0) = (
-            (x as usize).min(n - 2),
-            (y as usize).min(n - 2),
-            (z as usize).min(n - 2),
-        );
-        let (fr, fg, fb) = (x - r0 as f32, y - g0 as f32, z - b0 as f32);
-        let mut out = [0f32; 3];
-        for (k, o) in out.iter_mut().enumerate() {
-            let c = |dr, dg, db| self.at(r0 + dr, g0 + dg, b0 + db)[k];
-            let x00 = c(0, 0, 0) + (c(1, 0, 0) - c(0, 0, 0)) * fr;
-            let x10 = c(0, 1, 0) + (c(1, 1, 0) - c(0, 1, 0)) * fr;
-            let x01 = c(0, 0, 1) + (c(1, 0, 1) - c(0, 0, 1)) * fr;
-            let x11 = c(0, 1, 1) + (c(1, 1, 1) - c(0, 1, 1)) * fr;
-            let y0 = x00 + (x10 - x00) * fg;
-            let y1 = x01 + (x11 - x01) * fg;
-            *o = y0 + (y1 - y0) * fb;
-        }
-        out
+        let ([r, g, b], [fr, fg, fb]) = self.locate(rgb);
+        std::array::from_fn(|k| {
+            let corner = |dr: usize, dg: usize, db: usize| self.at(r + dr, g + dg, b + db)[k];
+            // along red, then green, then blue
+            let edge = |dg, db| lerp(corner(0, dg, db), corner(1, dg, db), fr);
+            let near_face = lerp(edge(0, 0), edge(1, 0), fg);
+            let far_face = lerp(edge(0, 1), edge(1, 1), fg);
+            lerp(near_face, far_face, fb)
+        })
     }
 }
 
@@ -199,31 +213,186 @@ pub enum LutFormat {
 }
 
 impl LutFormat {
+    /// The format a file name's extension (any letter case) names.
     pub fn from_path(path: &str) -> Option<LutFormat> {
-        let ext = path.rsplit('.').next()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "cube" => Some(LutFormat::Cube),
-            "3dl" => Some(LutFormat::ThreeDl),
-            _ => None,
+        let extension = match path.rfind('.') {
+            Some(dot) => &path[dot + 1..],
+            None => path,
+        };
+        if extension.eq_ignore_ascii_case("cube") {
+            Some(LutFormat::Cube)
+        } else if extension.eq_ignore_ascii_case("3dl") {
+            Some(LutFormat::ThreeDl)
+        } else {
+            None
         }
     }
 }
 
-fn floats(line: &str) -> Result<Vec<f32>, String> {
-    line.split_whitespace()
-        .map(|x| {
-            x.parse::<f32>()
-                .ok()
-                .filter(|v| v.is_finite())
-                .ok_or_else(|| format!("not a finite number: {x:?}"))
-        })
-        .collect()
+/// The non-blank lines of a LUT file without their `#` comments, with 1-based line numbers.
+fn content_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.lines().enumerate().filter_map(|(index, raw)| {
+        let content = match raw.find('#') {
+            Some(hash) => &raw[..hash],
+            None => raw,
+        }
+        .trim();
+        (!content.is_empty()).then_some((index + 1, content))
+    })
+}
+
+/// An error message that points at a line.
+fn at_line(number: usize, message: &str) -> String {
+    format!("line {number}: {message}")
+}
+
+/// Every whitespace-separated number on a line; all must be finite.
+fn finite_numbers(text: &str) -> Result<Vec<f32>, String> {
+    let mut out = Vec::new();
+    for word in text.split_whitespace() {
+        match word.parse::<f32>() {
+            Ok(v) if v.is_finite() => out.push(v),
+            _ => return Err(format!("not a finite number: {word:?}")),
+        }
+    }
+    Ok(out)
+}
+
+/// A data row of exactly three numbers.
+fn rgb_row(line: usize, content: &str) -> Result<[f32; 3], String> {
+    let numbers = finite_numbers(content).map_err(|e| at_line(line, &e))?;
+    match numbers[..] {
+        [r, g, b] => Ok([r, g, b]),
+        _ => Err(at_line(line, "data rows need 3 values")),
+    }
+}
+
+/// What a `.cube` file's keywords say.
+struct CubeKeywords {
+    title: String,
+    size_1d: usize,
+    size_3d: usize,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    input_range_1d: Option<[f32; 2]>,
+    input_range_3d: Option<[f32; 2]>,
+}
+
+impl CubeKeywords {
+    fn new() -> Self {
+        CubeKeywords {
+            title: String::new(),
+            size_1d: 0,
+            size_3d: 0,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+            input_range_1d: None,
+            input_range_3d: None,
+        }
+    }
+
+    /// Takes in one keyword line; `rest` is what follows the keyword.
+    fn read(&mut self, line: usize, keyword: &str, rest: &str) -> Result<(), String> {
+        let fail = |message: &str| Err(at_line(line, message));
+        let numbers = || finite_numbers(rest).map_err(|e| at_line(line, &e));
+        let size = |most: usize| -> Result<usize, String> {
+            let parsed = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+            let Some(n) = parsed else {
+                return Err(at_line(line, &format!("bad {keyword}")));
+            };
+            if n < 2 || n > most {
+                return Err(at_line(line, &format!("{keyword} must be 2–{most}")));
+            }
+            Ok(n)
+        };
+        match keyword {
+            "TITLE" => self.title = rest.trim().trim_matches('"').to_string(),
+            "LUT_1D_SIZE" => self.size_1d = size(65536)?,
+            "LUT_3D_SIZE" => self.size_3d = size(256)?,
+            "DOMAIN_MIN" | "DOMAIN_MAX" => {
+                let [x, y, z] = numbers()?[..] else {
+                    return fail(&format!("{keyword} needs 3 values"));
+                };
+                let bound = if keyword == "DOMAIN_MAX" {
+                    &mut self.domain_max
+                } else {
+                    &mut self.domain_min
+                };
+                *bound = [x, y, z];
+            }
+            "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
+                let [low, high] = numbers()?[..] else {
+                    return fail(&format!("{keyword} needs 2 values"));
+                };
+                if high <= low {
+                    return fail(&format!("{keyword} maximum must exceed its minimum"));
+                }
+                let range = Some([low, high]);
+                if keyword == "LUT_3D_INPUT_RANGE" {
+                    self.input_range_3d = range;
+                } else {
+                    self.input_range_1d = range;
+                }
+            }
+            // the specification lets readers skip keywords they do not know
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The input domain of a table: its own input range if given, else the file's domain if the
+    /// table may use it, else 0..1.
+    fn domain_of(&self, input_range: Option<[f32; 2]>, owns_domain: bool) -> ([f32; 3], [f32; 3]) {
+        if let Some([low, high]) = input_range {
+            ([low; 3], [high; 3])
+        } else if owns_domain {
+            (self.domain_min, self.domain_max)
+        } else {
+            ([0.0; 3], [1.0; 3])
+        }
+    }
+}
+
+/// Writes `DOMAIN_MIN` / `DOMAIN_MAX` unless they are the default 0..1.
+fn push_domain(out: &mut String, min: [f32; 3], max: [f32; 3]) {
+    if min == [0.0; 3] && max == [1.0; 3] {
+        return;
+    }
+    // writing into a String cannot fail
+    let _ = writeln!(out, "DOMAIN_MIN {} {} {}", min[0], min[1], min[2]);
+    let _ = writeln!(out, "DOMAIN_MAX {} {} {}", max[0], max[1], max[2]);
+}
+
+/// Six decimals, never a negative zero.
+fn six_places(v: f32) -> String {
+    let text = format!("{v:.6}");
+    match text.as_str() {
+        "-0.000000" => "0.000000".to_string(),
+        _ => text,
+    }
+}
+
+/// Full-scale value of the smallest common integer depth that holds `v`.
+fn bit_max(v: f32) -> f32 {
+    const FULL_SCALES: [f32; 5] = [255.0, 1023.0, 4095.0, 16383.0, 65535.0];
+    for full in FULL_SCALES {
+        if v <= full {
+            return full;
+        }
+    }
+    65535.0
+}
+
+/// How many 3D rows a `.3dl` with `n` mesh points has.
+fn rows_for_mesh(n: usize) -> usize {
+    n * n * n
 }
 
 impl Lut {
     pub fn from_cube(cube: Lut3d) -> Self {
+        let title = cube.title.clone();
         Lut {
-            title: cube.title.clone(),
+            title,
             shaper: None,
             cube: Some(cube),
         }
@@ -231,293 +400,207 @@ impl Lut {
 
     /// Parse by format (sniffs `LUT_*_SIZE` for `.cube` when the format is unknown).
     pub fn parse(text: &str, format: Option<LutFormat>) -> Result<Lut, String> {
-        match format {
-            Some(LutFormat::Cube) => Lut::parse_cube(text),
-            Some(LutFormat::ThreeDl) => Lut::parse_3dl(text),
-            None if text.contains("LUT_3D_SIZE") || text.contains("LUT_1D_SIZE") => {
-                Lut::parse_cube(text)
+        let format = format.unwrap_or_else(|| {
+            let has_cube_size = ["LUT_3D_SIZE", "LUT_1D_SIZE"]
+                .iter()
+                .any(|keyword| text.contains(keyword));
+            if has_cube_size {
+                LutFormat::Cube
+            } else {
+                LutFormat::ThreeDl
             }
-            None => Lut::parse_3dl(text),
+        });
+        match format {
+            LutFormat::Cube => Lut::parse_cube(text),
+            LutFormat::ThreeDl => Lut::parse_3dl(text),
         }
     }
 
+    /// Parse a `.cube` file.
     pub fn parse_cube(text: &str) -> Result<Lut, String> {
-        let mut size1 = 0usize;
-        let mut size3 = 0usize;
-        let mut title = String::new();
-        let mut dmin = [0.0f32; 3];
-        let mut dmax = [1.0f32; 3];
-        let mut range1: Option<[f32; 2]> = None;
-        let mut range3: Option<[f32; 2]> = None;
+        let mut keywords = CubeKeywords::new();
         let mut rows: Vec<[f32; 3]> = Vec::new();
-        for (ln, raw) in text.lines().enumerate() {
-            let line = raw.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
+        for (line, content) in content_lines(text) {
+            let starts_alphabetic = content.starts_with(|c: char| c.is_ascii_alphabetic());
+            if !starts_alphabetic {
+                rows.push(rgb_row(line, content)?);
                 continue;
             }
-            let mut it = line.split_whitespace();
-            let key = it.next().unwrap_or("");
-            let err = |m: &str| format!("line {}: {m}", ln + 1);
-            if key.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
-                if !rows.is_empty() {
-                    return Err(err("keyword after table data"));
-                }
-                match key {
-                    "TITLE" => title = line[5..].trim().trim_matches('"').to_string(),
-                    "LUT_1D_SIZE" => {
-                        size1 = it
-                            .next()
-                            .and_then(|v| v.parse().ok())
-                            .ok_or_else(|| err("bad LUT_1D_SIZE"))?;
-                        if !(2..=65536).contains(&size1) {
-                            return Err(err("LUT_1D_SIZE must be 2–65536"));
-                        }
-                    }
-                    "LUT_3D_SIZE" => {
-                        size3 = it
-                            .next()
-                            .and_then(|v| v.parse().ok())
-                            .ok_or_else(|| err("bad LUT_3D_SIZE"))?;
-                        if !(2..=256).contains(&size3) {
-                            return Err(err("LUT_3D_SIZE must be 2–256"));
-                        }
-                    }
-                    "DOMAIN_MIN" | "DOMAIN_MAX" => {
-                        let v = floats(&line[key.len()..]).map_err(|e| err(&e))?;
-                        if v.len() != 3 {
-                            return Err(err(&format!("{key} needs 3 values")));
-                        }
-                        let t = if key == "DOMAIN_MIN" {
-                            &mut dmin
-                        } else {
-                            &mut dmax
-                        };
-                        t.copy_from_slice(&v);
-                    }
-                    "LUT_1D_INPUT_RANGE" | "LUT_3D_INPUT_RANGE" => {
-                        let v = floats(&line[key.len()..]).map_err(|e| err(&e))?;
-                        if v.len() != 2 {
-                            return Err(err(&format!("{key} needs 2 values")));
-                        }
-                        if v[1] <= v[0] {
-                            return Err(err(&format!("{key} maximum must exceed its minimum")));
-                        }
-                        let r = Some([v[0], v[1]]);
-                        if key == "LUT_1D_INPUT_RANGE" {
-                            range1 = r
-                        } else {
-                            range3 = r
-                        }
-                    }
-                    // unknown keywords (vendor extensions) are ignored, as the spec allows
-                    _ => {}
-                }
-                continue;
+            if !rows.is_empty() {
+                return Err(at_line(line, "keyword after table data"));
             }
-            let v = floats(line).map_err(|e| err(&e))?;
-            if v.len() != 3 {
-                return Err(err("data rows need 3 values"));
-            }
-            rows.push([v[0], v[1], v[2]]);
+            let keyword = content.split_whitespace().next().unwrap_or_default();
+            keywords.read(line, keyword, &content[keyword.len()..])?;
         }
-        if size1 == 0 && size3 == 0 {
+        let (n1, n3) = (keywords.size_1d, keywords.size_3d);
+        if n1 == 0 && n3 == 0 {
             return Err("no LUT_1D_SIZE or LUT_3D_SIZE".into());
         }
-        let want = size1 + size3 * size3 * size3;
-        if rows.len() != want {
-            return Err(format!("expected {want} table rows, found {}", rows.len()));
+        let expected = n1 + n3 * n3 * n3;
+        if rows.len() != expected {
+            return Err(format!(
+                "expected {expected} table rows, found {}",
+                rows.len()
+            ));
         }
-        for d in 0..3 {
-            if dmax[d] <= dmin[d] {
-                return Err("DOMAIN_MAX must exceed DOMAIN_MIN".into());
-            }
+        let empty_domain = (0..3).any(|k| keywords.domain_max[k] <= keywords.domain_min[k]);
+        if empty_domain {
+            return Err("DOMAIN_MAX must exceed DOMAIN_MIN".into());
         }
-        let both = size1 > 0 && size3 > 0;
-        let dom = |r: Option<[f32; 2]>, own: bool| match r {
-            Some(r) => ([r[0]; 3], [r[1]; 3]),
-            None if own => (dmin, dmax),
-            None => ([0.0; 3], [1.0; 3]),
+        let (shaper_rows, cube_rows) = rows.split_at(n1);
+        let shaper = if n1 == 0 {
+            None
+        } else {
+            let (domain_min, domain_max) = keywords.domain_of(keywords.input_range_1d, true);
+            Some(Lut1d {
+                domain_min,
+                domain_max,
+                data: shaper_rows.to_vec(),
+            })
         };
-        let shaper = (size1 > 0).then(|| {
-            let (lo, hi) = dom(range1, true);
-            Lut1d {
-                domain_min: lo,
-                domain_max: hi,
-                data: rows[..size1].to_vec(),
-            }
-        });
-        let cube = (size3 > 0).then(|| {
-            // with a shaper in front, the cube sees the shaper's output (0..1 unless stated)
-            let (lo, hi) = dom(range3, !both);
-            Lut3d {
-                title: title.clone(),
-                size: size3,
-                domain_min: lo,
-                domain_max: hi,
-                data: rows[size1..].to_vec(),
-            }
-        });
+        let cube = if n3 == 0 {
+            None
+        } else {
+            // Behind a shaper the cube's input is the shaper's output, 0..1 unless stated; the
+            // DOMAIN keywords then belong to the shaper.
+            let (domain_min, domain_max) = keywords.domain_of(keywords.input_range_3d, n1 == 0);
+            Some(Lut3d {
+                title: keywords.title.clone(),
+                size: n3,
+                domain_min,
+                domain_max,
+                data: cube_rows.to_vec(),
+            })
+        };
         Ok(Lut {
-            title,
+            title: keywords.title,
             shaper,
             cube,
         })
     }
 
+    /// Write the LUT as a `.cube` file.
     pub fn to_cube(&self) -> String {
-        // Each `writeln!` here writes to a String, which cannot fail.
-        let mut s = String::new();
+        // writes into a String cannot fail
+        let mut out = String::new();
         if !self.title.is_empty() {
-            let _ = writeln!(s, "TITLE \"{}\"", self.title.replace('"', "'"));
+            let title = self.title.replace('"', "'");
+            let _ = writeln!(out, "TITLE \"{title}\"");
         }
-        let both = self.shaper.is_some() && self.cube.is_some();
-        if let Some(sh) = &self.shaper {
-            let _ = writeln!(s, "LUT_1D_SIZE {}", sh.size());
-            if both {
-                let uniform = sh.domain_min.iter().all(|v| *v == sh.domain_min[0])
-                    && sh.domain_max.iter().all(|v| *v == sh.domain_max[0]);
-                if !uniform {
-                    // with both tables, DOMAIN_MIN/DOMAIN_MAX belong to the shaper
-                    write_domain(&mut s, sh.domain_min, sh.domain_max);
-                } else if sh.domain_min != [0.0; 3] || sh.domain_max != [1.0; 3] {
-                    let _ = writeln!(
-                        s,
-                        "LUT_1D_INPUT_RANGE {} {}",
-                        sh.domain_min[0], sh.domain_max[0]
-                    );
-                }
-            } else {
-                write_domain(&mut s, sh.domain_min, sh.domain_max);
+        let shaper_and_cube = self.shaper.is_some() && self.cube.is_some();
+        if let Some(shaper) = &self.shaper {
+            let _ = writeln!(out, "LUT_1D_SIZE {}", shaper.size());
+            let (min, max) = (shaper.domain_min, shaper.domain_max);
+            let same_on_all_channels =
+                min.iter().all(|v| *v == min[0]) && max.iter().all(|v| *v == max[0]);
+            if !shaper_and_cube || !same_on_all_channels {
+                // alone, or with differing channels: the DOMAIN keywords (which belong to the
+                // shaper when both tables are present)
+                push_domain(&mut out, min, max);
+            } else if min != [0.0; 3] || max != [1.0; 3] {
+                let _ = writeln!(out, "LUT_1D_INPUT_RANGE {} {}", min[0], max[0]);
             }
         }
-        if let Some(c) = &self.cube {
-            let _ = writeln!(s, "LUT_3D_SIZE {}", c.size);
-            if both {
-                if c.domain_min != [0.0; 3] || c.domain_max != [1.0; 3] {
-                    let _ = writeln!(
-                        s,
-                        "LUT_3D_INPUT_RANGE {} {}",
-                        c.domain_min[0], c.domain_max[0]
-                    );
-                }
-            } else {
-                write_domain(&mut s, c.domain_min, c.domain_max);
+        if let Some(cube) = &self.cube {
+            let _ = writeln!(out, "LUT_3D_SIZE {}", cube.size);
+            let (min, max) = (cube.domain_min, cube.domain_max);
+            if !shaper_and_cube {
+                push_domain(&mut out, min, max);
+            } else if min != [0.0; 3] || max != [1.0; 3] {
+                let _ = writeln!(out, "LUT_3D_INPUT_RANGE {} {}", min[0], max[0]);
             }
         }
-        for d in self
-            .shaper
-            .iter()
-            .flat_map(|l| &l.data)
-            .chain(self.cube.iter().flat_map(|l| &l.data))
-        {
-            let _ = writeln!(s, "{} {} {}", fmt6(d[0]), fmt6(d[1]), fmt6(d[2]));
+        let shaper_rows = self.shaper.iter().flat_map(|t| t.data.iter());
+        let cube_rows = self.cube.iter().flat_map(|t| t.data.iter());
+        for [r, g, b] in shaper_rows.chain(cube_rows) {
+            let _ = writeln!(
+                out,
+                "{} {} {}",
+                six_places(*r),
+                six_places(*g),
+                six_places(*b)
+            );
         }
-        s
+        out
     }
 
     /// Parse an Autodesk `.3dl`.
     pub fn parse_3dl(text: &str) -> Result<Lut, String> {
         let mut mesh: Option<Vec<f32>> = None;
-        let mut out_bits: Option<u32> = None;
+        let mut output_bits: Option<u32> = None;
         let mut rows: Vec<[f32; 3]> = Vec::new();
-        for (ln, raw) in text.lines().enumerate() {
-            let line = raw.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
+        for (line, content) in content_lines(text) {
+            let first = content.split_whitespace().next().unwrap_or_default();
+            let is = |word: &str| first.eq_ignore_ascii_case(word);
+            if is("3DMESH") || is("LUT8") || is("GAMMA") {
                 continue;
             }
-            let err = |m: &str| format!("line {}: {m}", ln + 1);
-            let first = line.split_whitespace().next().unwrap_or("");
-            if first.eq_ignore_ascii_case("3DMESH")
-                || first.eq_ignore_ascii_case("LUT8")
-                || first.eq_ignore_ascii_case("GAMMA")
-            {
-                continue;
-            }
-            if first.eq_ignore_ascii_case("Mesh") {
-                let v: Vec<u32> = line
+            if is("Mesh") {
+                // `Mesh <input bits> <output bits>`
+                let bits: Vec<u32> = content
                     .split_whitespace()
                     .skip(1)
-                    .filter_map(|x| x.parse().ok())
+                    .filter_map(|word| word.parse().ok())
                     .collect();
-                if v.len() == 2 {
-                    out_bits = Some(v[1]);
+                if let [_, output] = bits[..] {
+                    output_bits = Some(output);
                 }
                 continue;
             }
-            let v = floats(line).map_err(|e| err(&e))?;
-            if mesh.is_none() {
-                if v.len() < 2 {
-                    return Err(err("expected the input mesh line"));
-                }
-                mesh = Some(v);
+            if mesh.is_some() {
+                rows.push(rgb_row(line, content)?);
                 continue;
             }
-            if v.len() != 3 {
-                return Err(err("data rows need 3 values"));
+            let points = finite_numbers(content).map_err(|e| at_line(line, &e))?;
+            if points.len() < 2 {
+                return Err(at_line(line, "expected the input mesh line"));
             }
-            rows.push([v[0], v[1], v[2]]);
+            mesh = Some(points);
         }
-        let mesh = mesh.ok_or("empty .3dl")?;
+        let Some(mesh) = mesh else {
+            return Err("empty .3dl".into());
+        };
         let n = mesh.len();
-        if !(2..=256).contains(&n) {
+        let 2..=256 = n else {
             return Err(format!("input mesh must have 2–256 values, found {n}"));
-        }
-        if rows.len() != n * n * n {
+        };
+        let cells = rows_for_mesh(n);
+        if rows.len() != cells {
             return Err(format!(
-                "expected {}³ = {} rows, found {}",
-                n,
-                n * n * n,
+                "expected {n}³ = {cells} rows, found {}",
                 rows.len()
             ));
         }
-        if mesh.windows(2).any(|w| w[1] <= w[0]) {
+        if mesh.windows(2).any(|pair| pair[1] <= pair[0]) {
             return Err("input mesh must increase".into());
         }
-        let in_max = bit_max(mesh[n - 1]);
-        let peak = rows
-            .iter()
-            .flat_map(|r| r.iter())
-            .fold(0f32, |a, b| a.max(*b));
-        let out_max = match out_bits {
-            Some(b) if (8..=16).contains(&b) => ((1u32 << b) - 1) as f32,
-            _ => bit_max(peak),
-        };
-        // blue fastest in the file → red fastest in memory
-        let mut data = vec![[0f32; 3]; n * n * n];
-        for (i, r) in rows.iter().enumerate() {
-            let (ri, gi, bi) = (i / (n * n), (i / n) % n, i % n);
-            data[ri + gi * n + bi * n * n] = [r[0] / out_max, r[1] / out_max, r[2] / out_max];
-        }
-        let lo = mesh[0] / in_max;
-        let hi = mesh[n - 1] / in_max;
-        let uniform = mesh.iter().enumerate().all(|(i, m)| {
-            (m - (mesh[0] + (mesh[n - 1] - mesh[0]) * i as f32 / (n - 1) as f32)).abs() <= 1.0
-        });
-        let shaper = (!uniform).then(|| {
-            // piecewise-linear map from input value to the mesh index, as a 1D shaper
-            let size = 4096;
-            let data = (0..size)
-                .map(|k| {
-                    let x = k as f32 / (size - 1) as f32 * in_max;
-                    let j = mesh
-                        .iter()
-                        .position(|m| *m > x)
-                        .unwrap_or(n)
-                        .clamp(1, n - 1);
-                    let t = ((x - mesh[j - 1]) / (mesh[j] - mesh[j - 1])).clamp(0.0, 1.0);
-                    [((j - 1) as f32 + t) / (n - 1) as f32; 3]
-                })
-                .collect();
-            Lut1d {
-                domain_min: [0.0; 3],
-                domain_max: [1.0; 3],
-                data,
+        let (first_point, last_point) = (mesh[0], mesh[n - 1]);
+        let input_full_scale = bit_max(last_point);
+        let output_full_scale = match output_bits {
+            Some(bits @ 8..=16) => ((1u32 << bits) - 1) as f32,
+            _ => {
+                let largest = rows.iter().flatten().fold(0f32, |acc, v| acc.max(*v));
+                bit_max(largest)
             }
+        };
+        // the file runs blue fastest; memory runs red fastest
+        let mut data = vec![[0f32; 3]; cells];
+        for (index, row) in rows.iter().enumerate() {
+            let (r, g, b) = (index / (n * n), (index / n) % n, index % n);
+            data[r + g * n + b * n * n] = row.map(|v| v / output_full_scale);
+        }
+        let span = last_point - first_point;
+        let evenly_spaced = mesh.iter().enumerate().all(|(i, point)| {
+            let expected = first_point + span * i as f32 / (n - 1) as f32;
+            (point - expected).abs() <= 1.0
         });
-        let (dmin, dmax) = if uniform {
-            ([lo; 3], [hi; 3])
+        let (shaper, domain_min, domain_max) = if evenly_spaced {
+            let low = first_point / input_full_scale;
+            let high = last_point / input_full_scale;
+            (None, [low; 3], [high; 3])
         } else {
-            ([0.0; 3], [1.0; 3])
+            let shaper = mesh_shaper(&mesh, input_full_scale);
+            (Some(shaper), [0.0; 3], [1.0; 3])
         };
         Ok(Lut {
             title: String::new(),
@@ -525,8 +608,8 @@ impl Lut {
             cube: Some(Lut3d {
                 title: String::new(),
                 size: n,
-                domain_min: dmin,
-                domain_max: dmax,
+                domain_min,
+                domain_max,
                 data,
             }),
         })
@@ -537,101 +620,97 @@ impl Lut {
     pub fn to_3dl(&self) -> Result<String, String> {
         let cube = self.baked_cube(33)?;
         let n = cube.size;
-        let mut s = String::from("# written by FilmCraft\n");
+        let mut out = String::from("# written by Kerf\n");
         if !self.title.is_empty() {
-            let _ = writeln!(s, "# {}", self.title);
+            let _ = writeln!(out, "# {}", self.title);
         }
-        let mesh: Vec<String> = (0..n)
-            .map(|i| ((i as f64 * 1023.0 / (n - 1) as f64).round() as u32).to_string())
+        let last = (n - 1) as f64;
+        let points: Vec<String> = (0..n)
+            .map(|i| ((i as f64 * 1023.0 / last).round() as u32).to_string())
             .collect();
-        let _ = writeln!(s, "{}", mesh.join(" "));
-        let q = |v: f32| (v.clamp(0.0, 1.0) * 4095.0).round() as u32;
-        for r in 0..n {
-            for g in 0..n {
-                for b in 0..n {
-                    let v = cube.at(r, g, b);
-                    let _ = writeln!(s, "{} {} {}", q(v[0]), q(v[1]), q(v[2]));
-                }
-            }
+        let _ = writeln!(out, "{}", points.join(" "));
+        let twelve_bit = |v: f32| (v.clamp(0.0, 1.0) * 4095.0).round() as u32;
+        for index in 0..n * n * n {
+            let (r, g, b) = (index / (n * n), (index / n) % n, index % n);
+            let [x, y, z] = cube.at(r, g, b).map(twelve_bit);
+            let _ = writeln!(out, "{x} {y} {z}");
         }
-        Ok(s)
+        Ok(out)
     }
 
     #[cfg(test)]
     /// The LUT as a single cube over 0..1 (resampled when there is a shaper or a non-unit domain).
     pub fn baked_cube(&self, size: usize) -> Result<Lut3d, String> {
-        match (&self.shaper, &self.cube) {
-            (None, Some(c)) if c.domain_min == [0.0; 3] && c.domain_max == [1.0; 3] => {
-                Ok(c.clone())
+        if self.shaper.is_none() {
+            match &self.cube {
+                None => return Err("empty LUT".into()),
+                Some(cube) if cube.domain_min == [0.0; 3] && cube.domain_max == [1.0; 3] => {
+                    return Ok(cube.clone());
+                }
+                Some(_) => {}
             }
-            (None, None) => Err("empty LUT".into()),
-            _ => Ok(Lut3d {
-                title: self.title.clone(),
-                ..Lut3d::from_fn(size, |c| self.apply(c))
-            }),
         }
+        let mut resampled = Lut3d::from_fn(size, |c| self.apply(c));
+        resampled.title = self.title.clone();
+        Ok(resampled)
     }
 
+    /// The shaper (if any), then the cube (if any).
     #[inline]
-    pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let mut c = rgb;
-        if let Some(s) = &self.shaper {
-            c = s.apply(c);
+    pub fn apply(&self, color: [f32; 3]) -> [f32; 3] {
+        let shaped = match &self.shaper {
+            Some(shaper) => shaper.apply(color),
+            None => color,
+        };
+        match &self.cube {
+            Some(cube) => cube.apply(shaped),
+            None => shaped,
         }
-        if let Some(l) = &self.cube {
-            c = l.apply(c);
-        }
-        c
     }
 }
 
-fn write_domain(s: &mut String, lo: [f32; 3], hi: [f32; 3]) {
-    // Writing to a String cannot fail.
-    if lo != [0.0; 3] || hi != [1.0; 3] {
-        let _ = writeln!(s, "DOMAIN_MIN {} {} {}", lo[0], lo[1], lo[2]);
-        let _ = writeln!(s, "DOMAIN_MAX {} {} {}", hi[0], hi[1], hi[2]);
+/// A 1D table that maps an input value onto the position of an uneven `.3dl` mesh, piecewise
+/// linearly, so the cube behind it can be indexed evenly.
+fn mesh_shaper(mesh: &[f32], input_full_scale: f32) -> Lut1d {
+    const ENTRIES: usize = 4096;
+    let n = mesh.len();
+    let intervals = (n - 1) as f32;
+    let data = (0..ENTRIES)
+        .map(|k| {
+            let x = k as f32 / (ENTRIES - 1) as f32 * input_full_scale;
+            // the mesh interval [j − 1, j] holding x
+            let above = mesh.iter().position(|point| *point > x);
+            let j = above.unwrap_or(n).clamp(1, n - 1);
+            let t = unit_position(x, mesh[j - 1], mesh[j]);
+            [((j - 1) as f32 + t) / intervals; 3]
+        })
+        .collect();
+    Lut1d {
+        domain_min: [0.0; 3],
+        domain_max: [1.0; 3],
+        data,
     }
-}
-
-fn fmt6(v: f32) -> String {
-    let s = format!("{v:.6}");
-    if s == "-0.000000" {
-        "0.000000".into()
-    } else {
-        s
-    }
-}
-
-/// Full-scale value of the smallest common integer depth that holds `v`.
-fn bit_max(v: f32) -> f32 {
-    [255.0, 1023.0, 4095.0, 16383.0, 65535.0]
-        .into_iter()
-        .find(|m| v <= *m)
-        .unwrap_or(65535.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spaces::{inverse, mul_vec};
 
-    /// Brute-force tetrahedral reference: find the Kuhn simplex (one of the 6 tetrahedra along the
-    /// cell diagonal) whose barycentric coordinates are all ≥ 0, by solving a 3×3 system for each.
-    fn brute_tetra(l: &Lut3d, rgb: [f32; 3]) -> [f32; 3] {
-        let n = l.size;
-        let g: Vec<f64> = (0..3)
-            .map(|c| {
-                ((rgb[c] - l.domain_min[c]) / (l.domain_max[c] - l.domain_min[c])).clamp(0.0, 1.0)
-                    as f64
-                    * (n - 1) as f64
-            })
-            .collect();
-        let base: Vec<usize> = g.iter().map(|v| (*v as usize).min(n - 2)).collect();
-        let f = [
-            g[0] - base[0] as f64,
-            g[1] - base[1] as f64,
-            g[2] - base[2] as f64,
-        ];
-        let perms = [
+    /// Reference tetrahedral interpolation by brute force: for each of the six Kuhn simplices of
+    /// the cell (the tetrahedra along its main diagonal), solve the 3×3 system for the point's
+    /// barycentric coordinates and use the one where all of them are ≥ 0.
+    fn brute_tetra(lut: &Lut3d, rgb: [f32; 3]) -> [f32; 3] {
+        let steps = (lut.size - 1) as f64;
+        let grid: [f64; 3] = std::array::from_fn(|axis| {
+            let unit = ((rgb[axis] - lut.domain_min[axis])
+                / (lut.domain_max[axis] - lut.domain_min[axis]))
+                .clamp(0.0, 1.0);
+            unit as f64 * steps
+        });
+        let origin = grid.map(|v| (v as usize).min(lut.size - 2));
+        let local: [f64; 3] = std::array::from_fn(|axis| grid[axis] - origin[axis] as f64);
+        let orders = [
             [0, 1, 2],
             [0, 2, 1],
             [1, 0, 2],
@@ -639,181 +718,198 @@ mod tests {
             [2, 0, 1],
             [2, 1, 0],
         ];
-        for p in perms {
-            // vertices: 0, e_p0, e_p0+e_p1, 1
-            let mut v = [[0usize; 3]; 4];
-            v[1][p[0]] = 1;
-            v[2] = v[1];
-            v[2][p[1]] = 1;
-            v[3] = [1, 1, 1];
-            // solve f = a1 v1 + a2 v2 + a3 v3 (v0 = 0)
-            let m = [
-                [v[1][0] as f64, v[2][0] as f64, v[3][0] as f64],
-                [v[1][1] as f64, v[2][1] as f64, v[3][1] as f64],
-                [v[1][2] as f64, v[2][2] as f64, v[3][2] as f64],
-            ];
-            let a = crate::spaces::mul_vec(&crate::spaces::inverse(&m), f);
-            let a0 = 1.0 - a[0] - a[1] - a[2];
-            if [a0, a[0], a[1], a[2]].iter().all(|w| *w >= -1e-9) {
-                let ws = [a0, a[0], a[1], a[2]];
-                let mut o = [0f64; 3];
-                for (k, vert) in v.iter().enumerate() {
-                    let c = l.at(base[0] + vert[0], base[1] + vert[1], base[2] + vert[2]);
-                    for ch in 0..3 {
-                        o[ch] += ws[k] * c[ch] as f64;
-                    }
-                }
-                return o.map(|x| x as f32);
+        for order in orders {
+            // corners other than the origin: one axis, two axes, all three
+            let mut first = [0usize; 3];
+            first[order[0]] = 1;
+            let mut second = first;
+            second[order[1]] = 1;
+            let corners = [[0usize; 3], first, second, [1, 1, 1]];
+            // columns are the three non-origin corners
+            let system: [[f64; 3]; 3] =
+                std::array::from_fn(|row| std::array::from_fn(|col| corners[col + 1][row] as f64));
+            let [a1, a2, a3] = mul_vec(&inverse(&system), local);
+            let weights = [1.0 - a1 - a2 - a3, a1, a2, a3];
+            if !weights.iter().all(|w| *w >= -1e-9) {
+                continue;
             }
+            let mut sum = [0f64; 3];
+            for (weight, corner) in weights.iter().zip(corners) {
+                let value = lut.at(
+                    origin[0] + corner[0],
+                    origin[1] + corner[1],
+                    origin[2] + corner[2],
+                );
+                for (acc, v) in sum.iter_mut().zip(value) {
+                    *acc += weight * v as f64;
+                }
+            }
+            return sum.map(|v| v as f32);
         }
         unreachable!("point in no tetrahedron")
     }
 
+    /// A non-linear LUT whose channels mix the inputs.
     fn wild(size: usize) -> Lut3d {
-        // a non-linear, non-separable LUT
-        Lut3d::from_fn(size, |c| {
+        Lut3d::from_fn(size, |[r, g, b]| {
             [
-                (c[0] * c[1] + c[2].powi(2)).sin(),
-                c[1].powf(0.45) * (1.0 - 0.3 * c[0]),
-                (c[0] - c[2]).abs() + 0.1 * c[1],
+                (r * g + b.powi(2)).sin(),
+                g.powf(0.45) * (1.0 - 0.3 * r),
+                (r - b).abs() + 0.1 * g,
             ]
         })
     }
 
+    /// xorshift64 with a fixed seed, mapped to 0..1.
+    struct Noise(u64);
+
+    impl Noise {
+        fn next(&mut self) -> f32 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            (x % 1_000_001) as f32 / 1_000_000.0
+        }
+    }
+
     #[test]
     fn tetrahedral_matches_brute_force() {
-        let mut s = 12345u64;
-        let mut rnd = || {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            (s % 1_000_001) as f32 / 1_000_000.0
-        };
+        let mut noise = Noise(12345);
         for size in [2, 5, 17, 33] {
-            let l = wild(size);
+            let lut = wild(size);
             for _ in 0..2000 {
-                let c = [rnd() * 1.1 - 0.05, rnd(), rnd()];
-                let a = l.apply(c);
-                let b = brute_tetra(&l, c);
-                for k in 0..3 {
-                    assert!(
-                        (a[k] - b[k]).abs() < 1e-5,
-                        "size {size} {c:?}: {a:?} vs {b:?}"
-                    );
-                }
+                let red = noise.next() * 1.1 - 0.05;
+                let rgb = [red, noise.next(), noise.next()];
+                let fast = lut.apply(rgb);
+                let slow = brute_tetra(&lut, rgb);
+                let agree = fast.iter().zip(slow).all(|(a, b)| (a - b).abs() < 1e-5);
+                assert!(agree, "size {size} {rgb:?}: {fast:?} vs {slow:?}");
             }
         }
     }
 
+    fn rows_close(a: &[[f32; 3]], b: &[[f32; 3]], tolerance: f32) -> bool {
+        a.iter()
+            .zip(b)
+            .all(|(x, y)| x.iter().zip(y).all(|(p, q)| (p - q).abs() < tolerance))
+    }
+
     #[test]
     fn cube_roundtrip_3d_1d_and_shaper() {
-        let mut c = wild(17);
-        c.title = "wild".into();
-        c.domain_min = [-0.1, 0.0, 0.0];
-        c.domain_max = [1.5, 1.0, 2.0];
-        let lut = Lut::from_cube(c);
+        // a 3D table with a title and an uneven domain
+        let cube = Lut3d {
+            title: "wild".into(),
+            domain_min: [-0.1, 0.0, 0.0],
+            domain_max: [1.5, 1.0, 2.0],
+            ..wild(17)
+        };
+        let lut = Lut::from_cube(cube);
         let text = lut.to_cube();
         assert!(text.contains("DOMAIN_MIN -0.1 0 0") && text.contains("LUT_3D_SIZE 17"));
-        let back = Lut::parse_cube(&text).unwrap();
-        assert_eq!(back.title, "wild");
-        let (a, b) = (lut.cube.as_ref().unwrap(), back.cube.as_ref().unwrap());
+        let parsed = Lut::parse_cube(&text).unwrap();
+        assert_eq!(parsed.title, "wild");
+        let written = lut.cube.as_ref().unwrap();
+        let read = parsed.cube.as_ref().unwrap();
         assert_eq!(
-            (a.size, a.domain_min, a.domain_max),
-            (b.size, b.domain_min, b.domain_max)
+            (written.size, written.domain_min, written.domain_max),
+            (read.size, read.domain_min, read.domain_max)
         );
-        assert!(a
-            .data
-            .iter()
-            .zip(&b.data)
-            .all(|(x, y)| (0..3).all(|k| (x[k] - y[k]).abs() < 1e-6)));
-        // 1D only
-        let one = Lut {
+        assert!(rows_close(&written.data, &read.data, 1e-6));
+
+        // a lone 1D table
+        let gamma: Vec<[f32; 3]> = (0..1024)
+            .map(|i| [(i as f32 / 1023.0).powf(2.2); 3])
+            .collect();
+        let curve_only = Lut {
             title: String::new(),
             shaper: Some(Lut1d {
                 domain_min: [0.0; 3],
                 domain_max: [1.0; 3],
-                data: (0..1024)
-                    .map(|i| [(i as f32 / 1023.0).powf(2.2); 3])
-                    .collect(),
+                data: gamma,
             }),
             cube: None,
         };
-        let back = Lut::parse_cube(&one.to_cube()).unwrap();
-        assert_eq!(back.shaper.as_ref().unwrap().size(), 1024);
-        assert!((back.apply([0.5; 3])[0] - 0.5f32.powf(2.2)).abs() < 1e-4);
-        // shaper + cube
-        let both = Lut {
+        let parsed = Lut::parse_cube(&curve_only.to_cube()).unwrap();
+        assert_eq!(parsed.shaper.as_ref().unwrap().size(), 1024);
+        assert!((parsed.apply([0.5; 3])[0] - 0.5f32.powf(2.2)).abs() < 1e-4);
+
+        // the same 1D table as a shaper in front of a cube
+        let shaped = Lut {
             title: "s".into(),
-            shaper: one.shaper.clone(),
+            shaper: curve_only.shaper.clone(),
             cube: Some(Lut3d::identity(9)),
         };
-        let back = Lut::parse_cube(&both.to_cube()).unwrap();
-        assert!(back.shaper.is_some() && back.cube.is_some());
-        assert!((back.apply([0.5; 3])[1] - 0.5f32.powf(2.2)).abs() < 1e-3);
+        let parsed = Lut::parse_cube(&shaped.to_cube()).unwrap();
+        assert!(parsed.shaper.is_some() && parsed.cube.is_some());
+        assert!((parsed.apply([0.5; 3])[1] - 0.5f32.powf(2.2)).abs() < 1e-3);
     }
 
     #[test]
     fn threedl_roundtrip_and_orientation() {
-        // a LUT that swaps red and blue, so orientation errors show
-        let swap = Lut::from_cube(Lut3d::from_fn(17, |c| [c[2], c[1] * 0.5, c[0]]));
-        let text = swap.to_3dl().unwrap();
-        assert!(text.lines().nth(1).unwrap().starts_with("0 64 128"));
-        let back = Lut::parse_3dl(&text).unwrap();
-        for c in [[0.1, 0.2, 0.9], [0.8, 0.5, 0.3]] {
-            let (a, b) = (swap.apply(c), back.apply(c));
-            assert!(
-                (0..3).all(|k| (a[k] - b[k]).abs() < 1.0 / 4095.0 + 1e-4),
-                "{a:?} vs {b:?}"
-            );
+        // red and blue swapped, so any axis-order mistake shows
+        let swapped = Lut::from_cube(Lut3d::from_fn(17, |[r, g, b]| [b, g * 0.5, r]));
+        let text = swapped.to_3dl().unwrap();
+        let mesh_line = text.lines().nth(1).unwrap();
+        assert!(mesh_line.starts_with("0 64 128"));
+        let parsed = Lut::parse_3dl(&text).unwrap();
+        for rgb in [[0.1, 0.2, 0.9], [0.8, 0.5, 0.3]] {
+            let (want, got) = (swapped.apply(rgb), parsed.apply(rgb));
+            let close = want
+                .iter()
+                .zip(got)
+                .all(|(a, b)| (a - b).abs() < 1.0 / 4095.0 + 1e-4);
+            assert!(close, "{want:?} vs {got:?}");
         }
-        // hand-written 2-point Lustre file, blue fastest, 12-bit output
-        let lustre = "3DMESH\nMesh 1 12\n0 1023\n0 0 0\n0 0 4095\n0 4095 0\n0 4095 4095\n4095 0 0\n4095 0 4095\n4095 4095 0\n4095 4095 4095\n";
-        let l = Lut::parse_3dl(lustre).unwrap();
-        let v = l.apply([0.2, 0.4, 0.6]);
-        assert!(
-            (v[0] - 0.2).abs() < 1e-4 && (v[1] - 0.4).abs() < 1e-4 && (v[2] - 0.6).abs() < 1e-4,
-            "{v:?}"
-        );
-        // non-uniform mesh → shaper
-        let nu = "0 100 1023\n".to_string()
-            + &(0..27)
-                .map(|i| {
-                    format!(
-                        "{} {} {}\n",
-                        (i / 9) * 2047,
-                        ((i / 3) % 3) * 2047,
-                        (i % 3) * 2047
-                    )
-                })
-                .collect::<String>();
-        let l = Lut::parse_3dl(&nu).unwrap();
-        assert!(l.shaper.is_some());
-        let v = l.apply([100.0 / 1023.0, 0.0, 1.0]);
-        assert!((v[0] - 2047.0 / 4095.0).abs() < 2e-3, "{v:?}");
+
+        // a hand-written two-point Lustre file: blue fastest, 12-bit output
+        let mut lustre = String::from("3DMESH\nMesh 1 12\n0 1023\n");
+        for index in 0..8 {
+            let bit = |shift: u32| if index >> shift & 1 == 1 { 4095 } else { 0 };
+            lustre += &format!("{} {} {}\n", bit(2), bit(1), bit(0));
+        }
+        let identity = Lut::parse_3dl(&lustre).unwrap();
+        let out = identity.apply([0.2, 0.4, 0.6]);
+        let close = out
+            .iter()
+            .zip([0.2, 0.4, 0.6])
+            .all(|(got, want)| (got - want).abs() < 1e-4);
+        assert!(close, "{out:?}");
+
+        // an uneven mesh becomes a shaper
+        let mut uneven = String::from("0 100 1023\n");
+        for index in 0..27 {
+            let level = |k: usize| k * 2047;
+            let (r, g, b) = (index / 9, (index / 3) % 3, index % 3);
+            uneven += &format!("{} {} {}\n", level(r), level(g), level(b));
+        }
+        let shaped = Lut::parse_3dl(&uneven).unwrap();
+        assert!(shaped.shaper.is_some());
+        let out = shaped.apply([100.0 / 1023.0, 0.0, 1.0]);
+        assert!((out[0] - 2047.0 / 4095.0).abs() < 2e-3, "{out:?}");
         assert!(Lut::parse_3dl("0 512 1023\n1 2 3\n").is_err());
-        // format sniffing
-        assert!(Lut::parse(&swap.to_cube(), None).is_ok());
+
+        // telling the formats apart
+        assert!(Lut::parse(&swapped.to_cube(), None).is_ok());
         assert!(Lut::parse(&text, None).is_ok());
         assert_eq!(LutFormat::from_path("a/b/Look.CUBE"), Some(LutFormat::Cube));
     }
 
+    fn counting_line(count: u32) -> String {
+        let words: Vec<String> = (0..count).map(|i| i.to_string()).collect();
+        words.join(" ") + "\n"
+    }
+
     #[test]
     fn huge_3dl_mesh_is_rejected() {
-        let text = (0..1u32 << 22)
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(" ")
-            + "\n";
-        let r = std::panic::catch_unwind(|| Lut::parse_3dl(&text).map(|l| l.apply([0.5; 3])));
+        let huge = counting_line(1 << 22);
+        let outcome =
+            std::panic::catch_unwind(|| Lut::parse_3dl(&huge).map(|lut| lut.apply([0.5; 3])));
         assert!(
-            matches!(r, Ok(Err(_))),
+            matches!(outcome, Ok(Err(_))),
             "huge mesh must be rejected without panicking"
         );
-        let mesh257 = (0..257)
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(" ")
-            + "\n";
-        assert!(Lut::parse_3dl(&mesh257).is_err());
+        assert!(Lut::parse_3dl(&counting_line(257)).is_err());
     }
 }
