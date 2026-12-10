@@ -7,10 +7,10 @@ use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use kerf_engine::compose::Accel;
 use kerf_engine::render::kpb2::{
-    pack, Anchors, HoldoutOptions, PackOptions, PacketOptions, Packets,
+    pack, parse_frames, parse_policy, HoldoutOptions, PackOptions, PacketOptions, Packets,
 };
 use kerf_generate::api::kpb2::{self, Container, Kind, Kpb2Manifest, TensorView};
-use kerf_generate::api::posterior::{tensor_spec, Mode, PosteriorPolicy};
+use kerf_generate::api::posterior::{tensor_spec, PosteriorPolicy};
 use kerf_generate::api::session::Outcome;
 use kerf_generate::live::{self, Ask, LiveOptions, Made, OracleContext};
 use kerf_generate::posterior::{client, probe, ProbeOptions};
@@ -143,18 +143,9 @@ pub enum PosteriorAction {
     },
 }
 
-/// `a..b` or `a..=b` as the frames from a up to, not with, the end.
+/// `--frames`, as [`parse_frames`] reads it.
 fn frames(said: &str) -> Result<std::ops::Range<i64>> {
-    let wrong =
-        || anyhow::anyhow!("`--frames` is `a..b` or `a..=b`, as 0..24, and `{said}` is not");
-    let (first, last) = said.split_once("..").ok_or_else(wrong)?;
-    let (last, past) = match last.strip_prefix('=') {
-        Some(last) => (last, 1),
-        None => (last, 0),
-    };
-    let first: i64 = first.trim().parse().map_err(|_| wrong())?;
-    let last: i64 = last.trim().parse().map_err(|_| wrong())?;
-    Ok(first..last + past)
+    parse_frames(said).map_err(|why| anyhow::anyhow!("`--frames`: {why}"))
 }
 
 /// `a..b` ranges joined by commas, as the frames of `whole` a playhead asks for in turn.
@@ -254,74 +245,15 @@ fn refuse_clash(
     Ok(())
 }
 
-/// A mode by its name, or a whole policy as JSON.
+/// `--policy`, as [`parse_policy`] reads it.
 fn policy(said: &str) -> Result<PosteriorPolicy> {
-    let policy = if said.trim_start().starts_with('{') {
-        serde_json::from_str(said).context("`--policy` is not a policy")?
-    } else {
-        let mode: Mode = serde_json::from_value(Value::String(said.trim().to_owned()))
-            .context("`--policy` is a mode or a policy as JSON")?;
-        PosteriorPolicy {
-            mode,
-            ..PosteriorPolicy::default()
-        }
-    };
-    if policy.mode == Mode::Unknown {
-        bail!("`--policy {said}` asks for no mode this Kerf knows");
-    }
-    Ok(policy)
+    parse_policy(said).map_err(|why| anyhow::anyhow!("`--policy`: {why}"))
 }
 
-/// `anchors=…,seed=…,exposure=…,patch=…`, each optional.
+/// `--holdout`, as [`HoldoutOptions`] reads it.
 fn holdout(said: &str) -> Result<HoldoutOptions> {
-    let mut options = HoldoutOptions::default();
-    let mut nearest_said = false;
-    for part in said
-        .split(',')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-    {
-        let (key, value) = part
-            .split_once('=')
-            .with_context(|| format!("`--holdout` takes `key=value`s, and `{part}` is not one"))?;
-        let number = || format!("`--holdout {key}=` is a number, and `{value}` is not");
-        match key {
-            "anchors" => {
-                options.anchors = match value.strip_prefix("near") {
-                    Some(reach) => Anchors::Near(reach.parse().with_context(number)?),
-                    None => Anchors::Frames(
-                        value
-                            .split('+')
-                            .map(|frame| frame.trim().parse::<u32>())
-                            .collect::<std::result::Result<_, _>>()
-                            .with_context(|| {
-                                format!("`anchors={value}` is `nearN`, or frames of the file joined by `+`")
-                            })?,
-                    ),
-                };
-            }
-            "nearest" => {
-                options.nearest = value.parse().with_context(number)?;
-                nearest_said = true;
-                if options.nearest == 0 {
-                    bail!("`--holdout nearest=` is 1 or more: how many anchors observe a target");
-                }
-            }
-            "seed" => options.seed = value.parse().with_context(number)?,
-            "exposure" => options.keep_ratio = value.parse().with_context(number)?,
-            "patch" => options.patch = value.parse().with_context(number)?,
-            _ => bail!(
-                "`--holdout` has no `{key}`: it takes anchors, nearest, seed, exposure and patch"
-            ),
-        }
-    }
-    if nearest_said && matches!(options.anchors, Anchors::Near(_)) {
-        bail!(
-            "`--holdout nearest=` is for anchors listed as frames (`anchors=0+8+16`): with \
-             `anchors=nearN` every frame is observed from the N on each side of it"
-        );
-    }
-    Ok(options)
+    said.parse()
+        .map_err(|why| anyhow::anyhow!("`--holdout`: {why}"))
 }
 
 /// Frame `k` of a tensor of a file of `frames` frames.

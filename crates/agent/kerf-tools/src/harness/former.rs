@@ -168,6 +168,8 @@ fn render_op(given: &Map<String, Value>) -> &'static str {
         "handoff"
     } else if given.contains_key("bundle") {
         "export_kpb"
+    } else if given.contains_key("kpb2") {
+        "export_kpb2"
     } else if given.contains_key("job") {
         "job"
     } else {

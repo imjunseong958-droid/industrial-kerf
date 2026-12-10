@@ -161,7 +161,8 @@ Fit an authored 3D proxy to measurements of the reference video, and check it. A
 - `proxy.trustOut` + `matte`: writes epistemic conditioning trust video (`guide_trust`).
 - `proxy.project` (`spec` or `specPath`): multi-frame calibrated camera projection onto an authored mesh's UV atlas (`op: \"project\"`), writing observed RGB, continuous epistemic trust, residual, and optional specular/SH/shadow-albedo/displacement diagnostics inside the project folder.
 - `proxy.vdtm` (`spec` or `specPath`): UV-free render-time novel-view camera projection (`op: \"vdtm\"`) via BVH + Unstructured Lumigraph Rendering + depth-gated EWA, writing projected novel-view RGB (`out`) and epistemic trust (`trustOut`) maps inside the project folder.
-- `produce(op=\"export_kpb\", bundle={...})`: single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `width`, `height`, `fps`, `frames`/`at`, `includeBg`, `cleanPlate`, `projected`, `trust`) — zero FFmpeg, 16-bit depth, plus optional `\"projected\"` (RGB8) and `\"trust\"` (L8) passes for epistemic appearance gating.",
+- `produce(op=\"export_kpb\", bundle={...})`: single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `width`, `height`, `fps`, `frames`/`at`, `includeBg`, `cleanPlate`, `projected`, `trust`) — zero FFmpeg, 16-bit depth, plus optional `\"projected\"` (RGB8) and `\"trust\"` (L8) passes for epistemic appearance gating.
+- `produce(op=\"export_kpb2\", kpb2={...})`: a Posterior v2 `.kpb2` file of the sequence's frames, as `kerf posterior pack` writes it (`out`, `frames` `a..b`, `scale` 1/16..1, `policy` a mode or a `PosteriorPolicy` object, `holdout` `anchors=near2,seed=7,exposure=0.75,patch=16` for training data in which no target frame observes itself, `metresPerFrameHeight`); every tensor the engine's own number, no key and no network. `kerf posterior inspect --verify` reads it back.",
     },
     Topic {
         name: "direct",

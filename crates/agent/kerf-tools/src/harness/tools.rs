@@ -891,6 +891,29 @@ pub(super) struct RenderInput {
     pub(super) handoff: Option<String>,
     /// Single-batch lossless `.kpb` G-buffer bundle (`out`, `passes`, `includeBg`, `cleanPlate`, `projected`, `trust`) instead of video rendering.
     pub(super) bundle: Option<BundleInput>,
+    /// Posterior v2 `.kpb2` file of the sequence's frames, as `kerf posterior pack` writes it (`out`, `frames`, `scale`, `policy`, `holdout`, `metresPerFrameHeight`).
+    pub(super) kpb2: Option<Kpb2Input>,
+}
+
+/// A Posterior v2 `.kpb2` file of a sequence's frames: each frame's picture as linear light,
+/// the surface each pixel sees, and its camera, clock, lights and meshes in view.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct Kpb2Input {
+    /// Project-relative `.kpb2` output file path (a `.kpb2` file there is written over; any other file is not).
+    pub(crate) out: String,
+    /// The sequence's frames: `a..b` (from a up to, not with, b) or `a..=b`; all of them when absent.
+    pub(crate) frames: Option<String>,
+    /// Share of the sequence's size the frames are drawn at, from 1/16 to 1 (default 1).
+    pub(crate) scale: Option<f64>,
+    /// What every frame asks of the model: a mode (`forward`, `inverse`, `relight`, `harmonize`, `complete`, `compose_4d`) or a whole `PosteriorPolicy` object (`mode`, `preserve_observed_min_precision`, `use_metric_nyquist_gating`, `structure_switch_ratio`, `extra`).
+    #[schemars(extend("type" = ["string", "object"]))]
+    pub(crate) policy: Option<Value>,
+    /// Hold each target frame out of its own observations, as training data: `anchors=near2` or `anchors=0+8+16`, `nearest=2`, `seed=N`, `exposure=0.75`, `patch=16`, each optional, comma-separated (`""` for every default).
+    pub(crate) holdout: Option<String>,
+    /// How many metres a frame height is (default 1).
+    pub(crate) metres_per_frame_height: Option<f64>,
 }
 
 // Reynolds-Transport 7-DoF rigid or 4D Euler-Lagrange trajectory adjoint fit.

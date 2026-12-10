@@ -1,14 +1,20 @@
 //! `render`: the sequence, a range of it, or what a pending proposal would make, rendered to a
 //! file by a job; or written whole as a timeline file another editor opens.
 
-use super::tools::{input, BundleInput, RenderInput};
+use super::tools::{input, BundleInput, Kpb2Input, RenderInput};
 use super::{program, program_position};
 use crate::{engine_error, Begins, KerfMcpRouter, McpCode, McpError};
+use kerf_engine::render::kpb2::{
+    pack, parse_frames, parse_policy, HoldoutOptions, PackOptions, PacketOptions,
+};
 use kerf_engine::render::still::{write_multipass_bundle_with_catalog, MultipassBundleSpec};
 use kerf_model::Time;
 use kerf_runtime::{ErrorCode, RenderJob, RenderQuality, RenderRange, RenderStatus};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+
+/// The most frames one `.kpb2` file `produce` writes holds: as many as a `.kpb` bundle.
+const MAX_KPB2_FRAMES: i64 = 4096;
 
 impl KerfMcpRouter {
     /// Start a render job of the project, or of a pending proposal, in the
@@ -316,8 +322,126 @@ impl KerfMcpRouter {
         Ok(result)
     }
 
+    /// Write the frames of a sequence of the project, or of what a pending proposal would make,
+    /// as a Posterior v2 `.kpb2` file: by the one packer `kerf posterior pack` writes with, its
+    /// options read as that command reads them. The file is placed as a `.kpb` bundle is, and
+    /// written over only where a `.kpb2` file or an empty one is there.
+    fn render_kpb2(
+        &self,
+        asked: &Kpb2Input,
+        sequence: Option<&str>,
+        proposal: Option<&str>,
+    ) -> Result<Value, McpError> {
+        let invalid = |field: &str, why: String| {
+            McpError::new(McpCode::InvalidArguments, format!("`kpb2.{field}`: {why}"))
+        };
+        let rel = asked.out.trim();
+        if rel.is_empty() || !rel.to_ascii_lowercase().ends_with(".kpb2") {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`kpb2.out` must be a project-relative `.kpb2` path",
+            ));
+        }
+        let out_path = super::projection::validate_safe_output_path(
+            &self.dir,
+            &self.dir,
+            "kpb2.out",
+            Path::new(rel),
+            &["kpb2"],
+        )?;
+        let policy = match &asked.policy {
+            None => kerf_generate::api::posterior::PosteriorPolicy::default(),
+            Some(Value::String(said)) => {
+                parse_policy(said).map_err(|why| invalid("policy", why))?
+            }
+            Some(said @ Value::Object(_)) => {
+                parse_policy(&said.to_string()).map_err(|why| invalid("policy", why))?
+            }
+            Some(_) => {
+                return Err(invalid(
+                    "policy",
+                    "a policy is a mode or a policy object".to_owned(),
+                ))
+            }
+        };
+        let frames = asked
+            .frames
+            .as_deref()
+            .map(parse_frames)
+            .transpose()
+            .map_err(|why| invalid("frames", why))?;
+        let holdout = asked
+            .holdout
+            .as_deref()
+            .map(str::parse::<HoldoutOptions>)
+            .transpose()
+            .map_err(|why| invalid("holdout", why))?;
+        let catalog = self.catalog();
+        let (revision, project) = self.project_at(proposal)?;
+        let mut resolved = project;
+        kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        let seq = program(&resolved, sequence)?;
+        let seq_id = seq.id.to_string();
+        // As many frames as a `.kpb` bundle takes in one call.
+        let count = match &frames {
+            Some(range) => range.end.saturating_sub(range.start),
+            None => seq.rate.frames_floor(seq.duration()).max(1),
+        };
+        if count > MAX_KPB2_FRAMES {
+            return Err(invalid(
+                "frames",
+                format!("{count} frames are more than the {MAX_KPB2_FRAMES} one file takes here"),
+            ));
+        }
+        let options = PackOptions {
+            packets: PacketOptions {
+                sequence: Some(seq_id.clone()),
+                scale: asked.scale.unwrap_or(1.0),
+                policy,
+                metres_per_frame_height: asked.metres_per_frame_height.unwrap_or(1.0),
+                accel: kerf_engine::compose::Accel::Settled,
+            },
+            frames,
+            holdout,
+        };
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+        }
+        let report = pack(&resolved, &catalog, &options, &out_path)
+            .map_err(|why| McpError::new(McpCode::InvalidArguments, why))?;
+        let mut kpb2 = serde_json::to_value(&report)
+            .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+        kpb2["path"] = json!(rel);
+        let mut result = json!({
+            "sequence": seq_id,
+            "revision": revision,
+            "kpb2": kpb2,
+        });
+        if let Some(proposal) = proposal {
+            result["proposal"] = json!(proposal);
+        }
+        Ok(result)
+    }
+
     pub(crate) fn render(&self, arguments: Value) -> Result<Value, McpError> {
         let input: RenderInput = input(arguments)?;
+        if let Some(ref kpb2) = input.kpb2 {
+            if input.bundle.is_some()
+                || input.handoff.is_some()
+                || input.job.is_some()
+                || input.cancel
+                || input.quality.is_some()
+                || input.from.is_some()
+                || input.to.is_some()
+            {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`kpb2` writes a Posterior v2 `.kpb2` file; it takes no bundle, handoff, job, quality, or range (its `frames` say which)",
+                ));
+            }
+            return self.render_kpb2(kpb2, input.sequence.as_deref(), input.proposal.as_deref());
+        }
         if let Some(ref bundle) = input.bundle {
             if input.handoff.is_some()
                 || input.job.is_some()

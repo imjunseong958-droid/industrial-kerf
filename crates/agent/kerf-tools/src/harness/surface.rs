@@ -95,6 +95,12 @@ const PRODUCE: &[(&str, &str, &[&str], &[&str])] = &[
         &["bundle"],
     ),
     (
+        "export_kpb2",
+        "render",
+        &["kpb2", "sequence", "proposal"],
+        &["kpb2"],
+    ),
+    (
         "make",
         "make",
         &["media", "why", "rolls", "wait"],
@@ -254,7 +260,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
                 })
                 .collect();
             (
-                "Make a deliverable or a media: `op` `render` (draft/full video job), `handoff` (`.otio`/`.fcpxml`), `export_kpb` (lossless G-buffer bundle), `make` (run a media's generation steps), `preview` (neural lookdev), `job` (poll or cancel), `scene` (proxy `project`/`vdtm` projections), `save_preset` (the sequence as a new `.kerfpreset`). Makings ask the person unless they allow them.",
+                "Make a deliverable or a media: `op` `render` (draft/full video job), `handoff` (`.otio`/`.fcpxml`), `export_kpb` (lossless G-buffer bundle), `export_kpb2` (Posterior v2 `.kpb2` training/packet file, as `kerf posterior pack`), `make` (run a media's generation steps), `preview` (neural lookdev), `job` (poll or cancel), `scene` (proxy `project`/`vdtm` projections), `save_preset` (the sequence as a new `.kerfpreset`). Makings ask the person unless they allow them.",
                 ops_schema(&sources),
                 writes,
             )
