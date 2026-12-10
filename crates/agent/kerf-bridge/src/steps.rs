@@ -22,7 +22,7 @@ pub(crate) fn kind<'a>(name: &'a str, summary: Option<&ToolResultSummary>) -> &'
     match tool_name(name) {
         "observe" | "solve" => "look",
         "tx" => "edit",
-        "script" => "run",
+        "python" | "script" => "run",
         "produce" => match summary {
             Some(summary)
                 if summary.media.is_some()

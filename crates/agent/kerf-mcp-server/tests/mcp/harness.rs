@@ -302,8 +302,8 @@ fn lists_the_tools_and_the_reference() {
         .into_iter()
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
-    assert_eq!(names, ["observe", "solve", "tx", "produce", "script"]);
-    // The built-in agent is shown the five; it answers to their former names unlisted.
+    assert_eq!(names, ["observe", "python", "produce"]);
+    // The built-in agent is shown the three; it answers to their former names unlisted.
     let agent = router.agent_tools();
     assert_eq!(
         agent
@@ -311,7 +311,7 @@ fn lists_the_tools_and_the_reference() {
             .filter(|(_, tool)| !tool.unlisted)
             .map(|(name, _)| name)
             .collect::<Vec<_>>(),
-        ["observe", "produce", "script", "solve", "tx"]
+        ["observe", "produce", "python"]
     );
     let unknown = error(&router, "synth", json!({}));
     assert_eq!(unknown["code"], "UNKNOWN_TOOL");
@@ -607,7 +607,7 @@ fn look_shows_the_document_media_index_and_frames() {
     assert_eq!(unknown["code"], "UNKNOWN_MEDIA");
 
     let revision = revision_of(&router);
-    let server = McpServer::new(router);
+    let server = McpServer::new(router.clone());
     let response = server
         .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "observe", "arguments": {"op": "frame", "media": "m1", "at": ["1s"], "width": 160}}}))
@@ -622,19 +622,26 @@ fn look_shows_the_document_media_index_and_frames() {
     assert!(frame.get("imageBase64").is_none());
     assert_eq!(frame["image"], 0);
 
-    // An edit's sheets come the one before the edit first, each named with
-    // the frames it shows.
-    let response = server
-        .handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "tx", "arguments": {"baseRevision": revision,
-                "ops": [{"op": "script", "script": "trim c1 out -30f ripple"}]}}}))
-        .unwrap();
-    let preview = &response["result"]["structuredContent"]["result"]["detail"]["preview"];
+    // External MCP refuses internal `tx`; internal router.call("tx") still yields
+    // ordered before/after preview sheets for image extraction.
+    let refused = refused_through(
+        &server,
+        "tx",
+        json!({"baseRevision": revision,
+            "ops": [{"op": "script", "script": "trim c1 out -30f ripple"}]}),
+    );
+    assert_eq!(refused["code"], "UNKNOWN_TOOL", "{refused}");
+    let mut staged = ok(
+        &router,
+        "tx",
+        json!({"baseRevision": revision,
+            "ops": [{"op": "script", "script": "trim c1 out -30f ripple"}]}),
+    );
+    let images = kerf_providers::take_inline_images(&mut staged, "image");
+    let preview = &staged["detail"]["preview"];
     assert_eq!(preview["before"]["image"], 0, "{preview}");
     assert_eq!(preview["after"]["image"], 1, "{preview}");
-    let content = response["result"]["content"].as_array().unwrap();
-    assert_eq!(content.len(), 5, "{response}");
-    let label = |index: usize| content[index]["text"].as_str().unwrap();
+    assert_eq!(images.len(), 2);
     let frames = |side: &str| {
         preview[side]["frames"]
             .as_array()
@@ -645,18 +652,18 @@ fn look_shows_the_document_media_index_and_frames() {
             .join(", ")
     };
     assert_eq!(
-        label(1),
+        images[0].label,
         format!(
             "image 0: detail.preview.before, frames {}",
             frames("before")
         )
     );
     assert_eq!(
-        label(3),
+        images[1].label,
         format!("image 1: detail.preview.after, frames {}", frames("after"))
     );
-    assert_eq!(content[2]["type"], "image");
-    assert_eq!(content[4]["type"], "image");
+    assert_eq!(images[0].media_type, "image/jpeg");
+    assert_eq!(images[1].media_type, "image/jpeg");
 }
 
 /// `look` reads a position of the sequence as `edit` does: a clip's or a
@@ -3113,9 +3120,10 @@ fn an_mcp_clients_proposals_are_by_the_client_and_keep_their_versions() {
     };
     let server = served(&router, "claude-code");
     let revision = revision_of(&router);
-    // A client edits with `tx`, the only one of the tools by which it edits.
-    let first = call(
-        &server,
+    // MCP initialize sets the client author on the router; internal `tx` (called by `kpy` inside
+    // `python` or internal clients) attributes proposals to that client.
+    let first = ok(
+        &router,
         "tx",
         json!({"baseRevision": revision, "ops": [{"op": "script", "script": "trim c1 out -30f ripple"}]}),
     );
@@ -3128,17 +3136,17 @@ fn an_mcp_clients_proposals_are_by_the_client_and_keep_their_versions() {
     assert_eq!(beside["author"], "Kerf");
     let beside_id = beside["proposal"].as_str().unwrap().to_owned();
     let cursor = router_on(router.directory(), None);
-    let cursor_server = served(&cursor, "cursor-vscode");
-    let third = call(
-        &cursor_server,
+    let _cursor_server = served(&cursor, "cursor-vscode");
+    let third = ok(
+        &cursor,
         "tx",
         json!({"baseRevision": revision, "ops": [{"op": "script", "script": "set c1 opacity=0.8"}]}),
     );
     assert_eq!(third["detail"]["author"], "Cursor");
 
     // Claude Code revises its proposal, which is no longer the newest.
-    let revised = call(
-        &server,
+    let revised = ok(
+        &router,
         "tx",
         json!({"baseRevision": revision, "mode": "revise", "proposal": first_id,
                "ops": [{"op": "script", "script": "trim c1 out -32f ripple"}]}),
@@ -8340,10 +8348,12 @@ fn tool_schemas_are_openai_compatible_and_advertise_3d_4d_features() {
         assert_no_boolean_items(&resp_schema, &format!("openai_responses.{}", tool.name));
     }
 
-    assert!(
-        tools.iter().all(|t| t.name != "synth"),
-        "legacy `synth` tool must not be exposed"
-    );
+    for retired in ["synth", "solve", "tx", "script"] {
+        assert!(
+            tools.iter().all(|t| t.name != retired),
+            "internal/retired `{retired}` tool must not be exposed on external MCP surface"
+        );
+    }
 
     let observe = tools.iter().find(|t| t.name == "observe").unwrap();
     let observe_props = &observe.input_schema["properties"];
@@ -8358,10 +8368,11 @@ fn tool_schemas_are_openai_compatible_and_advertise_3d_4d_features() {
             "observe.pass missing `{expected}`: {pass_enum:?}"
         );
     }
-    let solve = tools.iter().find(|t| t.name == "solve").unwrap();
-    let solve_props = &solve.input_schema["properties"];
-    assert!(solve_props["fit"]["properties"]["clip"].is_object());
-    assert!(solve_props["trackCamera"]["properties"]["backgroundOnly"].is_object());
+    let python = tools.iter().find(|t| t.name == "python").unwrap();
+    let python_props = &python.input_schema["properties"];
+    assert!(python_props["script"].is_object());
+    assert!(python_props["file"].is_object());
+    assert!(python_props["timeoutSeconds"].is_object());
 
     let produce = tools.iter().find(|t| t.name == "produce").unwrap();
     let produce_props = &produce.input_schema["properties"];
@@ -9457,7 +9468,7 @@ fn solve_direct_reads_a_cloth_clip_as_it_is_simulated_over_rigid_bodies() {
     );
     assert_eq!(both["code"], "INVALID_ARGUMENTS", "{both}");
 
-    // The manual and the schema say it.
+    // The manual says it (`solve` is internal, driven via `kpy.solve.direct` inside `python`).
     let manual = ok(
         &router,
         "observe",
@@ -9467,15 +9478,6 @@ fn solve_direct_reads_a_cloth_clip_as_it_is_simulated_over_rigid_bodies() {
         manual.to_string().contains("Cloth drape reading"),
         "{manual}"
     );
-    let tools = router.list_tools();
-    let solve = tools.iter().find(|tool| tool.name == "solve").unwrap();
-    let direct = &solve.input_schema["properties"]["direct"];
-    for said in [
-        &direct["description"],
-        &direct["properties"]["clip"]["description"],
-    ] {
-        assert!(said.as_str().unwrap().contains("cloth"), "{direct}");
-    }
 }
 
 #[test]
@@ -9489,12 +9491,9 @@ fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
     );
     let (dir, router) = open_test_doc(doc);
 
-    // Strict invariant: top-level MCP tool list stays locked to the 5 harness tools.
+    // Strict invariant: top-level MCP tool list stays locked to the 3 code-first tools.
     let tool_names: Vec<String> = router.list_tools().into_iter().map(|t| t.name).collect();
-    assert_eq!(
-        tool_names,
-        vec!["observe", "solve", "tx", "produce", "script"]
-    );
+    assert_eq!(tool_names, vec!["observe", "python", "produce"]);
     let observe_tool = router
         .list_tools()
         .into_iter()
@@ -9944,18 +9943,12 @@ fn wave3b_agent_4d_sovereignty_world_pick_handles_stage_and_schema_docs() {
             .is_some_and(|s| !s.is_empty()),
         "pick.x must have a description"
     );
-    let solve_props = props_of("solve");
-    for solver in ["fit", "trackCamera", "direct", "mesh"] {
-        assert!(
-            solve_props[solver]["properties"]["stage"].is_null(),
-            "solve.{solver} offers no stage"
-        );
-    }
+    let python_props = props_of("python");
     assert!(
-        solve_props["mesh"]["properties"]["handles"]["description"]
+        python_props["script"]["description"]
             .as_str()
-            .is_some_and(|s| !s.is_empty()),
-        "mesh.handles must have a description"
+            .is_some_and(|s| s.contains("kpy")),
+        "python.script must document kpy"
     );
     let produce_props = props_of("produce");
     assert!(
@@ -11061,38 +11054,6 @@ fn the_state_of_a_large_project_stays_within_four_kib() {
 fn a_fields_whole_schema_is_read_on_demand() {
     let directory = TempDir::new().unwrap();
     let router = router_on(directory.path(), None);
-    let listed = router
-        .list_tools()
-        .into_iter()
-        .find(|tool| tool.name == "solve")
-        .unwrap();
-    let fit_scene = &listed.input_schema["properties"]["proxy"]["properties"]["fitScene"];
-    assert!(fit_scene["description"].is_string(), "{fit_scene}");
-    assert_eq!(
-        fit_scene["properties"]["numbers"],
-        json!({"type": "array", "items": {"type": "object"}})
-    );
-    let whole = ok(
-        &router,
-        "observe",
-        json!({"op": "catalog", "help": "solve.proxy.fitScene"}),
-    );
-    assert_eq!(whole["field"], "solve.proxy.fitScene");
-    let numbers = &whole["schema"]["properties"]["numbers"];
-    assert!(
-        numbers["items"]["properties"]["clip"].is_object(),
-        "{whole}"
-    );
-    // A transaction's op fields are reached through its `ops`.
-    let keys = ok(
-        &router,
-        "observe",
-        json!({"op": "catalog", "help": "tx.ops.keys"}),
-    );
-    assert!(
-        keys["schema"]["items"]["properties"]["at"].is_object(),
-        "{keys}"
-    );
     // A field described on asking is its type and description alone, however shallow.
     let produce = router
         .list_tools()
@@ -11108,6 +11069,7 @@ fn a_fields_whole_schema_is_read_on_demand() {
         "observe",
         json!({"op": "catalog", "help": "produce.kpb2"}),
     );
+    assert_eq!(whole["field"], "produce.kpb2");
     assert!(
         whole["schema"]["properties"]["live"]["properties"]["chunk"].is_object(),
         "{whole}"
@@ -11116,7 +11078,19 @@ fn a_fields_whole_schema_is_read_on_demand() {
         whole["schema"].get("x-described-on-asking").is_none(),
         "{whole}"
     );
-    for wrong in ["solve.nothing", "look.proxy"] {
+    let pick = ok(
+        &router,
+        "observe",
+        json!({"op": "catalog", "help": "observe.pick"}),
+    );
+    assert!(pick["schema"]["properties"]["x"].is_object(), "{pick}");
+    // Internal / retired tools (`solve`, `tx`, `look`) are not part of the external MCP schema.
+    for wrong in [
+        "produce.nothing",
+        "solve.proxy.fitScene",
+        "tx.ops.keys",
+        "look.proxy",
+    ] {
         let refused = error(&router, "observe", json!({"op": "catalog", "help": wrong}));
         assert_eq!(refused["code"], "INVALID_ARGUMENTS", "{wrong}: {refused}");
     }
@@ -11619,8 +11593,8 @@ fn refused_through(server: &McpServer, name: &str, arguments: Value) -> Value {
     structured["error"].clone()
 }
 
-/// An MCP client is served the five tools and no other: the names they had before are
-/// unknown tools, which say what the five are.
+/// An MCP client is served the three tools and no other: the names they had before (including
+/// `solve`, `tx`, `script`) are unknown tools, which say what the three are.
 #[test]
 fn an_mcp_client_calling_a_tool_by_a_former_name_is_told_the_five() {
     let dir = TempDir::new().unwrap();
@@ -11631,11 +11605,11 @@ fn an_mcp_client_calling_a_tool_by_a_former_name_is_told_the_five() {
         assert_eq!(refused["code"], "UNKNOWN_TOOL", "{name}: {refused}");
         let message = refused["message"].as_str().unwrap();
         assert!(
-            message.contains("observe, solve, tx, produce, script"),
+            message.contains("observe, python, produce"),
             "{name}: {message}"
         );
     }
-    // The five answer.
+    // The three answer.
     let state = call(&server, "observe", json!({"op": "state"}));
     assert!(state["revision"].is_u64(), "{state}");
 }
@@ -11654,29 +11628,29 @@ fn two_clients_of_one_name_never_decide_each_others_proposals() {
     // Each is let accept: what refuses it is whose the proposal is.
     leave(&first_router, Mode::AcceptEdits);
     leave(&second_router, Mode::AcceptEdits);
-    let first = served(&first_router, "cursor-vscode");
+    let _first = served(&first_router, "cursor-vscode");
     let second = served(&second_router, "cursor-vscode");
     let revision = revision_of(&first_router);
-    let staged = call(
-        &first,
+    let staged = ok(
+        &first_router,
         "tx",
         json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["card"]}]}),
     );
     let theirs = staged["proposal"].as_str().unwrap().to_owned();
     assert_eq!(staged["detail"]["author"], "Cursor", "{staged}");
-    let not_its_own = |server: &McpServer, arguments: Value| {
-        let refused = refused_through(server, "tx", arguments.clone());
+    let not_its_own = |router: &KerfMcpRouter, arguments: Value| {
+        let refused = error(router, "tx", arguments.clone());
         assert_eq!(refused["code"], "PERMISSIONS", "{arguments}: {refused}");
     };
     for mode in ["accept", "reject", "forward"] {
         not_its_own(
-            &second,
+            &second_router,
             json!({"baseRevision": revision, "mode": mode, "proposal": theirs}),
         );
     }
     for mode in ["revise", "extend"] {
         not_its_own(
-            &second,
+            &second_router,
             json!({"baseRevision": revision, "mode": mode, "proposal": theirs,
                    "ops": [{"op": "delete", "clips": ["back"]}]}),
         );
@@ -11688,12 +11662,12 @@ fn two_clients_of_one_name_never_decide_each_others_proposals() {
                 "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": name}}}))
             .unwrap();
         not_its_own(
-            &second,
+            &second_router,
             json!({"baseRevision": revision, "mode": "accept", "proposal": theirs}),
         );
     }
-    let own = call(
-        &second,
+    let own = ok(
+        &second_router,
         "tx",
         json!({"baseRevision": revision, "ops": [{"op": "delete", "clips": ["back"]}]}),
     );
@@ -11726,25 +11700,32 @@ fn two_clients_of_one_name_never_decide_each_others_proposals() {
     for id in [&at_editor, &at_cli] {
         for mode in ["accept", "reject"] {
             not_its_own(
-                &first,
+                &first_router,
                 json!({"baseRevision": revision, "mode": mode, "proposal": id}),
             );
         }
     }
 
     // Its own it decides; and the step is its own, not the other's, to undo.
-    let accepted = call(
-        &first,
+    let accepted = ok(
+        &first_router,
         "tx",
         json!({"baseRevision": revision, "mode": "accept", "proposal": theirs}),
     );
     assert_eq!(accepted["status"], "accepted", "{accepted}");
     let after = accepted["revision"].as_u64().unwrap();
-    not_its_own(&second, json!({"baseRevision": after, "mode": "undo"}));
-    let undone = call(&first, "tx", json!({"baseRevision": after, "mode": "undo"}));
+    not_its_own(
+        &second_router,
+        json!({"baseRevision": after, "mode": "undo"}),
+    );
+    let undone = ok(
+        &first_router,
+        "tx",
+        json!({"baseRevision": after, "mode": "undo"}),
+    );
     assert_eq!(undone["status"], "undone", "{undone}");
     not_its_own(
-        &second,
+        &second_router,
         json!({"baseRevision": undone["revision"], "mode": "redo"}),
     );
 }
@@ -13260,4 +13241,148 @@ fn surface_contract_fixes_measure_handoff_and_3d_tx_ops() {
             .ends_with(".otio"),
         "{handoff}"
     );
+}
+
+#[test]
+fn code_first_3_tool_surface_sandbox_and_auto_cas_proposals() {
+    use kerf_mcp::permissions::Mode;
+
+    let (dir, router) = open_test_doc(
+        "kerf 1\nproject name=\"Phase2\"\nsequence s1 rate=24 size=320x180 audio=48000\n  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+    );
+    leave(&router, Mode::Auto);
+    let server = served(&router, "claude-code");
+
+    // 1. `tools/list` exposes ONLY the 3 code-first tools and drops the 66 tx + 10 solve schemas.
+    let listed = server
+        .handle(&json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}}))
+        .unwrap();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["observe", "python", "produce"]);
+    let payload_bytes = serde_json::to_string(&listed).unwrap().len();
+    assert!(
+        payload_bytes < 28 * 1024,
+        "3-tool tools/list payload should be compact (< 28 KiB), got {payload_bytes} B"
+    );
+
+    // 2. Former `solve`, `tx`, and `script` are refused at the external MCP boundary.
+    for retired in ["solve", "tx", "script"] {
+        let refused = refused_through(&server, retired, json!({}));
+        assert_eq!(refused["code"], "UNKNOWN_TOOL", "{retired}: {refused}");
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap()
+                .contains("observe, python, produce"),
+            "{retired}: {refused}"
+        );
+    }
+
+    // 3. `python` runs inside the lightweight OS sandbox and auto-collects CAS proposals.
+    let kerf_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerf");
+    if !kerf_bin.is_file() {
+        // Without the `kerf` CLI binary built beside the test, verify sandbox isolation alone.
+        let out = call(
+            &server,
+            "python",
+            json!({
+                "name": "sandbox_probe",
+                "script": concat!(
+                    "import json, os, sys\n",
+                    "try:\n",
+                    "    import resource\n",
+                    "    core = resource.getrlimit(resource.RLIMIT_CORE)[0]\n",
+                    "except ImportError:\n",
+                    "    core = 0\n",
+                    "print(json.dumps({\n",
+                    "    'tmpdir': os.environ.get('TMPDIR', ''),\n",
+                    "    'no_bytecode': os.environ.get('PYTHONDONTWRITEBYTECODE'),\n",
+                    "    'no_user_site': os.environ.get('PYTHONNOUSERSITE'),\n",
+                    "    'secrets': os.environ.get('KERF_SECRETS'),\n",
+                    "    'anthropic_key': 'ANTHROPIC_API_KEY' in os.environ,\n",
+                    "    'core_limit': core,\n",
+                    "}))\n",
+                )
+            }),
+        );
+        assert_eq!(out["exit"], 0, "{out}");
+        assert_eq!(out["sandbox"]["isolatedTmp"], true, "{out}");
+        assert_eq!(out["sandbox"]["rlimits"], cfg!(unix), "{out}");
+        let probe: Value = serde_json::from_str(out["stdout"].as_str().unwrap().trim()).unwrap();
+        let tmpdir_norm = probe["tmpdir"].as_str().unwrap().replace('\\', "/");
+        assert!(tmpdir_norm.contains("py-tmp"), "{probe}");
+        assert_eq!(probe["no_bytecode"], "1");
+        assert_eq!(probe["no_user_site"], "1");
+        assert_eq!(probe["secrets"], "off");
+        assert_eq!(probe["anthropic_key"], false);
+        assert_eq!(probe["core_limit"], 0);
+        assert_eq!(out["proposals"], json!([]));
+        assert_eq!(out["casAttachments"], json!([]));
+        return;
+    }
+
+    let out = call(
+        &server,
+        "python",
+        json!({
+            "name": "sandbox_and_cas",
+            "script": concat!(
+                "import json, os, kpy\n",
+                "try:\n",
+                "    import resource\n",
+                "    core = resource.getrlimit(resource.RLIMIT_CORE)[0]\n",
+                "except ImportError:\n",
+                "    core = 0\n",
+                "w = kpy.World(out_dir='.', fps=24, duration_s=1.0, size=(320, 180))\n",
+                "scene = kpy.Scene3D()\n",
+                "scene.box(size=(0.5, 0.5, 0.5), mat=kpy.Material(color='#33b2e6', roughness=0.4))\n",
+                "w.add_scene3d('cube', scene, height=0.5, pos=(0.0, 0.0, 2.0), write=False)\n",
+                "res = w.submit('.', sequence='s1', mode='stage')\n",
+                "print(json.dumps({\n",
+                "    'tmpdir': os.environ.get('TMPDIR') or os.environ.get('TEMP', ''),\n",
+                "    'no_bytecode': os.environ.get('PYTHONDONTWRITEBYTECODE'),\n",
+                "    'no_user_site': os.environ.get('PYTHONNOUSERSITE'),\n",
+                "    'secrets': os.environ.get('KERF_SECRETS'),\n",
+                "    'anthropic_key': 'ANTHROPIC_API_KEY' in os.environ,\n",
+                "    'core_limit': core,\n",
+                "    'submitted': res.get('proposal'),\n",
+                "}))\n",
+            )
+        }),
+    );
+    assert_eq!(out["exit"], 0, "{out}");
+    assert_eq!(out["sandbox"]["isolatedTmp"], true, "{out}");
+    assert_eq!(out["sandbox"]["rlimits"], cfg!(unix), "{out}");
+    let probe: Value = serde_json::from_str(out["stdout"].as_str().unwrap().trim()).unwrap();
+    let tmpdir_norm = probe["tmpdir"].as_str().unwrap().replace('\\', "/");
+    assert!(tmpdir_norm.contains("py-tmp"), "{probe}");
+    assert_eq!(probe["no_bytecode"], "1");
+    assert_eq!(probe["no_user_site"], "1");
+    assert_eq!(probe["secrets"], "off");
+    assert_eq!(probe["anthropic_key"], false);
+    assert_eq!(probe["core_limit"], 0);
+    // Automatic CAS proposal collector surfaces the staged proposal and `.glb` attachment.
+    let proposals = out["proposals"].as_array().unwrap();
+    assert_eq!(proposals.len(), 1, "{out}");
+    assert_eq!(proposals[0]["author"], "Claude Code", "{out}");
+    assert_eq!(out["proposal"], proposals[0]["proposal"], "{out}");
+    let cas_files = out["casAttachments"].as_array().unwrap();
+    assert!(
+        cas_files
+            .iter()
+            .any(|f| f.as_str().is_some_and(|s| s.ends_with(".glb"))),
+        "expected .glb attachment in casAttachments: {out}"
+    );
+    // Isolated temp dir was cleaned up on exit.
+    let tmp_dir = PathBuf::from(probe["tmpdir"].as_str().unwrap());
+    assert!(
+        !tmp_dir.exists(),
+        "isolated py-tmp dir should be cleaned up: {}",
+        tmp_dir.display()
+    );
+    let _ = dir;
 }

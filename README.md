@@ -125,17 +125,15 @@ For scripts and external tools:
 
 ## Agents and MCP
 
-Agents edit the same `project.kerf` document people do, with five orthogonal
-tools (the former names `look`, `edit`, `render`, `make`, and `run` remain
-accepted as unlisted aliases):
+Agents edit the same `project.kerf` document people do, with three code-first
+tools (`solve`, `tx`, and `script` now live on the internal CLI/daemon layer and
+are driven from Python via `kpy`):
 
 | Tool | Purpose |
 |---|---|
 | `observe` | Read-only inspection (`op`: `state`, `frame`, `measure`, `catalog`). Reads compact project state, frames/contact sheets/G-buffer passes, media/sequence measurements (transcripts, scopes, loudness, cuts, flicker, world sheets), and catalogs/skills/manuals. Changes nothing. |
-| `solve` | Read-only analysis and inverse solvers (`track`, `trackCamera`, `fit`, `direct`, `proxy`, `matchGrade`, `matchSensor`, `mesh`, `sync`, `signal`). Returns diagnostics, cached artifacts, and a `tx` `patch` without mutating the project. |
-| `tx` | The single atomic mutation entry point (`baseRevision`, `mode`, `ops`, `attachments`, `verify`). Applies timeline, effect, audio, 3D/4D world, and file changes as one reviewable proposal with one journal record and atomic undo. |
+| `python` | Code-first authoring & mutation tool running Python with the bundled `kpy` SDK (`sdk/python/kpy`) inside an isolated lightweight OS sandbox (`RLIMIT_*`, isolated `TMPDIR`, scrubbed secrets). Covers timeline edits, programmable kernels (`.cube` LUTs, `title@1` rich text, 27 blend modes, track mattes), procedural `.glb` assets, 4D `World` scenes, Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), and atomic `World.submit()` / `Project.stage()` proposals with automatic CAS proposal collection. |
 | `produce` | Deliverables and external execution (`op`: `render`, `handoff`, `export_kpb`, `make`, `preview`, `job`, `scene`, `save_preset`). |
-| `script` | Runs Python authoring scripts with the bundled `kpy` SDK (`sdk/python/kpy`) for procedural `.glb` assets, 4D `World` scenes, programmable kernels (including `.cube` LUTs and `title@1` rich text), Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), and atomic `tx` proposals. Gated by permissions before writing. |
 
 When media is imported, `kerfd` indexes scene cuts and loudness in the
 background and builds a 960 px proxy in `.kerf/cache/derived` for fast draft

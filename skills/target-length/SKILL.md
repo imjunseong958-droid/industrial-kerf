@@ -37,9 +37,9 @@ description: Bring an edit of someone talking down to a length the user names by
 - Scripts run as in `speech-cleanup`: from the end of the sequence toward
   its start, clips named as the last diff has them, and a refused line
   left out and reported, never forced.
-- Where edits wait for review, keep it one edit for the user: pass the
-  pending proposal's newest id as `proposal`, `mode` `extend`, in each `tx`, and `observe` with
-  `proposal` reads what it makes so far.
+- Where edits wait for review, keep it one edit for the user: run the
+  follow-up step via `python` extending the pending `proposal` id, and
+  `observe` with `proposal` reads what it makes so far.
 - Stop at the target. Do not go on because more could go.
 - Where pauses and repeats do not reach it and what is left is content,
   take out only what clearly does not belong, then stop and give the user

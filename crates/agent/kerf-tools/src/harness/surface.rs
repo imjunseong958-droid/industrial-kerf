@@ -263,10 +263,10 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
                 writes,
             )
         }
-        "script" => {
+        "python" | "script" => {
             let (_, schema, annotations) = crate::script::metadata();
             (
-                "Run a Python authoring script with the `kpy` SDK in the project folder (procedural `.glb` scenes, `World` 4D scenes, `Kernel`/`Transition` math, `kpy.solve`, `kpy.posterior`, atomic proposals via `Project.submit()` / `World.submit()`). Where the person lets scripts run, it is kept in `scripts/` and run; otherwise nothing is written and the person is asked to run it (`asked`).",
+                "Run a sandboxed Python authoring script with the bundled `kpy` SDK in the project folder: timeline/5+2 edits, procedural `.glb` (`Scene3D`), 4D `World` scenes, `Kernel`/`Transition` math & `.cube` LUTs, Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), and atomic CAS proposals (`Project.submit()` / `World.submit()`). Automatically collects staged `proposals` and `casAttachments`. Gated by permissions (`asked` when scripts are not allowed).",
                 schema,
                 annotations,
             )
@@ -357,7 +357,7 @@ fn field_schema(path: &str) -> Result<Value, McpError> {
     let not_one = || {
         McpError::new(
             McpCode::InvalidArguments,
-            format!("`{path}` is no field of a tool: `<tool>.<field>`, as `solve.proxy.fitScene`"),
+            format!("`{path}` is no field of a tool: `<tool>.<field>`, as `produce.kpb2`"),
         )
     };
     let (_, mut schema, _) = super::metadata(tool)
