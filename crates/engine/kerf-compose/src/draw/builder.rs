@@ -324,9 +324,11 @@ impl<'a> Builder<'a> {
             let moved = clip.parent.is_some() || plan.path.is_some() || three_d;
             plan.shown = if moved { 1.0 } else { largest.clamp(1e-6, 1.0) };
             plan.letterboxed = !alpha && !moved && letterboxed(&plan, canvas);
-            let deep = media
-                .and_then(|media| media.video)
-                .is_some_and(|video| video.is_deep());
+            // What a render model made is floats, with no frame as it decoded to hand on.
+            let deep = media.is_some_and(|media| {
+                crate::packets::names_packets(&media.path)
+                    || media.video.is_some_and(|video| video.is_deep())
+            });
             plan.plain = !alpha
                 && !deep
                 && clip.retime == kerf_model::Retime::Frames
@@ -348,16 +350,28 @@ impl<'a> Builder<'a> {
         let Some(video) = media.video else {
             return Ok(None);
         };
+        // Frames a render model made (a `.kpb2` answer) are what the file's format says they
+        // are, whatever the media's line says of colour: linear Rec.709 light, and opaque.
+        let made = crate::packets::names_packets(&media.path);
+        let alpha = video.alpha && !made;
+        let deep = if made {
+            Some(crate::footage::input_transform(
+                kerf_model::ColorSpace::Linear709,
+                self.hdr,
+            ))
+        } else {
+            video
+                .is_deep()
+                .then(|| crate::footage::input_transform(video.color, self.hdr))
+        };
         self.clips.push(ClipSource {
             path: media.path.clone(),
             rate: media.rate,
             frames: frame_count(media.rate, media.duration),
             width: video.width,
             height: video.height,
-            alpha: video.alpha,
-            deep: video
-                .is_deep()
-                .then(|| crate::footage::input_transform(video.color, self.hdr)),
+            alpha,
+            deep,
             retime: clip.retime,
             map: own_time_map(clip),
         });
@@ -367,7 +381,7 @@ impl<'a> Builder<'a> {
             },
             (video.width, video.height),
             true,
-            video.alpha,
+            alpha,
         )))
     }
 

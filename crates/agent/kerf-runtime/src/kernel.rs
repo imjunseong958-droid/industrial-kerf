@@ -238,8 +238,12 @@ impl Facts for CachedFacts {
 /// at once. A file already waiting or being prepared is not queued again.
 /// Each file is indexed first and goes back to the end of the queue for
 /// its proxy, so the last file of a folder is indexed without waiting for
-/// every proxy before it.
+/// every proxy before it. Posterior v2 packets (`.kpb2`) are not prepared: FFmpeg, which
+/// indexes a file and makes its proxy, does not read them.
 pub(crate) fn prepare_media(path: String, directory: PathBuf) {
+    if kerf_model::making::names_packets(&path) {
+        return;
+    }
     let path = PathBuf::from(path);
     let file = kerf_paths::canonicalize(&path).unwrap_or_else(|_| path.clone());
     let mut queue = media_queue();

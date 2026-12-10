@@ -435,3 +435,241 @@ fn the_gpu_draws_an_hdr_picture_through_an_effect_as_the_cpu_does() {
         assert!(gpu.draws_on_gpu(at, 1.0), "{fx} failed the device");
     }
 }
+
+/// A Posterior v2 file (`.kpb2`) at `path`, 24 frames a second: `frames` frames of `size`
+/// whose tensor `tensor` holds, as `f16`s, the light `light` says of each frame and pixel.
+/// With `hdr_linear_rgb` it is what a render model answers.
+fn packets(
+    path: &Path,
+    tensor: &str,
+    (width, height): (u32, u32),
+    frames: u32,
+    light: impl Fn(u32, u32, u32) -> [f32; 3],
+) {
+    use kerf_generate_api::kpb2::{encode, manifest_object, Data, Kind, Kpb2Manifest, TensorOut};
+    use kerf_generate_api::posterior::{
+        f16_from_f32, Camera, Clock, Continuity, Dtype, Intrinsics, Pose, StreamC,
+    };
+    let per_frame = Rate::FPS_24.frame_duration().flicks();
+    let stream_c = (0..frames)
+        .map(|frame| StreamC {
+            camera: Camera {
+                intrinsics: Intrinsics {
+                    fx: 50.0,
+                    fy: 50.0,
+                    cx: f64::from(width) / 2.0,
+                    cy: f64::from(height) / 2.0,
+                    width,
+                    height,
+                },
+                world_from_camera: Pose {
+                    rotation_wxyz: [1.0, 0.0, 0.0, 0.0],
+                    translation_m: [0.0, 0.0, 0.0],
+                },
+                focus_distance_m: None,
+                f_stop: None,
+                shutter_s: None,
+            },
+            clock: Clock {
+                time_flicks: i64::from(frame) * per_frame,
+                dt_flicks: per_frame,
+                speed_ratio: 1.0,
+                shot_id: "s1".into(),
+                continuity: Continuity::Continuous,
+                transition_alpha: None,
+            },
+            lighting: Default::default(),
+            entities: Vec::new(),
+            audio_window: None,
+            paired_refs: Vec::new(),
+            policy: Default::default(),
+            extra: Default::default(),
+        })
+        .collect();
+    let manifest = Kpb2Manifest {
+        frames,
+        size: [width, height],
+        tensors: Vec::new(),
+        stream_c,
+        cross_time_holdout: None,
+        extra: Default::default(),
+    };
+    let mut bytes = Vec::new();
+    for frame in 0..frames {
+        for y in 0..height {
+            for x in 0..width {
+                for value in light(frame, x, y) {
+                    bytes.extend_from_slice(&f16_from_f32(value).to_le_bytes());
+                }
+            }
+        }
+    }
+    let tensors = [TensorOut {
+        name: tensor,
+        dtype: Dtype::F16,
+        shape: [frames, height, width, 3],
+        data: Data::Inline(&bytes),
+    }];
+    let said = manifest_object(&manifest).expect("an object");
+    let file = encode(Kind::File, 0, Continuity::Continuous, said, &tensors, true);
+    std::fs::write(path, file.expect("a file")).expect("written");
+}
+
+/// A sequence of `size` that is nothing but a clip of media `m`, two frames long.
+fn over_media(media: &str, (width, height): (u32, u32), color: &str, set: &str) -> String {
+    format!(
+        "kerf 1\nproject name=\"t\"\nmedia m {media}\nsequence s1 rate=24 size={width}x{height} audio=48000{color}\n  track V1 video\n    clip c1 media=m src=0f at=0f dur=2f\n{set}"
+    )
+}
+
+/// The PQ signal of `nits`, by SMPTE ST 2084.
+fn pq_signal(nits: f64) -> f64 {
+    let (m1, m2) = (2610.0 / 16384.0, 2523.0 / 4096.0 * 128.0);
+    let (c1, c2, c3) = (
+        3424.0 / 4096.0,
+        2413.0 / 4096.0 * 32.0,
+        2392.0 / 4096.0 * 32.0,
+    );
+    let light = (nits / 10000.0).powf(m1);
+    ((c1 + c2 * light) / (1.0 + c3 * light)).powf(m2)
+}
+
+/// Frames a render model made (`hdr_linear_rgb` of a `.kpb2` file) are footage: frame `n` of
+/// the media is slice `n`, drawn as the linear Rec.709 light it holds. The same picture shot
+/// the usual way, as sRGB codes in a video file, draws the same; and light brighter than
+/// white reaches the working picture as bright as the model made it, which an HDR master
+/// keeps and an SDR frame shows as white.
+#[test]
+fn frames_a_render_model_made_are_footage_of_the_light_they_hold() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let size @ (width, height) = (64u32, 36u32);
+    // Ramps across and down, as the sRGB codes of a picture; then a frame of flat white.
+    let codes = |frame: u32, x: u32, y: u32| -> [u8; 3] {
+        match frame {
+            0 => [
+                (x * 255 / (width - 1)) as u8,
+                (y * 255 / (height - 1)) as u8,
+                96,
+            ],
+            _ => [255; 3],
+        }
+    };
+    let raw: Vec<u8> = (0..2)
+        .flat_map(|frame| (0..height).flat_map(move |y| (0..width).map(move |x| (frame, x, y))))
+        .flat_map(|(frame, x, y)| codes(frame, x, y))
+        .collect();
+    let raw_path = dir.path().join("shot.rgb");
+    std::fs::write(&raw_path, raw).expect("written");
+    let shot = dir.path().join("shot.mov");
+    let program = std::env::var("KERF_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test runs FFmpeg to set itself up, and waits on it"
+    )]
+    let output = Command::new(program)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo"])
+        .args(["-pix_fmt", "rgb24", "-s", "64x36", "-r", "24", "-i"])
+        .arg(&raw_path)
+        .args(["-c:v", "png"])
+        .arg(&shot)
+        .output()
+        .expect("ffmpeg runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // The same picture as light: each code through the sRGB curve; and, for its second
+    // frame, four times as bright as white.
+    let linear = |code: u8| {
+        let signal = f32::from(code) / 255.0;
+        if signal <= 0.04045 {
+            signal / 12.92
+        } else {
+            ((signal + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let made = dir.path().join("made.kpb2");
+    packets(
+        &made,
+        "hdr_linear_rgb",
+        size,
+        2,
+        |frame, x, y| match frame {
+            0 => codes(0, x, y).map(linear),
+            _ => [4.0; 3],
+        },
+    );
+    let shot = format!("path=\"{}\" rate=24 dur=2f video=64x36", shot.display());
+    let made = format!(
+        "path=\"{}\" rate=24 dur=2f video=64x36 bits=16 color=linear709",
+        made.display()
+    );
+    let (first, second) = (Rate::FPS_24.time_of(0), Rate::FPS_24.time_of(1));
+    for accel in [Accel::Never, Accel::Always] {
+        for set in ["", "      set scale=0.5 opacity=0.75\n"] {
+            let usual = compositor(&over_media(&shot, size, "", set), accel);
+            let model = compositor(&over_media(&made, size, "", set), accel);
+            let (usual, model) = (usual.frame(first, 1.0), model.frame(first, 1.0));
+            let worst = usual.rgba.iter().zip(&model.rgba);
+            let worst = worst.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255);
+            // Where it is scaled the two are resampled each its own way: within what a
+            // ramp of two codes a pixel leaves between them.
+            let most = if set.is_empty() { 2 } else { 6 };
+            assert!(worst <= most, "differs by {worst} with `{}`", set.trim());
+        }
+        let model = compositor(&over_media(&made, size, "", ""), accel);
+        assert_eq!(model.problems(), Vec::<String>::new());
+        let white = model.frame(second, 1.0);
+        assert_eq!(
+            white.rgba[..4],
+            [255; 4],
+            "brighter than white is white in SDR"
+        );
+        // In an HDR master white is 203 cd/m², and four times it is four times as bright.
+        let hdr = compositor(&over_media(&made, size, " color=rec2100-pq", ""), accel);
+        let master = hdr.frame16(second, 1.0);
+        let held = f64::from(code16(&master, width / 2, height / 2)) / 65535.0;
+        assert!((held - pq_signal(4.0 * 203.0)).abs() < 0.005, "{held}");
+        assert!(held > pq_signal(203.0) + 0.1, "{held}");
+    }
+}
+
+/// A `.kpb2` file with no frames a model made, or whose bytes are not those its hashes name,
+/// is no footage: its clip draws nothing, and the media's problem says why.
+#[test]
+fn packets_with_no_answer_or_changed_bytes_draw_nothing_and_say_why() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let size = (64u32, 36u32);
+    let sent = dir.path().join("sent.kpb2");
+    packets(&sent, "direct_radiance", size, 2, |_, _, _| [0.5; 3]);
+    let changed = dir.path().join("changed.kpb2");
+    packets(&changed, "hdr_linear_rgb", size, 2, |_, _, _| [0.5; 3]);
+    let mut bytes = std::fs::read(&changed).expect("the file");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&changed, bytes).expect("written");
+    for (file, why) in [
+        (
+            &sent,
+            "tensor `hdr_linear_rgb`: the file has none: it holds what a render model is sent, not the frames one made",
+        ),
+        (
+            &changed,
+            "tensor `hdr_linear_rgb` is not the bytes its SHA-256 names: it changed or was cut",
+        ),
+    ] {
+        let media = format!("path=\"{}\" rate=24 dur=2f video=64x36", file.display());
+        for accel in [Accel::Never, Accel::Always] {
+            let drawn = compositor(&over_media(&media, size, "", ""), accel);
+            let frame = drawn.frame(Rate::FPS_24.time_of(0), 1.0);
+            assert!(
+                frame.rgba.as_chunks::<4>().0.iter().all(|px| px[..3] == [0; 3]),
+                "{} draws something",
+                file.display()
+            );
+            let problems = drawn.problems().join("\n");
+            assert!(problems.contains(why), "{problems}");
+        }
+    }
+}

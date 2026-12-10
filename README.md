@@ -275,6 +275,22 @@ media take path="shots/take.mp4" rate=24 dur=48f video=1920x1080
 The steps do not stream through a Posterior v2 provider themselves; that is
 `kerf posterior stream` and `produce` `kpb2.live`.
 
+What a render model answered is footage as it is, with nothing converted or
+baked: a media whose file is such a `.kpb2` (`made.kpb2` above) plays its
+`hdr_linear_rgb`, frame by frame, as the linear Rec.709 light it holds, light
+above white and below black included, so a pixel the model was held to is in
+the working picture bit for bit what it was sent. `confidence` is not
+transparency: the picture is opaque. The file's own manifest says its frames,
+size and rate, which an import or a `media replace` reads:
+
+```
+media m1 path="made.kpb2" rate=24 dur=48f video=960x540 bits=16 color=linear709
+```
+
+The file is checked against its SHA-256s when it is first read. A `.kpb2` of
+packets no model has answered has no picture: its clip draws nothing, and the
+media's problem says so.
+
 ### Reference server (`services/kerf-gen`)
 
 `services/kerf-gen` is Kerf's Python reference server (Python 3.10+, serving

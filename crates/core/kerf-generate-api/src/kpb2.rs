@@ -527,6 +527,76 @@ fn header_alone(bytes: &[u8]) -> Result<Header> {
     })
 }
 
+/// A container's manifest as its bytes say it, its `tensors` taken out of it: refused unless
+/// every tensor's entry is one a container of the header's kind may hold, within the data the
+/// header says there is.
+fn read_manifest(
+    header: &Header,
+    manifest_bytes: &[u8],
+) -> Result<(Map<String, Value>, Vec<TensorEntry>)> {
+    let kind = header.kind;
+    let mut manifest: Map<String, Value> = serde_json::from_slice(manifest_bytes)
+        .map_err(|error| Kpb2Error::Manifest(format!("it is not a JSON object: {error}")))?;
+    let entries: Vec<TensorEntry> = match manifest.remove("tensors") {
+        Some(listed) => serde_json::from_value(listed)
+            .map_err(|error| Kpb2Error::Manifest(format!("`tensors`: {error}")))?,
+        None => return Err(Kpb2Error::Manifest("it has no `tensors`".to_owned())),
+    };
+    let mut placed: Vec<(u64, u64, &str)> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        check_entry(entry)?;
+        if entries[..index].iter().any(|said| said.name == entry.name) {
+            return Err(tensor_error(&entry.name, "it is listed twice"));
+        }
+        match (entry.offset, &entry.slab) {
+            (Some(offset), None) => {
+                if !offset.is_multiple_of(ALIGN) {
+                    return Err(tensor_error(
+                        &entry.name,
+                        "it does not start on a multiple of 64 bytes",
+                    ));
+                }
+                let end = offset
+                    .checked_add(entry.length)
+                    .filter(|end| *end <= header.data_len)
+                    .ok_or_else(|| {
+                        tensor_error(&entry.name, "its bytes run past the container's end")
+                    })?;
+                placed.push((offset, end, &entry.name));
+            }
+            (None, Some(_)) if kind != Kind::File => {}
+            (None, Some(_)) => {
+                return Err(tensor_error(
+                    &entry.name,
+                    "it names a slab, and a file holds every tensor's bytes",
+                ));
+            }
+            _ => {
+                return Err(tensor_error(
+                    &entry.name,
+                    "it has either both an `offset` and a `slab`, or neither",
+                ));
+            }
+        }
+        if kind == Kind::File && entry.sha256.is_none() {
+            return Err(tensor_error(
+                &entry.name,
+                "it has no SHA-256, which every tensor of a file has",
+            ));
+        }
+    }
+    placed.sort_unstable();
+    for pair in placed.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err(tensor_error(
+                pair[1].2,
+                format!("its bytes overlap those of `{}`", pair[0].2),
+            ));
+        }
+    }
+    Ok((manifest, entries))
+}
+
 /// A container read in place: its header, its manifest, and each tensor's bytes as a slice of
 /// the bytes it was read from, never copied.
 #[derive(Clone, Debug)]
@@ -567,65 +637,7 @@ impl<'a> Container<'a> {
         let bytes = &bytes[..header.total_len as usize];
         let manifest_bytes =
             &bytes[HEADER_LEN as usize..(HEADER_LEN + header.manifest_len) as usize];
-        let mut manifest: Map<String, Value> = serde_json::from_slice(manifest_bytes)
-            .map_err(|error| Kpb2Error::Manifest(format!("it is not a JSON object: {error}")))?;
-        let entries: Vec<TensorEntry> = match manifest.remove("tensors") {
-            Some(listed) => serde_json::from_value(listed)
-                .map_err(|error| Kpb2Error::Manifest(format!("`tensors`: {error}")))?,
-            None => return Err(Kpb2Error::Manifest("it has no `tensors`".to_owned())),
-        };
-        let mut placed: Vec<(u64, u64, &str)> = Vec::new();
-        for (index, entry) in entries.iter().enumerate() {
-            check_entry(entry)?;
-            if entries[..index].iter().any(|said| said.name == entry.name) {
-                return Err(tensor_error(&entry.name, "it is listed twice"));
-            }
-            match (entry.offset, &entry.slab) {
-                (Some(offset), None) => {
-                    if !offset.is_multiple_of(ALIGN) {
-                        return Err(tensor_error(
-                            &entry.name,
-                            "it does not start on a multiple of 64 bytes",
-                        ));
-                    }
-                    let end = offset
-                        .checked_add(entry.length)
-                        .filter(|end| *end <= header.data_len)
-                        .ok_or_else(|| {
-                            tensor_error(&entry.name, "its bytes run past the container's end")
-                        })?;
-                    placed.push((offset, end, &entry.name));
-                }
-                (None, Some(_)) if kind != Kind::File => {}
-                (None, Some(_)) => {
-                    return Err(tensor_error(
-                        &entry.name,
-                        "it names a slab, and a file holds every tensor's bytes",
-                    ));
-                }
-                _ => {
-                    return Err(tensor_error(
-                        &entry.name,
-                        "it has either both an `offset` and a `slab`, or neither",
-                    ));
-                }
-            }
-            if kind == Kind::File && entry.sha256.is_none() {
-                return Err(tensor_error(
-                    &entry.name,
-                    "it has no SHA-256, which every tensor of a file has",
-                ));
-            }
-        }
-        placed.sort_unstable();
-        for pair in placed.windows(2) {
-            if pair[1].0 < pair[0].1 {
-                return Err(tensor_error(
-                    pair[1].2,
-                    format!("its bytes overlap those of `{}`", pair[0].2),
-                ));
-            }
-        }
+        let (manifest, entries) = read_manifest(&header, manifest_bytes)?;
         Ok(Self {
             header,
             manifest,
@@ -696,6 +708,189 @@ pub fn split(body: &[u8], kind: Kind) -> Result<Vec<Container<'_>>> {
         found.push(container);
     }
     Ok(found)
+}
+
+/// The tensor a `.kpb2` file is footage by: the frames a render model made.
+pub const FOOTAGE_TENSOR: &str = "hdr_linear_rgb";
+
+/// A `.kpb2` file read where it lies: its header and manifest, and no tensor's bytes, which
+/// are read from the file as they are asked for. A file of many frames is known, checked and
+/// played without ever being held whole.
+#[derive(Clone, Debug)]
+pub struct FileIndex {
+    pub header: Header,
+    /// The manifest, with `tensors` taken out of it into [`FileIndex::entries`].
+    pub manifest: Map<String, Value>,
+    pub entries: Vec<TensorEntry>,
+}
+
+/// What a `.kpb2` file a render model answered is as footage: frame `n` of it is slice `n` of
+/// [`FOOTAGE_TENSOR`], linear Rec.709 radiance, scene-referred, three `f16`s a pixel from the
+/// top left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Footage {
+    pub frames: u32,
+    /// Width and height.
+    pub size: [u32; 2],
+    /// The time from a frame to the next: the first frame's `dt_flicks`.
+    pub dt_flicks: i64,
+    /// Where frame 0's bytes start, from the start of the file.
+    pub offset: u64,
+    /// The bytes of one frame.
+    pub frame_bytes: u64,
+}
+
+impl Footage {
+    /// Where frame `frame`'s bytes start, from the start of the file; none past the last.
+    pub fn frame_offset(&self, frame: u32) -> Option<u64> {
+        (frame < self.frames).then(|| self.offset + u64::from(frame) * self.frame_bytes)
+    }
+}
+
+fn invalid(error: Kpb2Error) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+}
+
+impl FileIndex {
+    /// The index of the `.kpb2` file `reader` is at the start of, which is `have` bytes long:
+    /// refused, as [`Container::parse`] refuses it, unless the header, the manifest and every
+    /// tensor's entry are what they say. What is wrong with the file is an error of kind
+    /// `InvalidData` holding the [`Kpb2Error`].
+    pub fn read<R: std::io::Read>(reader: &mut R, have: u64) -> std::io::Result<Self> {
+        let mut head = [0u8; HEADER_LEN as usize];
+        if have < HEADER_LEN {
+            return Err(invalid(Kpb2Error::Truncated {
+                need: HEADER_LEN,
+                have,
+            }));
+        }
+        reader.read_exact(&mut head)?;
+        let header = header_alone(&head).map_err(invalid)?;
+        if header.kind != Kind::File {
+            return Err(invalid(Kpb2Error::Magic {
+                found: header.kind.magic(),
+                wanted: Kind::File,
+            }));
+        }
+        if header.total_len > have {
+            return Err(invalid(Kpb2Error::Truncated {
+                need: header.total_len,
+                have,
+            }));
+        }
+        let mut manifest = vec![0u8; header.manifest_len as usize];
+        reader.read_exact(&mut manifest)?;
+        let (manifest, entries) = read_manifest(&header, &manifest).map_err(invalid)?;
+        Ok(Self {
+            header,
+            manifest,
+            entries,
+        })
+    }
+
+    /// The entry of the tensor of `name`.
+    pub fn entry(&self, name: &str) -> Option<&TensorEntry> {
+        self.entries.iter().find(|entry| entry.name == name)
+    }
+
+    /// What the file is as footage. Refused where it holds no [`FOOTAGE_TENSOR`], which is a
+    /// file of what a render model is sent and not of what one made, and where that tensor is
+    /// not the frames and size the manifest says, or the manifest says no time between frames.
+    pub fn footage(&self) -> Result<Footage> {
+        #[derive(Deserialize)]
+        struct Said {
+            frames: u32,
+            size: [u32; 2],
+            stream_c: Vec<Timed>,
+        }
+        #[derive(Deserialize)]
+        struct Timed {
+            clock: Ticking,
+        }
+        #[derive(Deserialize)]
+        struct Ticking {
+            dt_flicks: i64,
+        }
+        let entry = self.entry(FOOTAGE_TENSOR).ok_or_else(|| {
+            tensor_error(
+                FOOTAGE_TENSOR,
+                "the file has none: it holds what a render model is sent, not the frames one made, so it has no picture to show until a render model answers it",
+            )
+        })?;
+        let said: Said = serde_json::from_value(Value::Object(self.manifest.clone()))
+            .map_err(|error| Kpb2Error::Manifest(error.to_string()))?;
+        let [width, height] = said.size;
+        if said.frames == 0 || width == 0 || height == 0 {
+            return Err(Kpb2Error::Manifest(format!(
+                "it says {} frames of {width}x{height}, which is no picture",
+                said.frames
+            )));
+        }
+        if entry.shape != [said.frames, height, width, 3] || entry.dtype != Dtype::F16 {
+            return Err(tensor_error(
+                FOOTAGE_TENSOR,
+                format!(
+                    "it is {} {:?}, and the manifest says {} frames of {width}x{height}",
+                    entry.dtype.name(),
+                    entry.shape,
+                    said.frames
+                ),
+            ));
+        }
+        let dt_flicks = said
+            .stream_c
+            .first()
+            .map(|first| first.clock.dt_flicks)
+            .filter(|dt| *dt > 0)
+            .ok_or_else(|| {
+                Kpb2Error::Manifest(
+                    "its first frame's clock says no time to the next frame (`dt_flicks`), so it has no frame rate"
+                        .to_owned(),
+                )
+            })?;
+        let offset = entry
+            .offset
+            .ok_or_else(|| tensor_error(FOOTAGE_TENSOR, "it has no bytes in the file"))?;
+        Ok(Footage {
+            frames: said.frames,
+            size: said.size,
+            dt_flicks,
+            offset: self.header.data_offset + offset,
+            frame_bytes: entry.length / u64::from(said.frames),
+        })
+    }
+
+    /// Check every tensor's bytes in `file`, the file this is the index of, against its
+    /// SHA-256, as [`Container::verify_hashes`] does of a container held whole: read through
+    /// once, never held. What is wrong is an error of kind `InvalidData` holding the
+    /// [`Kpb2Error::Hash`].
+    pub fn verify_hashes<R: std::io::Read + std::io::Seek>(
+        &self,
+        file: &mut R,
+    ) -> std::io::Result<()> {
+        let mut block = vec![0u8; 1 << 20];
+        for entry in &self.entries {
+            let (Some(said), Some(offset)) = (&entry.sha256, entry.offset) else {
+                continue;
+            };
+            file.seek(std::io::SeekFrom::Start(self.header.data_offset + offset))?;
+            let mut hash = sha2::Sha256::new();
+            let mut left = entry.length;
+            while left > 0 {
+                let most = left.min(block.len() as u64) as usize;
+                file.read_exact(&mut block[..most])?;
+                hash.update(&block[..most]);
+                left -= most as u64;
+            }
+            let found = Sha256::parse(&hex::encode(hash.finalize()));
+            if found.as_ref() != Some(said) {
+                return Err(invalid(Kpb2Error::Hash {
+                    name: entry.name.clone(),
+                }));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl TensorView<'_> {

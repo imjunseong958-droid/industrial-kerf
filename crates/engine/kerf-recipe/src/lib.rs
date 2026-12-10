@@ -2200,4 +2200,56 @@ mod kpb_tests {
             assert!(refused.contains(why), "{refused}");
         }
     }
+
+    /// A `.kpb2` file a step reads is a picture in motion once a render model has answered
+    /// it, and until then a file of what a model is sent.
+    #[test]
+    fn a_kpb2_file_a_step_reads_is_a_picture_once_a_model_answered_it() {
+        use kerf_generate_api::kpb2::{encode, Data, Kind, TensorOut};
+        use kerf_generate_api::posterior::{Continuity, Dtype};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let directory = dir.path();
+        for (name, tensor) in [
+            ("made.kpb2", "hdr_linear_rgb"),
+            ("sent.kpb2", "direct_radiance"),
+        ] {
+            let said = serde_json::json!({
+                "frames": 1,
+                "size": [2, 1],
+                "stream_c": [{"clock": {"dt_flicks": 29_400_000}}],
+            });
+            let serde_json::Value::Object(said) = said else {
+                panic!("an object");
+            };
+            let tensors = [TensorOut {
+                name: tensor,
+                dtype: Dtype::F16,
+                shape: [1, 1, 2, 3],
+                data: Data::Inline(&[0; 12]),
+            }];
+            let file = encode(Kind::File, 0, Continuity::Continuous, said, &tensors, true);
+            std::fs::write(directory.join(name), file.expect("a file")).expect("written");
+        }
+        let text = concat!(
+            "kerf 1\nproject name=\"t\"\n",
+            "media m1 path=\"shots/take.mp4\" rate=16 dur=8f video=160x96\n",
+            "  generate model=stub prompt=\"test\" guide=made.kpb2 ref=sent.kpb2\n",
+            "sequence s1 rate=16 size=320x192 audio=48000\n",
+        );
+        let project = kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+            .expect("a document")
+            .project;
+        let drawn = graph(&project, directory, "m1", &CopyGuideGenerator::new()).expect("a graph");
+        assert_eq!(drawn.error, None);
+        for (file, gives) in [
+            ("file:made.kpb2", graph::Gives::Video),
+            ("file:sent.kpb2", graph::Gives::File),
+        ] {
+            let node = drawn.nodes.iter().find(|node| node.id == file);
+            assert_eq!(node.map(|node| node.gives), Some(gives), "{file}");
+            let edge = drawn.edges.iter().find(|edge| edge.from == file);
+            assert_eq!(edge.map(|edge| edge.gives), Some(gives), "{file}");
+        }
+    }
 }

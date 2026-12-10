@@ -419,9 +419,53 @@ impl Pictures {
         Some(picture)
     }
 
+    /// Whether clip `index` plays frames a render model made (a `.kpb2` answer), which are
+    /// float linear light already: [`Self::picture`] gives them, and there is nothing as it
+    /// decoded for [`Self::decoded`] or [`Self::rgba`] to give.
+    pub fn made_by_a_model(&self, index: usize) -> bool {
+        self.clips
+            .get(index)
+            .is_some_and(|clip| crate::packets::names_packets(&clip.path))
+    }
+
+    /// Frame `frame` of a clip whose file is a render model's answer, at `size`: the floats
+    /// the file holds through the clip's way into working light, with no table to clamp
+    /// them, so light above 1.0 and below 0 is kept. At the file's own size no pixel is
+    /// resampled, and each is the value its `f16` holds. None for a file that could not be
+    /// read, whose problem is kept.
+    fn made(&self, clip: &ClipSource, frame: i64, size: (u32, u32)) -> Option<Picture> {
+        let read = crate::packets::PacketFootage::shared(&clip.path).and_then(|file| {
+            let (w, h) = file.size();
+            Ok((w as usize, h as usize, file.rgba(frame)?))
+        });
+        let (w, h, mut px) = read
+            .inspect_err(|problem| {
+                lock(&self.pool.problems).insert(clip.path.clone(), problem.clone());
+            })
+            .ok()?;
+        if let Some(input) = clip.deep {
+            for pixel in px.as_chunks_mut::<4>().0 {
+                let [r, g, b] = input.apply([pixel[0], pixel[1], pixel[2]]);
+                pixel[..3].copy_from_slice(&[r, g, b]);
+            }
+        }
+        let picture = Picture::from_px(w, h, px);
+        let (to_w, to_h) = (size.0 as usize, size.1 as usize);
+        if (w, h) == (to_w, to_h) {
+            return Some(picture);
+        }
+        let fit = kerf_draw::Affine::scale(to_w as f64 / w as f64, to_h as f64 / h as f64);
+        Some(picture.transformed(to_w, to_h, &fit))
+    }
+
     fn whole(&self, clip: &ClipSource, frame: i64, size: (u32, u32)) -> Option<Arc<Picture>> {
         let key = (clip.path.clone(), frame, size, 0);
         if let Some(picture) = lock(&self.cache).get(&key) {
+            return Some(picture);
+        }
+        if crate::packets::names_packets(&clip.path) {
+            let picture = Arc::new(self.made(clip, frame, size)?);
+            lock(&self.cache).insert(key, picture.clone());
             return Some(picture);
         }
         let decoded = self.pool.picture_or_yuv16(clip, frame, size)?;
@@ -481,6 +525,9 @@ impl Pictures {
     /// motion between them is the CPU's to draw, and is not asked for here.
     pub fn decoded(&self, index: usize, at: Time, size: (u32, u32)) -> Option<Decoded> {
         let clip = self.clips.get(index)?;
+        if crate::packets::names_packets(&clip.path) {
+            return None;
+        }
         let size = (size.0.max(1), size.1.max(1));
         let frame = |frame: i64| {
             let key = (clip.path.clone(), frame, size, 0);
@@ -515,6 +562,9 @@ impl Pictures {
     /// clip.
     pub fn rgba(&self, index: usize, at: Time) -> Option<Vec<u8>> {
         let clip = self.clips.get(index)?;
+        if crate::packets::names_packets(&clip.path) {
+            return None;
+        }
         let picture = self
             .pool
             .picture(clip, clip.frame_at_time(at), (clip.width, clip.height))?;
