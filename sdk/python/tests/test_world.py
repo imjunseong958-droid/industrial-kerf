@@ -3295,6 +3295,56 @@ class OneTransaction(WorldCase):
         [waiting] = agent.observe(kerfd=kerfd_bin)["proposals"]
         self.assertEqual(waiting["id"], mine)
 
+    def staged_document(self, proj: "kerf.Project", proposal: str, kerfd_bin: str) -> str:
+        return proj.observe(include=["document"], proposal=proposal, kerfd=kerfd_bin)["document"]
+
+    def test_extending_a_proposal_adds_only_what_the_script_added_since(self):
+        _, kerfd_bin = self.started()
+        self.as_agent("ask")
+        proj = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        seq = proj.sequence("s1", rate=24, size=(160, 90))
+        seq.mesh("crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0)
+        first = proj.submit(kerfd=kerfd_bin)["proposal"]
+        seq.mesh("lamp", kind="ball", track="V3", at=0.0, dur="24f", z=3.0)
+        extended = proj.submit(mode="extend", proposal=first, kerfd=kerfd_bin)["proposal"]
+        staged = self.staged_document(proj, extended, kerfd_bin)
+        # Each clip and track once: what the proposal held is not added again.
+        self.assertEqual(staged.count("clip crate "), 1, staged)
+        self.assertEqual(staged.count("clip lamp "), 1, staged)
+        self.assertEqual(staged.count("track V2 "), 1, staged)
+        # `revise` replaces the proposal with what is sent, written on the project.
+        again = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        again.sequence("s1", rate=24, size=(160, 90)).mesh(
+            "crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0
+        )
+        revised = again.submit(mode="revise", proposal=extended, kerfd=kerfd_bin)["proposal"]
+        staged = self.staged_document(again, revised, kerfd_bin)
+        self.assertEqual(staged.count("clip crate "), 1, staged)
+        self.assertNotIn("clip lamp ", staged)
+
+    def test_a_decision_sends_no_operations_of_the_project(self):
+        _, kerfd_bin = self.started()
+        self.as_agent("auto")
+        proj = kerf.Project("tx", dir=self.tmp, rate=24, size=(160, 90))
+        proj.sequence("s1", rate=24, size=(160, 90)).mesh(
+            "crate", kind="box", track="V2", at=0.0, dur="24f", z=2.0
+        )
+        dropped = proj.submit(kerfd=kerfd_bin)["proposal"]
+        proj.submit(mode="reject", proposal=dropped, kerfd=kerfd_bin)
+        kept = proj.submit(kerfd=kerfd_bin)["proposal"]
+        before = proj.observe(kerfd=kerfd_bin)["revision"]
+        proj.submit(mode="accept", proposal=kept, kerfd=kerfd_bin)
+        after = proj.observe(include=["document"], kerfd=kerfd_bin)
+        self.assertGreater(after["revision"], before)
+        self.assertEqual(after["proposals"], [])
+        self.assertEqual(after["document"].count("clip crate "), 1, after["document"])
+        # Operations given to a decision are still sent, and refused.
+        with self.assertRaises(kerf.KerfError) as refused:
+            proj.submit([{"op": "script", "script": "set bg opacity=0.5"}], mode="undo", kerfd=kerfd_bin)
+        self.assertEqual(refused.exception.code, "INVALID_ARGUMENTS", refused.exception.message)
+        proj.submit(mode="undo", kerfd=kerfd_bin)
+        self.assertNotIn("clip crate ", proj.observe(include=["document"], kerfd=kerfd_bin)["document"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1962,26 +1962,47 @@ class Project:
         of the agent's `tx` tool, so all of it is one proposal, accepted, rejected and undone
         as one.
 
-        Its operations are, in order: this project compiled against the project kerfd holds
-        (one `script` op of `to_edit_script()`, with `replace_clips`, `exact`, `delete_clips` and
-        `disable_clips`; left out with `compile_project=False` or where it changes nothing), then `ops`,
-        each a `tx` op as `observe(op="catalog", help="tx")` lists them. `attachments` are the
-        files it attaches (`{"path"}` of a file in the project, or `{"path", "sha256"}` of one a
-        solver kept). `mode` is `stage` (a new proposal), `apply`, or, with `proposal`, `revise`,
-        `extend`, `forward`, `accept` or `reject`. `base_revision` is the revision it is written on, read with `observe()`
-        when not given; a project that moved on since refuses it (`REVISION_CONFLICT`).
+        `mode` is `stage` (a new proposal, the default) or `apply`; or, of the open `proposal`,
+        `revise` (it is replaced by what this sends, written on the project), `extend` (this is
+        added after what it does), `forward`, `accept`, `reject`, `undo` or `redo`.
+
+        Where `mode` writes (`stage`, `apply`, `revise`, `extend`), its operations are, in
+        order: this project compiled into one `script` op of `to_edit_script()` (with
+        `replace_clips`, `exact`, `delete_clips` and `disable_clips`), then `ops`, each a `tx`
+        op as `observe(op="catalog", help="tx")` lists them. The project is compiled against
+        the document the transaction is written on: for `extend`, the proposal's, so what the
+        proposal already does is not done twice; otherwise the project's. It is left out with
+        `compile_project=False`, or where it changes nothing. The other modes take no
+        operations: nothing is compiled for them, and `ops` or `attachments` given to them are
+        sent, and refused.
+
+        `attachments` are files written on accept, each `{"path": <project-relative place>}`
+        with exactly one of `sha256` (a blob `solve` kept, in its `casArtifacts`), `from` (a
+        project file to copy) or `base64` (the bytes). `base_revision` is the revision it is
+        written on, read with `observe()` when not given; a project that moved on since refuses
+        it (`REVISION_CONFLICT`).
 
         Where an agent's script runs, the transaction is that agent's: staged as its proposal
         and decided only as the agent's own `tx` would decide it. Returns `tx`'s answer.
         """
+        writes = mode in ("stage", "apply", "revise", "extend")
+        compiles = compile_project and writes
         state: dict[str, Any] | None = None
-        if base_revision is None or compile_project:
-            state = self.observe("state", include=["document"], kerfd=kerfd, kerf_bin=kerf_bin)
+        if base_revision is None or compiles:
+            # `extend` lowers its ops on the proposal's document, the others on the project's.
+            on = proposal if mode == "extend" else None
+            state = self.observe(
+                "state",
+                include=["document"] if compiles else None,
+                proposal=on,
+                kerfd=kerfd,
+                kerf_bin=kerf_bin,
+            )
         if base_revision is None:
             assert state is not None
             base_revision = int(state["revision"])
         all_ops: list[dict[str, Any]] = []
-        if compile_project:
+        if compiles:
             assert state is not None
             script = self.to_edit_script(
                 existing_doc=str(state.get("document", "")),
@@ -1994,11 +2015,9 @@ class Project:
             if script.strip():
                 all_ops.append({"op": "script", "script": script})
         all_ops.extend(dict(op) for op in ops)
-        envelope: dict[str, Any] = {
-            "baseRevision": base_revision,
-            "mode": mode,
-            "ops": all_ops,
-        }
+        envelope: dict[str, Any] = {"baseRevision": base_revision, "mode": mode}
+        if all_ops:
+            envelope["ops"] = all_ops
         if proposal is not None:
             envelope["proposal"] = proposal
         attached = [dict(file) for file in attachments]
