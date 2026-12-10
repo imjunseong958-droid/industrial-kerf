@@ -85,7 +85,8 @@ pub enum Command {
     /// most 120 s), and play it in place of the program: `preview {status: running,
     /// progress}`, then `ready` once it plays. One viewer preview renders at a time; one
     /// sent meanwhile is an `error`, and so is a range with only one of its ends. It is not
-    /// an output and never shows in the render queue.
+    /// an output and never shows in the render queue. A proposal previewed live ends as it is
+    /// sent: `preview {status: exited, proposalId}`.
     Preview {
         #[serde(
             rename = "proposalId",
@@ -104,10 +105,14 @@ pub enum Command {
     /// with no render and nothing written to the project folder. It plays as the program does:
     /// `preview {status: ready | live, proposalId, side: proposed}` (or `required` and why,
     /// where the compositor cannot draw it yet); leaving it is `preview {status: exited,
-    /// proposalId}`, and so is its end once it is accepted, rejected or made out of date. Only
-    /// a version made on the revision the project is at is previewed; another is refused with
-    /// `error {command: preview_live}`. Rendered previews sent before it stop, as they do for
-    /// `preview_stop`.
+    /// proposalId}`, and so is its end once it is accepted, rejected or made out of date, once
+    /// the project no longer reads, once a rendered preview, `preview_stop` or the neural
+    /// preview is sent, and once another version replaces it. Only a version made on the
+    /// revision the project is at is previewed; another is refused with `error {command:
+    /// preview_live}`. Rendered previews sent before it stop and say nothing more (with none,
+    /// they answer `stopped`, as for `preview_stop`); the neural preview goes off, said with
+    /// `neural_preview {active: false}`; and a leave sent after it, before it starts, keeps it
+    /// from starting.
     PreviewLive {
         #[serde(
             rename = "proposalId",
@@ -125,7 +130,7 @@ pub enum Command {
     },
     /// Stop every preview sent before it, the one rendering and one not begun alike: each
     /// answers `preview {status: stopped}`, and with none to stop the stop answers so at
-    /// once.
+    /// once. A proposal previewed live ends too: `preview {status: exited, proposalId}`.
     PreviewStop,
     /// Stop the previews as `preview_stop` does and play the program again: `preview
     /// {status: exited}`, then `viewer_reset` and the program's own preview status when a

@@ -5,7 +5,10 @@
 //! sent after a preview can get there first. Each preview therefore has a
 //! turn, counted as it is sent, and a stop names the last turn sent before
 //! it: a preview of that turn or an earlier one never starts, or stops if it
-//! has, and says so itself when it is over.
+//! has, and says so itself when it is over. A proposal previewed live that takes
+//! the viewer from them stops them too, but quietly: what they would say of
+//! themselves from then on is not said, so that it does not take the place of
+//! what the viewer plays, unless a stop sent after it asks them to answer.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -22,6 +25,9 @@ struct Turns {
     open: u64,
     /// Every preview up to this turn was asked to stop.
     stopped: u64,
+    /// Every preview up to this turn was stopped by a proposal previewed live, and says
+    /// nothing more of itself.
+    quiet: u64,
 }
 
 impl PreviewTurns {
@@ -54,7 +60,23 @@ impl PreviewTurns {
     pub(crate) fn stop(&self) -> bool {
         let mut turns = self.turns();
         turns.stopped = turns.sent;
+        // Each answers for this stop, one stopped quietly before it too.
+        turns.quiet = 0;
         turns.open > 0
+    }
+
+    /// Stop every preview sent so far quietly: a proposal previewed live takes the viewer
+    /// from them, and nothing they would say of themselves is said from now on.
+    pub(crate) fn supersede(&self) {
+        let mut turns = self.turns();
+        turns.stopped = turns.sent;
+        turns.quiet = turns.sent;
+    }
+
+    /// Whether the preview of `turn` was stopped quietly ([`Self::supersede`]), and so says
+    /// nothing more of itself.
+    pub(crate) fn quiet(&self, turn: u64) -> bool {
+        self.turns().quiet >= turn
     }
 
     /// Whether the preview of `turn` was asked to stop.
@@ -103,5 +125,22 @@ mod tests {
         let third = turns.take();
         assert!(!turns.over(third));
         assert!(!turns.stop());
+    }
+
+    #[test]
+    fn a_preview_superseded_is_stopped_quietly_until_a_stop_asks_it_to_answer() {
+        let turns = PreviewTurns::default();
+        assert!(turns.send(|| true));
+        let first = turns.take();
+        turns.supersede();
+        assert!(turns.stopped(first));
+        assert!(turns.quiet(first));
+        // One sent after it is neither.
+        assert!(turns.send(|| true));
+        let second = turns.take();
+        assert!(!turns.stopped(second) && !turns.quiet(second));
+        // A stop after it: both answer.
+        assert!(turns.stop());
+        assert!(!turns.quiet(first) && !turns.quiet(second));
     }
 }

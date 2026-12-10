@@ -694,41 +694,379 @@ fn a_stale_proposal_is_rejected_at_the_revision_the_editor_is_at() {
     assert_eq!(pending(rejected), 0);
 }
 
-/// A proposal an agent makes reaches the editor as kerfd tells the bridge it was made, not at
-/// the bridge's next look: each of several comes in a `state` well within the half second
-/// the bridge once asked kerfd every.
+/// kerfd as a bridge reaches it in a folder of its own (`front`): each request is passed on to
+/// the kerfd of another folder (`back`) and its answer back, changed as a test asks. It counts
+/// what the bridge asks, and can make reading the project slow, serve the project as it was
+/// read last until kerfd has said it changed, hand over a document that does not read, or
+/// answer `wait_change` as a kerfd that does not know it.
+#[cfg(unix)]
+struct Kerfd {
+    ways: std::sync::Arc<Ways>,
+    _daemon: Daemon,
+    front: Project,
+    back: Project,
+}
+
+/// How the stand-in kerfd answers, and what it was asked.
+#[cfg(unix)]
+#[derive(Default)]
+struct Ways {
+    stop: std::sync::atomic::AtomicBool,
+    /// How long each read of the project waits first, in milliseconds.
+    slow: std::sync::atomic::AtomicU64,
+    /// The project as it was read last is served until kerfd says it changed.
+    stale: std::sync::atomic::AtomicBool,
+    /// The document read is not one.
+    garbled: std::sync::atomic::AtomicBool,
+    /// `wait_change` is refused so.
+    refuse_wait: std::sync::Mutex<Option<kerf_runtime::ErrorCode>>,
+    /// How many of each operation were asked.
+    asked: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    /// The project as read last, by what was asked.
+    read: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    /// The change kerfd said last.
+    change: std::sync::Mutex<Option<u64>>,
+}
+
+#[cfg(unix)]
+impl Kerfd {
+    /// A project of one solid colour, its kerfd, and the stand-in before it.
+    fn start(tag: &str) -> Self {
+        use std::os::unix::net::UnixListener;
+        let back = Project::new(&format!("{tag}-back"));
+        fs::write(
+            back.0.join("project.kerf"),
+            "kerf 1\nproject name=\"Stand-in\"\n\
+             sequence s1 rate=24 size=320x180 audio=48000\n\
+             \x20 track V1 video\n\
+             \x20   clip g1 gen=solid@1 at=0f dur=48f\n",
+        )
+        .unwrap();
+        let daemon = Daemon::start(&back.0);
+        let front = Project::new(&format!("{tag}-front"));
+        let listener = UnixListener::bind(front.0.join(".kerfd.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let ways = std::sync::Arc::new(Ways::default());
+        let (serving, to) = (ways.clone(), back.0.join(".kerfd.sock"));
+        std::thread::spawn(move || {
+            while !serving.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let (ways, to) = (serving.clone(), to.clone());
+                        std::thread::spawn(move || pass(stream, &to, &ways));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        });
+        Self {
+            ways,
+            _daemon: daemon,
+            front,
+            back,
+        }
+    }
+
+    fn front(&self) -> &Path {
+        &self.front.0
+    }
+
+    /// A client of the project's own kerfd, as an agent is.
+    fn client(&self) -> RuntimeClient {
+        RuntimeClient::new(&self.back.0).unwrap()
+    }
+
+    fn asked(&self, operation: &str) -> usize {
+        self.ways
+            .asked
+            .lock()
+            .unwrap()
+            .get(operation)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Kerfd {
+    fn drop(&mut self) {
+        self.ways
+            .stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Pass the request on `front` to the kerfd listening at `to`, and its answer back, as `ways`
+/// say.
+#[cfg(unix)]
+fn pass(front: std::os::unix::net::UnixStream, to: &Path, ways: &Ways) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::Ordering;
+    let mut reader = BufReader::new(front.try_clone().unwrap());
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let request: Value = serde_json::from_str(&line).unwrap_or_default();
+    let operation = request["operation"].as_str().unwrap_or_default().to_owned();
+    *ways
+        .asked
+        .lock()
+        .unwrap()
+        .entry(operation.clone())
+        .or_default() += 1;
+    let mut front = front;
+    let mut answer = |value: &Value| {
+        let mut bytes = serde_json::to_vec(value).unwrap();
+        bytes.push(b'\n');
+        let _ = front.write_all(&bytes);
+    };
+    let ask = || {
+        let mut stream = UnixStream::connect(to).ok()?;
+        stream.write_all(line.as_bytes()).ok()?;
+        let mut said = String::new();
+        BufReader::new(stream).read_line(&mut said).ok()?;
+        serde_json::from_str::<Value>(&said).ok()
+    };
+    match operation.as_str() {
+        "wait_change" => {
+            if let Some(code) = ways.refuse_wait.lock().unwrap().clone() {
+                let error = kerf_runtime::RuntimeError::new(code, "unknown operation wait_change");
+                answer(
+                    &json!({"protocolVersion": 1, "id": request["id"], "ok": false,
+                    "error": error}),
+                );
+                return;
+            }
+            let Some(said) = ask() else { return };
+            if let Some(change) = said["change"].as_u64() {
+                let mut last = ways.change.lock().unwrap();
+                if last.is_some_and(|last| last != change) {
+                    ways.read.lock().unwrap().clear();
+                }
+                *last = Some(change);
+            }
+            answer(&said);
+        }
+        "get_state" => {
+            std::thread::sleep(Duration::from_millis(ways.slow.load(Ordering::SeqCst)));
+            let mut what = request.clone();
+            what["id"] = Value::Null;
+            let what = what.to_string();
+            let stale = ways.stale.load(Ordering::SeqCst);
+            let kept = ways.read.lock().unwrap().get(&what).cloned();
+            let mut said = match kept.filter(|_| stale) {
+                Some(mut kept) => {
+                    kept["id"] = request["id"].clone();
+                    kept
+                }
+                None => {
+                    let Some(said) = ask() else { return };
+                    ways.read.lock().unwrap().insert(what, said.clone());
+                    said
+                }
+            };
+            if ways.garbled.load(Ordering::SeqCst) {
+                said["state"]["document"] = json!("this is not a kerf document");
+            }
+            answer(&said);
+        }
+        // Anything else, such as the editor's hold on kerfd, both ways as it comes.
+        _ => {
+            let Ok(mut back) = UnixStream::connect(to) else {
+                return;
+            };
+            if back.write_all(line.as_bytes()).is_err() {
+                return;
+            }
+            let mut from_back = back.try_clone().unwrap();
+            let mut to_front = front.try_clone().unwrap();
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut from_back, &mut to_front);
+            });
+            let _ = std::io::copy(&mut reader, &mut back);
+        }
+    }
+}
+
+impl Editor {
+    /// The next state snapshot that `matches` within `seconds`.
+    fn state_within(
+        &mut self,
+        seconds: f64,
+        what: &str,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let matches = |event: &Value| event["type"] == "state" && matches(&event["snapshot"]);
+        if let Some(index) = self.events.iter().position(&matches) {
+            return self.events.remove(index)["snapshot"].clone();
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+        while Instant::now() < deadline {
+            match self.poll() {
+                None => std::thread::sleep(Duration::from_millis(5)),
+                Some(event) if matches(&event) => return event["snapshot"].clone(),
+                Some(event) => self.events.push(event),
+            }
+        }
+        panic!("no state with {what} within {seconds} s");
+    }
+}
+
+/// A proposal an agent makes reaches the editor as kerfd tells the bridge the project changed.
+/// The kerfd here serves the project as it was read last until it has said that it changed,
+/// so a bridge that only asked for the project now and then would never see one.
+#[cfg(unix)]
 #[test]
 fn a_proposal_made_reaches_the_editor_as_kerfd_tells_of_it() {
-    let project = Project::new("told");
-    let mut editor = Editor::open(&project.0);
+    let kerfd = Kerfd::start("told");
+    kerfd
+        .ways
+        .stale
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut editor = Editor::open(kerfd.front());
     ready(&mut editor);
-    let client = RuntimeClient::new(&project.0).unwrap();
     editor.state("the project", |_| true);
-    let mut took = Vec::new();
-    for at in 0..6 {
-        // Quiet for a moment first, so that no look the bridge takes of its own is due.
-        std::thread::sleep(Duration::from_millis(700));
-        editor.forget("state");
+    let client = kerfd.client();
+    for at in 0..4 {
         let revision = client.get_state().unwrap().revision;
-        let made = Instant::now();
-        let staged = client
+        let id = client
             .stage_script_proposal(
                 &format!("agent-{at}"),
                 revision,
                 &format!("marker add at={at}f name=\"m{at}\""),
                 None,
             )
-            .unwrap();
-        let id = staged.proposals[0].proposal_id.clone();
-        editor.state("the proposal", |snapshot| proposal(snapshot, &id).is_some());
-        took.push(made.elapsed());
+            .unwrap()
+            .proposals[0]
+            .proposal_id
+            .clone();
+        // Well past the bridge's own look now and then, which sees nothing new here.
+        editor.state_within(15.0, &format!("proposal {at}"), |snapshot| {
+            proposal(snapshot, &id).is_some()
+        });
     }
-    took.sort();
-    let middle = took[took.len() / 2];
+}
+
+/// Changes kerfd tells of faster than the bridge reads the project are read together: the
+/// bridge has one change at most waiting to be read, and asks kerfd for the next once it is
+/// taken, so a burst of edits is read a few times rather than once for each, and the last of
+/// them is read.
+#[cfg(unix)]
+#[test]
+fn changes_told_faster_than_the_project_is_read_are_read_together() {
+    let kerfd = Kerfd::start("burst");
+    let mut editor = Editor::open(kerfd.front());
+    ready(&mut editor);
+    editor.state("the project", |_| true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while kerfd.asked("wait_change") == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the bridge never waited on kerfd"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    kerfd
+        .ways
+        .slow
+        .store(400, std::sync::atomic::Ordering::SeqCst);
+    let client = kerfd.client();
+    let mut revision = client.get_state().unwrap().revision;
+    let before = kerfd.asked("get_state");
+    for at in 0..20 {
+        revision = client
+            .apply_script_request(
+                "ui",
+                &format!("burst-{at}"),
+                &format!("marker add at={at}f name=\"m{at}\""),
+                revision,
+            )
+            .unwrap()
+            .revision;
+    }
+    editor.state_within(30.0, "the last edit", |snapshot| {
+        snapshot["revision"].as_u64() == Some(revision)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let read = kerfd.asked("get_state") - before;
     assert!(
-        middle < Duration::from_millis(250) && took.iter().all(|t| *t < Duration::from_secs(2)),
-        "{took:?}"
+        read <= 8,
+        "the project was read {read} times for 20 changes"
     );
+}
+
+/// A kerfd that does not know `wait_change`, refusing it as unknown or as not a request, is
+/// not asked again until the bridge reaches kerfd again; meanwhile the bridge looks for
+/// changes itself.
+#[cfg(unix)]
+#[test]
+fn a_kerfd_that_does_not_tell_of_changes_is_asked_again_only_once_reached_again() {
+    for code in [
+        kerf_runtime::ErrorCode::UnknownOperation,
+        kerf_runtime::ErrorCode::InvalidRequest,
+    ] {
+        let kerfd = Kerfd::start("untold");
+        *kerfd.ways.refuse_wait.lock().unwrap() = Some(code.clone());
+        let mut editor = Editor::open(kerfd.front());
+        ready(&mut editor);
+        editor.state("the project", |_| true);
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(kerfd.asked("wait_change"), 1, "{code:?}");
+
+        // Changes still reach the editor.
+        let client = kerfd.client();
+        let revision = client.get_state().unwrap().revision;
+        let edited = client
+            .apply_script_request("ui", "edit", "marker add at=0f name=\"m\"", revision)
+            .unwrap()
+            .revision;
+        editor.state_within(5.0, "the edit", |snapshot| {
+            snapshot["revision"].as_u64() == Some(edited)
+        });
+
+        editor.forget("connection");
+        editor.send(json!({"type": "reconnect"}));
+        ready(&mut editor);
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(kerfd.asked("wait_change"), 2, "{code:?}, reached again");
+    }
+}
+
+/// A document the bridge cannot read leaves the proposal previewed live, said so, as there is
+/// no project to preview it on.
+#[cfg(unix)]
+#[test]
+fn a_document_that_does_not_read_ends_the_live_preview() {
+    let kerfd = Kerfd::start("garbled");
+    let mut editor = Editor::open(kerfd.front());
+    ready(&mut editor);
+    editor.state("the project", |_| true);
+    let client = kerfd.client();
+    let revision = client.get_state().unwrap().revision;
+    let id = client
+        .stage_script_proposal("agent", revision, "set g1 opacity=0.5", None)
+        .unwrap()
+        .proposals[0]
+        .proposal_id
+        .clone();
+    editor.state("the proposal", |snapshot| proposal(snapshot, &id).is_some());
+    editor.send(json!({"type": "preview_live", "proposalId": id}));
+    editor.live(&id, "proposed");
+
+    kerfd
+        .ways
+        .garbled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    editor.forget("error");
+    editor.send(json!({"type": "refresh"}));
+    editor.expect("the document refused", |event| event["type"] == "error");
+    let ended = editor.gather(3.0, |event| {
+        event["type"] == "preview" && event["status"] == "exited" && event["proposalId"] == id
+    });
+    assert_eq!(ended.len(), 1, "{ended:?}");
 }
 
 /// The files of a project folder, each by what it holds.
@@ -855,6 +1193,7 @@ fn a_proposal_previews_live_as_accepting_it_makes_it_and_ends_when_it_cannot_be_
     editor.live(&first, "proposed");
     editor.send(json!({"type": "preview_live", "proposalId": second}));
     editor.live(&second, "proposed");
+    editor.ended(&first);
     editor.send(json!({"type": "reject", "proposalId": second, "revision": revision}));
     editor.ended(&second);
 
@@ -899,6 +1238,115 @@ fn a_proposal_previews_live_as_accepting_it_makes_it_and_ends_when_it_cannot_be_
         &mut editor.bridge,
         &json!({"type": "preview_side", "side": "proposed"})
     ));
+}
+
+/// Whether `event` is of a rendered preview of `proposal`: one with no side, as the proposal
+/// previewed live has, nor `exited`, which says that one ended.
+fn rendered_preview(event: &Value, proposal: &str) -> bool {
+    event["type"] == "preview"
+        && event["proposalId"] == proposal
+        && event["side"].is_null()
+        && event["status"] != "exited"
+}
+
+/// A proposal previewed live and the other previews take the viewer from each other, and
+/// what was taken says nothing more once it is: the rendered previews sent before it (wherever
+/// they had got to) say nothing at all, which would take the editor's preview from it; the
+/// neural preview goes off; a rendered preview or a stop sent after it ends it; and a leave or
+/// the neural preview sent before it has started keeps it from starting.
+#[test]
+fn a_live_preview_and_the_other_previews_take_the_viewer_from_each_other() {
+    let Some(project) = tone_project("takes") else {
+        return;
+    };
+    let mut editor = Editor::open(&project.0);
+    ready(&mut editor);
+    let client = RuntimeClient::new(&project.0).unwrap();
+    editor.state("the project", |_| true);
+    let revision = client.get_state().unwrap().revision;
+    let id = client
+        .stage_script_proposal("agent", revision, "set c1 opacity=0.5", None)
+        .unwrap()
+        .proposals[0]
+        .proposal_id
+        .clone();
+    editor.state("the proposal", |snapshot| proposal(snapshot, &id).is_some());
+
+    // A rendered preview, then the proposal live: at once, a moment after, and as it renders.
+    for (round, wait) in [Some(0), Some(20), None].into_iter().enumerate() {
+        editor.forget("preview");
+        editor.send(json!({"type": "preview", "proposalId": id}));
+        if round > 0 {
+            // The rendered preview ends the one previewed live.
+            editor.ended(&id);
+        }
+        match wait {
+            Some(wait) => std::thread::sleep(Duration::from_millis(wait)),
+            None => {
+                editor.expect("the render running", |event| {
+                    event["type"] == "preview" && event["status"] == "running"
+                });
+            }
+        }
+        editor.forget("preview");
+        editor.send(json!({"type": "preview_live", "proposalId": id}));
+        let said = editor.gather(2.5, |event| event["type"] == "preview");
+        let live = said
+            .iter()
+            .position(|event| event["proposalId"] == id.as_str() && event["side"] == "proposed")
+            .unwrap_or_else(|| panic!("round {round}: not previewed live: {said:?}"));
+        let after: Vec<&Value> = said[live..]
+            .iter()
+            .filter(|event| rendered_preview(event, &id))
+            .collect();
+        let answered: Vec<&Value> = said
+            .iter()
+            .filter(|event| rendered_preview(event, &id) && event["status"] != "running")
+            .collect();
+        assert!(
+            after.is_empty() && answered.is_empty(),
+            "round {round}: the rendered preview spoke after the live one: {said:?}"
+        );
+    }
+
+    // A stop ends it too.
+    editor.forget("preview");
+    editor.send(json!({"type": "preview_stop"}));
+    editor.ended(&id);
+
+    // The neural preview goes off as a proposal is previewed live.
+    editor.forget("neural_preview");
+    editor.send(json!({"type": "neural_preview", "enabled": true}));
+    editor.send(json!({"type": "preview_live", "proposalId": id}));
+    editor.live(&id, "proposed");
+    let neural = editor.gather(1.0, |event| event["type"] == "neural_preview");
+    assert!(
+        neural
+            .last()
+            .is_some_and(|event| event["active"] == false && event["status"] == "off"),
+        "{neural:?}"
+    );
+    editor.send(json!({"type": "preview_exit"}));
+    editor.expect("the preview left", |event| {
+        event["type"] == "preview" && event["status"] == "exited"
+    });
+
+    // Left, or the neural preview asked for, straight after it was asked for: it never starts.
+    for leave in [
+        json!({"type": "preview_exit"}),
+        json!({"type": "preview_stop"}),
+        json!({"type": "neural_preview", "enabled": true}),
+        json!({"type": "preview_live"}),
+    ] {
+        editor.forget("preview");
+        editor.send(json!({"type": "preview_live", "proposalId": id}));
+        editor.send(leave.clone());
+        let live = editor.gather(2.0, |event| {
+            event["type"] == "preview" && !event["side"].is_null()
+        });
+        assert!(live.is_empty(), "{leave}: {live:?}");
+        editor.send(json!({"type": "neural_preview", "enabled": false}));
+    }
 }
 
 /// What the viewer says when it opens something to play: a preview shown,

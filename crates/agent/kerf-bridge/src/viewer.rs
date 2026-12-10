@@ -49,6 +49,8 @@ pub(crate) struct Showing {
     pub(crate) seek: Mutex<Option<PendingSeek>>,
     pub(crate) project: Mutex<Option<MediaProject>>,
     pub(crate) live: Mutex<Option<live::Previewed>>,
+    /// The order `preview_live`s and the leaves of them were sent in.
+    pub(crate) asks: live::Asks,
 }
 
 /// With `KERF_PLAYBACK_STATS` set, a line on stderr every 5 seconds of playing: frames shown and

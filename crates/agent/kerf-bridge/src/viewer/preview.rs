@@ -100,9 +100,10 @@ pub(crate) fn start(
 }
 
 /// A preview that ends before any render of it began: refused, or stopped
-/// on its way here. One asked to stop says so, which answers the stop.
+/// on its way here. One asked to stop says so, which answers the stop; one a
+/// proposal previewed live stopped says nothing.
 pub(crate) fn preview_unstarted(shared: &Shared, tx: &Outbox, turn: u64, proposal: Option<String>) {
-    if shared.preview.turns.over(turn) {
+    if shared.preview.turns.over(turn) && !shared.preview.turns.quiet(turn) {
         emit(
             tx,
             Event::Preview(Preview {
@@ -181,9 +182,13 @@ fn spawn_render(
             }
             stopped
         };
+        // One a proposal previewed live stopped says nothing more: what the viewer plays is
+        // that proposal's to say.
+        let quiet = shared.preview.turns.quiet(turn);
         match result {
             Ok(_) => {}
             Err(err) if stopped && err.code == ErrorCode::Cancelled => {}
+            Err(_) if quiet => {}
             Err(err) => {
                 error(&tx, err.message);
                 emit(
@@ -199,7 +204,7 @@ fn spawn_render(
             }
         }
         // The answer to the stop, however the render ended.
-        if stopped {
+        if stopped && !quiet {
             emit(&tx, Event::Preview(request.event(PreviewStatus::Stopped)));
         }
         shared.preview.busy.store(false, Ordering::SeqCst);
@@ -238,7 +243,10 @@ fn export(
     }
     let mut running = request.event(PreviewStatus::Running);
     running.progress = Some(0.0);
-    emit(tx, Event::Preview(running.clone()));
+    let quiet = || shared.preview.turns.quiet(turn);
+    if !quiet() {
+        emit(tx, Event::Preview(running.clone()));
+    }
     // Its frames are drawn in this process, so it begins on the bridge's drawers and holds
     // them until it is over: the bridge cancels it as it closes, and whoever is about to
     // exit waits for it to stop. For a bridge let go already it is not begun.
@@ -252,7 +260,9 @@ fn export(
             |progress| {
                 // Progress is replaceable; never stall rendering behind a busy GUI.
                 running.progress = Some(progress);
-                let _ = tx.try_send(Event::Preview(running.clone()));
+                if !quiet() {
+                    let _ = tx.try_send(Event::Preview(running.clone()));
+                }
             },
         ),
         None => Err(kerf_runtime::RuntimeError::new(
@@ -284,7 +294,8 @@ fn export(
             if preview {
                 discard_preview(shared, output);
             }
-            if !(err.code == ErrorCode::Cancelled && shared.preview.turns.stopped(turn)) {
+            if !(err.code == ErrorCode::Cancelled && shared.preview.turns.stopped(turn)) && !quiet()
+            {
                 emit(tx, Event::Preview(request.event(PreviewStatus::Failed)));
             }
             Err(err)

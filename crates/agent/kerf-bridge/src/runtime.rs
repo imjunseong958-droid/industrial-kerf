@@ -121,6 +121,8 @@ fn publish_snapshot(
             }
             Err(err) => {
                 published.committed = None;
+                // A version previewed live was made on the project as it read: it is left.
+                live::end(shared, tx);
                 error(tx, err.message);
             }
         }
@@ -277,39 +279,86 @@ fn connect_runtime(
 /// them.
 const UNTOLD_POLL: Duration = Duration::from_secs(5);
 
+/// What the runtime worker and the thread that waits on kerfd for changes share.
+#[derive(Default)]
+struct Changes {
+    /// Whether kerfd says when the project changes.
+    told: AtomicBool,
+    /// A `changed` is on the worker's queue, not yet taken: kerfd is not asked again until it
+    /// is, so the queue holds one at most.
+    pending: AtomicBool,
+    /// How many times the worker reached kerfd again: one that does not say when the project
+    /// changes is asked again once it has, as another kerfd may answer now.
+    reconnects: std::sync::atomic::AtomicU64,
+}
+
 /// Wait on kerfd for each change to the project, and have the runtime worker publish the state
-/// as it comes (`changed`). `told` says whether kerfd answers so: one too old to (it does not
-/// know `wait_change`), and one gone or not yet reached, leave the worker asking every half
-/// second, as it finds out itself. Each change is a number kerfd moves, and a wait from the
-/// last number told is answered at once when it has moved, so none is missed: one the worker's
-/// queue has no room for is told again once it has.
+/// as it comes (`changed`). One too old to tell (it does not know `wait_change`) is not asked
+/// again until the worker reaches kerfd again; one gone or not yet reached is asked again every
+/// half second. Until kerfd tells, the worker asks every half second itself. Each change is a
+/// number kerfd moves, and a wait from the last number told is answered at once when it has
+/// moved, so none is missed: one the worker's queue has no room for is sent again once it has,
+/// without asking kerfd.
 fn follow_changes(
     directory: &Path,
     commands: &SyncSender<Command>,
     shared: &Shared,
-    told: &AtomicBool,
+    changes: &Changes,
 ) {
     let Ok(client) = RuntimeClient::new(directory) else {
         return;
     };
+    let pause = || std::thread::sleep(Duration::from_millis(20));
     let mut after = None;
+    // A change told that is not on the worker's queue yet.
+    let mut unsent = None;
     while !shared.closed.load(Ordering::Relaxed) {
+        if changes.pending.load(Ordering::SeqCst) {
+            pause();
+            continue;
+        }
+        if let Some(change) = unsent {
+            // Marked pending before it is sent: the worker clears the mark as it takes it.
+            changes.pending.store(true, Ordering::SeqCst);
+            match commands.try_send(Command::Changed) {
+                Ok(()) => {
+                    after = Some(change);
+                    unsent = None;
+                }
+                Err(TrySendError::Full(_)) => {
+                    changes.pending.store(false, Ordering::SeqCst);
+                    pause();
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+            }
+            continue;
+        }
         match client.wait_change(after, kerf_runtime::MAX_WAIT_CHANGE) {
-            Ok(change) if after == Some(change) => told.store(true, Ordering::Relaxed),
             Ok(change) => {
-                told.store(true, Ordering::Relaxed);
-                match commands.try_send(Command::Changed) {
-                    Ok(()) => after = Some(change),
-                    Err(TrySendError::Full(_)) => std::thread::sleep(Duration::from_millis(20)),
-                    Err(TrySendError::Disconnected(_)) => return,
+                changes.told.store(true, Ordering::Relaxed);
+                if after != Some(change) {
+                    unsent = Some(change);
                 }
             }
-            Err(error) if error.code == kerf_runtime::ErrorCode::UnknownOperation => {
-                told.store(false, Ordering::Relaxed);
-                return;
+            Err(error)
+                if matches!(
+                    error.code,
+                    kerf_runtime::ErrorCode::UnknownOperation
+                        | kerf_runtime::ErrorCode::InvalidRequest
+                ) =>
+            {
+                changes.told.store(false, Ordering::Relaxed);
+                after = None;
+                let reconnects = changes.reconnects.load(Ordering::SeqCst);
+                while changes.reconnects.load(Ordering::SeqCst) == reconnects {
+                    if shared.closed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
             Err(_) => {
-                told.store(false, Ordering::Relaxed);
+                changes.told.store(false, Ordering::Relaxed);
                 after = None;
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -342,6 +391,7 @@ pub(crate) fn runtime_worker(
         client,
         router: None,
         polled: Instant::now(),
+        changes: Arc::default(),
     };
     // Hold kerfd for as long as the editor is open; it exits on its own
     // once the editor and every other client are gone.
@@ -349,18 +399,17 @@ pub(crate) fn runtime_worker(
         .ok()
         .map(|lease| lease.hold());
     // kerfd says when the project changes, and the state is published then.
-    let told = Arc::new(AtomicBool::new(false));
     {
         let directory = worker.directory.clone();
         let commands = worker.commands.clone();
         let shared = worker.shared.clone();
-        let told = told.clone();
+        let changes = worker.changes.clone();
         worker
             .shared
             .workers
             .clone()
             .spawn("bridge:changes", move || {
-                follow_changes(&directory, &commands, &shared, &told)
+                follow_changes(&directory, &commands, &shared, &changes)
             });
     }
     while !worker.shared.closed.load(Ordering::Relaxed) {
@@ -372,7 +421,7 @@ pub(crate) fn runtime_worker(
             Err(RecvTimeoutError::Timeout) => {
                 // Asked of kerfd every half second only while it does not say when the
                 // project changes; else now and then, for what its changes do not count.
-                let every = if told.load(Ordering::Relaxed) {
+                let every = if worker.changes.told.load(Ordering::Relaxed) {
                     UNTOLD_POLL
                 } else {
                     Duration::from_millis(500)
@@ -402,6 +451,8 @@ struct Worker {
     published: Published,
     /// When the state was last asked of kerfd.
     polled: Instant,
+    /// What it shares with the thread that waits on kerfd for changes.
+    changes: Arc<Changes>,
     shared: Arc<Shared>,
     tx: Outbox,
     /// The media worker's queue: playback pauses when kerfd goes.
@@ -470,25 +521,32 @@ impl Worker {
             &self.shared,
             &mut self.published,
         );
+        self.changes.reconnects.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Carry out one command from the editor, and publish the state it leaves.
     fn command(&mut self, command: Command) {
-        // A preview's place among those sent, which a stop goes by.
-        let preview_turn =
-            matches!(command, Command::Preview { .. }).then(|| self.shared.preview.turns.take());
+        // A preview's place among those sent, which a stop goes by; and a live preview's,
+        // which a leave goes by.
+        let turn = match command {
+            Command::Preview { .. } => Some(self.shared.preview.turns.take()),
+            Command::PreviewLive { .. } => Some(self.shared.viewer.asks.take()),
+            _ => None,
+        };
         if matches!(command, Command::Reconnect) {
             self.reconnect();
             return;
         }
-        // kerfd said the project changed.
+        // kerfd said the project changed: the next change it tells of may be sent once this
+        // one is taken.
         if matches!(command, Command::Changed) {
+            self.changes.pending.store(false, Ordering::SeqCst);
             self.poll();
             return;
         }
         let Some(active_client) = self.client.clone() else {
             error(&self.tx, "Runtime is disconnected; reconnect to continue");
-            if let (Some(turn), Command::Preview { proposal_id, .. }) = (preview_turn, command) {
+            if let (Some(turn), Command::Preview { proposal_id, .. }) = (turn, command) {
                 preview_unstarted(&self.shared, &self.tx, turn, proposal_id);
             }
             return;
@@ -500,7 +558,7 @@ impl Worker {
         let Some(command) = self.side(command, &active_client) else {
             return;
         };
-        let Some(answer) = self.carry_out(command, &active_client, &operation, preview_turn) else {
+        let Some(answer) = self.carry_out(command, &active_client, &operation, turn) else {
             return;
         };
         self.answered(answer, force_refresh, &active_client);
@@ -545,7 +603,7 @@ impl Worker {
         command: Command,
         active_client: &RuntimeClient,
         operation: &str,
-        preview_turn: Option<u64>,
+        turn: Option<u64>,
     ) -> Option<Answer> {
         // The command a refusal names.
         let mut refusal: Option<CommandName> = None;
@@ -689,7 +747,7 @@ impl Worker {
                 start,
                 duration,
             } => {
-                let turn = preview_turn.expect(
+                let turn = turn.expect(
                     "`command` takes a turn for every Command::Preview, and `side` hands the \
                      command on unchanged",
                 );
@@ -705,7 +763,11 @@ impl Worker {
                 return None;
             }
             Command::PreviewLive { proposal_id } => {
-                self.preview_live(proposal_id, active_client);
+                let turn = turn.expect(
+                    "`command` takes a turn for every Command::PreviewLive, and `side` hands \
+                     the command on unchanged",
+                );
+                self.preview_live(turn, proposal_id, active_client);
                 return None;
             }
             command => {
@@ -1149,8 +1211,9 @@ impl Worker {
     }
 
     /// `preview_live`: the state as kerfd has it now is published, then the version `proposal`
-    /// is previewed live on it (`viewer::live`), or with none the one previewed is left.
-    fn preview_live(&mut self, proposal: Option<String>, active_client: &RuntimeClient) {
+    /// is previewed live on it (`viewer::live`), or with none the one previewed is left. `turn`
+    /// is its place among those sent, which a leave sent after it goes by.
+    fn preview_live(&mut self, turn: u64, proposal: Option<String>, active_client: &RuntimeClient) {
         // The rendered previews sent before it were asked to stop as it was sent.
         preview::cancel_preview(&self.shared);
         match state_for_active(active_client, &self.shared) {
@@ -1206,6 +1269,8 @@ impl Worker {
         };
         live::select(
             &self.shared,
+            &self.tx,
+            turn,
             id,
             state.revision,
             committed,
