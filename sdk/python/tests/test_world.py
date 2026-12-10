@@ -2425,6 +2425,26 @@ class WithKerf(WorldCase):
         self.assertEqual(rust, _normal_zeros(w.matrix_sheet()))
         self.assertEqual(rust, _normal_zeros(World.load(self.tmp).matrix_sheet()))
 
+    def test_a_camera_and_an_object_at_one_point_say_one_place_whatever_the_frames_shape(self):
+        """The sheet's camera says its lens's numbers, `x` in frame widths and `z` from where a
+        camera rests, and beside them its `eye` in the units an object's `origin` is in: with a
+        camera and an object at one point of the world the two are the same numbers, in a wide
+        frame and a tall one, and the engine's camera is the SDK's."""
+        self.need_kerf()
+        for size in ((1280, 720), (720, 1280)):
+            for n, point in enumerate(((0.4, -0.25, 0.7), (-0.615, 0.1, -1.2), (0.0, 0.0, 0.0))):
+                with self.subTest(size=size, point=point):
+                    folder = self.tmp / f"eye_{size[0]}_{n}"
+                    w = World(size=size, fps=30.0, duration_s=1.0, out_dir=folder)
+                    w.camera = WorldCamera([CameraKey.from_eye(point, w.aspect, pan=7.0, fov=35.0)], aspect=w.aspect)
+                    w.add_scene3d("thing", triangle(), pos=point, height=0.2)
+                    w.save()
+                    sheet = _normal_zeros(json.loads(self.kerf("world", "sheet", str(folder))))
+                    self.assertEqual(sheet["camera"]["t0"]["eye"], sheet["objects"][0]["origin"])
+                    self.assertEqual(sheet["camera"]["t0"]["eye"], [round(v, 3) for v in point])
+                    self.assertEqual(sheet["camera"], _normal_zeros(w.matrix_sheet()["camera"]))
+                    self.assertEqual(sheet["camera"], _normal_zeros(World.load(folder).matrix_sheet()["camera"]))
+
     def test_an_edit_script_leaves_each_live_clip_where_the_project_asks_whatever_the_clock(self):
         """A project's edit script over a live document moves and trims a clip to the frames
         the project's own document gives it, counted as the engine counts them: at a rate

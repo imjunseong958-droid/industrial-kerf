@@ -2645,7 +2645,9 @@ fn world_sheet() -> serde_json::Value {
         "camera": {
             "keys": 2,
             "delta_applied": true,
-            "t0": {"x": 0.056, "y": 0.0, "z": 0.0, "pan": 3.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
+            // Its lens's numbers, and where they put its eye in the places below: 0.05625 of a
+            // 16:9 frame's width across, and where a camera rests in front of the frame.
+            "t0": {"x": 0.056, "y": 0.0, "z": 0.0, "pan": 3.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0, "eye": [0.1, 0.0, -1.374]},
         },
         "lights": [
             {"id": "sh_light", "kind": "sh", "pos": [0.0, 0.0, 0.0], "color": "#ffffff", "intensity": 1.0, "shadow": 0.0, "sh_order": 2},
