@@ -813,9 +813,9 @@ pub struct HoldoutReport {
 /// of them `t`, and every pixel of `t` observed from a frame was observed from one of its
 /// anchors, never from `t` itself; where an exposure mask hides a pixel, it carries no
 /// observation; and the target tensor is there, the size of the frames. The file's own word is
-/// not taken for it: where a pixel of `t` has no observation, or is hidden, its footage, its
-/// footage's alpha and its precision are each 0 where the file has them. What is wrong is the
-/// first pixel that is.
+/// not taken for it: where a pixel of `t` has no observation, or is hidden, its light
+/// (`direct_radiance`, which a model is always shown), its footage, its footage's alpha and its
+/// precision are each 0 where the file has them. What is wrong is the first pixel that is.
 pub fn verify_cross_time_holdout(
     file: &Container<'_>,
 ) -> std::result::Result<HoldoutReport, String> {
@@ -864,7 +864,12 @@ pub fn verify_cross_time_holdout(
     // What carries an observation into a frame, by the catalog's names: none of it may be
     // where a target frame's pixel has no observation, whatever the source tensor says.
     let mut carriers = Vec::new();
-    for name in ["footage_rgb", "footage_alpha", "precision"] {
+    for name in [
+        "direct_radiance",
+        "footage_rgb",
+        "footage_alpha",
+        "precision",
+    ] {
         let Some(view) = file.tensor(name) else {
             continue;
         };

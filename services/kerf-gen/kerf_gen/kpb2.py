@@ -411,8 +411,9 @@ def _whole(value):
 def verify_cross_time_holdout(container):
     """Check a training file holds to its holdout, as Kerf checks it: every target frame `t` has
     anchors, none of them `t`, every pixel of `t` with an observation took it from an anchor and
-    never from `t`, and a pixel the exposure mask hides carries none. Gives back what it counted;
-    raises `Kpb2Error` at the first pixel that is wrong."""
+    never from `t`, and a pixel the exposure mask hides carries none: where a pixel of `t` has no
+    observation its `direct_radiance`, `footage_rgb`, `footage_alpha` and `precision` are each 0.
+    Gives back what it counted; raises `Kpb2Error` at the first pixel that is wrong."""
     manifest = container.manifest
     holdout = manifest.get("cross_time_holdout")
     if not holdout:
@@ -448,7 +449,7 @@ def verify_cross_time_holdout(container):
     # What carries an observation into a frame: none of it may be where a target frame's pixel
     # has no observation, whatever the source tensor says.
     carriers = []
-    for name in ("footage_rgb", "footage_alpha", "precision"):
+    for name in ("direct_radiance", "footage_rgb", "footage_alpha", "precision"):
         entry = container.entry(name)
         if entry is None:
             continue
