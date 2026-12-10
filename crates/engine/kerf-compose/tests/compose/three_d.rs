@@ -1703,6 +1703,120 @@ fn cloth_sheet_drapes_renders_on_gpu_random_seeks_bit_identical_and_composes_wit
 }
 
 #[test]
+fn cloth_reads_moving_forces_at_each_tick_and_is_carried_by_a_moving_clip() {
+    let build = |cloth_props: &str| {
+        let doc = format!(
+            "kerf 1\nproject name=\"cloth_drive\"\nsequence s1 rate=24 size=256x144 audio=48000\n\
+             \x20\x20track V1 video\n\
+             \x20\x20\x20\x20clip banner gen=mesh@1 at=0f dur=36f\n\
+             \x20\x20\x20\x20\x20\x20set kind=sheet width=0.65 height=0.45 length=0.15 color=#e05533 z=0.25 physics=cloth {cloth_props}\n\
+             \x20\x20track V2 video\n\
+             \x20\x20\x20\x20clip sun gen=light@1 at=0f dur=36f\n\
+             \x20\x20\x20\x20\x20\x20set kind=directional x=-0.4 y=-0.4 z=0.9 intensity=1.3\n\
+             \x20\x20track V3 video\n\
+             \x20\x20\x20\x20clip cam gen=camera@1 at=0f dur=36f\n\
+             \x20\x20\x20\x20\x20\x20set fov=40\n"
+        );
+        let project = kerf_lang::parse_document(&doc, Catalog::builtin())
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .project;
+        Compositor::new(&project, Catalog::builtin(), &ComposeOptions::default()).unwrap()
+    };
+    let changed = |a: &[u8], b: &[u8]| {
+        a.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0.iter())
+            .filter(|(p, q)| (0..3).any(|c| p[c] != q[c]))
+            .count()
+    };
+    let t4 = Rate::FPS_24.time_of(4);
+    let t18 = Rate::FPS_24.time_of(18);
+    let rest = "cloth_pin=corners stretch=10 bending=0.002 world_gravity=2.5 linear_drag=0.4";
+
+    // 1. A wind keyed to one value is the wind written as that value, to the bit.
+    let steady = build(&format!("{rest} wind_z=1.8"));
+    let keyed_steady = build(&format!("{rest} wind_z={{0f:1.8 36f:1.8}}"));
+    let steady_18 = steady.frame(t18, 1.0);
+    assert_eq!(
+        steady_18.rgba,
+        keyed_steady.frame(t18, 1.0).rgba,
+        "a keyed wind that never changes must simulate as the constant one"
+    );
+
+    // 2. A wind that turns at 6f leaves the frames before it alone and changes those after.
+    let turning = build(&format!("{rest} wind_z={{0f:1.8 6f:1.8 12f:-3}}"));
+    assert_eq!(
+        steady.frame(t4, 1.0).rgba,
+        turning.frame(t4, 1.0).rgba,
+        "the cloth before the wind turns must not know that it will"
+    );
+    let turning_18 = turning.frame(t18, 1.0);
+    let turned_px = changed(&steady_18.rgba, &turning_18.rgba);
+    assert!(
+        turned_px > 300,
+        "a wind that turned must move the cloth (changed={turned_px})"
+    );
+    let _ = turning.frame(t4, 1.0);
+    assert_eq!(
+        turning_18.rgba,
+        turning.frame(t18, 1.0).rgba,
+        "random-seek under a moving wind must be bit-identical"
+    );
+
+    // 3. Frames kept for one wind's history must not be served for another's: two winds that
+    //    are the same at 18f and differed before it have different keys there.
+    let other_past = build(&format!("{rest} wind_z={{0f:1.8 6f:1.8 12f:-1 18f:-3}}"));
+    let same_now = build(&format!("{rest} wind_z={{0f:1.8 6f:1.8 12f:-3 18f:-3}}"));
+    assert_ne!(
+        other_past.frame_key(t18, 1.0),
+        same_now.frame_key(t18, 1.0),
+        "the wind's past must be in the frame key"
+    );
+
+    // 4. A clip that moves carries the pinned edge, and the free cloth lags behind it. With no
+    //    gravity and no wind, a cloth that ignored the move would hang exactly as one that was
+    //    always where the clip ends up.
+    let still = "cloth_pin=top stretch=10 bending=0.002 world_gravity=0 linear_drag=0.4";
+    let arrived = build(&format!("{still} x=0.2"));
+    let moved = build(&format!("{still} x={{0f:-0.2 18f:0.2}}"));
+    let lag_px = changed(&arrived.frame(t18, 1.0).rgba, &moved.frame(t18, 1.0).rgba);
+    assert!(
+        lag_px > 300,
+        "a cloth dragged by its pinned edge must trail it (changed={lag_px})"
+    );
+
+    // 5. A cloth nothing holds and nothing pushes stays where it was while its clip slides and
+    //    turns away, so the picture is the one of a clip that never moved. This holds only if
+    //    the space the cloth is simulated in is the space the picture places it in.
+    let loose = "cloth_pin=none stretch=10 bending=0.002 world_gravity=0 linear_drag=0.4";
+    let stayed = build(&format!("{loose} x=-0.2 rotate_y=20"));
+    let left_behind = build(&format!(
+        "{loose} x={{0f:-0.2 18f:0.2}} rotate_y={{0f:20 18f:80}} rotate_x={{0f:0 18f:-35}}"
+    ));
+    let stayed_18 = stayed.frame(t18, 1.0);
+    let cloth_px = stayed_18
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+        .count();
+    let drift_px = changed(&stayed_18.rgba, &left_behind.frame(t18, 1.0).rgba);
+    assert!(
+        cloth_px > 1000,
+        "the cloth must be in the picture ({cloth_px})"
+    );
+    assert!(
+        drift_px * 100 <= cloth_px,
+        "a loose cloth must not follow its clip (changed={drift_px} of {cloth_px})"
+    );
+    eprintln!(
+        "[METRIC] cloth drive: turned_px={turned_px}, lag_px={lag_px}, drift_px={drift_px}/{cloth_px}"
+    );
+}
+
+#[test]
 fn geodesic_camera_follows_shortest_se3_arc_without_euler_wobble() {
     let scene = |cam_extra: &str| {
         format!(
