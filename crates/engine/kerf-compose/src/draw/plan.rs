@@ -5,6 +5,7 @@
 
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct SequencePlan {
     pub(super) name: String,
     pub(super) width: u32,
@@ -19,7 +20,9 @@ pub(super) struct SequencePlan {
     /// The clips other clips move with.
     pub(super) rigs: HashMap<Id, Rig>,
     /// Deterministic 3D rigid-body & DEC cloth world for sequences with `physics=dynamic|static|cloth` clips.
-    pub(super) physics: Option<std::sync::Mutex<three_d::physics::PhysicsWorld>>,
+    /// Shared by every drawing of the plan: it steps the same world from its checkpoints, which
+    /// gives the same state at a time whatever was asked of it before.
+    pub(super) physics: Option<Arc<std::sync::Mutex<three_d::physics::PhysicsWorld>>>,
     pub(super) physics_digest: Option<u64>,
     /// Content digest of precomputed audio-reactive feature curves referenced by expressions.
     pub(super) audio_digest: Option<u64>,
@@ -28,6 +31,7 @@ pub(super) struct SequencePlan {
 }
 
 /// A sound track, for the effects that draw it.
+#[derive(Clone)]
 pub(super) struct SoundPlan {
     pub(super) id: String,
     /// The track as it feeds its bus, with all its clips do to their sound (`kerf_audio`, the
@@ -35,12 +39,14 @@ pub(super) struct SoundPlan {
     pub(super) stem: Option<kerf_audio::Program>,
 }
 
+#[derive(Clone)]
 pub(super) struct CaptionPlan {
     pub(super) text: String,
     pub(super) from: Time,
     pub(super) to: Time,
 }
 
+#[derive(Clone)]
 pub(super) struct TrackPlan {
     pub(super) id: Id,
     /// Whether it shows; a hidden track is drawn only for effects that read
@@ -51,6 +57,7 @@ pub(super) struct TrackPlan {
 }
 
 /// A transition that mixes two shown clips' pictures across their cut.
+#[derive(Clone)]
 pub(super) struct Pair {
     /// The clips it leaves and enters, by their place in the track's shown;
     /// the same clip when only one of them shows.
@@ -65,6 +72,7 @@ pub(super) struct Pair {
 }
 
 /// A clip as its track shows it: its span with transition handles.
+#[derive(Clone)]
 pub(super) struct Shown {
     pub(super) plan: ClipPlan,
     pub(super) from: Time,
@@ -72,6 +80,7 @@ pub(super) struct Shown {
 }
 
 /// A clip other clips move with: what it takes to work out how it has moved them.
+#[derive(Clone)]
 pub(super) struct Rig {
     pub(super) clip: Clip,
     /// The source's size in its own pixels.
@@ -196,6 +205,7 @@ impl Rig {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct ClipPlan {
     pub(super) clip: Clip,
     pub(super) source: Source,
@@ -230,6 +240,7 @@ pub(super) struct ClipPlan {
     pub(super) reads_sequence_time: bool,
 }
 
+#[derive(Clone)]
 pub(super) enum Source {
     Media {
         picture: usize,
@@ -255,6 +266,7 @@ pub(super) enum Source {
     Mesh,
 }
 
+#[derive(Clone)]
 pub(super) struct TitlePlan {
     pub(super) text: String,
     pub(super) font: String,
@@ -275,6 +287,7 @@ pub(super) struct TitlePlan {
 }
 
 /// A title's reveal, as its parameters say.
+#[derive(Clone)]
 pub(super) struct Reveals {
     pub(super) reveal: Param,
     pub(super) by_word: bool,

@@ -40,7 +40,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use kerf_compose::{ComposeOptions, Compositor, Frame};
+use kerf_compose::{CompiledWorldsheet, ComposeError, ComposeOptions, Compositor, Frame};
 use kerf_core::program::{compile_program, ProgramOptions};
 use kerf_media::error::{EngineError, Result};
 use kerf_media::process::ffmpeg::{
@@ -857,18 +857,11 @@ pub fn renderable_with_catalog(
     catalog: &kerf_model::Catalog,
     sequence: Option<&str>,
 ) -> Result<()> {
-    Compositor::new(
-        project,
-        catalog,
-        &ComposeOptions {
-            sequence: sequence.map(str::to_owned),
-            captions: true,
-            ..Default::default()
-        },
-    )?;
+    let plan = plan_to_draw(project, Arc::new(catalog.clone()), sequence)?;
+    plan.drawable()?;
     // The sound is judged by what mixes it.
     if mixer_sound() {
-        kerf_audio::Program::new(project, catalog, sequence).map_err(unmixable)?;
+        plan.sound().map_err(|error| unmixable(error.clone()))?;
     } else {
         compile_program(
             project,
@@ -906,6 +899,27 @@ fn decodes_for(
     let kept = kept.then(|| sections::Kept::open(cache)).flatten();
     let decodes = crate::mixed::Decodes::new(kept, scratch.clone(), cancellation);
     (scratch, decodes)
+}
+
+/// The plan of `sequence` of `project` (the first when `None`) a render draws and mixes, with
+/// `catalog`'s effects. A sequence that is not there is what the compositor refuses.
+fn plan_to_draw(
+    project: &kerf_model::Project,
+    catalog: Arc<kerf_model::Catalog>,
+    sequence: Option<&str>,
+) -> Result<CompiledWorldsheet> {
+    CompiledWorldsheet::compile_shared(Arc::new(project.clone()), catalog, sequence)
+        .map_err(|error| ComposeError::Invalid(error.to_string()).into())
+}
+
+/// The plan of `sequence` of `project` (the first when `None`) for its sound alone: a sequence
+/// that is not there is what the mixer refuses.
+fn plan_to_mix(
+    project: &kerf_model::Project,
+    catalog: &kerf_model::Catalog,
+    sequence: Option<&str>,
+) -> Result<CompiledWorldsheet> {
+    Ok(CompiledWorldsheet::compile(project, catalog, sequence)?)
 }
 
 /// What the mixer refuses, as a render's error: about the clip, transition or bus it names, as
@@ -1110,13 +1124,14 @@ pub fn mix_sound(
     section_cache: &CacheFolder,
     cancellation: &CancellationToken,
 ) -> Result<(tempfile::NamedTempFile, Time)> {
-    let program = kerf_audio::Program::new(project, catalog, sequence).map_err(unmixable)?;
-    let (duration, _) = picture_span(project, sequence, range)?;
+    let plan = plan_to_mix(project, catalog, sequence)?;
+    let program = plan.sound().map_err(|error| unmixable(error.clone()))?;
+    let (duration, _) = picture_span(&plan, range)?;
     let from = range.map_or(0, |(from, _)| kerf_core::program::samples(from));
     let (scratch, decodes) = decodes_for(section_cache, false, cancellation);
     let file = sound_scratch(scratch.as_deref())?;
     let frames = kerf_core::program::samples(duration).max(0) as u64;
-    crate::mixed::write(&program, &decodes, from, frames, file.path(), cancellation)?;
+    crate::mixed::write(program, &decodes, from, frames, file.path(), cancellation)?;
     Ok((file, duration))
 }
 
@@ -1174,12 +1189,13 @@ pub fn program_sound(
             whole: None,
         });
     }
-    let program = kerf_audio::Program::new(project, catalog, sequence).map_err(unmixable)?;
-    let (duration, _) = picture_span(project, sequence, None)?;
+    let plan = plan_to_mix(project, catalog, sequence)?;
+    let program = plan.sound().map_err(|error| unmixable(error.clone()))?;
+    let (duration, _) = picture_span(&plan, None)?;
     let frames = kerf_core::program::samples(duration).max(0) as u64;
     let (scratch, decodes) = decodes_for(&CacheFolder::Default, false, cancellation);
     let file = sound_scratch(scratch.as_deref())?;
-    let name = crate::mixed::name(&program, 0, frames, &[]).map_err(EngineError::msg)?;
+    let name = crate::mixed::name(program, 0, frames, &[]).map_err(EngineError::msg)?;
     let mut argv = vec![resolve_ffmpeg_bin().to_owned()];
     argv.extend(crate::kept_sound::raw_input());
     let path = argv.len();
@@ -1192,7 +1208,7 @@ pub fn program_sound(
         duration,
         key,
         whole: Some(WholeSound {
-            program,
+            program: program.clone(),
             from: 0,
             frames,
             decodes,
@@ -1336,12 +1352,8 @@ fn filling(canvas: (u32, u32), size: (u32, u32)) -> f64 {
 
 /// How long `[from, to)` of a sequence is (all of it when no range), and its rate, read
 /// without its sound.
-fn picture_span(
-    project: &kerf_model::Project,
-    sequence: Option<&str>,
-    range: Option<(Time, Time)>,
-) -> Result<(Time, Rate)> {
-    let top = kerf_core::program::program_sequence(project, sequence)?;
+fn picture_span(plan: &CompiledWorldsheet, range: Option<(Time, Time)>) -> Result<(Time, Rate)> {
+    let top = plan.sequence();
     let (from, to) = range.unwrap_or((Time::ZERO, top.duration()));
     if from.is_negative() || to <= from {
         return Err(EngineError::msg(if range.is_some() {
@@ -1359,20 +1371,22 @@ fn picture_span(
 /// rate the options name are drawn in place of the sequence's, or a
 /// draft's.
 fn composited_render(
-    project: &kerf_model::Project,
-    sequence: Option<&str>,
+    plan: &CompiledWorldsheet,
     range: Option<(Time, Time)>,
     opts: &RenderOptions,
     canvas: (u32, u32),
     cancellation: &CancellationToken,
 ) -> Result<CompositedRender> {
+    let (project, sequence) = (plan.project(), Some(plan.sequence().id.as_str()));
     // The graph mixes the sound, or reads the mixer's; the picture comes from stdin.
     let mut mixed = None;
     let mut whole = None;
     let (mut args, duration, own_rate) = if opts.sound && mixer_sound() {
-        let catalog = opts.resolved_catalog();
-        let program = kerf_audio::Program::new(project, &catalog, sequence).map_err(unmixable)?;
-        let (duration, rate) = picture_span(project, sequence, range)?;
+        let program = plan
+            .sound()
+            .map_err(|error| unmixable(error.clone()))?
+            .clone();
+        let (duration, rate) = picture_span(plan, range)?;
         let from = range.map_or(0, |(from, _)| kerf_core::program::samples(from));
         let (scratch, decodes) = decodes_for(&opts.section_cache, true, cancellation);
         let file = sound_scratch(scratch.as_deref())?;
@@ -1389,11 +1403,11 @@ fn composited_render(
         });
         (args, duration, rate)
     } else if opts.sound {
-        let catalog = opts.resolved_catalog();
-        let heard = crate::ramps::with_sound_with_catalog(project, &catalog, cancellation);
+        let catalog = plan.catalog();
+        let heard = crate::ramps::with_sound_with_catalog(project, catalog, cancellation);
         let sound = compile_program(
             &heard,
-            &catalog,
+            catalog,
             &ProgramOptions {
                 sequence: sequence.map(str::to_owned),
                 range,
@@ -1404,7 +1418,7 @@ fn composited_render(
         mixed = Some(sound);
         (args, duration, rate)
     } else {
-        let (duration, rate) = picture_span(project, sequence, range)?;
+        let (duration, rate) = picture_span(plan, range)?;
         (vec!["-y".to_owned()], duration, rate)
     };
     let from = range.map_or(Time::ZERO, |(from, _)| from);
@@ -1429,8 +1443,7 @@ fn composited_render(
         ((f64::from(canvas.0) * scale).round() as u32).max(1),
         ((f64::from(canvas.1) * scale).round() as u32).max(1),
     );
-    let color = kerf_core::program::program_sequence(project, sequence)
-        .map_or(ColorSpace::default(), |top| top.color);
+    let color = plan.sequence().color;
     let encoding = encoding(opts, color)?;
     let frames = encoding.frames;
     let picture = args.iter().filter(|arg| *arg == "-i").count();
@@ -1674,15 +1687,15 @@ where
         .first()
         .map(RenderOptions::resolved_catalog)
         .unwrap_or_else(kerf_model::Catalog::bundled_arc);
-    let compositors = Compositor::passes(project, &catalog, &options)?;
+    let plan = plan_to_draw(project, catalog, sequence)?;
+    let compositors = Compositor::passes_of(&plan, &options)?;
 
-    let can_batch = !opts.iter().any(|o| needs_measuring(project, sequence, o));
+    let can_batch = !opts.iter().any(|o| needs_measuring(&plan, o));
     if can_batch {
         let mut renders = Vec::with_capacity(opts.len());
         for (compositor, opt) in compositors.iter().zip(opts) {
             renders.push(composited_render(
-                project,
-                sequence,
+                &plan,
                 range,
                 opt,
                 compositor.size(),
@@ -1717,14 +1730,13 @@ where
             .zip(opts)
             .enumerate()
             .map(|(index, (compositor, opts))| {
-                let (told, together) = (told.clone(), &together);
+                let (told, together, plan) = (told.clone(), &together, &plan);
                 scope.spawn(move || {
                     // A pass that fails, or panics, stops the others.
                     let mut stops = Stops(together, true);
                     let rendered = render_drawn(
                         compositor,
-                        project,
-                        sequence,
+                        plan,
                         range,
                         opts,
                         drawers,
@@ -2243,12 +2255,11 @@ where
     if cancellation.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
-    let catalog = opts.resolved_catalog();
-    let compositor = Compositor::new(project, &catalog, &compose_options(sequence, opts))?;
+    let plan = plan_to_draw(project, opts.resolved_catalog(), sequence)?;
+    let compositor = Compositor::from_worldsheet(&plan, &compose_options(sequence, opts))?;
     render_drawn(
         &compositor,
-        project,
-        sequence,
+        &plan,
         range,
         opts,
         RENDER_DRAWERS,
@@ -2258,14 +2269,9 @@ where
 }
 
 /// Render what `compositor` draws, `drawers` frames at once.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a render's own arguments, and what draws it and how many at once"
-)]
 fn render_drawn<F>(
     compositor: &Compositor,
-    project: &kerf_model::Project,
-    sequence: Option<&str>,
+    plan: &CompiledWorldsheet,
     range: Option<(Time, Time)>,
     opts: &RenderOptions,
     drawers: usize,
@@ -2278,8 +2284,8 @@ where
     // HDR10 says how bright the picture is before its first frame, so the frames are measured first;
     // kept on disk, they are not drawn twice.
     let measured;
-    let opts = if needs_measuring(project, sequence, opts) {
-        let light = measure_light(compositor, project, sequence, range, opts, cancellation)?;
+    let opts = if needs_measuring(plan, opts) {
+        let light = measure_light(compositor, plan, range, opts, cancellation)?;
         measured = RenderOptions {
             content_light: Some(light),
             ..opts.clone()
@@ -2290,14 +2296,7 @@ where
     };
     let render = CompositedRender {
         drawers,
-        ..composited_render(
-            project,
-            sequence,
-            range,
-            opts,
-            compositor.size(),
-            cancellation,
-        )?
+        ..composited_render(plan, range, opts, compositor.size(), cancellation)?
     };
     let total = render.times.len();
     if let Some((sections, kept)) = render
@@ -2716,34 +2715,21 @@ fn picture_frames(path: &str) -> Option<usize> {
 }
 
 /// Whether a render still has to work out HDR10's content light levels.
-fn needs_measuring(
-    project: &kerf_model::Project,
-    sequence: Option<&str>,
-    opts: &RenderOptions,
-) -> bool {
+fn needs_measuring(plan: &CompiledWorldsheet, opts: &RenderOptions) -> bool {
     opts.preset == RenderPreset::HevcHdr
         && opts.content_light.is_none()
-        && kerf_core::program::program_sequence(project, sequence)
-            .is_ok_and(|top| top.color == ColorSpace::Rec2100Pq)
+        && plan.sequence().color == ColorSpace::Rec2100Pq
 }
 
 /// How bright the frames a render would encode are.
 fn measure_light(
     compositor: &Compositor,
-    project: &kerf_model::Project,
-    sequence: Option<&str>,
+    plan: &CompiledWorldsheet,
     range: Option<(Time, Time)>,
     opts: &RenderOptions,
     cancellation: &CancellationToken,
 ) -> Result<ContentLight> {
-    let render = composited_render(
-        project,
-        sequence,
-        range,
-        opts,
-        compositor.size(),
-        cancellation,
-    )?;
+    let render = composited_render(plan, range, opts, compositor.size(), cancellation)?;
     let mut meter = LightMeter::new();
     draw_in_order(
         render.times.len(),
