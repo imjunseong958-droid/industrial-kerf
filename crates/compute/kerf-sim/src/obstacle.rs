@@ -21,15 +21,34 @@
 //! vertex, the path bows away from it by `O(w^2 dt^2 r)`, and a shape thinner than that, or the
 //! rim of one, can still pass a vertex. That case is not guaranteed.
 //!
+//! Vertices alone leave the faces between them open to anything smaller than a face: the
+//! corner of a box, a ball smaller than an edge. So the centre of each sphere and the eight
+//! corners of each box are also kept off the faces: where one is nearer to a triangle than it
+//! may be (the sphere's radius and the margin; the margin), the triangle's three vertices are
+//! moved by the position correction of the point-triangle distance constraint of Müller et al.
+//! 2007, section 4.3: vertex `i` by `w_i b_i / sum_j w_j b_j^2` of the missing distance, where
+//! `b` are the barycentric coordinates of the triangle's nearest point and `w` the inverse
+//! masses (none for a pinned vertex). A centre or corner that went through a face over the tick
+//! is put back on the side it came from. That crossing is found with the point taken to move in
+//! a straight line in the triangle's own coordinates, which is exact for a triangle that only
+//! translates and an approximation for one that turns or stretches. The rounds of face
+//! corrections are no more than [`MAX_SWEEPS`], and the vertices they move are tested against
+//! the shapes again after each, so the vertex contact always has the last word: a face may be
+//! left nearer than its gap where the two disagree, a vertex is not left inside a shape. A box's
+//! edges are not tested against the cloth's edges: a fold of cloth can still hang across the
+//! edge of a box between two of its corners.
+//!
 //! The surface never pushes back: an obstacle's motion is given, not solved for.
 
+use crate::solver::closest_point_on_triangle;
 use crate::surface::{SurfaceMeshSpec, SurfaceState};
 use crate::world::{Collider, TriangleMeshCollider};
 
 type V3 = [f64; 3];
 
-/// Rounds of projection over all obstacles a tick runs at most. A vertex one obstacle moves
-/// into another is taken out again by the next round.
+/// Rounds of projection over all obstacles a tick runs at most for a vertex, and rounds of
+/// corrections of the faces. A vertex one obstacle moves into another is taken out again by the
+/// next round.
 const MAX_SWEEPS: usize = 4;
 
 /// A vertex nearer than this to where it would be put is left alone, so one that already rests
@@ -161,6 +180,22 @@ impl SurfaceObstacle {
         }
     }
 
+    /// How far the triangle (surface space) is from the shape where a face is kept off it:
+    /// from a sphere's centre, less the radius, and from the nearest corner of a box. A face
+    /// at rest on either is `margin` away by this. `None` for the other shapes.
+    pub fn face_clearance(&self, triangle: [[f64; 3]; 3]) -> Option<f64> {
+        let (points, count, reach) = self.features();
+        let mut nearest: Option<f64> = None;
+        for local in points.iter().take(count) {
+            let point = self.to_surface(*local);
+            let on = closest_point_on_triangle(point, triangle[0], triangle[1], triangle[2]);
+            let off = sub(on, point);
+            let far = dot(off, off).sqrt() - reach;
+            nearest = Some(nearest.map_or(far, |least| least.min(far)));
+        }
+        nearest
+    }
+
     /// Where the vertex at `l` (shape space), which the tick found at `from`, leaves the shape:
     /// by where its path entered a sphere, a box or a mesh face when it did, and by the nearest
     /// point of the shape's offset surface otherwise.
@@ -246,26 +281,73 @@ impl SurfaceObstacle {
     fn resolve(&self, before: &Self, old: V3, x: V3) -> Option<Contact> {
         let from = before.to_shape(old);
         let exit = self.exit(from, self.to_shape(x))?;
-        let mut out = self.to_surface(exit.point);
         // Where the obstacle would have carried the vertex had it been stuck to it.
         let carried = self.to_surface(from);
         let normal = self.turned(exit.normal);
-        if self.friction > 0.0 {
-            let slide = sub(out, carried);
-            let along = sub(slide, scaled(normal, dot(slide, normal)));
-            let length = dot(along, along).sqrt();
-            let held = self.friction * exit.depth;
-            if length <= held {
-                out = sub(out, along);
-            } else {
-                out = sub(out, scaled(along, held / length));
-            }
-        }
+        let out = self.held(self.to_surface(exit.point), carried, normal, exit.depth);
         out.iter().all(|v| v.is_finite()).then_some(Contact {
             point: out,
             normal,
             carried: dot(sub(carried, old), normal),
         })
+    }
+
+    /// `out`, where a contact of the given depth along `normal` put a vertex the obstacle
+    /// would have carried to `carried`, after friction: its slide along the obstacle over the
+    /// tick is removed whole when shorter than `friction * depth`, and shortened by that
+    /// otherwise.
+    fn held(&self, out: V3, carried: V3, normal: V3, depth: f64) -> V3 {
+        if self.friction <= 0.0 {
+            return out;
+        }
+        let slide = sub(out, carried);
+        let along = sub(slide, scaled(normal, dot(slide, normal)));
+        let length = dot(along, along).sqrt();
+        let held = self.friction * depth;
+        if length <= held {
+            sub(out, along)
+        } else {
+            sub(out, scaled(along, held / length))
+        }
+    }
+
+    /// The unit normal of the shape's offset surface through `p` (surface space), away from
+    /// the shape. `None` for a mesh, and where there is none to name (a sphere's centre, the
+    /// inside of a box).
+    fn outward(&self, p: V3) -> Option<V3> {
+        let l = self.to_shape(p);
+        let normal = match &self.collider {
+            Collider::Sphere { .. } => {
+                let dist = dot(l, l).sqrt();
+                (dist > 1e-12).then(|| scaled(l, 1.0 / dist))?
+            }
+            Collider::Plane { normal, .. } => *normal,
+            Collider::Box { half_extents } => {
+                let outside = [0, 1, 2].map(|k| (l[k].abs() - half_extents[k]).max(0.0));
+                let far = dot(outside, outside).sqrt();
+                if far <= 1e-12 {
+                    return None;
+                }
+                [0, 1, 2].map(|k| l[k].signum() * outside[k] / far)
+            }
+            Collider::TriangleMesh(_) => return None,
+        };
+        Some(self.turned(normal))
+    }
+
+    /// The points of the shape the cloth's faces are kept off, in the shape's space, how many
+    /// of them, and how far from each the shape reaches: a sphere's centre and its radius, a
+    /// box's corners.
+    fn features(&self) -> ([V3; 8], usize, f64) {
+        match &self.collider {
+            Collider::Sphere { radius } => ([[0.0; 3]; 8], 1, *radius),
+            Collider::Box { half_extents: h } if h.iter().all(|v| *v >= 0.0) => {
+                let corner =
+                    |n: usize| [0, 1, 2].map(|k| if (n >> k) & 1 == 0 { -h[k] } else { h[k] });
+                ([0, 1, 2, 3, 4, 5, 6, 7].map(corner), 8, 0.0)
+            }
+            _ => ([[0.0; 3]; 8], 0, 0.0),
+        }
     }
 }
 
@@ -399,14 +481,239 @@ fn mesh_exit(mesh: &TriangleMeshCollider, margin: f64, from: V3, to: V3) -> Opti
     best
 }
 
+/// The barycentric coordinates of `q`, a point of the triangle. `None` for a triangle with no
+/// area.
+fn barycentric(q: V3, [a, b, c]: [V3; 3]) -> Option<V3> {
+    let (ab, ac, aq) = (sub(b, a), sub(c, a), sub(q, a));
+    let (d00, d01, d11) = (dot(ab, ab), dot(ab, ac), dot(ac, ac));
+    let (d20, d21) = (dot(aq, ab), dot(aq, ac));
+    let denom = d00 * d11 - d01 * d01;
+    if denom <= 1e-300 || !denom.is_finite() {
+        return None;
+    }
+    let v = (d11 * d20 - d01 * d21) / denom;
+    let w = (d00 * d21 - d01 * d20) / denom;
+    Some([1.0 - v - w, v, w])
+}
+
+/// The unit normal of a triangle and the height of `p` over its plane. `None` for a triangle
+/// with no area.
+fn over_triangle(p: V3, [a, b, c]: [V3; 3]) -> Option<(V3, f64)> {
+    let n = cross(sub(b, a), sub(c, a));
+    let length = dot(n, n).sqrt();
+    if length <= 1e-150 || !length.is_finite() {
+        return None;
+    }
+    let n = scaled(n, 1.0 / length);
+    Some((n, dot(sub(p, a), n)))
+}
+
+/// How a triangle moves off a point of an obstacle that is nearer to it than `gap`: the
+/// barycentric coordinates of the point of the triangle that is moved, the unit direction it
+/// moves in, and how far. `was` and `before` are the triangle and the point one tick earlier,
+/// which say the side the point came from when it went through the triangle since.
+fn face_push(
+    point: V3,
+    before: V3,
+    triangle: [V3; 3],
+    was: [V3; 3],
+    gap: f64,
+) -> Option<(V3, V3, f64)> {
+    let nearest = closest_point_on_triangle(point, triangle[0], triangle[1], triangle[2]);
+    let off = sub(nearest, point);
+    let dist = dot(off, off).sqrt();
+    // The side of the triangle the point came from, as the triangle's normal now, and whether
+    // it went through since: its height changed sign at a place inside the triangle.
+    let side = over_triangle(before, was)
+        .zip(over_triangle(point, triangle))
+        .filter(|((_, h0), _)| *h0 != 0.0)
+        .map(|((n0, h0), (n1, h1))| {
+            let normal = if h0 > 0.0 { n1 } else { scaled(n1, -1.0) };
+            let through = h1 != 0.0 && (h0 > 0.0) != (h1 > 0.0) && {
+                let foot =
+                    |p: V3, n: V3, h: f64, of: [V3; 3]| barycentric(sub(p, scaled(n, h)), of);
+                let t = h0 / (h0 - h1);
+                foot(before, n0, h0, was)
+                    .zip(foot(point, n1, h1, triangle))
+                    .is_some_and(|(b0, b1)| (0..3).all(|k| b0[k] + t * (b1[k] - b0[k]) >= -1e-9))
+            };
+            (normal, through)
+        });
+    if dist >= gap - SKIN && !matches!(side, Some((_, true))) {
+        return None;
+    }
+    let weights = barycentric(nearest, triangle)?.map(|b| b.clamp(0.0, 1.0));
+    match side {
+        Some((normal, true)) => {
+            // Back to its own side, and `gap` off the triangle there.
+            let travel = gap + dot(off, normal);
+            (travel > SKIN).then(|| (weights, scaled(normal, -1.0), travel))
+        }
+        _ if dist >= gap - SKIN => None,
+        _ if dist > 1e-12 => Some((weights, scaled(off, 1.0 / dist), gap - dist)),
+        // On the triangle: off it away from the side the point came from.
+        Some((normal, false)) => Some((weights, scaled(normal, -1.0), gap)),
+        None => None,
+    }
+}
+
+/// What the projection of one tick works on.
+struct Projection<'a> {
+    spec: &'a SurfaceMeshSpec,
+    old: &'a [V3],
+    now: &'a [SurfaceObstacle],
+    before: &'a [SurfaceObstacle],
+    /// Where the vertices are.
+    positions: &'a mut [V3],
+    /// For each vertex, the last of its contacts with each obstacle that moved it, by the
+    /// obstacle's place and which point of it (`0` for the contact of the vertex itself).
+    met: Vec<Vec<((usize, usize), Contact)>>,
+}
+
+/// The obstacle at `at` one tick earlier: itself when it has no earlier placement, and is so
+/// taken to have stood still.
+fn earlier<'a>(
+    now: &'a [SurfaceObstacle],
+    before: &'a [SurfaceObstacle],
+    at: usize,
+) -> &'a SurfaceObstacle {
+    before.get(at).filter(|b| b.active).unwrap_or(&now[at])
+}
+
+impl Projection<'_> {
+    fn note(&mut self, vertex: usize, key: (usize, usize), contact: Contact) {
+        match self.met[vertex].iter_mut().find(|(which, _)| *which == key) {
+            Some((_, last)) => *last = contact,
+            None => self.met[vertex].push((key, contact)),
+        }
+    }
+
+    /// Take the free vertex `i` out of every obstacle.
+    fn vertex(&mut self, i: usize) {
+        let (now, before) = (self.now, self.before);
+        for _ in 0..MAX_SWEEPS {
+            let mut hit = false;
+            for (at, obstacle) in now.iter().enumerate() {
+                if !obstacle.active {
+                    continue;
+                }
+                let found =
+                    obstacle.resolve(earlier(now, before, at), self.old[i], self.positions[i]);
+                if let Some(contact) = found {
+                    self.positions[i] = contact.point;
+                    hit = true;
+                    self.note(i, (at, 0), contact);
+                }
+            }
+            if !hit {
+                break;
+            }
+        }
+    }
+
+    /// Move the faces off the centre or corners of the obstacle at `at`, in the order of the
+    /// triangles. `touched` is set for each vertex that moved. Whether any did. After the first
+    /// round, `fresh` says the vertices the round before moved: a triangle none of whose
+    /// vertices moved since it was last looked at is as it was found then.
+    fn faces(
+        &mut self,
+        at: usize,
+        free: &[f64],
+        touched: &mut [bool],
+        fresh: Option<&[bool]>,
+    ) -> bool {
+        let (spec, old) = (self.spec, self.old);
+        let obstacle = &self.now[at];
+        let earlier = earlier(self.now, self.before, at);
+        let (points, count, reach) = obstacle.features();
+        let gap = reach + obstacle.margin;
+        let mut any = false;
+        // Each point now and one tick earlier, and the box that holds all a face can meet.
+        let placed = points.map(|local| (obstacle.to_surface(local), earlier.to_surface(local)));
+        let placed = &placed[..count];
+        let mut low = [f64::INFINITY; 3];
+        let mut high = [f64::NEG_INFINITY; 3];
+        for (point, before) in placed {
+            for k in 0..3 {
+                low[k] = low[k].min(point[k].min(before[k]) - gap);
+                high[k] = high[k].max(point[k].max(before[k]) + gap);
+            }
+        }
+        for corners in spec.triangles() {
+            let ids = corners.map(|v| v as usize);
+            if fresh.is_some_and(|fresh| !ids.iter().any(|v| fresh[*v] || touched[*v])) {
+                continue;
+            }
+            let was = ids.map(|v| old[v]);
+            let held = ids.map(|v| self.positions[v]);
+            // The box of the triangle over the tick, against the obstacle's and each point's.
+            let least = |k: usize| {
+                was.iter()
+                    .chain(&held)
+                    .fold(f64::INFINITY, |m, p| m.min(p[k]))
+            };
+            let most = |k: usize| {
+                was.iter()
+                    .chain(&held)
+                    .fold(f64::NEG_INFINITY, |m, p| m.max(p[k]))
+            };
+            let (least, most) = ([0, 1, 2].map(least), [0, 1, 2].map(most));
+            if (0..3).any(|k| least[k] > high[k] || most[k] < low[k]) {
+                continue;
+            }
+            for (which, (point, before)) in placed.iter().enumerate() {
+                let (point, before) = (*point, *before);
+                if (0..3).any(|k| {
+                    least[k] > point[k].max(before[k]) + gap
+                        || most[k] < point[k].min(before[k]) - gap
+                }) {
+                    continue;
+                }
+                let triangle = ids.map(|v| self.positions[v]);
+                let Some((weights, away, travel)) = face_push(point, before, triangle, was, gap)
+                else {
+                    continue;
+                };
+                let share: f64 = (0..3).map(|k| free[ids[k]] * weights[k] * weights[k]).sum();
+                if share <= 0.0 || !share.is_finite() {
+                    continue;
+                }
+                for k in 0..3 {
+                    let i = ids[k];
+                    let depth = travel * free[i] * weights[k] / share;
+                    if depth <= 0.0 {
+                        continue;
+                    }
+                    let carried = obstacle.to_surface(earlier.to_shape(old[i]));
+                    let out = add(self.positions[i], scaled(away, depth));
+                    let out = obstacle.held(out, carried, away, depth);
+                    if !out.iter().all(|v| v.is_finite()) {
+                        continue;
+                    }
+                    self.positions[i] = out;
+                    touched[i] = true;
+                    any = true;
+                    let contact = Contact {
+                        point: out,
+                        normal: away,
+                        carried: dot(sub(carried, old[i]), away),
+                    };
+                    self.note(i, (at, which + 1), contact);
+                }
+            }
+        }
+        any
+    }
+}
+
 /// Move the free vertices of `state` out of `now`, the obstacles at the end of the tick that
-/// took them from `old`, where `before` are the same obstacles one tick earlier. A vertex that
-/// is moved takes the velocity of its whole move over the tick, less what of it along each
-/// obstacle's normal is faster outward than the obstacle itself moves there: the move holds
-/// the whole of how deep the vertex was, which is a correction of where it is and no speed it
-/// has. So a vertex at rest put out of a body that stands still ends at rest along the normal,
-/// and one a moving body pushes goes with the body; what it has along the surface is what
-/// friction left it.
+/// took them from `old`, where `before` are the same obstacles one tick earlier, and the faces
+/// off the obstacles' centres and corners. A vertex that is moved takes the velocity of its
+/// whole move over the tick, less what of it along each obstacle's normal is faster outward
+/// than the obstacle itself moves there: the move holds the whole of how deep the vertex was,
+/// which is a correction of where it is and no speed it has. So a vertex at rest put out of a
+/// body that stands still ends at rest along the normal, and one a moving body pushes goes with
+/// the body; what it has along the surface is what friction left it.
 pub(crate) fn project_obstacles(
     spec: &SurfaceMeshSpec,
     old: &[[f64; 3]],
@@ -419,46 +726,102 @@ pub(crate) fn project_obstacles(
     }
     let dt = spec.dt_seconds();
     let mass = spec.operator().mass();
-    // The last contact of the vertex with each obstacle that moved it, by the obstacle's place.
-    let mut met: Vec<(usize, Contact)> = Vec::new();
-    for i in 0..state.positions.len() {
-        if spec.pinned[i] || mass[i] <= 0.0 {
-            continue;
-        }
-        let mut x = state.positions[i];
-        met.clear();
-        for _ in 0..MAX_SWEEPS {
-            let mut hit = false;
-            for (at, obstacle) in now.iter().enumerate() {
-                if !obstacle.active {
-                    continue;
-                }
-                // An obstacle with no earlier placement is taken to have stood still.
-                let earlier = before.get(at).filter(|b| b.active).unwrap_or(obstacle);
-                if let Some(contact) = obstacle.resolve(earlier, old[i], x) {
-                    x = contact.point;
-                    hit = true;
-                    match met.iter_mut().find(|(which, _)| *which == at) {
-                        Some((_, last)) => *last = contact,
-                        None => met.push((at, contact)),
-                    }
-                }
+    let count = state.positions.len();
+    // The inverse mass of each vertex that moves, and none for one that does not.
+    let free: Vec<f64> = (0..count)
+        .map(|i| {
+            if spec.pinned[i] || mass[i] <= 0.0 {
+                0.0
+            } else {
+                1.0 / mass[i]
             }
-            if !hit {
+        })
+        .collect();
+    // The obstacles with a centre or a corner near enough to the cloth to meet a face of it.
+    let mut low = [f64::INFINITY; 3];
+    let mut high = [f64::NEG_INFINITY; 3];
+    for p in state.positions.iter().chain(old) {
+        for k in 0..3 {
+            low[k] = low[k].min(p[k]);
+            high[k] = high[k].max(p[k]);
+        }
+    }
+    let near: Vec<usize> = (0..now.len())
+        .filter(|&at| {
+            let obstacle = &now[at];
+            let earlier = earlier(now, before, at);
+            let (points, count, reach) = obstacle.features();
+            let gap = reach + obstacle.margin;
+            obstacle.active
+                && points.iter().take(count).any(|local| {
+                    let (a, b) = (obstacle.to_surface(*local), earlier.to_surface(*local));
+                    (0..3)
+                        .all(|k| a[k].min(b[k]) - gap <= high[k] && a[k].max(b[k]) + gap >= low[k])
+                })
+        })
+        .collect();
+    let mut work = Projection {
+        spec,
+        old,
+        now,
+        before,
+        positions: &mut state.positions,
+        met: (0..count).map(|_| Vec::new()).collect(),
+    };
+    for (i, inverse) in free.iter().enumerate() {
+        if *inverse > 0.0 {
+            work.vertex(i);
+        }
+    }
+    if !near.is_empty() {
+        let mut touched = vec![false; count];
+        let mut fresh = vec![false; count];
+        for round in 0..MAX_SWEEPS {
+            let mut any = false;
+            for &at in &near {
+                let fresh = (round > 0).then_some(&fresh[..]);
+                any |= work.faces(at, &free, &mut touched, fresh);
+            }
+            if !any {
                 break;
             }
-        }
-        if !met.is_empty() {
-            let mut moved = sub(x, old[i]);
-            for (_, contact) in &met {
-                // Outward no faster than the obstacle carries its own surface.
-                let along = dot(moved, contact.normal);
-                if along > contact.carried {
-                    moved = sub(moved, scaled(contact.normal, along - contact.carried));
+            // The vertices have the last word: one a face took into a shape leaves it again.
+            for (i, moved) in touched.iter().enumerate() {
+                if *moved {
+                    work.vertex(i);
                 }
             }
-            state.positions[i] = x;
-            state.velocities[i] = scaled(moved, 1.0 / dt);
+            std::mem::swap(&mut touched, &mut fresh);
+            touched.fill(false);
         }
+    }
+    let Projection { positions, met, .. } = work;
+    for (i, met) in met.iter().enumerate() {
+        if met.is_empty() {
+            continue;
+        }
+        let mut moved = sub(positions[i], old[i]);
+        // Outward no faster than the obstacle carries its own surface: along the normal of
+        // each contact, then along the obstacle's own where the vertex ended.
+        let mut cap = |normal: V3, carried: f64| {
+            let along = dot(moved, normal);
+            if along > carried {
+                moved = sub(moved, scaled(normal, along - carried));
+            }
+        };
+        for (_, contact) in met {
+            cap(contact.normal, contact.carried);
+        }
+        for (n, ((at, _), _)) in met.iter().enumerate() {
+            if met[..n].iter().any(|((seen, _), _)| seen == at) {
+                continue;
+            }
+            let obstacle = &now[*at];
+            if let Some(normal) = obstacle.outward(positions[i]) {
+                let carried = obstacle.to_surface(earlier(now, before, *at).to_shape(old[i]));
+                cap(normal, dot(sub(carried, old[i]), normal));
+            }
+        }
+        state.velocities[i] = scaled(moved, 1.0 / dt);
     }
 }

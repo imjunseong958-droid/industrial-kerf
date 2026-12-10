@@ -3,7 +3,8 @@
 //! - Causal edit invalidation preserving pre-edit checkpoints.
 //! - Rigid-body non-penetration, elastic momentum/energy conservation, and XPBD constraints.
 //! - Particle bounce/drag/turbulence invariants.
-//! - One-way contact of a cloth with rigid shapes: no free vertex ends a tick inside one.
+//! - One-way contact of a cloth with rigid shapes: no free vertex ends a tick inside one or
+//!   is passed by one, and no face ends one on a small ball's centre or a box's corner.
 //! - Inverse Director shooting solver and $SE(3)$ tracking camera bridge to `kerf_geom::Camera`.
 
 use kerf_geom::lie::{Quat, Se3};
@@ -1013,8 +1014,125 @@ fn shape_under_sheet(kind: u8, size: f64, tilt: f64, friction: f64) -> (SurfaceO
     )
 }
 
+/// How far `point` is from the nearest face of the cloth.
+fn off_the_faces(spec: &SurfaceMeshSpec, positions: &[[f64; 3]], point: [f64; 3]) -> f64 {
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let cross = |a: [f64; 3], b: [f64; 3]| {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    };
+    // From `point` to the segment `a b`.
+    let to_edge = |a: [f64; 3], b: [f64; 3]| {
+        let (ab, ap) = (sub(b, a), sub(point, a));
+        let t = (dot(ap, ab) / dot(ab, ab).max(1e-300)).clamp(0.0, 1.0);
+        let off = sub(ap, [ab[0] * t, ab[1] * t, ab[2] * t]);
+        dot(off, off).sqrt()
+    };
+    let mut nearest = f64::INFINITY;
+    for triangle in spec.triangles() {
+        let [a, b, c] = triangle.map(|v| positions[v as usize]);
+        let n = cross(sub(b, a), sub(c, a));
+        // Over the inside of the face the plane is the nearest of it; elsewhere an edge is.
+        let inside = [(a, b), (b, c), (c, a)]
+            .iter()
+            .all(|(from, to)| dot(cross(sub(*to, *from), sub(point, *from)), n) >= 0.0);
+        let far = if inside && dot(n, n) > 0.0 {
+            dot(sub(point, a), n).abs() / dot(n, n).sqrt()
+        } else {
+            to_edge(a, b).min(to_edge(b, c)).min(to_edge(c, a))
+        };
+        nearest = nearest.min(far);
+    }
+    nearest
+}
+
+/// How far inside its gap a face of the cloth may end a tick off a ball's centre or a box's
+/// corner. The faces are corrected in a few rounds that the vertices' own contact follows, and
+/// the last round leaves a little: 2.2e-5 at most over 3000 sheets, against a gap of
+/// `CLOTH_CONTACT_MARGIN` that a face with nothing to hold it is inside whole.
+const CLOTH_FACE_TOLERANCE: f64 = 1e-4;
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 24, .. ProptestConfig::default() })]
+
+    /// A sheet that falls on a ball smaller than its faces, or on a corner of a box, is held
+    /// by its faces: no tick ends with the ball's centre nearer to a face than its radius and
+    /// the gap, or with a corner of the box nearer to one than the gap.
+    #[test]
+    fn cloth_faces_stay_off_a_small_ball_and_the_corners_of_a_box(
+        boxed in proptest::bool::ANY,
+        size in 0.0f64..1.0,
+        at in (-0.12f64..0.12, -0.12f64..0.12),
+        lean in (-0.2f64..0.2, -0.2f64..0.2),
+        sticky in proptest::bool::ANY,
+        pinned in proptest::bool::ANY,
+    ) {
+        let ticks = 60u64;
+        // Seven vertices a side: an edge is 0.083 long.
+        let spec = falling_sheet(7, pinned);
+        let (collider, rot, trans, points, reach) = if boxed {
+            // A box stood on a corner, more or less: its diagonal leans off the way the sheet
+            // falls by `lean`.
+            let half = 0.05 + 0.05 * size;
+            let (sa, ca) = (std::f64::consts::FRAC_PI_4 + lean.0).sin_cos();
+            let (sb, cb) = (0.9553166181245093 + lean.1).sin_cos();
+            let rot = [
+                [ca, -sa, 0.0],
+                [cb * sa, cb * ca, -sb],
+                [sb * sa, sb * ca, cb],
+            ];
+            let trans = [at.0, at.1, 0.05 + half * 3f64.sqrt()];
+            let corners: Vec<[f64; 3]> = (0..8)
+                .map(|n| {
+                    let c = [0, 1, 2].map(|k| if (n >> k) & 1 == 0 { -half } else { half });
+                    [0, 1, 2].map(|row| (0..3).map(|k| rot[row][k] * c[k]).sum::<f64>() + trans[row])
+                })
+                .collect();
+            (Collider::Box { half_extents: [half; 3] }, rot, trans, corners, 0.0)
+        } else {
+            let radius = 0.008 + 0.022 * size;
+            let trans = [at.0, at.1, 0.05 + radius];
+            (
+                Collider::Sphere { radius },
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                trans,
+                vec![trans],
+                radius,
+            )
+        };
+        let obstacle = SurfaceObstacle {
+            collider,
+            rot,
+            trans,
+            friction: if sticky { 0.6 } else { 0.0 },
+            margin: CLOTH_CONTACT_MARGIN,
+            active: true,
+        };
+        let mut met = SurfaceTimeline::try_new(spec.clone(), spec.initial_state(), 0, 5, 8)
+            .unwrap()
+            .with_obstacles(vec![vec![obstacle.clone()]])
+            .unwrap();
+        let mut nearest = f64::INFINITY;
+        for tick in 1..=ticks {
+            let state = met.state_at_step(tick);
+            prop_assert_eq!(state.step, tick);
+            for (which, point) in points.iter().enumerate() {
+                let far = off_the_faces(&spec, &state.positions, *point);
+                nearest = nearest.min(far - reach);
+                prop_assert!(
+                    far >= reach + CLOTH_CONTACT_MARGIN - CLOTH_FACE_TOLERANCE,
+                    "tick {}, point {}: a face is {} inside the gap",
+                    tick, which, reach + CLOTH_CONTACT_MARGIN - far
+                );
+            }
+        }
+        // The sheet did come to the ball or the corner.
+        prop_assert!(nearest <= 2.0 * CLOTH_CONTACT_MARGIN, "the sheet came no nearer than {}", nearest);
+    }
 
     /// A cloth that falls on a sphere, box, half-space or triangle mesh, standing or rising to
     /// meet it, ends no tick with a free vertex inside the shape's contact gap by more than
@@ -1253,7 +1371,13 @@ fn cloth_comes_to_rest_on_a_sphere_it_would_fall_through_and_waits_for_streamed_
         .iter()
         .map(|p| ball.clearance(*p).unwrap())
         .collect();
-    let nearest = gaps.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        gaps.iter()
+            .all(|gap| *gap >= CLOTH_CONTACT_MARGIN - CLOTH_CONTACT_TOLERANCE),
+        "no vertex is in the ball's gap"
+    );
+    // It lies on the ball by a face, whose vertices are then further from it than the gap.
+    let nearest = off_the_faces(&spec, &rests.positions, ball.trans) - 0.15;
     assert!(
         (nearest - CLOTH_CONTACT_MARGIN).abs() <= 1e-6,
         "the sheet lies on the ball: nearest {nearest}"

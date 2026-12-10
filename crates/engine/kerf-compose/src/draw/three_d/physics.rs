@@ -11,14 +11,15 @@ use kerf_sim::{
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
-/// How far outside a rigid body's shape a cloth vertex is kept, in frame heights: the cloth
-/// meets a body at its vertices alone, and the gap keeps the faces between them off the shape.
+/// How far outside a rigid body's shape a cloth vertex is kept, in frame heights. The cloth
+/// meets a body at its vertices, and at its faces only the centre of a ball and the corners
+/// of a box; the gap keeps the faces off the rest of the shape.
 const CLOTH_CONTACT_MARGIN: f64 = 0.005;
 
 /// The name of the rule a cloth meets rigid bodies by, in the key of every frame of a sequence
 /// that has both: frames kept from an earlier rule are not taken for these. A new name whenever
 /// `kerf_sim`'s contact of a surface with its obstacles gives other positions.
-const CLOTH_CONTACT_RULE: &str = "swept";
+const CLOTH_CONTACT_RULE: &str = "swept+faces";
 
 /// Maximum welded vertex count simulated per `physics=cloth` clip (guards against accidentally
 /// tagging giant external `.glb` meshes as cloth).
@@ -223,7 +224,8 @@ pub struct ClothReading {
     pub stretch: f64,
     /// Rigid bodies in the sequence the cloth cannot enter at this moment.
     pub obstacles: usize,
-    /// Free vertices resting on a sphere, box or plane body (within twice the contact gap).
+    /// Free vertices resting on a sphere, box or plane body (within twice the contact gap),
+    /// and those of a face that rests on a sphere or on a corner of a box.
     pub touching: usize,
 }
 
@@ -272,7 +274,8 @@ impl SurfaceClipRuntime {
         let mut max = [f64::NEG_INFINITY; 3];
         let mut sum = [0.0; 3];
         let (mut drop, mut squares, mut fastest) = (0.0f64, 0.0f64, 0.0f64);
-        let (mut moving, mut touching) = (0usize, 0usize);
+        let mut moving = 0usize;
+        let mut rests = vec![false; count];
         for (i, p) in state.positions.iter().enumerate() {
             let placed = self.spawn_pose.apply_point(*p);
             for axis in 0..3 {
@@ -291,11 +294,24 @@ impl SurfaceClipRuntime {
                         .clearance(*p)
                         .is_some_and(|gap| gap <= 2.0 * obstacle.margin)
                 };
-                touching += usize::from(obstacles.iter().any(near));
+                rests[i] = obstacles.iter().any(near);
             }
         }
         let mut stretch = 0.0f64;
         for &[a, b, c] in spec.triangles() {
+            // A face that lies on a ball or a corner holds its own vertices off it.
+            let ids = [a, b, c].map(|v| v as usize);
+            let face = ids.map(|v| state.positions[v]);
+            let near = |obstacle: &&SurfaceObstacle| {
+                obstacle
+                    .face_clearance(face)
+                    .is_some_and(|gap| gap <= 2.0 * obstacle.margin)
+            };
+            if obstacles.iter().any(near) {
+                for v in ids {
+                    rests[v] |= free(v);
+                }
+            }
             for (i, j) in [(a, b), (b, c), (c, a)] {
                 let (i, j) = (i as usize, j as usize);
                 let was = dot(minus(rest[i], rest[j]), minus(rest[i], rest[j])).sqrt();
@@ -316,7 +332,7 @@ impl SurfaceClipRuntime {
             fastest,
             stretch,
             obstacles: obstacles.len(),
-            touching,
+            touching: rests.iter().filter(|rests| **rests).count(),
         }
     }
 
