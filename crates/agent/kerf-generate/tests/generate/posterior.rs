@@ -388,26 +388,33 @@ struct Wire {
     slabs: std::collections::HashMap<kerf_generate_api::Sha256, Vec<u8>>,
     puts: usize,
     opened: usize,
+    closed: usize,
     chunks: usize,
     frames: Vec<WireFrame>,
 }
 
 /// A render model's side in this process that reads frames as a server does: each chunk written
 /// as the client writes it, read back, each delta merged and each slab read, and answered as
-/// `fate` says of the frame's number in its session, chunk `refuse` (counting from 1 over every
-/// session) not taken.
+/// `fate` says of the frame's number in its session, the chunks `refuse` names (counting from 1
+/// over every session) not taken. A frame that names a slab it does not hold is answered as not
+/// made. Where `lose` says, it loses every slab as that chunk comes; where `takes` says, it
+/// says it takes those chunks.
 struct InProcess {
     wire: std::sync::Mutex<Wire>,
     fate: fn(u64) -> Fate,
-    refuse: Option<usize>,
+    refuse: &'static [usize],
+    lose: Option<usize>,
+    takes: Option<Vec<u32>>,
 }
 
 impl InProcess {
-    fn new(fate: fn(u64) -> Fate, refuse: Option<usize>) -> Self {
+    fn new(fate: fn(u64) -> Fate, refuse: &'static [usize]) -> Self {
         Self {
             wire: Default::default(),
             fate,
             refuse,
+            lose: None,
+            takes: None,
         }
     }
 }
@@ -437,7 +444,14 @@ impl PosteriorOracle for InProcess {
             "../../../../../services/kerf-gen/tests/contract_v2.json"
         ))
         .unwrap();
-        Ok(serde_json::from_value(contract["capabilities"].clone()).unwrap())
+        let mut capabilities: kerf_generate_api::posterior::Capabilities =
+            serde_json::from_value(contract["capabilities"].clone()).unwrap();
+        if let Some(takes) = &self.takes {
+            for model in &mut capabilities.models {
+                model.supported_chunk_frames = takes.clone();
+            }
+        }
+        Ok(capabilities)
     }
 
     fn put_slab(
@@ -498,32 +512,52 @@ impl kerf_oracle::PosteriorSession for InProcessSession<'_> {
         use kerf_generate_api::kpb2::{self, Kind, RequestManifest, ResponseManifest};
         let mut wire = self.model.wire.lock().unwrap();
         wire.chunks += 1;
-        if Some(wire.chunks) == self.model.refuse {
+        if self.model.refuse.contains(&wire.chunks) {
             return Err(kerf_oracle::OracleError::Backend("503 busy".into()));
+        }
+        if Some(wire.chunks) == self.model.lose {
+            wire.slabs.clear();
         }
         let body = self.encoder.encode(frames).unwrap();
         let mut answers = Vec::new();
         for frame in kpb2::split(&body, Kind::Request).unwrap() {
             let manifest: RequestManifest = frame.manifest_as().unwrap();
             kerf_generate_api::posterior::merge_patch(&mut self.stream_c, &manifest.stream_c);
-            let tensors = frame
+            let tensors: Result<Vec<(String, Vec<u8>)>, String> = frame
                 .tensors()
                 .map(|view| {
                     let bytes = match (&view.entry.slab, view.data) {
                         (Some(slab), None) => wire
                             .slabs
                             .get(slab)
-                            .unwrap_or_else(|| {
-                                panic!("`{}` names a slab never sent", view.entry.name)
-                            })
+                            .ok_or_else(|| format!("no slab {slab} for `{}`", view.entry.name))?
                             .clone(),
                         (None, Some(bytes)) => bytes.to_vec(),
                         _ => unreachable!(),
                     };
-                    (view.entry.name.clone(), bytes)
+                    Ok((view.entry.name.clone(), bytes))
                 })
                 .collect();
             let seq_id = frame.header.seq_id;
+            let no_slab = |why: String| kerf_generate_api::kpb2::FrameResponse {
+                seq_id,
+                manifest: ResponseManifest {
+                    elapsed_ms: 0.0,
+                    observed_consistency_rms: None,
+                    error: Some(why),
+                    surface_memory_delta: None,
+                    tensors: Vec::new(),
+                    extra: Default::default(),
+                },
+                tensors: Vec::new(),
+            };
+            let tensors = match tensors {
+                Ok(tensors) => tensors,
+                Err(why) => {
+                    answers.push(no_slab(why));
+                    continue;
+                }
+            };
             wire.frames.push((
                 seq_id,
                 frame.header.continuity,
@@ -553,6 +587,7 @@ impl kerf_oracle::PosteriorSession for InProcessSession<'_> {
         self: Box<Self>,
         _: &OracleContext,
     ) -> kerf_oracle::OracleResult<kerf_generate_api::posterior::SessionClosed> {
+        self.model.wire.lock().unwrap().closed += 1;
         Ok(kerf_generate_api::posterior::SessionClosed {
             closed: "in-process".into(),
             frames: 0,
@@ -650,7 +685,7 @@ fn a_frame_streamed_is_the_frame_a_file_packs() {
     let manifest: Kpb2Manifest = file.manifest_as().unwrap();
     // Every tensor sent as a slab, and every tensor in its frame: either way the same bytes.
     for round_trip_bytes in [0, u64::MAX] {
-        let model = InProcess::new(|_| Fate::Made, None);
+        let model = InProcess::new(|_| Fate::Made, &[]);
         let asks: Vec<Ask> = (0..8).map(Ask::play).collect();
         let options = LiveOptions {
             chunk: Some(4),
@@ -712,7 +747,7 @@ fn a_playheads_seeks_cuts_edits_and_drags_reach_the_model() {
         at(5, 1, false),
         at(6, 2, false),
     ];
-    let model = InProcess::new(|_| Fate::Made, None);
+    let model = InProcess::new(|_| Fate::Made, &[]);
     let options = LiveOptions {
         chunk: Some(4),
         ..Default::default()
@@ -764,7 +799,7 @@ fn a_frame_dropped_comes_back_in_its_place_and_breaks_the_chain() {
             3 => Fate::Unanswered,
             _ => Fate::Made,
         },
-        None,
+        &[],
     );
     let (report, came) = streamed(&project, &model, &asks, &options);
     let report = report.unwrap();
@@ -786,7 +821,7 @@ fn a_frame_dropped_comes_back_in_its_place_and_breaks_the_chain() {
     );
 
     // The second chunk not taken: its frames dropped, and a new session for the rest.
-    let model = InProcess::new(|_| Fate::Made, Some(2));
+    let model = InProcess::new(|_| Fate::Made, &[2]);
     let asks: Vec<Ask> = (0..8).chain(0..4).map(Ask::play).collect();
     let (report, came) = streamed(&project, &model, &asks, &options);
     let report = report.unwrap();
@@ -800,4 +835,103 @@ fn a_frame_dropped_comes_back_in_its_place_and_breaks_the_chain() {
     }
     assert_eq!(report.frames[8].seq_id, 0);
     assert_eq!(report.frames[8].sent, Seek);
+}
+
+/// A room and a box, lit, seen by a camera that does not move: every frame the same.
+fn still_scene() -> kerf_model::Project {
+    let text = concat!(
+        "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=64x36 audio=48000\n",
+        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=8f role=shell\n",
+        "      set kind=room width=4 length=4 height=2.5 z=1.0 color=#8899aa\n",
+        "  track V2 video\n    clip crate gen=mesh@1 at=0f dur=8f\n",
+        "      set kind=box width=0.4 length=0.4 height=0.4 z=0.4 x=-0.1 color=#cc7733\n",
+        "  track V3 video\n    clip key gen=light@1 at=0f dur=8f\n",
+        "      set kind=directional x=1 y=-1 z=0.5 intensity=1.5\n",
+        "  track V4 video\n    clip cam gen=camera@1 at=0f dur=8f\n      set fov=50\n",
+    );
+    kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project
+}
+
+/// A server that loses its slabs in the middle of a drive (restarted, or its store emptied)
+/// answers the frames that name them as not made; the slabs are then asked for again and sent
+/// again, and the frames after are made.
+#[test]
+fn a_server_that_loses_its_slabs_is_sent_them_again() {
+    use kerf_generate::live::{Ask, LiveOptions};
+    use kerf_generate_api::session::Outcome;
+    let project = still_scene();
+    let model = InProcess {
+        lose: Some(2),
+        ..InProcess::new(|_| Fate::Made, &[])
+    };
+    let asks: Vec<Ask> = (0..8).chain(0..4).map(Ask::play).collect();
+    let options = LiveOptions {
+        chunk: Some(4),
+        round_trip_bytes: 0,
+        ..Default::default()
+    };
+    let (report, came) = streamed(&project, &model, &asks, &options);
+    let report = report.unwrap();
+    let made: Vec<bool> = came
+        .iter()
+        .map(|delivery| matches!(delivery.outcome, Outcome::Made(_)))
+        .collect();
+    assert_eq!(made, [[true; 4], [false; 4], [true; 4]].concat());
+    for frame in &report.frames[4..8] {
+        let why = frame.dropped.as_deref().unwrap();
+        assert!(why.contains("no slab"), "{why}");
+    }
+    let wire = model.wire.lock().unwrap();
+    let tensors = wire.frames[0].3.len();
+    assert!(tensors > 0);
+    // Every slab sent once before the loss, and once after it.
+    assert_eq!(wire.puts, 2 * tensors);
+    assert_eq!(report.slabs.sent, 2 * tensors as u64);
+    assert_eq!(report.sessions, 1);
+}
+
+/// A drive that ends in an error closes every session it opened.
+#[test]
+fn a_drive_that_ends_in_an_error_still_closes_its_session() {
+    use kerf_generate::live::{Ask, LiveOptions};
+    let project = moving_scene();
+    let model = InProcess::new(|_| Fate::Made, &[1, 2, 3]);
+    let asks: Vec<Ask> = (0..8).chain(0..4).map(Ask::play).collect();
+    let options = LiveOptions {
+        chunk: Some(4),
+        ..Default::default()
+    };
+    let (report, came) = streamed(&project, &model, &asks, &options);
+    let error = report.unwrap_err();
+    assert!(error.contains("3 chunks in a row"), "{error}");
+    assert_eq!(came.len(), 12);
+    let wire = model.wire.lock().unwrap();
+    assert_eq!(wire.opened, 3);
+    assert_eq!(wire.closed, 3);
+}
+
+/// A chunk of no frames is refused, though the server lists one; with none asked, the server's
+/// other chunks are taken.
+#[test]
+fn a_chunk_of_no_frames_is_refused() {
+    use kerf_generate::live::{Ask, LiveOptions};
+    let project = moving_scene();
+    let asks: Vec<Ask> = (0..4).map(Ask::play).collect();
+    let model = InProcess {
+        takes: Some(vec![0, 4]),
+        ..InProcess::new(|_| Fate::Made, &[])
+    };
+    let options = LiveOptions {
+        chunk: Some(0),
+        ..Default::default()
+    };
+    let (report, came) = streamed(&project, &model, &asks, &options);
+    let error = report.unwrap_err();
+    assert!(error.contains("takes [4] frames at once, not 0"), "{error}");
+    assert!(came.is_empty());
+    let (report, came) = streamed(&project, &model, &asks, &LiveOptions::default());
+    assert_eq!(report.unwrap().chunk_frames, 4);
+    assert_eq!(came.len(), 4);
 }

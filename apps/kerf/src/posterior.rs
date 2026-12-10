@@ -181,25 +181,66 @@ fn asks(said: &str, whole: &std::ops::Range<i64>) -> Result<Vec<i64>> {
     Ok(asked)
 }
 
-/// Refused where `out` is the document or a file it names: a `.kpb2` file is written elsewhere.
+/// Where `path` is, however it is spelled: the part of it that exists resolved (links, `..`),
+/// and the rest, which cannot be a link, put after it as written.
+fn resolved(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    if let Ok(found) = kerf_paths::canonicalize(path) {
+        return Some(found);
+    }
+    let parts: Vec<Component<'_>> = path.components().collect();
+    let (there, mut at) = (0..parts.len()).rev().find_map(|k| {
+        let prefix: std::path::PathBuf = parts[..k].iter().collect();
+        let prefix = match prefix.as_os_str().is_empty() {
+            true => std::path::PathBuf::from("."),
+            false => prefix,
+        };
+        kerf_paths::canonicalize(&prefix)
+            .ok()
+            .map(|found| (k, found))
+    })?;
+    for part in &parts[there..] {
+        match part {
+            Component::ParentDir => {
+                at.pop();
+            }
+            Component::Normal(name) => at.push(name),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    Some(at)
+}
+
+/// Whether `a` and `b` are one file, where both are: the same device and inode.
+#[cfg(unix)]
+fn one_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn one_file(_: &std::path::Path, _: &std::path::Path) -> bool {
+    false
+}
+
+/// Refused where `out` is the document or a file it names, however either is spelled: a `.kpb2`
+/// file is written elsewhere.
 fn refuse_clash(
     document: &std::path::Path,
     project: &kerf_model::Project,
     out: &std::path::Path,
 ) -> Result<()> {
-    let place = |path: &std::path::Path| {
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let folder = parent.unwrap_or(std::path::Path::new("."));
-        kerf_paths::canonicalize(folder)
-            .ok()
-            .zip(path.file_name())
-            .map(|(folder, name)| folder.join(name))
-    };
     let beside = document.parent().unwrap_or(std::path::Path::new("."));
     let mut named = std::iter::once(document.to_path_buf())
         .chain(project.media.iter().map(|media| beside.join(&media.path)));
-    let target = place(out);
-    if let Some(clash) = named.find(|path| target.is_some() && place(path) == target) {
+    let target =
+        resolved(out).with_context(|| format!("cannot tell where {} is", out.display()))?;
+    if let Some(clash) =
+        named.find(|path| resolved(path).as_ref() == Some(&target) || one_file(out, path))
+    {
         bail!(
             "{} is {}, which the document is or names: write the .kpb2 file elsewhere",
             out.display(),

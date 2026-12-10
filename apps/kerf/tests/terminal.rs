@@ -1033,6 +1033,64 @@ fn a_document_is_packed_as_posterior_v2_from_a_terminal() {
     assert_eq!(inspected["frames"], 4);
 }
 
+/// A `.kpb2` file is never written over a file the document names, however `-o` spells it:
+/// through a folder that is not there and `..`, or through a link.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the program it checks, and waits on it"
+)]
+fn a_kpb2_file_is_never_written_over_a_file_the_document_names() {
+    let folder = tempfile::tempdir().unwrap();
+    let directory = folder.path();
+    let document = directory.join("project.kerf");
+    let text = concat!(
+        "kerf 1\nproject name=\"t\"\n",
+        "media m1 path=\"plate.bin\" rate=24 dur=00:00:01:00 audio=2ch@48000\n",
+        "sequence s1 rate=24 size=32x18 audio=48000\n",
+        "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
+        "      set kind=room width=4 length=4 height=2.5 z=1.0\n",
+    );
+    std::fs::write(&document, text).unwrap();
+    // Empty, as a file a pack would otherwise write over.
+    let plate = directory.join("plate.bin");
+    std::fs::write(&plate, b"").unwrap();
+    let mut spellings = vec![directory.join("missing").join("..").join("plate.bin")];
+    #[cfg(unix)]
+    {
+        let link = directory.join("link.kpb2");
+        std::os::unix::fs::symlink(&plate, &link).unwrap();
+        spellings.push(link);
+    }
+    for out in &spellings {
+        for action in ["pack", "stream"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+                .env("KERF_GPU", "0")
+                .env("KERF_SECRETS", "off")
+                .env("KERF_GENERATION", directory.join("none.json"))
+                .args([
+                    "posterior",
+                    action,
+                    document.to_str().unwrap(),
+                    "--cpu",
+                    "-o",
+                ])
+                .arg(out)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .expect("kerf runs");
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{action} -o {}", out.display());
+            assert!(
+                said.contains("which the document is or names"),
+                "{action} -o {}: {said}",
+                out.display()
+            );
+            assert_eq!(std::fs::read(&plate).unwrap(), b"");
+        }
+    }
+}
+
 /// `kerf --terminal <media>` with no API key imports the file and ends well, saying no agent
 /// session started, so a script can import with no editor and no key. With `-p` there is an
 /// instruction no agent carried out, and that fails. The file is named as a shell in another

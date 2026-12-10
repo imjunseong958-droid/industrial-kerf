@@ -14,16 +14,21 @@
 //! it would follow on from.
 //!
 //! Bytes that repeat are sent once as a slab and named after, by the break-even rule of
-//! [`SlabLedger`]; the ledger outlives the sessions of one drive, as the server's slabs do.
+//! [`SlabLedger`]; the ledger outlives the sessions of one drive, as the server's slabs do. A
+//! slab named by a frame that comes back not made, and every slab once a session is opened
+//! again, is no longer taken to be held: the server is asked for it before it is named again,
+//! and sent it where it lost it.
 //!
 //! A chunk the server did not take is handed back as dropped, and the session is opened again:
-//! what the server holds of it is not known. Three such chunks in a row end the drive.
+//! what the server holds of it is not known. Three such chunks in a row end the drive. The
+//! session is closed however the drive ends.
 
 use kerf_generate_api::kpb2::{
-    self, Data, FrameRequest, FrameResponse, Kind, Kpb2Manifest, TensorOut,
+    self, Data, FrameRequest, FrameResponse, Kind, Kpb2Manifest, PacketData, TensorOut,
 };
 use kerf_generate_api::posterior::{Continuity, SessionOpen, StreamC};
 use kerf_generate_api::session::{Delivery, Outcome, Placement, SlabLedger, StreamState};
+use kerf_generate_api::Sha256;
 use kerf_model::{FrameAsk, Id, Project};
 use kerf_oracle::{stream_clock, OracleError, PosteriorOracle, PosteriorSession};
 use serde::Serialize;
@@ -170,7 +175,13 @@ pub fn drive(
             })
             .ok_or("the server serves no model that does `forward`")?,
     };
-    let takes = &model.supported_chunk_frames;
+    // A chunk of no frames is none: a server that lists one is not taken at its word.
+    let takes: Vec<u32> = model
+        .supported_chunk_frames
+        .iter()
+        .copied()
+        .filter(|chunk| *chunk > 0)
+        .collect();
     let chunk = match options.chunk {
         Some(chunk) if takes.contains(&chunk) => chunk,
         Some(chunk) => {
@@ -184,7 +195,7 @@ pub fn drive(
             .copied()
             .filter(|chunk| (1..=8).contains(chunk))
             .max()
-            .or_else(|| takes.iter().copied().filter(|chunk| *chunk > 0).min())
+            .or_else(|| takes.iter().copied().min())
             .ok_or_else(|| format!("model `{}` says no chunk of frames it takes", model.name))?,
     };
     let open = SessionOpen {
@@ -201,7 +212,12 @@ pub fn drive(
         let chunk = session.chunk_frames().clamp(1, chunk) as usize;
         Ok((session, chunk))
     };
-    let (mut session, mut chunk_frames) = opened()?;
+    let (session, mut chunk_frames) = opened()?;
+    // Closed however the drive ends, a `?` and a refusal as much as the last frame.
+    let mut open = Open {
+        session: Some(session),
+        ctx,
+    };
     let mut report = LiveReport {
         model: model.name.clone(),
         chunk_frames: chunk_frames as u32,
@@ -226,6 +242,9 @@ pub fn drive(
         at += chunk.len();
         let mut frames = Vec::with_capacity(chunk.len());
         let mut stream_cs: HashMap<u64, StreamC> = HashMap::new();
+        // The slabs each frame names, doubted where the frame comes back not made: the server
+        // may hold them no more.
+        let mut named: HashMap<u64, Vec<Sha256>> = HashMap::new();
         for ask in chunk {
             let mut request = draw(ask.frame);
             let now = FrameAsk {
@@ -245,6 +264,14 @@ pub fn drive(
             place(oracle, ctx, &mut ledger, &mut request, &mut report.slabs)?;
             let sent = state.admit(&mut request, ask.frame);
             stream_cs.insert(sent.seq_id, request.stream_c.clone());
+            let slabs = request
+                .tensors
+                .iter()
+                .filter_map(|tensor| match &tensor.data {
+                    PacketData::Slab(sha256) => Some(sha256.clone()),
+                    PacketData::Inline(_) => None,
+                });
+            named.insert(sent.seq_id, slabs.collect());
             frames.push(request);
         }
         let mut refused = None;
@@ -253,8 +280,16 @@ pub fn drive(
                 if let Some(stream_c) = stream_cs.get(&delivery.sent.seq_id) {
                     made(&delivery, stream_c);
                 }
+                if matches!(delivery.outcome, Outcome::Dropped(_)) {
+                    for sha256 in named.get(&delivery.sent.seq_id).into_iter().flatten() {
+                        ledger.doubt(sha256);
+                    }
+                }
                 frames.push(live_frame(&delivery));
             }
+        };
+        let Some(session) = open.session.as_mut() else {
+            return Err("the session was closed".to_owned());
         };
         let taken = session.stream(
             &frames,
@@ -287,9 +322,13 @@ pub fn drive(
                         "{MOST_UNTAKEN} chunks in a row were not taken, the last: {error}"
                     ));
                 }
-                // What the server holds of the session is not known: open another.
-                let _ = session.close(ctx);
+                // What the server holds of the session, or of its slabs, is not known: open
+                // another, and ask again for each slab before naming it.
+                open.close();
+                let session;
                 (session, chunk_frames) = opened()?;
+                open.session = Some(session);
+                ledger.doubt_all();
                 late_before += state.late();
                 state = StreamState::new();
                 report.sessions += 1;
@@ -297,8 +336,28 @@ pub fn drive(
         }
     }
     report.late = late_before + state.late();
-    report.closed_frames = session.close(ctx).ok().map(|closed| closed.frames);
+    report.closed_frames = open.close();
     Ok(report)
+}
+
+/// The session of a drive, closed as it is dropped, however the drive ended.
+struct Open<'a> {
+    session: Option<Box<dyn PosteriorSession + 'a>>,
+    ctx: &'a OracleContext,
+}
+
+impl Open<'_> {
+    /// Close the session, with the frames it says it answered.
+    fn close(&mut self) -> Option<u64> {
+        let session = self.session.take()?;
+        session.close(self.ctx).ok().map(|closed| closed.frames)
+    }
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 /// Place each tensor of `request` ([`SlabLedger::place`]), sending each slab it says to send.
