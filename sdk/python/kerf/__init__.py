@@ -1,105 +1,21 @@
-"""Standard Python authoring SDK for Industrial Kerf.
+"""Backward-compatible `kerf` alias for `kpy` (the canonical Kerf Python SDK).
 
-Write normal Python (`for` loops, `numpy`, `PIL`, procedural PBR `.glb` 3D scenes, authored
-4D worlds, camera tracks and motion layers measured from reference video, audio beat/cut
-detection, and DriveBlox Instance Memory) and compile deterministically to canonical `.kerf`
-IR rendered by Kerf's native `wgpu` engine.
+All new scripts should use `import kpy` / `from kpy import ...`. Existing scripts
+importing `kerf` or `kerf.<submodule>` continue to resolve to the exact same `kpy`
+modules, classes, and exceptions.
 """
 
-from .glb import (
-    GlbDocument,
-    Material,
-    ProjectedTextures,
-    Scene3D,
-    VdtmRender,
-    gltf_to_world,
-    project_mesh_textures,
-    read_glb,
-    render_vdtm_view,
-    tex_checker,
-    tex_concrete,
-    tex_gradient,
-    tex_image,
-    tex_stripes,
-    tex_water,
-    tex_wood,
-    world_to_gltf,
+from kpy import *  # noqa: F401, F403
+from kpy import (  # noqa: F401
+    __all__,
+    __version__,
+    _kernel_catalog,
+    contract,
+    glb,
+    kernel,
+    posterior,
+    project,
+    solve,
+    vision,
+    world,
 )
-from .contract import CLI_CONTRACT, ContractMismatch, KerfError, __version__, engine_contract
-from .kernel import (
-    KERNEL_OPS,
-    STDLIB_ALL,
-    STDLIB_EFFECTS,
-    STDLIB_FX,
-    STDLIB_OPTICS,
-    STDLIB_SURFACE,
-    STDLIB_TRANSITIONS,
-    Kernel,
-    Transition,
-    compile_check,
-)
-from .project import ClipRef, DocumentError, EngineUnavailable, Project, Sequence, look, read_project
-from .vision import (
-    analyze_video_beats_and_cuts,
-    extract_foreground_mask,
-    extract_instance_crop,
-)
-from .world import (
-    SE3,
-    CameraKey,
-    World,
-    WorldCamera,
-    WorldLight,
-    WorldObject,
-)
-
-__all__ = [
-    "__version__",
-    "engine_contract",
-    "CameraKey",
-    "CLI_CONTRACT",
-    "ClipRef",
-    "ContractMismatch",
-    "DocumentError",
-    "EngineUnavailable",
-    "GlbDocument",
-    "KERNEL_OPS",
-    "Kernel",
-    "KerfError",
-    "Material",
-    "Project",
-    "ProjectedTextures",
-    "SE3",
-    "STDLIB_ALL",
-    "STDLIB_EFFECTS",
-    "STDLIB_FX",
-    "STDLIB_OPTICS",
-    "STDLIB_SURFACE",
-    "STDLIB_TRANSITIONS",
-    "Scene3D",
-    "Sequence",
-    "Transition",
-    "VdtmRender",
-    "World",
-    "WorldCamera",
-    "WorldLight",
-    "WorldObject",
-    "analyze_video_beats_and_cuts",
-    "compile_check",
-    "extract_foreground_mask",
-    "extract_instance_crop",
-    "gltf_to_world",
-    "look",
-    "project_mesh_textures",
-    "read_glb",
-    "read_project",
-    "render_vdtm_view",
-    "tex_checker",
-    "tex_concrete",
-    "tex_gradient",
-    "tex_image",
-    "tex_stripes",
-    "tex_water",
-    "tex_wood",
-    "world_to_gltf",
-]

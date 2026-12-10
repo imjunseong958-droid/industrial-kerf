@@ -1,0 +1,2897 @@
+"""Standard Python authoring API compiling cleanly to canonical `.kerf` IR + CLI execution.
+
+Lets frontier VLMs author timelines, 3D PBR meshes, lighting rigs, cameras, transitions,
+subtitles, and DriveBlox Instance Memory registrations in 100% standard Python (`for` loops,
+functions, math, `Scene3D`, `World`) while keeping `project.kerf` flat,
+deterministic, SHA-256 cacheable, and Git-mergeable.
+"""
+
+from __future__ import annotations
+
+import atexit
+import base64
+import contextlib
+import functools
+import io
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import warnings
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import contract as _contract
+
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_SAFE_BANK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_EXPR_CHARS_RE = re.compile(r"^[0-9A-Za-z_+\-*/.,%() \t]+$")
+_EXPR_ADJ_WORDS_RE = re.compile(r"[0-9A-Za-z_%]\s+[0-9A-Za-z_]")
+_EXPR_OP_OR_CALL_RE = re.compile(r"[+\-*/]|[A-Za-z_][A-Za-z0-9_]*\(")
+# Free-text / path parameters that must ALWAYS be quoted so strings like `(hello)` or `(a+b)`
+# are never misclassified as bare Kerf math expressions.
+_QUOTED_PROPS = frozenset({
+    "text", "name", "font", "caption", "note", "file", "path", "prompt", "negative", "avoid",
+    "handles", "sh_coeffs", "code",
+})
+# Non-numeric string/enum/id parameters that should never be treated as math expressions.
+_LITERAL_PROPS = _QUOTED_PROPS | frozenset({
+    "style", "id", "color", "fill", "stroke", "align", "kind", "mat", "animation", "past_end",
+    "physics", "cloth_pin", "framing", "look_at", "parent", "image", "preset", "region_lambdas", "session",
+    "fork_branch", "memory_bank", "checkpoint_steps", "pose", "unlit", "stdlib", "op",
+})
+
+
+def _is_kerf_expr(s: str) -> bool:
+    """Return True iff `s` is a balanced Kerf math/reactive expression like `(sin(t * 3) + 1)`."""
+    if len(s) < 3 or not (s.startswith("(") and s.endswith(")")):
+        return False
+    if not _EXPR_CHARS_RE.match(s):
+        return False
+    # Verify outer parens enclose the entire string (rejects `"(a) (b)"`).
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0 or (depth == 0 and idx != len(s) - 1):
+                return False
+    if depth != 0:
+        return False
+    inner = s[1:-1].strip()
+    if not inner or _EXPR_ADJ_WORDS_RE.search(inner):
+        return False
+    return bool(_EXPR_OP_OR_CALL_RE.search(inner)) or inner.isidentifier()
+
+
+def _quote(s: str) -> str:
+    esc = (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{esc}"'
+
+
+def _fmt_num(v: float | int) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    fv = float(v)
+    if not math.isfinite(fv):
+        raise ValueError(f"non-finite numeric parameter value: {v!r}")
+    r = round(fv, 5)
+    if abs(r - round(r)) < 1e-6:
+        return str(int(round(r)))
+    return f"{r:.5f}".rstrip("0").rstrip(".")
+
+
+def _fmt_time(t: str | int | float, rate: float = 30.0) -> str:
+    if isinstance(t, str):
+        return t
+    if isinstance(t, int):
+        return f"{t}f"
+    fv = float(t)
+    if not math.isfinite(fv):
+        raise ValueError(f"non-finite time value: {t!r}")
+    return f"{fv:.4f}".rstrip("0").rstrip(".") + "s"
+
+
+def _fmt_scalar_kf(v: Any) -> str:
+    if isinstance(v, (bool, int, float)):
+        return _fmt_num(v)
+    s = str(v)
+    if _HEX_COLOR_RE.match(s) or (
+        s and all(ch.isalnum() or ch in "_.-+" for ch in s) and not any(ch.isspace() for ch in s)
+    ):
+        return s
+    return _quote(s)
+
+
+class _KeyedText(str):
+    """A keyframe group whose keys hold text, not numbers (a mesh clip's keyed `handles`),
+    as the document wrote it, braces and all. The SDK does not read inside it, and `_fmt_value`
+    writes it back unchanged."""
+
+    __slots__ = ()
+
+
+def _fmt_value(v: Any, rate: float = 30.0, *, key: str | None = None) -> str:
+    if isinstance(v, _KeyedText):
+        return str(v)
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return _fmt_num(v)
+    if isinstance(v, Path):
+        return _quote(str(v))
+    if isinstance(v, dict):
+        if not v:
+            raise ValueError("keyframe map cannot be empty")
+        # Keyframe map `{0: 0.0, 24: (90.0, "ease")}` or `{"0f": "#ff0000", "1.5s": "#00ff00"}`
+        parts: list[str] = []
+        for k, val in v.items():
+            tk = _fmt_time(k, rate)
+            if isinstance(val, tuple) and len(val) == 2:
+                parts.append(f"{tk}:{_fmt_scalar_kf(val[0])}:{val[1]}")
+            else:
+                parts.append(f"{tk}:{_fmt_scalar_kf(val)}")
+        return "{" + " ".join(parts) + "}"
+    s = str(v)
+    if key in _QUOTED_PROPS:
+        return _quote(s)
+    if _HEX_COLOR_RE.match(s):
+        return s
+    # Keep bare Kerf math expressions like `(sin(t*3)*0.2)` ONLY on numeric/non-literal parameters
+    # (compacting optional whitespace so `(sin(t * 3) * 0.2)` stays a single valid Kerf token).
+    if key not in _LITERAL_PROPS and _is_kerf_expr(s):
+        return re.sub(r"\s+", "", s)
+    if (
+        s
+        and not s.startswith("#")
+        and all(ch.isalnum() or ch in "_.-+/:@" for ch in s)
+        and not any(ch.isspace() for ch in s)
+        and "/" not in s
+        and "\\" not in s
+    ):
+        return s
+    return _quote(s)
+
+
+def _find_kerf_bin() -> str:
+    """The `kerf` to run, known to speak what this SDK was written against:
+    `FileNotFoundError` where there is none, `EngineUnavailable` where the one found gives
+    no answer, and `ContractMismatch` where it answers with another contract."""
+    return _spoken_for(_locate_kerf_bin())
+
+
+def _spoken_for(kerf_bin: str | Path) -> str:
+    """`kerf_bin`, the caller's own or the one found, having asked it what it speaks."""
+    found = str(kerf_bin)
+    try:
+        stamp = os.stat(found).st_mtime_ns
+    except OSError:
+        stamp = 0
+    _checked_contract(found, stamp)
+    return found
+
+
+@functools.lru_cache(maxsize=8)
+def _checked_contract(kerf_bin: str, _stamp: int) -> None:
+    """Asked once of each `kerf`, and again of one that was built anew."""
+    _contract.check(kerf_bin)
+
+
+class _Worker:
+    """One `kerf worker`: a `kerf` that stays, and answers a command a line.
+
+    Starting `kerf` costs some 15 ms, more than most of what is asked of it, so a script's
+    commands go to one that is already running. It ends when this process does, however
+    that happens: its input closes, and it ends a command it is in the middle of.
+    """
+
+    def __init__(self, kerf: str) -> None:
+        self.proc = subprocess.Popen(
+            [kerf, "--errors", "json", "worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def asked(self, request: bytes) -> bool:
+        """Whether the worker was written `request`: not one that has ended."""
+        try:
+            self.proc.stdin.write(request)
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def answer(self) -> dict | None:
+        """The worker's answer to what it was asked, or None where it ended without one."""
+        try:
+            answer = json.loads(self.proc.stdout.readline().decode("utf-8"))
+        except (OSError, ValueError):
+            return None
+        return answer if isinstance(answer, dict) else None
+
+    def close(self) -> None:
+        self.drop()
+        try:
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+    def drop(self) -> None:
+        """Let go of the worker's pipes, which ends it where no other process holds them."""
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+
+class _Workers:
+    """The workers of this process, each of a `kerf` and the surroundings it was started
+    in. A thread takes one at rest for a command and gives it back, so threads run side by
+    side, each with a worker to itself, as the processes they used to start did."""
+
+    # More than this at rest are closed: a burst of threads does not leave a crowd behind.
+    KEPT = 4
+    # A worker that took longer than this over a command is closed after it: what it holds
+    # of the memory a large piece of work took goes back, and starting the next costs
+    # little beside such work.
+    LONG_S = 1.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._idle: dict[tuple, list[_Worker]] = {}
+        # Every worker there is, at rest or at work: a process forked from this one lets
+        # go of them all.
+        self._all: set[_Worker] = set()
+
+    @staticmethod
+    def _key(kerf: str) -> tuple | None:
+        try:
+            stamp = os.stat(kerf).st_mtime_ns
+        except OSError:
+            stamp = 0
+        # A worker has the surroundings it was started in: one started before they changed
+        # is not asked.
+        try:
+            surroundings = hash(frozenset(os.environ.items()))
+        except (KeyError, RuntimeError):  # another thread is changing them
+            return None
+        return (kerf, stamp, surroundings)
+
+    def _closed(self, worker: _Worker) -> None:
+        with self._lock:
+            self._all.discard(worker)
+        worker.close()
+
+    def ran(
+        self, kerf: str, args: list[str], input_text: str | None = None
+    ) -> subprocess.CompletedProcess[str] | None:
+        """`kerf args` as a worker ran it, reading `input_text` as its input where one is
+        given, or None where the command is to be started by itself: the worker does not
+        run it, or there is none to ask."""
+        key = self._key(kerf)
+        try:
+            # What a worker is written is UTF-8: a folder, a word or an input that is not
+            # goes to a `kerf` of its own, as the system's own bytes.
+            asked: dict[str, Any] = {"args": [str(a) for a in args], "cwd": os.getcwd()}
+            if input_text is not None:
+                asked["stdin"] = input_text
+            request = json.dumps(asked, ensure_ascii=False)
+            request = request.encode("utf-8") + b"\n"
+        except (UnicodeError, OSError):
+            return None
+        if key is None:
+            return None
+        with self._lock:
+            stale = [k for k in self._idle if k != key and k[0] == kerf]
+            gone = [w for k in stale for w in self._idle.pop(k)]
+            at_rest = self._idle.get(key, [])
+            worker = None
+            while at_rest and worker is None:
+                worker = at_rest.pop()
+                if worker.proc.poll() is not None:  # it ended while at rest
+                    gone.append(worker)
+                    worker = None
+        for old in gone:
+            self._closed(old)
+        answer = None
+        long = False
+        try:
+            # A worker that ended while at rest is not one that was asked: another is.
+            for _ in range(2):
+                if worker is None:
+                    try:
+                        worker = _Worker(kerf)
+                    except OSError:
+                        return None
+                    with self._lock:
+                        self._all.add(worker)
+                if worker.asked(request):
+                    break
+                self._closed(worker)
+                worker = None
+            else:
+                return None
+            began = time.monotonic()
+            answer = worker.answer()
+            long = time.monotonic() - began > self.LONG_S
+        finally:
+            # Whatever stopped this (an interrupt among them), no worker is left with an
+            # answer nobody read.
+            usable = answer is not None and ("code" in answer or answer.get("unsupported"))
+            keep = False
+            if worker is not None and usable and not long:
+                with self._lock:
+                    at_rest = self._idle.setdefault(key, [])
+                    keep = len(at_rest) < self.KEPT
+                    if keep:
+                        at_rest.append(worker)
+            if worker is not None and not keep:
+                self._closed(worker)
+        if not usable:
+            # It was asked, and ended in the middle: the command is not run again, for
+            # what it had done by then is done. As a `kerf` that ended so says it.
+            code = worker.proc.returncode
+            return subprocess.CompletedProcess(
+                [kerf, "--errors", "json", *args],
+                code if code else 1,
+                "",
+                f"the kerf worker ended before it answered (code {code})",
+            )
+        if answer.get("unsupported"):
+            return None
+        return subprocess.CompletedProcess(
+            [kerf, "--errors", "json", *args],
+            int(answer["code"]),
+            str(answer.get("stdout", "")),
+            str(answer.get("stderr", "")),
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            workers = list(self._all)
+            self._idle.clear()
+            self._all.clear()
+        for worker in workers:
+            worker.close()
+
+    def forget(self) -> None:
+        """In a process forked from this one: the workers are its parent's, those at work
+        too, and it lets go of their pipes so that each ends when the parent does."""
+        for worker in self._all:
+            worker.drop()
+        self._lock = threading.Lock()
+        self._idle = {}
+        self._all = set()
+
+
+_workers = _Workers()
+atexit.register(_workers.close)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_workers.forget)
+
+
+def _kerf_ran(kerf: str, args: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    """`kerf args`, run: what it printed, or `KerfError` with the engine's code where it
+    failed. A failure is asked for as JSON, whose code says which failure it is.
+
+    A command is asked of a worker (`_Worker`), which is given its input with it, and started
+    by itself where the worker does not run it or is gone. `KERF_WORKER=0` starts every
+    command by itself.
+    """
+    proc = None
+    if os.environ.get("KERF_WORKER", "1") != "0":
+        proc = _workers.ran(kerf, args, input_text)
+    if proc is None:
+        proc = subprocess.run(
+            [kerf, "--errors", "json", *args], input=input_text, capture_output=True, text=True
+        )
+    if proc.returncode != 0:
+        error = _contract.error_of(proc.stderr)
+        if error is not None:
+            detail = "\n".join(s for s in (str(error.get("message", "")), proc.stdout.strip()) if s)
+        else:
+            detail = "\n".join(s for s in (proc.stderr.strip(), proc.stdout.strip()) if s)
+        raise KerfError(
+            f"`kerf {' '.join(args)}` failed (code {proc.returncode}):\n{detail}",
+            code=str(error["code"]) if error is not None else "FAILED",
+            message=str(error.get("message", "")) if error is not None else detail,
+            engine_unreachable=bool(error.get("unreachable")) if error is not None else False,
+            expected_revision=error.get("expectedRevision") if error is not None else None,
+            actual_revision=error.get("actualRevision") if error is not None else None,
+        )
+    return proc
+
+
+def _locate_kerf_bin() -> str:
+    env_bin = os.environ.get("KERF_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    # Check workspace target directories before falling back to PATH.
+    here = Path(__file__).resolve().parents[3]
+    for rel in (
+        "target/release/kerf",
+        "target/release/kerf.exe",
+        "target/debug/kerf",
+        "target/debug/kerf.exe",
+    ):
+        cand = here / rel
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which("kerf")
+    if found:
+        return found
+    raise FileNotFoundError(
+        "Could not locate `kerf` binary (set KERF_BIN or build with `cargo build -p kerf-cli`)"
+    )
+
+
+class DocumentError(ValueError):
+    """A `.kerf` document the engine does not take, with what it says of it."""
+
+
+EngineUnavailable = _contract.EngineUnavailable
+KerfError = _contract.KerfError
+
+
+@functools.lru_cache(maxsize=8)
+def _read_document_lenient(
+    doc_text: str, folder: str | None = None, fps: float | None = None
+) -> tuple[dict[str, Any], str | None]:
+    """A `.kerf` document as the engine reads it (`kerf check --view`), and what the engine
+    refuses it for, if it does: its media, retired ids and, for each sequence, the rate, size
+    and tracks with every clip's times in seconds and frames and its parameters' values and
+    keyframes (and, as `written`, its keyed parameters as the document writes them).
+
+    The engine's parser is the one reader of a document. Its grammar (indentation, timecodes
+    at a sequence's origin and at NTSC rates, flicks, expressions, a clip that follows
+    another) is not written a second time here, where it would come to differ. A document
+    that is written as one and says what cannot be (a clip past its media's end, an id used
+    twice) is read all the same, for a world to be loaded from it and saved over it; one that
+    is not written as a document raises `DocumentError`. `folder` is the project's, for the
+    looks it adds to the catalog, and `fps` the rate whose frames a world counts, for the
+    pose keys of a sequence at another rate (`poseKeys`). Kept for the last few texts: a save asks about the same
+    document more than once.
+    """
+    kerf = _find_kerf_bin()
+    with tempfile.TemporaryDirectory(prefix="kerf-read-") as empty:
+        args = ["check", "-", "--view", "--dir", folder or empty]
+        args += [] if fps is None else ["--view-fps", repr(float(fps))]
+        # A worker that is already running reads it, where there is one: a save reads a
+        # document several times over, and starting `kerf` costs more than the reading.
+        ran = None
+        if os.environ.get("KERF_WORKER", "1") != "0":
+            ran = _workers.ran(kerf, args, doc_text)
+        if ran is not None and ran.stdout:
+            error = _contract.error_of(ran.stderr)
+            stdout, stderr = ran.stdout, str(error.get("message", "")) if error is not None else ran.stderr
+            proc = ran
+        else:
+            proc = subprocess.run(
+                [kerf, *args],
+                # Bytes, not text: text mode would turn each newline about on Windows.
+                input=doc_text.encode("utf-8"),
+                capture_output=True,
+            )
+            stdout = proc.stdout.decode("utf-8", "replace")
+            stderr = proc.stderr.decode("utf-8", "replace")
+    # A newline alone ends the answer: a title may hold any other line break.
+    first = stdout.split("\n", 1)[0]
+    try:
+        said = json.loads(first)
+        if not isinstance(said, dict):
+            raise ValueError(first)
+    except ValueError:
+        raise EngineUnavailable(
+            f"`kerf check --view` gave no answer (code {proc.returncode}): {stderr.strip()}"
+        ) from None
+    refused = None
+    if not said.get("ok"):
+        errors = "; ".join(
+            f"line {e['line']}: {e.get('message')}"
+            if e.get("line") is not None
+            else str(e.get("message", e))
+            for e in said.get("errors", [])
+        )
+        refused = f"the engine does not take this document: {errors or stderr.strip()}"
+    if "view" not in said:
+        raise DocumentError(refused or f"`kerf check --view` gave no view: {stderr.strip()}")
+    return said["view"], refused
+
+
+def _read_document(doc_text: str, folder: str | None = None) -> dict[str, Any]:
+    """A `.kerf` document the engine takes, as it reads it ([`_read_document_lenient`]).
+    Raises `DocumentError` for one it does not."""
+    view, refused = _read_document_lenient(doc_text, folder)
+    if refused is not None:
+        raise DocumentError(refused)
+    return view
+
+
+def read_project(path: str | Path | None = None) -> dict[str, Any]:
+    """The project's document as the engine reads it, as data to compute on.
+
+    `path` is a `.kerf` file or a project folder (its `project.kerf`); with none it is the
+    project a script was run in (`KERF_PROJECT_DIR`, else the current folder). The answer has
+    `media` (`id`, `path`), `retired` ids and `sequences`, each with its `rate`, `fps`,
+    `width`, `height`, `start`, `duration` and `tracks` of clips with their times in seconds
+    and frames and their parameters' values and keyframes.
+
+    Raises `FileNotFoundError` when there is no document there, `DocumentError` with the
+    engine's own words for one it does not take, `EngineUnavailable` when no `kerf`
+    answers, and `ContractMismatch` when the one found speaks another contract than this
+    package was written against.
+    """
+    target = Path(path if path is not None else os.environ.get("KERF_PROJECT_DIR") or ".")
+    if target.is_dir():
+        target = target / "project.kerf"
+    # A file some editors save opens with a byte-order mark, which is no part of the document.
+    text = target.read_text(encoding="utf-8-sig")
+    try:
+        _find_kerf_bin()
+    except FileNotFoundError as missing:
+        raise EngineUnavailable(str(missing)) from None
+    return json.loads(json.dumps(_read_document(text, str(target.resolve().parent))))
+
+
+def look(
+    query: dict[str, Any] | None = None,
+    *,
+    dir: str | Path | None = None,
+    from_: str | None = None,
+    pass_: str | None = None,
+    include_images: bool = False,
+    kerfd: str | Path | None = None,
+    kerf_bin: str | Path | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Call Kerf's built-in `look` analyzers and Rust solvers from Python and return structured JSON.
+
+    Exposes `scopes`, `shows`, `stands`, `matchGrade`, `matchSensor`, `trackCamera`, `direct`,
+    `fit`, `flicker`, `cuts`, `sync`, `signal`, `pick`, `world`, `proxy`, `effect`, `effects`,
+    and every other `look` option directly so Python/NumPy scripts can compose Rust solver outputs
+    into custom `Kernel` / `Transition` / `Scene3D` authoring.
+
+    Pass arguments either as a dict (`look({"from": "0f", "to": "48f", "flicker": True})`) or as
+    keyword arguments (`look(at=["24f"], scopes=True)`, using `from_="0f"` for `from` and
+    `pass_="depth"` for `pass`). Runs against `dir` (defaults to `KERF_PROJECT_DIR`, else `"."`).
+    """
+    payload: dict[str, Any] = {}
+    if query is not None:
+        if not isinstance(query, dict):
+            raise TypeError(f"look() query must be a dict or None, got {type(query).__name__}")
+        payload.update(query)
+    if from_ is not None:
+        if "from" in payload or "from" in kwargs:
+            raise ValueError("look() received both `from_` and `from`")
+        payload["from"] = from_
+    if pass_ is not None:
+        if "pass" in payload or "pass" in kwargs:
+            raise ValueError("look() received both `pass_` and `pass`")
+        payload["pass"] = pass_
+    for k, v in kwargs.items():
+        if v is not None:
+            payload[k] = v
+
+    project_dir = Path(dir) if dir is not None else Path(os.environ.get("KERF_PROJECT_DIR") or ".")
+    cmd: list[str] = ["--dir", str(project_dir)]
+    kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
+    if kerfd_bin:
+        cmd.extend(["--kerfd", kerfd_bin])
+    cmd.extend(["look", "-"])
+    if include_images:
+        cmd.append("--images")
+
+    kerf = _spoken_for(kerf_bin) if kerf_bin is not None else _find_kerf_bin()
+    res = _kerf_ran(kerf, cmd, input_text=json.dumps(payload))
+    return json.loads(res.stdout)
+
+
+def _is_document(text: str) -> bool:
+    """Whether `text` is a whole document (it opens with its `kerf <version>` line) and not
+    an edit script."""
+    for raw in text.split("\n"):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        return parts[0] == "kerf" and len(parts) >= 2 and parts[1].isdigit() and (len(parts) == 2 or parts[2].startswith("#"))
+    return False
+
+
+# What a clip is to a 4D world, as its `role=` says: a thing in front (`foreground`, which a
+# document leaves unsaid), an environment shell around the scene (`shell`), or a backdrop
+# plate (`plate`). `--clean-bg` stills keep the meshes of the last two.
+ROLES = ("foreground", "shell", "plate")
+
+# A mesh named this way, with no role written, reads as a shell, as it did before roles: the
+# one place such a name still means anything.
+_LEGACY_SHELL_PREFIX = "bg_shell"
+
+
+def _coerce_role(value: Any) -> str:
+    role = str(value).strip()
+    if role not in ROLES:
+        raise ValueError(f"clip `role` must be one of {ROLES}, got {value!r}")
+    return role
+
+
+def _role_unsaid(clip_id: str, content: str) -> str:
+    """The role a clip whose line writes none has."""
+    mesh = content.split("@", 1)[0] == "gen=mesh"
+    return "shell" if mesh and clip_id.startswith(_LEGACY_SHELL_PREFIX) else "foreground"
+
+
+def _role_written(clip: _ClipNode) -> str | None:
+    """The role a clip's line writes: its own where it is not a thing in front, and where an
+    unwritten one would read as another, so a document says each role itself."""
+    if clip.role is None or clip.role == "foreground" == _role_unsaid(clip.id, clip.content):
+        return None
+    return clip.role
+
+
+class _Unsaid:
+    """A sequence's world left as its document has it."""
+
+    def __repr__(self) -> str:
+        return "UNSAID"
+
+
+UNSAID: Any = _Unsaid()
+
+
+def _world_num(value: Any) -> str:
+    """A number of a world block as the engine prints one: the shortest decimal that reads
+    back as the same double, never in exponent form, with no `.0` on a whole number."""
+    from decimal import Decimal
+
+    fv = float(value)
+    if not math.isfinite(fv):
+        raise ValueError(f"a world's numbers are finite, got {value!r}")
+    if fv == 0.0:
+        return "0"
+    text = format(Decimal(repr(fv)), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def _world_nums(values: Iterable[Any]) -> str:
+    return ",".join(_world_num(v) for v in values)
+
+
+def _world_name(text: str) -> str:
+    """A light's kind or color: bare where it is a plain name, quoted where it is not."""
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", text):
+        return text
+    return _quote(text)
+
+
+def _world_said(value: Any) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _world_num(value)
+    return _quote(str(value))
+
+
+def world_lines(world: dict[str, Any] | None, depth: int = 1) -> list[str]:
+    """A sequence's 4D world as the lines its document writes under the sequence's line,
+    `depth` levels in: the form `kerf check --view` gives it as (`world` of a sequence).
+
+    Places (`at`, `mid`, `min`, `max`) are in the world's units, heights of the frame from its
+    middle with +x right, +y down and +z in; a `camera` key is a camera clip's own numbers, `x`
+    in widths. What an object `has` and `said` is written in the order of its names, so one
+    world has one spelling. None, or a world that says nothing, has no lines.
+    """
+    if not world:
+        return []
+    pad = "  " * depth
+    head = "world"
+    if world.get("fps") is not None:
+        head += f" fps={_world_num(world['fps'])}"
+    if world.get("seconds") is not None:
+        head += f" seconds={_world_num(world['seconds'])}"
+    for key, word in (("light_order", "lights"), ("object_order", "objects")):
+        if world.get(key):
+            head += f" {word}=" + ",".join(str(i) for i in world[key])
+    lines = [pad + head]
+    inner = pad + "  "
+    for key in world.get("base_camera") or []:
+        lines.append(
+            inner
+            + "camera "
+            + " ".join(f"{n}={_world_num(key[n])}" for n in ("t", "x", "y", "z", "pan", "tilt", "roll", "fov"))
+        )
+    for light in world.get("auto_lights") or []:
+        line = f"{inner}light {light['id']}"
+        said = light.get("said")
+        if said is not None:
+            line += (
+                f" kind={_world_name(str(said['kind']))} at={_world_nums(said['pos'])}"
+                f" color={_world_name(str(said['color']))} intensity={_world_num(said['intensity'])}"
+                f" shadow={_world_num(said['shadow'])}"
+            )
+            if said.get("size") is not None:
+                line += f" size={_world_num(said['size'])}"
+            if said.get("image") is not None:
+                line += f" image={_quote(str(said['image']))}"
+            if said.get("sh_coeffs") is not None:
+                line += f" sh={_world_nums(said['sh_coeffs'])}" if said["sh_coeffs"] else ' sh=""'
+        lines.append(line)
+    for obj in world.get("objects") or []:
+        line = f"{inner}object {obj['id']}"
+        if obj.get("retime") is not None:
+            line += f" retime={_world_nums(obj['retime'])}"
+        if "parent" in obj:
+            line += f" parent={obj['parent']}" if obj["parent"] else ' parent=""'
+        for key in ("mid", "min", "max"):
+            if obj.get(key) is not None:
+                line += f" {key}={_world_nums(obj[key])}"
+        lines.append(line)
+        for key in obj.get("base") or []:
+            kline = f"{inner}  key t={_world_num(key['t'])} at={_world_nums(key['at'])}"
+            if key.get("turn") is not None:
+                kline += f" turn={_world_nums(key['turn'])}"
+            if key.get("q") is not None:
+                kline += f" q={_world_nums(key['q'])}"
+            lines.append(kline)
+        for word in ("has", "said"):
+            values = obj.get(word) or {}
+            if values:
+                lines.append(
+                    f"{inner}  {word} " + " ".join(f"{n}={_world_said(values[n])}" for n in sorted(values))
+                )
+    return lines
+
+
+def _coerce_enabled(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("true", "false"):
+        return text == "true"
+    raise ValueError(f"clip `enabled` must be True or False, got {value!r}")
+
+
+def _fmt_speed(value: Any, rate: float = 30.0) -> str:
+    """Format a clip speed (constant float/int, ratio string `'1/2'`, raw ramp `'{...}'`, or dict)."""
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            raise ValueError("speed string must not be empty")
+        return s
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _fmt_num(value)
+    if isinstance(value, dict):
+        parts: list[str] = []
+        for t, val in value.items():
+            ts = _fmt_time(t, rate)
+            if isinstance(val, tuple) and len(val) == 2:
+                v_raw, interp = val
+                v_str = v_raw.strip() if isinstance(v_raw, str) else _fmt_num(v_raw)
+                parts.append(f"{ts}:{v_str}:{interp}")
+            else:
+                v_str = val.strip() if isinstance(val, str) else _fmt_num(val)
+                parts.append(f"{ts}:{v_str}")
+        return "{" + " ".join(parts) + "}"
+    return _fmt_value(value, rate, key="speed")
+
+
+def _fmt_mask_outline_val(kind: str, val: Any, *, quote_points: bool) -> str:
+    if kind in ("rect", "ellipse"):
+        if isinstance(val, str):
+            return val.strip()
+        vals = [float(v) for v in val]
+        if len(vals) != 4:
+            raise ValueError(f"mask `{kind}` expects 4 numbers")
+        return ",".join(_fmt_num(v) for v in vals)
+    # kind == "points"
+    if isinstance(val, str):
+        s = val.strip()
+        return _quote(s) if quote_points else s.replace(" ", ";")
+    sep = " " if quote_points else ";"
+    pts = sep.join(",".join(_fmt_num(float(c)) for c in pt) for pt in val)
+    return _quote(pts) if quote_points else pts
+
+
+def _fmt_mask_outline(
+    *,
+    rect: Iterable[float] | str | dict[Any, Any] | None = None,
+    ellipse: Iterable[float] | str | dict[Any, Any] | None = None,
+    points: Iterable[Iterable[float]] | str | dict[Any, Any] | None = None,
+    rate: float = 30.0,
+) -> tuple[str, str]:
+    given = sum(x is not None for x in (rect, ellipse, points))
+    if given != 1:
+        raise ValueError("mask requires exactly one of `rect`, `ellipse`, or `points`")
+    if rect is not None:
+        kind, raw = "rect", rect
+    elif ellipse is not None:
+        kind, raw = "ellipse", ellipse
+    else:
+        assert points is not None
+        kind, raw = "points", points
+    if isinstance(raw, dict):
+        parts: list[str] = []
+        for t, val in raw.items():
+            ts = _fmt_time(t, rate)
+            if (
+                isinstance(val, tuple)
+                and len(val) == 2
+                and isinstance(val[1], str)
+                and (not isinstance(val[0], (int, float)))
+            ):
+                outline_s = _fmt_mask_outline_val(kind, val[0], quote_points=False)
+                parts.append(f"{ts}:{outline_s}:{val[1]}")
+            else:
+                outline_s = _fmt_mask_outline_val(kind, val, quote_points=False)
+                parts.append(f"{ts}:{outline_s}")
+        return kind, "{" + " ".join(parts) + "}"
+    return kind, _fmt_mask_outline_val(kind, raw, quote_points=True)
+
+
+@dataclass
+class _ClipNode:
+    id: str
+    content: str
+    at: str
+    dur: str
+    track: str
+    props: dict[str, Any] = field(default_factory=dict)
+    effects: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    masks: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    parent: str | None = None
+    name: str | None = None
+    enabled: bool = True
+    # The clip's role (`ROLES`), or None to leave a live clip's as its document has it.
+    role: str | None = None
+    speed_val: Any = None
+    link_group: str | None = None
+
+
+class ClipRef:
+    """Handle to a placed clip supporting fluent `.fx(...)`, `.mask(...)`, `.speed(...)`, `.set(...)`, `.parent_to(...)`, and `.disable()`."""
+
+    def __init__(self, seq: Sequence, node: _ClipNode) -> None:
+        self._seq = seq
+        self._node = node
+
+    @property
+    def id(self) -> str:
+        return self._node.id
+
+    def set(self, **props: Any) -> ClipRef:
+        """Set clip parameters. `enabled=False` turns the clip off (it stays in the document),
+        and `role="shell"` or `"plate"` makes a mesh part of a 4D world's environment."""
+        if "enabled" in props:
+            self._node.enabled = _coerce_enabled(props.pop("enabled"))
+        if "role" in props:
+            self._node.role = _coerce_role(props.pop("role"))
+        self._node.props.update(props)
+        return self
+
+    def disable(self) -> ClipRef:
+        """Keep the clip in the document but out of the picture and the sound (`enabled=false`)."""
+        self._node.enabled = False
+        return self
+
+    def enable(self) -> ClipRef:
+        self._node.enabled = True
+        return self
+
+    def speed(self, value: float | int | dict[Any, Any] | str) -> ClipRef:
+        """Set constant speed (`2.0`, `0.5`, `-1.0`) or speed ramp keyframes (`{0: 1.0, 24: 0.25}`)."""
+        self._node.speed_val = value
+        return self
+
+    def mask(
+        self,
+        name: str,
+        *,
+        rect: Iterable[float] | str | dict[Any, Any] | None = None,
+        ellipse: Iterable[float] | str | dict[Any, Any] | None = None,
+        points: Iterable[Iterable[float]] | str | dict[Any, Any] | None = None,
+        closed: bool | None = None,
+        mode: str | None = None,
+        inverted: bool | None = None,
+        feather: Any = None,
+        opacity: Any = None,
+        expansion: Any = None,
+    ) -> ClipRef:
+        """Attach a vector mask (`rect`, `ellipse`, or `points`) to this clip."""
+        outline_key, outline_val = _fmt_mask_outline(
+            rect=rect, ellipse=ellipse, points=points, rate=float(self._seq.rate)
+        )
+        spec: dict[str, Any] = {
+            "_outline_key": outline_key,
+            "_outline_val": outline_val,
+        }
+        if closed is not None:
+            spec["closed"] = bool(closed)
+        if mode is not None:
+            spec["mode"] = str(mode)
+        if inverted is not None:
+            spec["inverted"] = bool(inverted)
+        if feather is not None:
+            spec["feather"] = feather
+        if opacity is not None:
+            spec["opacity"] = opacity
+        if expansion is not None:
+            spec["expansion"] = expansion
+        self._node.masks.append((str(name), spec))
+        return self
+
+    def fx(self, effect: str | Any, **params: Any) -> ClipRef:
+        from .kernel import Kernel, Transition
+
+        if isinstance(effect, Transition):
+            raise TypeError(
+                "ClipRef.fx() expects a Kernel or effect id string, not a Transition (use seq.transition(..., fx=...))"
+            )
+        if isinstance(effect, Kernel):
+            merged = {**effect.params, **params}
+            self._node.effects.append((effect.fx, merged))
+        else:
+            self._node.effects.append((str(effect), dict(params)))
+        return self
+
+    def parent_to(self, parent: ClipRef | str) -> ClipRef:
+        self._node.parent = parent.id if isinstance(parent, ClipRef) else str(parent)
+        return self
+
+
+@dataclass
+class _Track:
+    id: str
+    kind: str  # "video" | "audio" | "subtitle"
+    name: str | None = None
+    enabled: bool = True
+    locked: bool = False
+    muted: bool = False
+    bus: str | None = None
+    role: str | None = None
+    clips: list[_ClipNode] = field(default_factory=list)
+
+
+class Sequence:
+    """One timeline sequence inside a [`Project`]."""
+
+    def __init__(
+        self,
+        project: Project,
+        id: str,
+        rate: int | float = 30,
+        size: tuple[int, int] = (1280, 720),
+        audio_hz: int = 48000,
+        name: str | None = None,
+        *,
+        metres: float | None = None,
+        color: str | None = None,
+        start: str | None = None,
+    ) -> None:
+        self._project = project
+        self.id = id
+        self.rate = rate
+        self.size = size
+        self.audio_hz = audio_hz
+        self.name = name
+        self.metres = metres
+        self.color = color
+        self.start = start
+        self._tracks: dict[str, _Track] = {}
+        self._track_order: list[str] = []
+        self._transitions: list[tuple[str, str, str, str, str, str, str, dict[str, Any]]] = []
+        self._buses: list[dict[str, Any]] = []
+        self._markers: list[dict[str, Any]] = []
+        self._links: list[tuple[list[str], str | None]] = []
+        self._attaches: list[tuple[list[str], str]] = []
+        self._auto_idx = 0
+        # The sequence's 4D world (`world_lines`' form), None for none, or `UNSAID` to leave a
+        # live document's as it is.
+        self.world: Any = UNSAID
+
+    def _next_id(self, prefix: str) -> str:
+        return self._project._next_id(prefix)
+
+    def track(
+        self,
+        id: str,
+        kind: str = "video",
+        name: str | None = None,
+        *,
+        enabled: bool | None = None,
+        locked: bool | None = None,
+        muted: bool | None = None,
+        bus: str | None = None,
+        role: str | None = None,
+    ) -> _Track:
+        if id not in self._tracks:
+            self._tracks[id] = _Track(
+                id=id,
+                kind=kind,
+                name=name,
+                enabled=True if enabled is None else bool(enabled),
+                locked=False if locked is None else bool(locked),
+                muted=False if muted is None else bool(muted),
+                bus=bus,
+                role=role,
+            )
+            self._track_order.append(id)
+        else:
+            tr = self._tracks[id]
+            if tr.kind != kind:
+                raise ValueError(
+                    f"track `{id}` already exists with kind `{tr.kind}`, cannot reuse as `{kind}`"
+                )
+            if name is not None:
+                tr.name = name
+            if enabled is not None:
+                tr.enabled = bool(enabled)
+            if locked is not None:
+                tr.locked = bool(locked)
+            if muted is not None:
+                tr.muted = bool(muted)
+            if bus is not None:
+                tr.bus = bus
+            if role is not None:
+                tr.role = role
+        return self._tracks[id]
+
+    def _place(
+        self,
+        id: str | None,
+        content: str,
+        at: str | int | float,
+        dur: str | int | float,
+        track: str,
+        kind: str = "video",
+        track_name: str | None = None,
+        parent: ClipRef | str | None = None,
+        name: str | None = None,
+        props: dict[str, Any] | None = None,
+    ) -> ClipRef:
+        tr = self.track(track, kind=kind, name=track_name)
+        cid = self._project._claim_id(id) if id else self._next_id("c")
+        clip_props = dict(props or {})
+        # `enabled` and `role` are a clip's attributes, not a generator's parameters: every
+        # builder takes `enabled=False` and `role=`.
+        enabled = _coerce_enabled(clip_props.pop("enabled", True))
+        role = _coerce_role(clip_props.pop("role")) if clip_props.get("role") is not None else None
+        clip_props.pop("role", None)
+        node = _ClipNode(
+            id=cid,
+            content=content,
+            at=_fmt_time(at, float(self.rate)),
+            dur=_fmt_time(dur, float(self.rate)),
+            track=track,
+            props=clip_props,
+            parent=parent.id if isinstance(parent, ClipRef) else parent,
+            name=name,
+            enabled=enabled,
+            role=role,
+        )
+        tr.clips.append(node)
+        return ClipRef(self, node)
+
+    def mesh(
+        self,
+        id: str | None = None,
+        *,
+        file: str | Path | None = None,
+        kind: str | None = None,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "V2",
+        parent: ClipRef | str | None = None,
+        unlit: str | bool | None = None,
+        handles: str | None = None,
+        geodesic: bool | None = None,
+        cubic: bool | None = None,
+        **props: Any,
+    ) -> ClipRef:
+        p = dict(props)
+        if file is not None:
+            p["file"] = Path(file)
+        if kind is not None:
+            p["kind"] = kind
+        if unlit is not None:
+            if isinstance(unlit, bool):
+                p["unlit"] = "true" if unlit else "false"
+            else:
+                mode = str(unlit).strip().lower()
+                if mode not in ("auto", "true", "false"):
+                    raise ValueError(f"mesh `unlit` must be 'auto', 'true', or 'false', got {unlit!r}")
+                p["unlit"] = mode
+        if handles is not None:
+            p["handles"] = str(handles)
+        if geodesic is not None:
+            p["geodesic"] = bool(geodesic)
+        if cubic is not None:
+            p["cubic"] = bool(cubic)
+        p.setdefault("three_d", True)
+        return self._place(id or self._next_id("mesh"), "gen=mesh@1", at, dur, track, parent=parent, props=p)
+
+    def shape(
+        self,
+        id: str | None = None,
+        *,
+        kind: str = "rect",
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "V1",
+        parent: ClipRef | str | None = None,
+        **props: Any,
+    ) -> ClipRef:
+        p = {"kind": kind, **props}
+        return self._place(id or self._next_id("shp"), "gen=shape@1", at, dur, track, parent=parent, props=p)
+
+    def solid(
+        self,
+        id: str | None = None,
+        *,
+        color: str = "#000000",
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "V1",
+        parent: ClipRef | str | None = None,
+        **props: Any,
+    ) -> ClipRef:
+        p = {"color": color, **props}
+        return self._place(id or self._next_id("sol"), "gen=solid@1", at, dur, track, parent=parent, props=p)
+
+    def adjustment(
+        self,
+        id: str | None = None,
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "V4",
+        parent: ClipRef | str | None = None,
+        **props: Any,
+    ) -> ClipRef:
+        return self._place(
+            id or self._next_id("adj"), "gen=adjustment@1", at, dur, track, parent=parent, props=props
+        )
+
+    def title(
+        self,
+        text: str,
+        id: str | None = None,
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "V5",
+        **props: Any,
+    ) -> ClipRef:
+        p = {"text": str(text), **props}
+        return self._place(id or self._next_id("txt"), "gen=title@1", at, dur, track, props=p)
+
+    def pill_subtitle(
+        self,
+        text: str,
+        *,
+        at: str | int | float,
+        dur: str | int | float,
+        prefix: str = "sub",
+        bg_track: str = "V4",
+        txt_track: str = "V5",
+        x: float = 0.0,
+        y: float = 0.38,
+        bg: str = "#141422",
+        bg_opacity: float = 0.86,
+        color: str = "#ffffff",
+        size: float = 0.044,
+        weight: int = 700,
+    ) -> tuple[ClipRef, ClipRef]:
+        """Place a clean pill backdrop + centered text clip pair."""
+        units = sum(0.62 if ord(ch) < 128 else 1.05 for ch in text)
+        pw = max(0.20, min(1.65, units * size + 0.09))
+        ph = max(0.06, min(0.26, size * 1.55 + 0.044))
+        c_bg = self.shape(
+            self._next_id(f"{prefix}_bg"),
+            kind="rect",
+            at=at,
+            dur=dur,
+            track=bg_track,
+            x=x,
+            y=y,
+            width=pw,
+            height=ph,
+            round=0.022,
+            fill=bg,
+            opacity=bg_opacity,
+        )
+        c_txt = self.title(
+            text,
+            id=self._next_id(f"{prefix}_txt"),
+            at=at,
+            dur=dur,
+            track=txt_track,
+            x=x,
+            y=y,
+            size=size,
+            color=color,
+            weight=weight,
+        )
+        return (c_bg, c_txt)
+
+    def video(
+        self,
+        media_id: str,
+        id: str | None = None,
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        src: str | int | float = "0f",
+        track: str = "V1",
+        **props: Any,
+    ) -> ClipRef:
+        content = f"media={media_id} src={_fmt_time(src, float(self.rate))}"
+        return self._place(id or self._next_id("vid"), content, at, dur, track, props=props)
+
+    def seq_clip(
+        self,
+        seq_id: str,
+        id: str | None = None,
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        src: str | int | float = "0f",
+        track: str = "V1",
+        **props: Any,
+    ) -> ClipRef:
+        content = f"seq={seq_id} src={_fmt_time(src, float(self.rate))}"
+        return self._place(id or self._next_id("sqc"), content, at, dur, track, props=props)
+
+    def audio(
+        self,
+        media_id: str,
+        id: str | None = None,
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        src: str | int | float = "0f",
+        track: str = "A1",
+        **props: Any,
+    ) -> ClipRef:
+        content = f"media={media_id} src={_fmt_time(src, float(self.rate))}"
+        return self._place(
+            id or self._next_id("aud"), content, at, dur, track, kind="audio", props=props
+        )
+
+    def camera(
+        self,
+        id: str | None = None,
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "CAM",
+        look_at: ClipRef | str | None = None,
+        parent: ClipRef | str | None = None,
+        geodesic: bool | None = None,
+        cubic: bool | None = None,
+        **props: Any,
+    ) -> ClipRef:
+        p = dict(props)
+        if look_at is not None:
+            p["look_at"] = look_at.id if isinstance(look_at, ClipRef) else str(look_at)
+        if geodesic is not None:
+            p["geodesic"] = bool(geodesic)
+        if cubic is not None:
+            p["cubic"] = bool(cubic)
+        cam_id = id if id is not None else ("cam" if "cam" not in self._project._used_ids else self._next_id("cam"))
+        return self._place(
+            cam_id, "gen=camera@1", at, dur, track, track_name="Camera", parent=parent, props=p
+        )
+
+    def light(
+        self,
+        id: str | None = None,
+        *,
+        kind: str = "point",
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "L1",
+        color: str = "#ffffff",
+        intensity: float = 1.0,
+        x: float = 0.0,
+        y: float = 0.0,
+        z: float = 0.0,
+        shadow: float = 0.0,
+        size: float | None = None,
+        image: str | None = None,
+        sh_coeffs: str | list[float] | tuple[float, ...] | None = None,
+        **props: Any,
+    ) -> ClipRef:
+        p: dict[str, Any] = {
+            "kind": kind,
+            "color": color,
+            "intensity": intensity,
+        }
+        if kind not in ("ambient", "sh"):
+            p["x"] = x
+            p["y"] = y
+            p["z"] = z
+            if shadow != 0.0:
+                p["shadow"] = shadow
+        if size is not None:
+            p["size"] = size
+        if image is not None:
+            p["image"] = image
+        if sh_coeffs is not None:
+            if isinstance(sh_coeffs, str):
+                p["sh_coeffs"] = sh_coeffs
+            else:
+                vals = [float(v) for v in sh_coeffs]
+                if len(vals) != 27:
+                    raise ValueError(f"light `sh_coeffs` expects 27 floats, got {len(vals)}")
+                p["sh_coeffs"] = ",".join(_fmt_num(v) for v in vals)
+        if props:
+            p.update(props)
+        return self._place(id or self._next_id("lgt"), "gen=light@1", at, dur, track, props=p)
+
+    def light_rig(
+        self,
+        preset: str = "studio",
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        intensity: float = 1.0,
+        shadow: float = 0.35,
+        prefix: str | None = None,
+        tracks: tuple[str, str, str] = ("L1", "L2", "L3"),
+    ) -> list[ClipRef]:
+        """Place a clean 3-point PBR light rig (`studio`, `dramatic`, `sunset`, `neon`, `daylight`)."""
+        presets = _light_rigs(shadow)
+        key = preset.lower()
+        if key not in presets:
+            raise ValueError(f"unknown light_rig preset `{preset}` (expected {sorted(presets)})")
+        if prefix is None:
+            default_taken = any(
+                f"lgt_{suffix}" in self._project._used_ids for suffix, *_ in presets[key]
+            )
+            eff_prefix = self._next_id("lgt") if default_taken else "lgt"
+        else:
+            eff_prefix = prefix
+        out: list[ClipRef] = []
+        for (suffix, kind, col, base_i, x, y, z, sh, sz), tr in zip(presets[key], tracks):
+            out.append(
+                self.light(
+                    id=f"{eff_prefix}_{suffix}",
+                    kind=kind,
+                    at=at,
+                    dur=dur,
+                    track=tr,
+                    color=col,
+                    intensity=round(base_i * intensity, 4),
+                    x=x,
+                    y=y,
+                    z=z,
+                    shadow=sh,
+                    size=sz,
+                )
+            )
+        return out
+
+    def transition(
+        self,
+        from_clip: ClipRef | str,
+        to_clip: ClipRef | str,
+        *,
+        id: str | None = None,
+        fx: str | Any = "kernel.transition@1",
+        dur: str | int | float = "12f",
+        align: str = "center",
+        track: str | None = None,
+        **params: Any,
+    ) -> str:
+        from .kernel import Kernel, Transition
+
+        if isinstance(fx, Kernel):
+            raise TypeError(
+                "Sequence.transition() expects a Transition or transition id string, not a Kernel (use clip.fx(...))"
+            )
+        if isinstance(fx, Transition):
+            fx_id = fx.fx
+            merged = {**fx.params, **params}
+        else:
+            fx_id = str(fx)
+            merged = dict(params)
+        a = from_clip.id if isinstance(from_clip, ClipRef) else str(from_clip)
+        b = to_clip.id if isinstance(to_clip, ClipRef) else str(to_clip)
+        owner = track
+        if owner is None:
+            if isinstance(from_clip, ClipRef):
+                owner = from_clip._node.track
+            elif isinstance(to_clip, ClipRef):
+                owner = to_clip._node.track
+            else:
+                for tr in self._tracks.values():
+                    if any(c.id in (a, b) for c in tr.clips):
+                        owner = tr.id
+                        break
+        if owner is None:
+            raise ValueError(f"cannot determine owning track for transition from `{a}` to `{b}`")
+        tr_id = id or self._next_id("tr")
+        self._transitions.append(
+            (tr_id, owner, a, b, fx_id, _fmt_time(dur, float(self.rate)), align, merged)
+        )
+        return tr_id
+
+    def particles(
+        self,
+        id: str | None = None,
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "V3",
+        parent: ClipRef | str | None = None,
+        **props: Any,
+    ) -> ClipRef:
+        """Place a `gen=particles@1` emitter clip."""
+        return self._place(
+            id or self._next_id("prt"), "gen=particles@1", at, dur, track, parent=parent, props=props
+        )
+
+    def null(
+        self,
+        id: str | None = None,
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "V3",
+        parent: ClipRef | str | None = None,
+        **props: Any,
+    ) -> ClipRef:
+        """Place a `gen=null@1` transform parent clip."""
+        return self._place(
+            id or self._next_id("nul"), "gen=null@1", at, dur, track, parent=parent, props=props
+        )
+
+    def signal(
+        self,
+        id: str | None = None,
+        *,
+        value: Any = 0.0,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "V3",
+        **props: Any,
+    ) -> ClipRef:
+        """Place a `gen=signal@1` control-signal clip (`value` in `0..1`, keyframeable)."""
+        p = {"value": value, **props}
+        return self._place(id or self._next_id("sig"), "gen=signal@1", at, dur, track, props=p)
+
+    def sound(
+        self,
+        id: str | None = None,
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "V3",
+        parent: ClipRef | str | None = None,
+        **props: Any,
+    ) -> ClipRef:
+        """Place a `gen=sound@1` audio-reactive visualizer clip."""
+        return self._place(
+            id or self._next_id("snd"), "gen=sound@1", at, dur, track, parent=parent, props=props
+        )
+
+    sound_viz = sound
+
+    def caption(
+        self,
+        text: str,
+        id: str | None = None,
+        *,
+        at: str | int | float = "0f",
+        dur: str | int | float = "48f",
+        track: str = "S1",
+        **props: Any,
+    ) -> ClipRef:
+        """Place a subtitle caption clip (`caption="..."`) on a subtitle track."""
+        return self._place(
+            id or self._next_id("cap"),
+            f"caption={_quote(str(text))}",
+            at,
+            dur,
+            track,
+            kind="subtitle",
+            props=props,
+        )
+
+    def marker(
+        self,
+        at: str | int | float,
+        *,
+        dur: str | int | float | None = None,
+        id: str | None = None,
+        name: str | None = None,
+        color: str | None = None,
+        note: str | None = None,
+    ) -> str:
+        """Add a timeline marker (`marker <id> at=...`)."""
+        mk_id = self._project._claim_id(id) if id else self._next_id("mk")
+        self._markers.append(
+            {
+                "id": mk_id,
+                "at": _fmt_time(at, float(self.rate)),
+                "dur": _fmt_time(dur, float(self.rate)) if dur is not None else None,
+                "name": name,
+                "color": color,
+                "note": note,
+            }
+        )
+        return mk_id
+
+    def bus(
+        self,
+        id: str,
+        *,
+        name: str | None = None,
+        to: str | None = None,
+        gain: Any = None,
+        pan: Any = None,
+        **params: Any,
+    ) -> str:
+        """Define an audio mix bus (`bus <id>`)."""
+        bid = self._project._claim_id(id)
+        p = dict(params)
+        if gain is not None:
+            p["gain"] = gain
+        if pan is not None:
+            p["pan"] = pan
+        self._buses.append({"id": bid, "name": name, "to": to, "params": p})
+        return bid
+
+    def link(self, *clips: ClipRef | str, group: str | None = None) -> str:
+        """Link clips together so move/trim/split/delete keep them in sync."""
+        ids = [c.id if isinstance(c, ClipRef) else str(c) for c in clips]
+        if len(ids) < 2:
+            raise ValueError("link() requires at least 2 clips")
+        gid = self._project._claim_id(group) if group else self._next_id("lnk")
+        for tr in self._tracks.values():
+            for node in tr.clips:
+                if node.id in ids:
+                    node.link_group = gid
+        self._links.append((ids, gid))
+        return gid
+
+    def attach(self, *clips: ClipRef | str, to: ClipRef | str) -> None:
+        """Attach clips to follow `to` when `to` moves, slides, or ripples."""
+        ids = [c.id if isinstance(c, ClipRef) else str(c) for c in clips]
+        target = to.id if isinstance(to, ClipRef) else str(to)
+        if not ids:
+            raise ValueError("attach() requires at least 1 clip")
+        self._attaches.append((ids, target))
+
+    def _emit_lines(self) -> list[str]:
+        w, h = self.size
+        rate_f = float(self.rate)
+        hdr = f"sequence {self.id}"
+        if self.name:
+            hdr += f" name={_quote(self.name)}"
+        hdr += f" rate={_fmt_num(self.rate)} size={w}x{h} audio={self.audio_hz}"
+        if self.start:
+            hdr += f" start={self.start}"
+        if self.color:
+            hdr += f" color={self.color}"
+        if self.metres is not None:
+            hdr += f" metres={_fmt_num(self.metres)}"
+        lines = [hdr]
+        for b in self._buses:
+            bl = f"  bus {b['id']}"
+            if b.get("name"):
+                bl += f" name={_quote(b['name'])}"
+            if b.get("to"):
+                bl += f" to={b['to']}"
+            for k, v in b.get("params", {}).items():
+                if v is not None:
+                    bl += f" {k}={_fmt_value(v, rate_f, key=k)}"
+            lines.append(bl)
+        if isinstance(self.world, dict):
+            lines.extend(world_lines(self.world, 1))
+        attached_to: dict[str, str] = {}
+        for ids, target in self._attaches:
+            for cid in ids:
+                attached_to[cid] = target
+        clip_at_map: dict[str, str] = {
+            clip.id: clip.at for tid in self._track_order for clip in self._tracks[tid].clips
+        }
+
+        def _parse_frames(ts: str) -> int | None:
+            s = ts.strip()
+            if s.endswith("f") and (s[:-1].isdigit() or (s.startswith("-") and s[1:-1].isdigit())):
+                return int(s[:-1])
+            return None
+
+        for tid in self._track_order:
+            tr = self._tracks[tid]
+            tl = f"  track {tr.id} {tr.kind}"
+            if tr.name:
+                tl += f" name={_quote(tr.name)}"
+            if not tr.enabled:
+                tl += " enabled=false"
+            if tr.locked:
+                tl += " locked=true"
+            if tr.muted:
+                tl += " muted=true"
+            if tr.role:
+                tl += f" role={tr.role}"
+            if tr.bus:
+                tl += f" bus={tr.bus}"
+            lines.append(tl)
+            for clip in tr.clips:
+                at_expr = clip.at
+                if clip.id in attached_to:
+                    target = attached_to[clip.id]
+                    t_at = clip_at_map.get(target)
+                    c_fr = _parse_frames(clip.at)
+                    t_fr = _parse_frames(t_at) if t_at is not None else None
+                    if c_fr is not None and t_fr is not None:
+                        delta = c_fr - t_fr
+                        if delta == 0:
+                            at_expr = f"{target}.start"
+                        elif delta > 0:
+                            at_expr = f"{target}.start+{delta}f"
+                        else:
+                            at_expr = f"{target}.start{delta}f"
+                    elif clip.at in ("0f", "0s"):
+                        at_expr = f"{target}.start"
+                    else:
+                        at_expr = f"{target}.start+{clip.at}"
+                cl = f"    clip {clip.id} {clip.content} at={at_expr} dur={clip.dur}"
+                if clip.speed_val is not None:
+                    cl += f" speed={_fmt_speed(clip.speed_val, rate_f)}"
+                if clip.name:
+                    cl += f" name={_quote(clip.name)}"
+                if not clip.enabled:
+                    cl += " enabled=false"
+                if clip.link_group:
+                    cl += f" link={clip.link_group}"
+                if clip.parent:
+                    cl += f" parent={clip.parent}"
+                if _role_written(clip) is not None:
+                    cl += f" role={clip.role}"
+                lines.append(cl)
+                if clip.props:
+                    kv = " ".join(
+                        f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in clip.props.items() if v is not None
+                    )
+                    if kv:
+                        lines.append(f"      set {kv}")
+                for mname, mspec in clip.masks:
+                    parts = [f"{mspec['_outline_key']}={mspec['_outline_val']}"]
+                    for mk in ("closed", "mode", "inverted", "feather", "opacity", "expansion"):
+                        if mk in mspec and mspec[mk] is not None:
+                            parts.append(f"{mk}={_fmt_value(mspec[mk], rate_f, key=mk)}")
+                    lines.append(f"      mask {mname} " + " ".join(parts))
+                for fx_id, fx_params in clip.effects:
+                    if fx_params:
+                        fkv = " ".join(
+                            f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in fx_params.items() if v is not None
+                        )
+                        lines.append(f"      fx {fx_id} {fkv}")
+                    else:
+                        lines.append(f"      fx {fx_id}")
+            for tr_id, owner, a, b, fx, dur, align, params in self._transitions:
+                if owner != tr.id:
+                    continue
+                tl = f"    transition {tr_id} from={a} to={b} fx={fx} dur={dur} align={align}"
+                if params:
+                    tl += " " + " ".join(
+                        f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in params.items() if v is not None
+                    )
+                lines.append(tl)
+        for mk in self._markers:
+            ml = f"  marker {mk['id']} at={mk['at']}"
+            if mk.get("dur"):
+                ml += f" dur={mk['dur']}"
+            if mk.get("name"):
+                ml += f" name={_quote(mk['name'])}"
+            if mk.get("color"):
+                ml += f" color={mk['color']}"
+            if mk.get("note"):
+                ml += f" note={_quote(mk['note'])}"
+            lines.append(ml)
+        return lines
+
+
+def _light_rigs(
+    shadow: float,
+) -> dict[str, list[tuple[str, str, str, float, float, float, float, float, float | None]]]:
+    """The light rigs by name, each light as its id's ending, kind, color, intensity, place
+    as a light clip writes it (`x` in widths of the frame), shadow and size. The one table
+    `Sequence.light_rig` and `World.relight` both place, so that a rig is one rig in each."""
+    return {
+        "studio": [
+            ("key", "point", "#fff6eb", 1.35, -0.75, -0.65, -0.60, shadow, 0.14),
+            ("fill", "ambient", "#d6e6ff", 0.38, 0.0, 0.0, 0.0, 0.0, None),
+            ("rim", "point", "#d8ecff", 0.90, 0.55, -0.55, 1.15, 0.0, None),
+        ],
+        "daylight": [
+            ("sun", "directional", "#fff5e4", 1.55, -0.45, 0.65, 0.55, shadow, 3.0),
+            ("sky", "ambient", "#bcd8ff", 0.52, 0.0, 0.0, 0.0, 0.0, None),
+            ("bounce", "point", "#ffe8c8", 0.35, 0.60, 0.30, -0.80, 0.0, None),
+        ],
+        "dramatic": [
+            ("key", "point", "#ffe2bd", 1.65, -0.85, -0.60, -0.45, max(shadow, 0.6), 0.10),
+            ("fill", "ambient", "#263656", 0.28, 0.0, 0.0, 0.0, 0.0, None),
+            ("rim", "point", "#7cc4ff", 1.25, 0.70, -0.50, 1.20, 0.0, None),
+        ],
+        "sunset": [
+            ("key", "directional", "#ff9a52", 1.50, -0.75, 0.30, 0.45, shadow, 4.0),
+            ("fill", "ambient", "#6a5aa0", 0.42, 0.0, 0.0, 0.0, 0.0, None),
+            ("rim", "point", "#ffd488", 0.95, 0.40, -0.45, 1.15, 0.0, None),
+        ],
+        "neon": [
+            ("key", "point", "#30f0ff", 1.35, -0.70, -0.35, -0.55, shadow, 0.12),
+            ("fill", "point", "#ff30b8", 1.00, 0.75, -0.25, -0.45, 0.0, None),
+            ("amb", "ambient", "#3a2860", 0.35, 0.0, 0.0, 0.0, 0.0, None),
+        ],
+    }
+
+
+def _frames_on_clock(
+    clock: list[tuple[str, str]], times: list[tuple[str, str]], folder: str | Path | None = None
+) -> list[tuple[int | None, int | None]]:
+    """Each `(at, dur)` this package was given (`48f`, `2.5s`, `01:00:02:00`, `00:01:00;02`) as
+    the first frame and the length in frames the engine counts them as, on a sequence whose
+    line gives it `clock` (its `rate`, `start` and the rest), the frames from the sequence's
+    start as its view counts a live clip's. The engine counts them, in a document of one
+    clip a pair: how a second rounds to a frame and what a drop-frame timecode skips are not
+    written a second time here. None for a time the engine does not read.
+    """
+    if not times:
+        return []
+
+    def word(said: str) -> str:
+        return said if said and not any(ch.isspace() or ch in '"#{}' for ch in said) else _quote(said)
+
+    lines = ["kerf 1", 'project name="times"', "sequence s " + " ".join(f"{k}={word(v)}" for k, v in clock)]
+    for n, (at, dur) in enumerate(times):
+        lines += [f"  track t{n} video", f"    clip k{n} gen=solid@1 at={at} dur={dur}"]
+    try:
+        view, _refused = _read_document_lenient("\n".join(lines) + "\n", str(folder) if folder is not None else None)
+    except DocumentError:
+        return [(None, None)] * len(times)
+    counted: dict[str, tuple[int, int]] = {}
+    for seq in view.get("sequences") or []:
+        for track in seq.get("tracks") or []:
+            for clip in track.get("clips") or []:
+                counted[str(clip["id"])] = (int(clip["startFrame"]), int(clip["durationFrames"]))
+    return [counted.get(f"k{n}", (None, None)) for n in range(len(times))]
+
+
+def _scan_kerf_ids(doc_text: str, folder: str | Path | None = None) -> dict[str, Any]:
+    """The media, sequence, track, clip, transition and retired ids of a document, as the
+    engine reads it (`_read_document_lenient`: a document it refuses is told as far as it
+    reads). An empty text holds none and asks no engine.
+
+    Each clip records its track, its first frame and its length in frames from its sequence's
+    start, its fx stack, whether it is enabled, its parent, its role, and the names of the
+    parameters it sets. Each sequence records its clock (what its line gives it but its name),
+    its world (`worlds`, None for none) and, where it still has one, the clip of a world of
+    before (`legacy_anchors`, as the engine's view says it).
+    """
+    scan: dict[str, Any] = {
+        "media": {},
+        "sequences": set(),
+        "tracks": {},
+        "buses": {},
+        "markers": {},
+        "clips": {},
+        "transitions": {},
+        "retired": set(),
+        "clocks": {},
+        "worlds": {},
+        "legacy_anchors": {},
+    }
+    if not doc_text.strip():
+        return scan
+    view, _refused = _read_document_lenient(doc_text, str(folder) if folder is not None else None)
+    scan["media"] = {str(m["id"]): str(m.get("path", "")) for m in view.get("media") or []}
+    scan["retired"] = {str(r) for r in view.get("retired") or []}
+    for seq in view.get("sequences") or []:
+        sid = str(seq["id"])
+        scan["sequences"].add(sid)
+        tracks = scan["tracks"].setdefault(sid, set())
+        scan["buses"].setdefault(sid, set())
+        scan["markers"].setdefault(sid, set())
+        clips = scan["clips"].setdefault(sid, {})
+        transitions = scan["transitions"].setdefault(sid, set())
+        scan["worlds"][sid] = seq.get("world") or None
+        if seq.get("legacyAnchor"):
+            scan["legacy_anchors"][sid] = seq["legacyAnchor"]
+        for track in seq.get("tracks") or []:
+            tid = str(track["id"])
+            tracks.add(tid)
+            transitions.update(str(t["id"]) for t in track.get("transitions") or [])
+            for clip in track.get("clips") or []:
+                names = list(clip.get("props") or {})
+                names += [name for name in clip.get("written") or {} if name not in names]
+                clips[str(clip["id"])] = {
+                    "gen": str(clip.get("fx") or "") if clip.get("kind") == "generator" else "",
+                    "track": tid,
+                    "at": int(clip["startFrame"]),
+                    "dur": int(clip["durationFrames"]),
+                    "fx_ids": [f"{fx['fx']}@{fx['version']}" for fx in clip.get("effects") or []],
+                    "masks": set(),
+                    "enabled": bool(clip.get("enabled", True)),
+                    "parent": clip.get("parent") or None,
+                    "props": names,
+                    "role": str(clip.get("role") or "foreground"),
+                }
+    cur_seq: str | None = None
+    cur_clip: str | None = None
+    for words in view.get("lines") or []:
+        bare = [said for key, said in words if key is None]
+        if bare[:1] == ["sequence"] and len(bare) > 1 and bare[1] in scan["sequences"]:
+            cur_seq = bare[1]
+            cur_clip = None
+            scan["clocks"].setdefault(
+                bare[1], [(key, said) for key, said in words if key not in (None, "name") and said is not None]
+            )
+        elif cur_seq is not None and bare[:1] == ["bus"] and len(bare) > 1:
+            scan["buses"].setdefault(cur_seq, set()).add(str(bare[1]))
+            cur_clip = None
+        elif cur_seq is not None and bare[:1] == ["marker"] and len(bare) > 1:
+            scan["markers"].setdefault(cur_seq, set()).add(str(bare[1]))
+            cur_clip = None
+        elif cur_seq is not None and bare[:1] == ["clip"] and len(bare) > 1:
+            cur_clip = str(bare[1])
+        elif cur_seq is not None and cur_clip is not None and bare[:1] == ["mask"] and len(bare) > 1:
+            cinfo = scan["clips"].get(cur_seq, {}).get(cur_clip)
+            if cinfo is not None:
+                cinfo["masks"].add(str(bare[1]))
+    return scan
+
+
+class Project:
+    """Top-level Kerf project compiling Python code into canonical `.kerf` IR."""
+
+    def __init__(
+        self,
+        name: str = "project",
+        *,
+        dir: str | Path | None = None,
+        rate: int | float = 30,
+        size: tuple[int, int] = (1280, 720),
+        audio_hz: int = 48000,
+    ) -> None:
+        self.name = name
+        default_dir = os.environ.get("KERF_PROJECT_DIR") or "."
+        self.dir = Path(dir if dir is not None else default_dir).resolve()
+        self.rate = rate
+        self.size = size
+        self.audio_hz = audio_hz
+        self._media: list[str] = []
+        self._media_specs: list[tuple[str, str]] = []
+        self._media_paths: dict[str, str] = {}
+        self._sequences: dict[str, Sequence] = {}
+        self._seq_order: list[str] = []
+        self._auto_idx: int = 0
+        self._used_ids: set[str] = set()
+
+    def _claim_id(self, cid: str) -> str:
+        self._used_ids.add(cid)
+        return cid
+
+    def _next_id(self, prefix: str) -> str:
+        while True:
+            self._auto_idx += 1
+            cand = f"{prefix}_{self._auto_idx}"
+            if cand not in self._used_ids:
+                self._used_ids.add(cand)
+                return cand
+
+    def media(
+        self,
+        id: str,
+        path: str | Path,
+        *,
+        rate: int | float | None = None,
+        dur: str | int | float = "10s",
+        video: tuple[int, int] | None = None,
+        audio: str | None = None,
+    ) -> str:
+        """Declare a media asset line in the project."""
+        r = self.rate if rate is None else rate
+        tail = f"path={_quote(str(path))} rate={_fmt_num(r)} dur={_fmt_time(dur, float(r))}"
+        if video is not None:
+            tail += f" video={video[0]}x{video[1]}"
+        if audio is not None:
+            tail += f" audio={audio}"
+        self._media.append(f"media {id} {tail}")
+        self._media_specs.append((id, tail))
+        self._media_paths[id] = str(path)
+        return id
+
+    def sequence(
+        self,
+        id: str = "main",
+        *,
+        rate: int | float | None = None,
+        size: tuple[int, int] | None = None,
+        audio_hz: int | None = None,
+        name: str | None = None,
+        metres: float | None = None,
+        color: str | None = None,
+        start: str | None = None,
+    ) -> Sequence:
+        if id not in self._sequences:
+            self._sequences[id] = Sequence(
+                self,
+                id=id,
+                rate=self.rate if rate is None else rate,
+                size=self.size if size is None else size,
+                audio_hz=self.audio_hz if audio_hz is None else audio_hz,
+                name=name,
+                metres=metres,
+                color=color,
+                start=start,
+            )
+            self._seq_order.append(id)
+        return self._sequences[id]
+
+    def to_kerf(self) -> str:
+        """Compile this project to canonical `kerf 1` declarative text."""
+        lines = ["kerf 1", f"project name={_quote(self.name)}"]
+        if self._media:
+            lines.append("")
+            lines.extend(self._media)
+        for sid in self._seq_order:
+            lines.append("")
+            lines.extend(self._sequences[sid]._emit_lines())
+        return "\n".join(lines) + "\n"
+
+    def to_edit_script(
+        self,
+        existing_doc: str | Path | None = None,
+        *,
+        replace_clips: bool = True,
+        exact: bool | Iterable[str] = False,
+        delete_clips: Iterable[str] = (),
+        disable_clips: Iterable[str] = (),
+        folder: str | Path | None = None,
+    ) -> str:
+        """Compile this project into a non-destructive `.kerf` edit script.
+
+        When `existing_doc` is supplied (as document text or a `.kerf` file path),
+        already-present media, sequences, and tracks are preserved without interfering
+        with untouched tracks/clips, and matching clip IDs are replaced cleanly when
+        `replace_clips=True`. A clip's `enabled` state always follows this project: a live clip
+        is turned off or back on to match.
+
+        A sequence whose `world` is set writes it (`world set`, or `world remove` for None)
+        where the document's differs; one left `UNSAID` keeps the document's.
+
+        `exact=True` makes each clip this project places match it exactly: parameters the live
+        clip sets but this project does not are reset to their defaults, and a parent this project
+        does not give is let go. Given parameter names instead of `True`, only those are reset.
+        `delete_clips` lists live clip ids to delete (a deleted id is retired for good) and
+        `disable_clips` live clip ids to switch off; ids that are not live, or that this project
+        places, are skipped.
+
+        A document that is there is read by the engine (the `kerf` binary), with the looks of
+        its project's `folder`: its file's own, or the one given beside a document's text.
+        """
+        if isinstance(existing_doc, Path):
+            doc_text = existing_doc.read_text(encoding="utf-8") if existing_doc.is_file() else ""
+            folder = existing_doc.parent if folder is None else folder
+        elif isinstance(existing_doc, str):
+            doc_text = existing_doc
+        else:
+            doc_text = ""
+        existing = _scan_kerf_ids(doc_text, folder)
+        retired_ids: set[str] = existing["retired"]
+        lines: list[str] = []
+
+        for mid, tail in self._media_specs:
+            if mid in existing["media"]:
+                if existing["media"][mid] != self._media_paths[mid]:
+                    lines.append(f"media replace {mid} {tail}")
+            else:
+                if mid in retired_ids:
+                    raise ValueError(f"media id `{mid}` is permanently retired in existing project.kerf")
+                lines.append(f"media add {mid} {tail}")
+
+        for sid in self._seq_order:
+            seq = self._sequences[sid]
+            w, h = seq.size
+            if sid not in existing["sequences"]:
+                if sid in retired_ids:
+                    raise ValueError(f"sequence id `{sid}` is permanently retired in existing project.kerf")
+                shdr = f"sequence add {sid}"
+                if seq.name:
+                    shdr += f" name={_quote(seq.name)}"
+                shdr += f" rate={_fmt_num(seq.rate)} size={w}x{h} audio={seq.audio_hz}"
+                if seq.start:
+                    shdr += f" start={seq.start}"
+                if seq.color:
+                    shdr += f" color={seq.color}"
+                if seq.metres is not None:
+                    shdr += f" metres={_fmt_num(seq.metres)}"
+                lines.append(shdr)
+            elif seq.metres is not None or seq.color is not None or seq.start is not None:
+                sset = f"sequence set {sid}"
+                if seq.start:
+                    sset += f" start={seq.start}"
+                if seq.color:
+                    sset += f" color={seq.color}"
+                if seq.metres is not None:
+                    sset += f" metres={_fmt_num(seq.metres)}"
+                lines.append(sset)
+            lines.append(f"use {sid}")
+
+            known_tracks: set[str] = existing["tracks"].get(sid, set())
+            known_buses: set[str] = existing["buses"].get(sid, set())
+            known_markers: set[str] = existing["markers"].get(sid, set())
+            known_clips: dict[str, dict[str, Any]] = existing["clips"].get(sid, {})
+            known_transitions: set[str] = existing["transitions"].get(sid, set())
+
+            rate_f = float(seq.rate)
+            for b in seq._buses:
+                bid = b["id"]
+                if bid in known_buses:
+                    bparts: list[str] = []
+                    if b.get("name"):
+                        bparts.append(f"name={_quote(b['name'])}")
+                    if b.get("to"):
+                        bparts.append(f"to={b['to']}")
+                    for k, v in b.get("params", {}).items():
+                        if v is not None:
+                            bparts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
+                    if bparts:
+                        lines.append(f"bus set {bid} " + " ".join(bparts))
+                else:
+                    bl = f"bus add {bid}"
+                    if b.get("name"):
+                        bl += f" name={_quote(b['name'])}"
+                    if b.get("to"):
+                        bl += f" to={b['to']}"
+                    for k, v in b.get("params", {}).items():
+                        if v is not None:
+                            bl += f" {k}={_fmt_value(v, rate_f, key=k)}"
+                    lines.append(bl)
+
+            locked_tracks: list[str] = []
+            for tid in seq._track_order:
+                tr = seq._tracks[tid]
+                if tid not in known_tracks:
+                    if tid in retired_ids:
+                        raise ValueError(f"track id `{tid}` is permanently retired in existing project.kerf")
+                    tl = f"track add {tr.id} {tr.kind}"
+                    if tr.name:
+                        tl += f" name={_quote(tr.name)}"
+                    lines.append(tl)
+                tset_parts: list[str] = []
+                if not tr.enabled:
+                    tset_parts.append("enabled=false")
+                if tr.muted:
+                    tset_parts.append("muted=true")
+                if tr.bus:
+                    tset_parts.append(f"bus={tr.bus}")
+                if tr.role:
+                    tset_parts.append(f"role={tr.role}")
+                if tset_parts:
+                    lines.append(f"track set {tr.id} " + " ".join(tset_parts))
+                if tr.locked:
+                    locked_tracks.append(tr.id)
+
+            parent_links: list[tuple[str, str]] = []
+            # What this project asks of each live clip, in frames of the clock its document
+            # gives the sequence, which is how the engine's view counts where the clip is.
+            asked = [
+                clip
+                for tid in seq._track_order
+                for clip in seq._tracks[tid].clips
+                if replace_clips and clip.id in known_clips
+            ]
+            frames = dict(
+                zip(
+                    (clip.id for clip in asked),
+                    _frames_on_clock(existing["clocks"].get(sid, []), [(c.at, c.dur) for c in asked], folder),
+                )
+            )
+            for tid in seq._track_order:
+                for clip in seq._tracks[tid].clips:
+                    live = known_clips.get(clip.id) if replace_clips else None
+                    if live is not None:
+                        # In-place Lens reconciliation: Kerf permanently retires deleted IDs,
+                        # so live clips update via `move`/`trim`/`set`/`fx set|add` without reuse.
+                        cur_at, cur_dur = live["at"], live["dur"]
+                        tgt_at, tgt_dur = frames[clip.id]
+                        if live["track"] != clip.track or (tgt_at is not None and cur_at != tgt_at):
+                            lines.append(f"move {clip.id} on={clip.track} at={clip.at}")
+                        if tgt_dur is not None and tgt_at is not None and cur_dur != tgt_dur:
+                            lines.append(f"trim {clip.id} out to={tgt_at + tgt_dur}f")
+                        set_parts: list[str] = []
+                        if clip.name:
+                            set_parts.append(f"name={_quote(clip.name)}")
+                        if bool(live.get("enabled", True)) != clip.enabled:
+                            set_parts.append(f"enabled={'true' if clip.enabled else 'false'}")
+                        if clip.role is not None and live.get("role", "foreground") != clip.role:
+                            set_parts.append(f"role={clip.role}")
+                        for k, v in clip.props.items():
+                            if v is not None:
+                                set_parts.append(f"{k}={_fmt_value(v, rate_f, key=k)}")
+                        if exact:
+                            kept = {k for k, v in clip.props.items() if v is not None}
+                            eligible = None if exact is True else set(exact)
+                            stale = [
+                                k
+                                for k in live.get("props", [])
+                                if k not in kept and (eligible is None or k in eligible)
+                            ]
+                            if stale:
+                                set_parts.append("reset=" + ",".join(stale))
+                            if live.get("parent") and not clip.parent:
+                                set_parts.append('parent=""')
+                        if set_parts:
+                            lines.append(f"set {clip.id} " + " ".join(set_parts))
+                        live_fx: list[str] = list(live["fx_ids"])
+                        used_slots: set[int] = set()
+                        for fx_id, fx_params in clip.effects:
+                            fx_base = fx_id.split("@", 1)[0]
+                            matched_idx: int | None = None
+                            for idx, existing_fx in enumerate(live_fx, start=1):
+                                if idx in used_slots:
+                                    continue
+                                if existing_fx == fx_id or existing_fx.split("@", 1)[0] == fx_base:
+                                    matched_idx = idx
+                                    used_slots.add(idx)
+                                    break
+                            fkv = " ".join(
+                                f"{k}={_fmt_value(v, rate_f, key=k)}"
+                                for k, v in fx_params.items()
+                                if v is not None
+                            )
+                            if matched_idx is not None:
+                                reset_str = ""
+                                if fx_base == "kernel.fx":
+                                    all_kfx = (
+                                        "op", "stdlib", "code", "aux",
+                                        "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7",
+                                        "c0", "c1", "mix",
+                                    )
+                                    to_reset = [
+                                        k for k in all_kfx
+                                        if k not in fx_params or fx_params[k] is None
+                                    ]
+                                    if to_reset:
+                                        reset_str = "reset=" + ",".join(to_reset)
+                                parts = " ".join(p for p in (reset_str, fkv) if p)
+                                if parts:
+                                    lines.append(f"fx {clip.id} set {matched_idx} {parts}")
+                            elif fkv:
+                                lines.append(f"fx {clip.id} add {fx_id} {fkv}")
+                            else:
+                                lines.append(f"fx {clip.id} add {fx_id}")
+                        if clip.speed_val is not None:
+                            lines.append(f"speed {clip.id} {_fmt_speed(clip.speed_val, rate_f)}")
+                        live_masks: set[str] = set(live.get("masks") or ())
+                        for mname, mspec in clip.masks:
+                            mparts = [f"{mspec['_outline_key']}={mspec['_outline_val']}"]
+                            for mk in ("closed", "mode", "inverted", "feather", "opacity", "expansion"):
+                                if mk in mspec and mspec[mk] is not None:
+                                    mparts.append(f"{mk}={_fmt_value(mspec[mk], rate_f, key=mk)}")
+                            mverb = "set" if mname in live_masks else "add"
+                            lines.append(f"mask {clip.id} {mverb} {mname} " + " ".join(mparts))
+                    else:
+                        if clip.id in retired_ids:
+                            raise ValueError(
+                                f"clip id `{clip.id}` is permanently retired in existing project.kerf; pick a fresh id"
+                            )
+                        cl = (
+                            f"overwrite {clip.content} at={clip.at} dur={clip.dur} "
+                            f"on={clip.track} as={clip.id}"
+                        )
+                        if clip.name:
+                            cl += f" name={_quote(clip.name)}"
+                        lines.append(cl)
+                        if clip.speed_val is not None:
+                            lines.append(f"speed {clip.id} {_fmt_speed(clip.speed_val, rate_f)}")
+                        # `overwrite` cannot place a clip switched off; a `set` right after does.
+                        kv = " ".join(
+                            ([] if clip.enabled else ["enabled=false"])
+                            + ([f"role={clip.role}"] if _role_written(clip) is not None else [])
+                            + [
+                                f"{k}={_fmt_value(v, rate_f, key=k)}"
+                                for k, v in clip.props.items()
+                                if v is not None
+                            ]
+                        )
+                        if kv:
+                            lines.append(f"set {clip.id} {kv}")
+                        for mname, mspec in clip.masks:
+                            mparts = [f"{mspec['_outline_key']}={mspec['_outline_val']}"]
+                            for mk in ("closed", "mode", "inverted", "feather", "opacity", "expansion"):
+                                if mk in mspec and mspec[mk] is not None:
+                                    mparts.append(f"{mk}={_fmt_value(mspec[mk], rate_f, key=mk)}")
+                            lines.append(f"mask {clip.id} add {mname} " + " ".join(mparts))
+                        for fx_id, fx_params in clip.effects:
+                            if fx_params:
+                                fkv = " ".join(
+                                    f"{k}={_fmt_value(v, rate_f, key=k)}"
+                                    for k, v in fx_params.items()
+                                    if v is not None
+                                )
+                                lines.append(f"fx {clip.id} add {fx_id} {fkv}")
+                            else:
+                                lines.append(f"fx {clip.id} add {fx_id}")
+                    if clip.parent:
+                        parent_links.append((clip.id, clip.parent))
+
+            for cid, parent_id in parent_links:
+                lines.append(f"set {cid} parent={parent_id}")
+            for ids, gid in seq._links:
+                ll = "link " + " ".join(ids)
+                if gid:
+                    ll += f" as={gid}"
+                lines.append(ll)
+            for ids, target in seq._attaches:
+                lines.append("attach " + " ".join(ids) + f" to={target}")
+
+            placed = {clip.id for tid in seq._track_order for clip in seq._tracks[tid].clips}
+            for cid in disable_clips:
+                if cid in known_clips and cid not in placed and known_clips[cid].get("enabled", True):
+                    lines.append(f"set {cid} enabled=false")
+            for cid in delete_clips:
+                if cid in known_clips and cid not in placed:
+                    lines.append(f"delete {cid}")
+
+            if seq.world is not UNSAID:
+                # A document whose world is still kept in an anchor clip says none itself: the
+                # world it reads as is written, whatever it is.
+                live_world = existing["worlds"].get(sid)
+                legacy = sid in existing["legacy_anchors"]
+                ours = world_lines(seq.world if isinstance(seq.world, dict) else None, 1)
+                if ours and (legacy or ours != world_lines(live_world, 1)):
+                    lines.append("world set" + ours[0].strip()[len("world"):])
+                    lines.extend(line[2:] for line in ours[1:])
+                elif not ours and (legacy or live_world):
+                    lines.append("world remove")
+
+            for tr_id, _owner, a, b, fx, dur, align, params in seq._transitions:
+                pkv = " ".join(
+                    f"{k}={_fmt_value(v, rate_f, key=k)}" for k, v in params.items() if v is not None
+                )
+                if replace_clips and tr_id in known_transitions:
+                    tl = f"transition set {tr_id} dur={dur} align={align}"
+                    if fx.split("@", 1)[0] == "kernel.transition":
+                        all_ktr = (
+                            "stdlib", "code",
+                            "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7",
+                            "c0", "c1",
+                        )
+                        to_reset = [
+                            k for k in all_ktr
+                            if k not in params or params[k] is None
+                        ]
+                        if to_reset:
+                            tl += " reset=" + ",".join(to_reset)
+                else:
+                    if tr_id in retired_ids:
+                        raise ValueError(
+                            f"transition id `{tr_id}` is permanently retired in existing project.kerf; pick a fresh id"
+                        )
+                    tl = f"transition add from={a} to={b} fx={fx} dur={dur} align={align} as={tr_id}"
+                if pkv:
+                    tl += " " + pkv
+                lines.append(tl)
+
+            for mk in seq._markers:
+                mk_id = mk["id"]
+                if mk_id in known_markers:
+                    ml = f"marker set {mk_id} at={mk['at']}"
+                else:
+                    ml = f"marker add at={mk['at']}"
+                if mk.get("dur"):
+                    ml += f" dur={mk['dur']}"
+                if mk.get("name"):
+                    ml += f" name={_quote(mk['name'])}"
+                if mk.get("color"):
+                    ml += f" color={mk['color']}"
+                if mk.get("note"):
+                    ml += f" note={_quote(mk['note'])}"
+                if mk_id not in known_markers:
+                    ml += f" as={mk_id}"
+                lines.append(ml)
+
+            for tid in locked_tracks:
+                lines.append(f"track set {tid} locked=true")
+
+        return "\n".join(lines) + ("\n" if lines else "")
+
+    def save(self, path: str | Path | None = None) -> Path:
+        """Write `project.kerf` to disk.
+
+        The file is written whatever it says. Where a `kerf` is found to read it, what the
+        engine does not take of it (a property a clip does not have, a value out of range) is
+        said in a warning: it would not render as written.
+        """
+        target = Path(path) if path is not None else (self.dir / "project.kerf")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        text = self.to_kerf()
+        target.write_text(text, encoding="utf-8")
+        try:
+            _read_document(text, str(target.parent))
+        except DocumentError as refused:
+            warnings.warn(f"{target} is written, and the engine does not take it: {refused}", stacklevel=2)
+        except (FileNotFoundError, EngineUnavailable, OSError):
+            pass
+        return target
+
+    def _run_kerf(
+        self,
+        args: list[str],
+        *,
+        input_text: str | None = None,
+        kerf_bin: str | Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        kerf = _spoken_for(kerf_bin) if kerf_bin is not None else _find_kerf_bin()
+        return _kerf_ran(kerf, args, input_text=input_text)
+
+    def stage_proposal(
+        self,
+        path: str | Path | None = None,
+        *,
+        author: str = "python-sdk",
+        revise: str | None = None,
+        dry_run: bool = False,
+        replace_clips: bool = True,
+        fallback_direct: bool = False,
+        kerfd: str | Path | None = None,
+        exact: bool | Iterable[str] = False,
+        delete_clips: Iterable[str] = (),
+        disable_clips: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """Stage Python-authored edits as a reviewable `kerfd` proposal without clobbering untouched tracks.
+
+        Compiles this `Project` into canonical `.kerf` edit operations relative to the existing
+        `project.kerf` and pipes them to `kerf edit --script - --propose`. If `fallback_direct=True`
+        and `kerfd` cannot be reached, applies the same non-destructive edit script directly.
+        `exact`, `delete_clips` and `disable_clips` are passed to `to_edit_script`.
+        """
+        target = Path(path) if path is not None else (self.dir / "project.kerf")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not target.is_file():
+            target.write_text(
+                f"kerf 1\nproject name={_quote(self.name)}\n", encoding="utf-8"
+            )
+        existing_doc = target.read_text(encoding="utf-8")
+        script = self.to_edit_script(
+            existing_doc=existing_doc,
+            folder=target.parent,
+            replace_clips=replace_clips,
+            exact=exact,
+            delete_clips=delete_clips,
+            disable_clips=disable_clips,
+        )
+        if not script.strip():
+            return {"ok": True, "mode": "noop", "ops": 0, "diff": ""}
+
+        cmd: list[str] = []
+        kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
+        if kerfd_bin:
+            cmd.extend(["--kerfd", kerfd_bin])
+        cmd.extend(["edit", str(target), "--script", "-", "--propose", "--author", author])
+        if revise:
+            cmd.extend(["--revise", revise])
+        if dry_run:
+            cmd.append("--dry-run")
+
+        try:
+            res = self._run_kerf(cmd, input_text=script)
+            return json.loads(res.stdout)
+        except KerfError as err:
+            # Only where `kerfd` itself could not be started or reached, which its code says:
+            # a refusal of the script, of an id or of a project that has moved on is raised.
+            if not (fallback_direct and err.engine_unreachable):
+                raise
+            direct_cmd = ["edit", str(target), "--script", "-"]
+            if dry_run:
+                direct_cmd.append("--dry-run")
+            res = self._run_kerf(direct_cmd, input_text=script)
+            return json.loads(res.stdout)
+
+    def check(self, path: str | Path | None = None, *, fix: bool = False) -> dict[str, Any]:
+        doc = self.save(path)
+        cmd = ["check", str(doc)]
+        if fix:
+            cmd.append("--fix")
+        res = self._run_kerf(cmd)
+        return json.loads(res.stdout)
+
+    def look(
+        self,
+        query: dict[str, Any] | None = None,
+        *,
+        from_: str | None = None,
+        pass_: str | None = None,
+        include_images: bool = False,
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run Kerf's built-in `look` analyzers and Rust solvers against this project's `self.dir`.
+
+        Reads the live project state owned by `kerfd`: call `save()` to seed a fresh project before
+        `kerfd` starts, or pass `proposal=receipt["proposalId"]` to inspect edits staged with
+        `stage_proposal()`.
+        """
+        return look(
+            query,
+            dir=self.dir,
+            from_=from_,
+            pass_=pass_,
+            include_images=include_images,
+            kerfd=kerfd,
+            kerf_bin=kerf_bin,
+            **kwargs,
+        )
+
+    def _tool(
+        self,
+        command: str,
+        arguments: dict[str, Any],
+        *,
+        include_images: bool = False,
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """`kerf <command> -` on `self.dir`, given `arguments` as JSON: an agent tool's answer."""
+        cmd: list[str] = ["--dir", str(self.dir)]
+        kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
+        if kerfd_bin:
+            cmd.extend(["--kerfd", kerfd_bin])
+        cmd.extend([command, "-"])
+        if include_images:
+            cmd.append("--images")
+        res = self._run_kerf(cmd, input_text=json.dumps(arguments), kerf_bin=kerf_bin)
+        return json.loads(res.stdout)
+
+    def observe(
+        self,
+        op: str = "state",
+        *,
+        from_: str | None = None,
+        pass_: str | None = None,
+        include_images: bool = False,
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+        **query: Any,
+    ) -> dict[str, Any]:
+        """Read the project in `self.dir` as an agent's `observe` tool reads it (`kerf observe`):
+        `op` `state` (its revision, sequences, pending proposals, clips on screen `at` positions,
+        and the slices `include` asks for), `frame`, `measure` or `catalog`, with the rest of
+        that op's arguments as keywords. Where an agent's script runs, it reads as that agent.
+
+        This is what kerfd holds, not the file: read `revision` here and pass it to `submit()`.
+        """
+        payload: dict[str, Any] = {"op": op, **{k: v for k, v in query.items() if v is not None}}
+        if from_ is not None:
+            payload["from"] = from_
+        if pass_ is not None:
+            payload["pass"] = pass_
+        return self._tool(
+            "observe",
+            payload,
+            include_images=include_images,
+            kerfd=kerfd,
+            kerf_bin=kerf_bin,
+        )
+
+    def submit(
+        self,
+        ops: Iterable[dict[str, Any]] = (),
+        *,
+        mode: str = "stage",
+        base_revision: int | None = None,
+        proposal: str | None = None,
+        attachments: Iterable[dict[str, Any]] = (),
+        scopes: Iterable[str] = (),
+        compile_project: bool = True,
+        replace_clips: bool = True,
+        exact: bool | Iterable[str] = False,
+        delete_clips: Iterable[str] = (),
+        disable_clips: Iterable[str] = (),
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Commit this script's work as ONE transaction (`kerf tx`): one `TransactionEnvelope`
+        of the agent's `tx` tool, so all of it is one proposal, accepted, rejected and undone
+        as one.
+
+        `mode` is `stage` (a new proposal, the default) or `apply`; or, of the open `proposal`,
+        `revise` (it is replaced by what this sends, written on the project), `extend` (this is
+        added after what it does), `forward`, `accept`, `reject`, `undo` or `redo`.
+
+        Where `mode` writes (`stage`, `apply`, `revise`, `extend`), its operations are, in
+        order: this project compiled into one `script` op of `to_edit_script()` (with
+        `replace_clips`, `exact`, `delete_clips` and `disable_clips`), then `ops`, each a `tx`
+        op as `observe(op="catalog", help="tx")` lists them. The project is compiled against
+        the document the transaction is written on: for `extend`, the proposal's, so what the
+        proposal already does is not done twice; otherwise the project's. It is left out with
+        `compile_project=False`, or where it changes nothing. The other modes take no
+        operations: nothing is compiled for them, and `ops` or `attachments` given to them are
+        sent, and refused.
+
+        `attachments` are files written on accept, each `{"path": <project-relative place>}`
+        with exactly one of `sha256` (a blob `solve` kept, in its `casArtifacts`), `from` (a
+        project file to copy) or `base64` (the bytes). `base_revision` is the revision it is
+        written on, read with `observe()` when not given; a project that moved on since refuses
+        it (`REVISION_CONFLICT`).
+
+        Where an agent's script runs, the transaction is that agent's: staged as its proposal
+        and decided only as the agent's own `tx` would decide it. Returns `tx`'s answer.
+        """
+        writes = mode in ("stage", "apply", "revise", "extend")
+        compiles = compile_project and writes
+        state: dict[str, Any] | None = None
+        if base_revision is None or compiles:
+            # `extend` lowers its ops on the proposal's document, the others on the project's.
+            on = proposal if mode == "extend" else None
+            state = self.observe(
+                "state",
+                include=["document"] if compiles else None,
+                proposal=on,
+                kerfd=kerfd,
+                kerf_bin=kerf_bin,
+            )
+        if base_revision is None:
+            assert state is not None
+            base_revision = int(state["revision"])
+        all_ops: list[dict[str, Any]] = []
+        if compiles:
+            assert state is not None
+            script = self.to_edit_script(
+                existing_doc=str(state.get("document", "")),
+                folder=self.dir,
+                replace_clips=replace_clips,
+                exact=exact,
+                delete_clips=delete_clips,
+                disable_clips=disable_clips,
+            )
+            if script.strip():
+                all_ops.append({"op": "script", "script": script})
+        all_ops.extend(dict(op) for op in ops)
+        envelope: dict[str, Any] = {"baseRevision": base_revision, "mode": mode}
+        if all_ops:
+            envelope["ops"] = all_ops
+        if proposal is not None:
+            envelope["proposal"] = proposal
+        attached = [dict(file) for file in attachments]
+        if attached:
+            envelope["attachments"] = attached
+        verify = list(scopes)
+        if verify:
+            envelope["verify"] = {"scopes": verify}
+        return self._tool("tx", envelope, kerfd=kerfd, kerf_bin=kerf_bin)
+
+    def _doc_path(self, path: str | Path | None = None) -> Path:
+        """Return the project document to read/render: write in-memory state when authored, else keep existing `project.kerf` intact."""
+        target = Path(path) if path is not None else (self.dir / "project.kerf")
+        if not self._sequences and not self._media and target.is_file():
+            return target
+        return self.save(path)
+
+    def inspect(
+        self,
+        *,
+        at: str | int | float = "0f",
+        sequence: str | None = None,
+        path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        doc = self._doc_path(path)
+        cmd = ["inspect", str(doc), "--at", _fmt_time(at, float(self.rate))]
+        if sequence:
+            cmd.extend(["--sequence", sequence])
+        res = self._run_kerf(cmd)
+        return json.loads(res.stdout)
+
+    def frame(
+        self,
+        out: str | Path,
+        *,
+        at: str | int | float = "0f",
+        sequence: str | None = None,
+        pass_kind: str | None = None,
+        matte: str | None = None,
+        captions: bool = False,
+        gpu: bool = False,
+        frames: int | None = None,
+        sheet: int | None = None,
+        scale: float | None = None,
+        path: str | Path | None = None,
+    ) -> Path:
+        doc = self._doc_path(path)
+        out_p = Path(out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        cmd = ["frame", str(doc), "--at", _fmt_time(at, float(self.rate)), "--out", str(out_p)]
+        if sequence:
+            cmd.extend(["--sequence", sequence])
+        if pass_kind:
+            cmd.extend(["--pass", pass_kind])
+        if matte:
+            cmd.extend(["--matte", matte])
+        if captions:
+            cmd.append("--captions")
+        if gpu:
+            cmd.append("--gpu")
+        if frames is not None:
+            cmd.extend(["--frames", str(int(frames))])
+        if sheet is not None:
+            cmd.extend(["--sheet", str(int(sheet))])
+        if scale is not None:
+            cmd.extend(["--scale", _fmt_num(scale)])
+        self._run_kerf(cmd)
+        return out_p
+
+    def render(
+        self,
+        out: str | Path,
+        *,
+        sequence: str | None = None,
+        pass_kind: str | None = None,
+        matte: str | None = None,
+        preset: str | None = None,
+        draft: bool = False,
+        no_sound: bool = False,
+        no_cache: bool = False,
+        path: str | Path | None = None,
+    ) -> Path:
+        doc = self._doc_path(path)
+        out_p = Path(out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        cmd = ["render", str(doc), "--out", str(out_p)]
+        if sequence:
+            cmd.extend(["--sequence", sequence])
+        if pass_kind:
+            cmd.extend(["--pass", pass_kind])
+        if matte:
+            cmd.extend(["--matte", matte])
+        if preset is not None:
+            cmd.extend(["--preset", preset])
+        if draft:
+            cmd.append("--draft")
+        if no_sound:
+            cmd.append("--no-sound")
+        if no_cache:
+            cmd.append("--no-cache")
+        self._run_kerf(cmd)
+        return out_p
+
+    def export_bundle(
+        self,
+        out_path: str | Path,
+        *,
+        sequence: str | None = None,
+        size: tuple[int, int] | str | None = None,
+        fps: int | float | None = None,
+        frames: int | None = None,
+        at: str | int | float | None = None,
+        still: bool = False,
+        passes: str | list[str] | tuple[str, ...] | None = None,
+        include_bg: bool = True,
+        clean_plate: bool = False,
+        projected: str | Path | None = None,
+        trust: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+        path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Export a Kerf Pass Bundle (`.kpb`) via `kerf bundle` and return the parsed `KpbReport` JSON."""
+        doc = self._doc_path(path)
+        out_p = Path(out_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        cmd = ["bundle", str(doc), "--out", str(out_p)]
+        if sequence:
+            cmd.extend(["--sequence", str(sequence)])
+        if size is not None:
+            if isinstance(size, str):
+                cmd.extend(["--size", size])
+            else:
+                cmd.extend(["--size", f"{int(size[0])}x{int(size[1])}"])
+        if fps is not None:
+            if isinstance(fps, bool):
+                raise ValueError(f"fps must be >= 1, got {fps!r}")
+            fps_val = float(fps)
+            if not math.isfinite(fps_val) or fps_val < 1.0:
+                raise ValueError(f"fps must be >= 1, got {fps!r}")
+            cmd.extend(["--fps", str(round(fps_val))])
+        if frames is not None:
+            cmd.extend(["--frames", str(int(frames))])
+        if at is not None:
+            cmd.extend(["--at", _fmt_time(at, float(self.rate))])
+        if still:
+            cmd.append("--still")
+        if passes is not None:
+            if isinstance(passes, str):
+                passes_csv = passes.strip()
+            else:
+                passes_csv = ",".join(str(p).strip() for p in passes if str(p).strip())
+            if passes_csv:
+                cmd.extend(["--passes", passes_csv])
+        cmd.append("--include-bg=true" if include_bg else "--include-bg=false")
+        if clean_plate:
+            cmd.append("--clean-plate")
+        if projected is not None:
+            cmd.extend(["--projected", str(projected)])
+        if trust is not None:
+            cmd.extend(["--trust", str(trust)])
+        res = self._run_kerf(cmd, kerf_bin=kerf_bin)
+        return json.loads(res.stdout)
+
+    def export_kpb2(
+        self,
+        out_path: str | Path,
+        *,
+        sequence: str | None = None,
+        frames: str | None = None,
+        scale: float | None = None,
+        policy: str | None = None,
+        holdout: str | bool | None = None,
+        refs: Iterable[str] = (),
+        metres_per_frame_height: float | None = None,
+        cpu: bool = False,
+        kerf_bin: str | Path | None = None,
+        path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Pack this project into a Posterior v2 (`.kpb2`) packet file (`kerf posterior pack`)."""
+        from . import posterior as _posterior
+
+        doc = self._doc_path(path)
+        return _posterior.pack(
+            doc,
+            out_path,
+            sequence=sequence,
+            frames=frames,
+            scale=scale,
+            policy=policy,
+            holdout=holdout,
+            refs=refs,
+            metres_per_frame_height=metres_per_frame_height,
+            cpu=cpu,
+            kerf_bin=kerf_bin,
+        )
+
+    def save_preset(
+        self,
+        out_path: str | Path,
+        *,
+        sequence: str | None = None,
+        name: str | None = None,
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+    ) -> Path:
+        """Save the accepted sequence in `self.dir` to a portable `.kerfpreset` file (`kerf preset save`)."""
+        out_p = Path(out_path)
+        resolved = out_p if out_p.is_absolute() else (self.dir / out_p)
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        cmd: list[str] = ["--dir", str(self.dir)]
+        kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
+        if kerfd_bin:
+            cmd.extend(["--kerfd", kerfd_bin])
+        cmd.extend(["preset", "save", str(out_p)])
+        if sequence is not None:
+            cmd.extend(["--sequence", str(sequence)])
+        if name is not None:
+            cmd.extend(["--name", str(name)])
+        self._run_kerf(cmd, kerf_bin=kerf_bin)
+        return resolved
+
+    def apply_preset(
+        self,
+        preset: str | Path,
+        *,
+        bindings: dict[str, dict[str, Any]] | None = None,
+        texts: dict[str, str] | None = None,
+        sequence: str | None = None,
+        mode: str = "stage",
+        base_revision: int | None = None,
+        kerfd: str | Path | None = None,
+        kerf_bin: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Apply a portable `.kerfpreset` template onto `self.dir` as a single `tx` transaction."""
+        op: dict[str, Any] = {"op": "apply-preset", "preset": str(preset)}
+        if sequence is not None:
+            op["sequence"] = str(sequence)
+        if bindings:
+            op["bindings"] = dict(bindings)
+        if texts:
+            op["texts"] = {str(k): str(v) for k, v in texts.items()}
+        return self.submit(
+            [op],
+            mode=mode,
+            base_revision=base_revision,
+            compile_project=False,
+            kerfd=kerfd,
+            kerf_bin=kerf_bin,
+        )
+
+    @staticmethod
+    def register_instance(
+        bank: str,
+        clip_id: str,
+        image: str | Path | bytes | object,
+        *,
+        id_rgb: tuple[int, int, int] | None = None,
+        area_px: int = 0,
+        kerf_gen_url: str | None = None,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        """Register an instance visual crop into `kerf-gen`'s DriveBlox `InstanceMemoryBank`."""
+        if kerf_gen_url is None:
+            kerf_gen_url = os.environ.get("KERF_GEN_URL", "http://127.0.0.1:8190")
+        bank_clean = str(bank).strip()
+        if not _SAFE_BANK_RE.match(bank_clean) or bank_clean in (".", ".."):
+            raise ValueError(
+                f"invalid DriveBlox memory bank name `{bank}` (expected [A-Za-z0-9][A-Za-z0-9._-]{{0,63}})"
+            )
+        parsed = urllib.parse.urlparse(kerf_gen_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"kerf_gen_url must be an http(s):// URL, got `{kerf_gen_url}`")
+        if isinstance(image, (str, Path)):
+            raw = Path(image).read_bytes()
+        elif isinstance(image, (bytes, bytearray)):
+            raw = bytes(image)
+        else:
+            buf = io.BytesIO()
+            image.save(buf, format="PNG")  # type: ignore[attr-defined]
+            raw = buf.getvalue()
+        payload: dict[str, Any] = {
+            "clip_id": clip_id,
+            "image_b64": base64.b64encode(raw).decode("ascii"),
+            "area_px": int(area_px),
+        }
+        if id_rgb is not None:
+            payload["id_rgb"] = [int(id_rgb[0]), int(id_rgb[1]), int(id_rgb[2])]
+        body = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        target_url = f"{kerf_gen_url.rstrip('/')}/v1/memory/{urllib.parse.quote(bank_clean, safe='')}"
+        req = urllib.request.Request(target_url, data=body, headers=headers, method="POST")
+
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+                raise urllib.error.HTTPError(
+                    req.full_url, code, f"refused redirect to {newurl}", headers, fp
+                )
+
+        opener = urllib.request.OpenerDirector()
+        opener.add_handler(urllib.request.ProxyHandler({}))
+        opener.add_handler(urllib.request.HTTPHandler())
+        opener.add_handler(urllib.request.HTTPSHandler())
+        opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+        opener.add_handler(_NoRedirect())
+        try:
+            with opener.open(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            err_body = err.read().decode("utf-8", errors="replace")
+            raise RuntimeError(
+                f"POST {target_url} failed with HTTP {err.code}: {err_body}"
+            ) from err
