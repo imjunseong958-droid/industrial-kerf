@@ -921,8 +921,8 @@ fn the_app_menu_stays_inside_a_short_window_and_scrolls_when_it_cannot_fit() {
     // Over the account, from just under the window's top to just over the
     // account; under the ⋯, from the toolbar's foot to just over the
     // window's.
-    assert_eq!(app_menu_room(true, 1000.0), (4.0, 1000.0 - 4.0 - 48.0));
-    assert_eq!(app_menu_room(false, 1000.0), (38.0, 1000.0 - 38.0 - 4.0));
+    assert_eq!(app_menu_room(true, 1000.0), (4.0, 1000.0 - 4.0 - 56.0));
+    assert_eq!(app_menu_room(false, 1000.0), (46.0, 1000.0 - 46.0 - 4.0));
     // A menu that fits stands on the account, or hangs from the ⋯.
     let (_, room) = app_menu_room(true, 1000.0);
     assert_eq!(app_menu_place(true, room, 520.0), (room - 520.0, false));

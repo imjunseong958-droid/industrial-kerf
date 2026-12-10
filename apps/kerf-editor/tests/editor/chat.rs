@@ -2,7 +2,7 @@
 
 use crate::support::{apply, clip, preview, snapshot, texts, timeline_value};
 use kerf_bridge::{Focus, FocusScope};
-use kerf_editor::changes::{clip_changes, signed_frames};
+use kerf_editor::changes::{clip_changes, signed_frames, ClipChange};
 use kerf_editor::chat::{
     access_reason, card_picture_size, card_turns, change_rows, clock_time, colour_change,
     cut_frames, describe_script_line, effect_label, file_rows, finishing, join_queued,
@@ -10,9 +10,9 @@ use kerf_editor::chat::{
     permission_words, pin_order, previewing, recent_conversations, refusal, request_before,
     rim_point, say_permissions, script_seconds, script_summary, script_words, settled_age,
     settled_age_changes, settled_words, shown_frame, signed_seconds, spans, strays_note,
-    timecode_position, timecode_seconds, try_asking, work_clock, work_length, worked_headline,
-    world_rows, ProposalBook, Queued, Span, CARD_DONE, CARD_MARKS_AFTER, CARD_PICTURE_TALLEST,
-    CARD_PICTURE_WIDEST, MODE_HOLD,
+    strip_plate, timecode_position, timecode_seconds, try_asking, work_clock, work_length,
+    worked_headline, world_rows, ProposalBook, Queued, Span, CARD_DONE, CARD_MARKS_AFTER,
+    CARD_PICTURE_TALLEST, CARD_PICTURE_WIDEST, MODE_HOLD,
 };
 use kerf_editor::model::{
     timecode, ConversationSummary, Proposal, ProposalFreshness, ProposalStatus, Snapshot,
@@ -1331,5 +1331,63 @@ fn a_card_counts_every_effect_beside_its_clips_and_names_a_spaced_file_whole() {
         file_rows(diff)[0].1,
         "new 4 bytes sha256 0123456789ab",
         "what follows a quoted name is the rest of its line"
+    );
+}
+
+#[test]
+fn a_strips_plate_says_what_happens_to_its_clip() {
+    let plate = |change: ClipChange| strip_plate(&change.row(24.0));
+    let clip = || ClipChange {
+        clip: "c1".into(),
+        name: "harbour".into(),
+        old_start: 4.0,
+        old_end: 8.0,
+        new_start: 4.0,
+        new_end: 8.0,
+        ..ClipChange::default()
+    };
+    // Moved or trimmed, by how much; new or removed, that; else only that
+    // it changed, never an empty plate.
+    assert_eq!(
+        plate(ClipChange {
+            moved: true,
+            new_start: 2.5,
+            new_end: 6.5,
+            ..clip()
+        }),
+        "−36f"
+    );
+    assert_eq!(
+        plate(ClipChange {
+            trimmed: true,
+            new_end: 8.5,
+            ..clip()
+        }),
+        "+12f"
+    );
+    assert_eq!(
+        plate(ClipChange {
+            added: true,
+            ..clip()
+        }),
+        "new"
+    );
+    assert_eq!(
+        plate(ClipChange {
+            removed: true,
+            ..clip()
+        }),
+        "removed"
+    );
+    assert_eq!(
+        plate(ClipChange {
+            effects: true,
+            ..clip()
+        }),
+        "effects"
+    );
+    assert_eq!(
+        strip_plate(&("harbour".into(), String::new(), String::new())),
+        "changed"
     );
 }

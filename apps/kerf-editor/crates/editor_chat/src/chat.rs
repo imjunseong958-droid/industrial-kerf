@@ -44,8 +44,8 @@ mod working;
 
 pub use asking::{access_reason, join_queued, refusal, Queued, Refusal};
 pub use cards::{
-    previewing, settled_age, settled_age_changes, settled_words, strays_note, PREVIEW_TIP,
-    SCRIPT_TIP, VERSIONS_TIP,
+    previewing, settled_age, settled_age_changes, settled_words, strays_note, strip_plate,
+    PREVIEW_TIP, SCRIPT_TIP, VERSIONS_TIP,
 };
 pub use composer::{
     over_composer, COMPOSER_MOST, FOLDER_CHIP_MOST, OVER_COMPOSER, OVER_COMPOSER_RISE,
