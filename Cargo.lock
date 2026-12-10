@@ -3762,6 +3762,7 @@ dependencies = [
  "clap",
  "kerf-color",
  "kerf-compose",
+ "kerf-generate-api",
  "kerf-lang",
  "kerf-media",
  "kerf-model",

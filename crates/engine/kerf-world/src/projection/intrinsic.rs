@@ -23,8 +23,8 @@ use kerf_media::error::{EngineError, Result};
 
 use super::lighting::ShLightProbe;
 use super::math::{
-    camera_pullback_jacobian, cross3, dot3, linear_to_srgb_u8, luma709, norm3, sub3,
-    triangle_uv_tangents, unit3,
+    border_weight, camera_pullback_jacobian, cross3, dot3, footprint_weight, linear_to_srgb_u8,
+    luma709, norm3, sub3, triangle_uv_tangents, unit3,
 };
 use super::sheaf::{solve_sheaf_exposure, ExposureMode, OverlapSample};
 use super::vdtm::world_tangent_to_bary_deriv;
@@ -1340,10 +1340,7 @@ pub fn estimate_tangential_displacement(
                     let g2 = grad_px[0] * j_t[0][1] + grad_px[1] * j_t[1][1];
                     let gn = grad_px[0] * j_n[0] + grad_px[1] * j_n[1];
                     let g_t_can = [0, 1, 2].map(|ax| g1 * t1_can[ax] + g2 * t2_can[ax]);
-                    let border_u = u.min(1.0 - u).clamp(0.0, 0.05) / 0.05;
-                    let border_v = v.min(1.0 - v).clamp(0.0, 0.05) / 0.05;
-                    let border_w = 0.25 + 0.75 * border_u.min(border_v);
-                    let weight = (facing * facing * border_w) / (ahead * ahead + 0.05);
+                    let weight = footprint_weight(facing, border_weight(u, v), ahead);
                     if weight > 0.0
                         && weight.is_finite()
                         && g_t_can.iter().all(|v| v.is_finite())

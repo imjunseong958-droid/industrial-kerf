@@ -308,6 +308,7 @@ mod posterior_v2 {
                     seed: 7,
                     mask_tensor: Some("exposure_mask".into()),
                 },
+                observation_version: kpb2::HOLDOUT_OBSERVATION_VERSION,
             }),
             extra: Map::new(),
         };
@@ -360,6 +361,10 @@ mod posterior_v2 {
         mask_dtype: Dtype,
         mask_channels: u32,
         precision: Vec<f32>,
+        /// Three floats a pixel.
+        anisotropy: Vec<f32>,
+        /// What the holdout says its observations are; none for a file that does not say.
+        version: Option<u32>,
         alpha: Vec<f32>,
         footage: Vec<f32>,
         /// `direct_radiance`: of the held-out frame, what it observes.
@@ -371,8 +376,8 @@ mod posterior_v2 {
 
     impl Holdout {
         /// Frame 1 observed from frames 0 and 2 at six pixels, with its pixel 6, which has no
-        /// observation, hidden as well; where it has none, it has no light, footage, alpha or
-        /// precision.
+        /// observation, hidden as well; where it has none, it has no light, footage, alpha,
+        /// precision or anisotropy.
         fn held_out() -> Self {
             let mut source = vec![-1i32; 3 * PIXELS];
             source[PIXELS..2 * PIXELS].copy_from_slice(&[0, 2, 0, 2, -1, 0, -1, 2]);
@@ -381,6 +386,13 @@ mod posterior_v2 {
             let carries = |at: usize| source[at] >= 0 || !(PIXELS..2 * PIXELS).contains(&at);
             let precision = (0..3 * PIXELS)
                 .map(|at| if carries(at) { 8.0 } else { 0.0 })
+                .collect();
+            let anisotropy = (0..3 * PIXELS * 3)
+                .map(|at| match (carries(at / 3), at % 3) {
+                    (false, _) => 0.0,
+                    (true, 1) => 0.5,
+                    (true, _) => 8.0,
+                })
                 .collect();
             let alpha = (0..3 * PIXELS)
                 .map(|at| if carries(at) { 1.0 } else { 0.0 })
@@ -402,6 +414,8 @@ mod posterior_v2 {
                 mask_dtype: Dtype::U8,
                 mask_channels: 1,
                 precision,
+                anisotropy,
+                version: Some(kpb2::HOLDOUT_OBSERVATION_VERSION),
                 alpha,
                 light: footage.clone(),
                 footage,
@@ -430,11 +444,21 @@ mod posterior_v2 {
                         seed: 7,
                         mask_tensor: Some(self.mask_name.into()),
                     },
+                    observation_version: kpb2::HOLDOUT_OBSERVATION_VERSION,
                 }),
                 extra: Map::new(),
             };
             let mut manifest = kpb2::manifest_object(&manifest).unwrap();
             manifest["cross_time_holdout"]["targets"] = self.targets.clone();
+            match self.version {
+                Some(version) => {
+                    manifest["cross_time_holdout"]["observation_version"] = json!(version);
+                }
+                None => {
+                    let holdout = manifest["cross_time_holdout"].as_object_mut().unwrap();
+                    holdout.remove("observation_version");
+                }
+            }
             let mask: Vec<u8> = self
                 .mask
                 .iter()
@@ -450,6 +474,7 @@ mod posterior_v2 {
                 .iter()
                 .flat_map(|v| v.to_le_bytes())
                 .collect();
+            let anisotropy = halves(self.anisotropy.iter().copied());
             let alpha = halves(self.alpha.iter().copied());
             let footage = halves(self.footage.iter().copied());
             let light = halves(self.light.iter().copied());
@@ -470,6 +495,7 @@ mod posterior_v2 {
                     tensor("footage_rgb", Dtype::F16, 3, &footage),
                     tensor("footage_alpha", Dtype::F16, 1, &alpha),
                     tensor("precision", Dtype::F32, 1, &precision),
+                    tensor("anisotropy", Dtype::F16, 3, &anisotropy),
                     tensor("target_rgb", Dtype::F16, 3, &target),
                     tensor("obs_source_frame", Dtype::I32, 1, &source),
                     tensor(self.mask_name, self.mask_dtype, self.mask_channels, &mask),
@@ -515,6 +541,52 @@ mod posterior_v2 {
             (
                 "hidden_with_precision",
                 held_out().changed(|it| it.precision[PIXELS + 6] = 8.0),
+                None,
+            ),
+            (
+                "hidden_with_anisotropy",
+                held_out().changed(|it| it.anisotropy[(PIXELS + 6) * 3 + 2] = 8.0),
+                None,
+            ),
+            (
+                "unobserved_with_anisotropy",
+                held_out().changed(|it| it.anisotropy[(PIXELS + 4) * 3] = 8.0),
+                None,
+            ),
+            // A file of before, whose precision is +inf where a pixel is observed: it does not
+            // say what its observations are, and is refused for that and for the precision.
+            (
+                "observations_of_version_1",
+                held_out().changed(|it| {
+                    it.version = None;
+                    for pixel in PIXELS..2 * PIXELS {
+                        if it.source[pixel] >= 0 {
+                            it.precision[pixel] = f32::INFINITY;
+                        }
+                    }
+                }),
+                None,
+            ),
+            (
+                "observations_of_no_version_said",
+                held_out().changed(|it| it.version = None),
+                None,
+            ),
+            (
+                "observations_of_a_later_version",
+                held_out().changed(|it| {
+                    it.version = Some(kpb2::HOLDOUT_OBSERVATION_VERSION + 1);
+                }),
+                None,
+            ),
+            (
+                "observed_with_infinite_precision",
+                held_out().changed(|it| it.precision[PIXELS + 3] = f32::INFINITY),
+                None,
+            ),
+            (
+                "observed_with_no_precision",
+                held_out().changed(|it| it.precision[PIXELS + 3] = 0.0),
                 None,
             ),
             (
@@ -858,6 +930,8 @@ mod posterior_v2 {
             "modes": [Mode::Forward, Mode::Inverse, Mode::Relight, Mode::Harmonize, Mode::Complete, Mode::Compose4d],
             "container": {
                 "format_version": kpb2::FORMAT_VERSION,
+                "holdout_observation_version": kpb2::HOLDOUT_OBSERVATION_VERSION,
+                "every_observed_pixel": kpb2::EVERY_OBSERVED_PIXEL,
                 "header_len": kpb2::HEADER_LEN,
                 "align": kpb2::ALIGN,
                 "magic": {

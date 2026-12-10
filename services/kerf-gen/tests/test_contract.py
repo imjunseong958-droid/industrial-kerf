@@ -101,6 +101,8 @@ class PosteriorV2ContractTest(unittest.TestCase):
             (kpb2.FORMAT_VERSION, kpb2.HEADER_LEN, kpb2.ALIGN),
             (container["format_version"], container["header_len"], container["align"]),
         )
+        self.assertEqual(kpb2.HOLDOUT_OBSERVATION_VERSION, container["holdout_observation_version"])
+        self.assertEqual(kpb2.EVERY_OBSERVED_PIXEL, container["every_observed_pixel"])
         self.assertEqual({kind: magic.decode() for kind, magic in kpb2.MAGIC.items()}, container["magic"])
         self.assertEqual(posterior_v2.POSTERIOR_VERSION, CONTRACT_V2["posterior"])
         self.assertEqual(posterior_v2.VERSION_HEADER, CONTRACT_V2["version_header"])
@@ -399,6 +401,15 @@ class PackedByKerfTest(unittest.TestCase):
         for at, source in enumerate(sources):
             self.assertNotEqual(source, at // pixels)
             self.assertEqual(precision[at] > 0, source >= 0)
+            self.assertTrue(math.isfinite(precision[at]))
+        # How finely each pixel's surface was sampled is there, and nothing of it where unobserved.
+        self.assertEqual(container.entry("anisotropy")["shape"], [6, 36, 64, 3])
+        metric = container.values("anisotropy")
+        for at, source in enumerate(sources):
+            if source < 0:
+                self.assertEqual(metric[at * 3:at * 3 + 3], [0.0, 0.0, 0.0])
+        self.assertEqual(container.manifest["cross_time_holdout"]["observation_version"],
+                         kpb2.HOLDOUT_OBSERVATION_VERSION)
 
     def test_a_dataset_of_a_held_out_file_is_of_its_targets(self):
         _, container, _ = self.packed("listed.kpb2", "--holdout", "anchors=0+3+5,nearest=1")

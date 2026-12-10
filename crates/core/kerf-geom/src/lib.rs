@@ -30,6 +30,7 @@ use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 pub mod bvh;
 pub mod dec;
 pub mod dual;
+pub mod epistemic;
 pub mod gauge;
 pub mod glb;
 pub mod lie;
