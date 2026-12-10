@@ -971,6 +971,53 @@ mod posterior_v2 {
         }
     }
 
+    /// A header that says its frame is a terabyte, then a stream that ends: the frame is cut
+    /// short, and costs the bytes that came, never the bytes the header said (a reader that
+    /// believed it would ask for a terabyte, and abort the test).
+    #[test]
+    fn a_header_that_says_more_than_comes_is_cut_short_not_believed() {
+        let manifest = ResponseManifest {
+            elapsed_ms: 0.0,
+            observed_consistency_rms: None,
+            error: None,
+            surface_memory_delta: None,
+            tensors: Vec::new(),
+            extra: Map::new(),
+        };
+        let mut frame = Vec::new();
+        kpb2::write(
+            &mut frame,
+            Kind::Response,
+            0,
+            Continuity::Continuous,
+            kpb2::manifest_object(&manifest).unwrap(),
+            &[],
+            true,
+        )
+        .unwrap();
+        let more = 1u64 << 40;
+        // The container's length and its data's, each a terabyte longer.
+        for at in [8usize, 40] {
+            let said = u64::from_le_bytes(frame[at..at + 8].try_into().unwrap()) + more;
+            frame[at..at + 8].copy_from_slice(&said.to_le_bytes());
+        }
+        let mut reader = Pieces {
+            body: &frame,
+            pieces: vec![7],
+            at: 0,
+        };
+        let error = kpb2::read_next(&mut reader, u64::MAX).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
+        // Where the reader takes less than the header says, it is refused before any is read.
+        let mut reader = Pieces {
+            body: &frame,
+            pieces: vec![7],
+            at: 0,
+        };
+        let error = kpb2::read_next(&mut reader, 1 << 20).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    }
+
     mod session {
         //! A live session's rules hold whatever the frames, the answers and the failures:
         //! what goes as a slab, which frame may follow on, and the order frames come back in.

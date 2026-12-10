@@ -98,6 +98,23 @@ impl SlabLedger {
         self.held.remove(sha256);
     }
 
+    /// Stop taking it that the model's side holds slab `sha256`, without taking it that it
+    /// does not: where a frame that named it was not made, or a session was opened again. The
+    /// next frame with its bytes sends it as a slab once more, as [`Placement::Upload`], for
+    /// the driver to ask the server whether it holds it and send it where not.
+    pub fn doubt(&mut self, sha256: &Sha256) {
+        if self.held.remove(sha256) {
+            self.sent_inline
+                .insert(sha256.clone(), self.round_trip_bytes);
+        }
+    }
+
+    /// [`SlabLedger::doubt`] every slab held.
+    pub fn doubt_all(&mut self) {
+        let held: Vec<Sha256> = self.held.iter().cloned().collect();
+        held.iter().for_each(|sha256| self.doubt(sha256));
+    }
+
     /// Where each tensor of `frame` goes, in its order. A tensor uploaded or held is made to
     /// name its slab in `frame`, the bytes of one uploaded moved to its [`Placement::Upload`]
     /// for the driver to send before the frame; one that names a slab already stays as it is.

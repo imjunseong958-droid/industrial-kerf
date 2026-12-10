@@ -425,10 +425,42 @@ pub fn read_next<R: std::io::Read>(reader: &mut R, most: u64) -> std::io::Result
             header.total_len
         ))));
     }
+    // Memory grows as bytes come, never on the header's word alone: a header that says more
+    // than follows it costs what followed.
+    use std::io::Read as _;
+    let rest = header.total_len - HEADER_LEN;
     let mut bytes = head.to_vec();
-    bytes.resize(header.total_len as usize, 0);
-    reader.read_exact(&mut bytes[HEADER_LEN as usize..])?;
+    let read = reader.by_ref().take(rest).read_to_end(&mut bytes)? as u64;
+    if read < rest {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            invalid(Kpb2Error::Truncated {
+                need: header.total_len,
+                have: HEADER_LEN + read,
+            }),
+        ));
+    }
     Ok(Some(bytes))
+}
+
+/// The most bytes one response frame of frames `size` takes: its header, the longest manifest,
+/// and every tensor of the catalog at the widest dtype, each padded. What a reader of a
+/// session's answer takes from the server's word at most.
+pub fn most_response_frame(size: [u32; 2]) -> u64 {
+    let pixels = u64::from(size[0]) * u64::from(size[1]);
+    let widest = Dtype::ALL
+        .iter()
+        .map(|dtype| dtype.size())
+        .max()
+        .unwrap_or(4);
+    crate::posterior::CATALOG
+        .iter()
+        .fold(HEADER_LEN + MAX_MANIFEST_LEN + ALIGN, |most, spec| {
+            let bytes = pixels
+                .saturating_mul(u64::from(spec.channels))
+                .saturating_mul(widest);
+            most.saturating_add(bytes).saturating_add(ALIGN)
+        })
 }
 
 /// The header of the first 64 bytes of `bytes`, checked against itself alone.

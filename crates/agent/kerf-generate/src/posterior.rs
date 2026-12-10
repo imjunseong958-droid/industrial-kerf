@@ -34,7 +34,8 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::time::{Duration, Instant};
 
-/// The most bytes an answer of frames or a file is read to.
+/// The most bytes a file or a slab is read to. A session's answers are read to what its frames
+/// can be ([`kpb2::most_response_frame`]).
 const MOST_ANSWER: u64 = 1 << 32;
 
 /// A Posterior v2 server, with the key it is spoken to with.
@@ -292,6 +293,7 @@ impl PosteriorClient {
             id: session_id,
             chunk_frames,
             encoder: FrameEncoder::new(),
+            most_frame: kpb2::most_response_frame(open.size),
         })
     }
 
@@ -329,6 +331,8 @@ pub struct Session<'a> {
     id: String,
     chunk_frames: u32,
     encoder: FrameEncoder,
+    /// The most bytes one frame of its answers is read to: what a frame of its size can be.
+    most_frame: u64,
 }
 
 impl Session<'_> {
@@ -383,9 +387,11 @@ impl Session<'_> {
     ) -> Result<Option<String>, String> {
         let mut answer = self.send(frames)?;
         let url = &self.client.url;
-        let mut reader = answer.body_mut().with_config().limit(MOST_ANSWER).reader();
+        let most_frame = self.most_frame;
+        let most = most_frame.saturating_mul(frames.len() as u64);
+        let mut reader = answer.body_mut().with_config().limit(most).reader();
         loop {
-            let frame = match kpb2::read_next(&mut reader, MOST_ANSWER) {
+            let frame = match kpb2::read_next(&mut reader, most_frame) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => return Ok(None),
                 Err(error) => return Ok(Some(format!("{url} broke off its answer: {error}"))),
@@ -404,11 +410,12 @@ impl Session<'_> {
     /// The model's frames for `frames`, in order: at most [`Session::chunk_frames`] at once.
     pub fn step(&mut self, frames: &[FrameRequest]) -> Result<Vec<FrameResponse>, String> {
         let client = self.client;
+        let most = self.most_frame.saturating_mul(frames.len() as u64);
         let made = self
             .send(frames)?
             .body_mut()
             .with_config()
-            .limit(MOST_ANSWER)
+            .limit(most)
             .read_to_vec()
             .map_err(|error| client.unreached(error))?;
         let answered = decode_responses(&made).map_err(|error| {
