@@ -22,15 +22,12 @@ fn dimension(value: f64) -> u32 {
     value.round().clamp(2.0, u32::MAX as f64) as u32
 }
 
-/// The viewer frame: the sequence canvas, with its longest edge at most
-/// 1920 pixels.
-fn preview_frame_size(project: &Project, sequence: Option<&str>) -> (u32, u32) {
-    let (width, height) = sequence
-        .and_then(|id| project.sequence(id))
-        .or_else(|| project.sequences.first())
-        .map_or((1920, 1080), |sequence| {
-            (sequence.width.max(2), sequence.height.max(2))
-        });
+/// The viewer frame: the canvas of the project's first sequence, with its longest edge at
+/// most 1920 pixels.
+fn preview_frame_size(project: &Project) -> (u32, u32) {
+    let (width, height) = project.sequences.first().map_or((1920, 1080), |sequence| {
+        (sequence.width.max(2), sequence.height.max(2))
+    });
     let scale = (1920.0 / f64::from(width.max(height))).min(1.0);
     (
         dimension(f64::from(width) * scale),
@@ -177,7 +174,6 @@ struct Player {
 struct Opened {
     size: (u32, u32),
     composited: bool,
-    sequence: Option<String>,
 }
 
 /// What the viewer shows of a project: whether it is a rendered preview, and the proposal it
@@ -291,14 +287,8 @@ impl Player {
                 text: String::new(),
             },
         );
-        let active_seq = if rendered {
-            None
-        } else {
-            shared.active_sequence()
-        };
         let catalog = shared.catalog();
-        let plan =
-            kerf_playback::preview_plan_for_with_catalog(&project, &catalog, active_seq.as_deref());
+        let plan = kerf_playback::preview_plan_for_with_catalog(&project, &catalog, None);
         let message = plan
             .reasons
             .iter()
@@ -354,17 +344,8 @@ impl Player {
         tx: &Outbox,
         shared: &Shared,
     ) {
-        let active_seq = if self.native {
-            shared.active_sequence()
-        } else {
-            None
-        };
-        let size = preview_frame_size(&project, active_seq.as_deref());
-        let opened = self.native.then(|| Opened {
-            size,
-            composited,
-            sequence: active_seq.clone(),
-        });
+        let size = preview_frame_size(&project);
+        let opened = self.native.then_some(Opened { size, composited });
         // A session that plays a program shown the same way takes this one in its place: its
         // worker, its sound and what draws for it stay, and nothing it showed of the program
         // before is shown after (`PlaybackHandle::open`). Anything else is a new session, and
@@ -383,7 +364,6 @@ impl Player {
                 PlaybackConfig::default()
                     .with_frame_size(size.0, size.1)
                     .with_composited(composited)
-                    .with_sequence(active_seq)
                     .with_drawers(shared.drawers.clone())
                     .with_catalog(shared.catalog()),
             ),
