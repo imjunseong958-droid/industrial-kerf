@@ -1,7 +1,6 @@
 //! Outlines combined and offset, as closed polygons, since a shape flattens to one before it draws.
 //!
-//! Carried from EffectCraft's `path` crate (`boolean.rs` and `offset.rs`, MIT OR Apache-2.0), which
-//! works on curves: the sweep (`linesweeper`) finds where outlines cross and which side of each edge
+//! The sweep (`linesweeper`) finds where outlines cross and which side of each edge
 //! is inside, so what comes out is simple closed contours with holes wound against what holds them,
 //! and they fill the same whichever way they are read. Growing or shrinking is that same sweep
 //! against a stroke of twice the distance (`kurbo`), with the miters a designer's offset has.

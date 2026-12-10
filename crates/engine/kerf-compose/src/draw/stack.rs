@@ -335,7 +335,7 @@ impl Drawing {
         tracks
             .iter()
             .flat_map(|track| {
-                // If a FilmCraft transition pair is active on this track at `at`, weight the
+                // If a transition pair is active on this track at `at`, weight the
                 // outgoing caster by `(1 - p)` and the incoming caster by `p` so shadows fade
                 // smoothly across cuts instead of casting dual full-opacity phantom shadows.
                 let active_pair = track

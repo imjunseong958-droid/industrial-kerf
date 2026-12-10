@@ -1,6 +1,5 @@
 //! Video scopes as numbers: what a colorist reads off a waveform, a histogram, and a vectorscope,
-//! for an agent to grade by measuring rather than by eye. Carried from FilmCraft's scopes
-//! (`summary.rs`) with what a person's panel needs left out.
+//! for an agent to grade by measuring rather than by eye, with what a person's panel needs left out.
 //!
 //! A [`Reading`] is of a frame's R'G'B' code values, display-encoded: frames decode to 8-bit sRGB,
 //! so nothing above white or below black is there to read. Levels are percent of full scale, as an

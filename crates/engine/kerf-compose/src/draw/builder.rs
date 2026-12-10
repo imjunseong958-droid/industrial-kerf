@@ -632,7 +632,7 @@ fn rigs(sequence: &Sequence, tracks: &[TrackPlan]) -> HashMap<Id, Rig> {
         .collect()
 }
 
-/// A track's FilmCraft transitions `mixes`, by the places in what it shows of the clips they mix,
+/// A track's transitions `mixes`, by the places in what it shows of the clips they mix,
 /// as `places` has them: one whose clips do not show mixes nothing, and one with one of them alone
 /// mixes it with nothing.
 fn pairs(mixes: Vec<Mix>, places: &HashMap<usize, usize>) -> Vec<Pair> {

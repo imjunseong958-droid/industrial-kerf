@@ -21,8 +21,7 @@ disallowed-methods = [
     { path = "std::process::Command::status", reason = "a plain child outlives cancellation, and its own children outlive it; run it as a sidecar" },
 ]
 
-# The crates carried from EffectCraft and FilmCraft deny unwrap, expect and panics, and
-# turn those lints on themselves; no other crate does. Their tests may use them.
+# Some crates deny unwrap, expect and panics, and turn those lints on themselves. Their tests may use them.
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true

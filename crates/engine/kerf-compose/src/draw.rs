@@ -1,5 +1,5 @@
 //! A sequence drawn from Kerf's model, in linear light, with the drawing
-//! carried from FilmCraft's renderer (`kerf-draw`):
+//! of `kerf-draw`:
 //!
 //! - Picture tracks stack in sequence order, and captions play over them
 //!   all. A nested sequence is drawn at its own canvas and frame rate, at
