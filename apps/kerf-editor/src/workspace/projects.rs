@@ -123,8 +123,8 @@ impl Workspace {
         let prefs = editor_state::prefs::Prefs::load();
         // Over this window, where it is; what it opens takes this window's place.
         let options = crate::app::launcher_options(Some(window.window_bounds()), cx);
+        crate::app::begin_window_open(cx);
         let opened = cx.open_window(options, move |launcher_window, cx| {
-            // What it makes from a preset brings its media in with this kerfd too.
             let launcher = cx.new(|cx| {
                 editor_launcher::launcher::LauncherView::new(prefs, launcher_window, cx)
                     .with_kerfd(kerfd.clone())
@@ -171,10 +171,11 @@ impl Workspace {
             .detach();
             launcher
         });
-        cx.spawn(async move |_, _| {
+        cx.spawn(async move |_, cx| {
             if let Err(error) = opened.await {
                 log::error!("could not open the launcher: {error}");
             }
+            cx.update(crate::app::finish_window_open);
         })
         .detach();
     }
@@ -305,24 +306,29 @@ pub fn open_folder_in(
 /// opens the folder's project in place of this window, or brings its own
 /// window to the front).
 pub fn open_conversation_in(folder: PathBuf, id: Option<String>, cx: &mut App) {
-    cx.defer(move |cx| {
-        for handle in cx.windows() {
-            let Some(workspace) = handle.downcast::<Workspace>() else {
-                continue;
-            };
-            let _ = workspace.update(cx, |workspace, _, cx| {
-                let session = workspace.session().clone();
-                session.update(cx, |session, cx| {
-                    let here = session
-                        .project
-                        .as_deref()
-                        .is_some_and(|open| editor_state::folders::same_folder(open, &folder));
-                    if here {
-                        session.open_conversation(id.clone());
-                        cx.notify();
-                    }
-                });
+    for handle in cx.windows() {
+        let Some(workspace) = handle.downcast::<Workspace>() else {
+            continue;
+        };
+        let mut matched = false;
+        let _ = workspace.update(cx, |workspace, _, cx| {
+            let session = workspace.session().clone();
+            session.update(cx, |session, cx| {
+                let here = session
+                    .project
+                    .as_deref()
+                    .is_some_and(|open| editor_state::folders::same_folder(open, &folder));
+                if here {
+                    matched = true;
+                    session.open_conversation(id.clone());
+                    cx.notify();
+                }
             });
+        });
+        if matched {
+            return;
         }
-    });
+    }
+    // Not open yet: queue for `app::open_at`'s async `open_window` builder.
+    crate::app::open_conversation_on_open(folder, id, cx);
 }

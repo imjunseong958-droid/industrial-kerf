@@ -57,32 +57,53 @@ impl StageView {
         ))
     }
 
+    /// Clears any active scrub drag state (e.g. if the preview panel closes mid-drag).
+    pub fn cancel_scrub(&mut self) {
+        self.scrubbing = false;
+        self.scrub_hovered = false;
+        self.scrub_hover = None;
+    }
+
+    fn abandon_skim(&mut self, cx: &mut Context<Self>) {
+        if self.skim.take().is_some() {
+            super::skim::forget_skim(self.session.entity_id(), cx);
+        }
+        self.kept = None;
+    }
+
     fn scrub_press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(time) = self.scrub_time_at(event.position.x, cx) else {
             return;
         };
-        // Stop any hover-skim over the picture so the scrub owns playback position.
-        self.end_skim(cx);
+        // Abandon any hover-skim without seeking back to the old playhead so
+        // late clock replies cannot snap the scrubbed playhead back.
+        self.abandon_skim(cx);
         self.scrubbing = true;
         self.scrub_hover = Some(time);
-        window.focus(&self.focus_handle, cx);
-        self.session.update(cx, |session, cx| {
-            session.skim(time);
-            cx.notify();
+        window.prevent_default();
+        let playhead = self.session.update(cx, |session, _| {
+            session.seek(time, true);
+            session.playhead.clone()
         });
+        playhead.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
     fn scrub_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.scrubbing && event.pressed_button != Some(MouseButton::Left) {
+            self.scrub_release(Some(event.position.x), cx);
+            return;
+        }
         let Some(time) = self.scrub_time_at(event.position.x, cx) else {
             return;
         };
         self.scrub_hover = Some(time);
         if self.scrubbing {
-            self.session.update(cx, |session, cx| {
-                session.skim(time);
-                cx.notify();
+            let playhead = self.session.update(cx, |session, _| {
+                session.seek(time, true);
+                session.playhead.clone()
             });
+            playhead.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
     }
@@ -92,6 +113,7 @@ impl StageView {
             return;
         }
         self.scrubbing = false;
+        self.abandon_skim(cx);
         let time = x
             .and_then(|x| self.scrub_time_at(x, cx))
             .or(self.scrub_hover);
@@ -99,10 +121,11 @@ impl StageView {
             self.scrub_hover = None;
         }
         if let Some(time) = time {
-            self.session.update(cx, |session, cx| {
+            let playhead = self.session.update(cx, |session, _| {
                 session.seek(time, false);
-                cx.notify();
+                session.playhead.clone()
             });
+            playhead.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
     }

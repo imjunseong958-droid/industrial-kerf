@@ -261,6 +261,10 @@ fn main() {
     let quit_after = arguments.quit_after;
     let screenshot = arguments.screenshot;
     application.run(move |cx| {
+        // Window replacement closes the old window before GPUI 0.3's async
+        // `open_window` finishes, so handle quitting explicitly via
+        // `on_window_closed` and `app::finish_window_open`.
+        cx.set_quit_mode(gpui::QuitMode::Explicit);
         if let Err(error) = cx.text_system().add_fonts(theme::bundled_fonts()) {
             log::warn!("bundled fonts did not load: {error}");
         }

@@ -25,6 +25,7 @@ impl Workspace {
         }
         // The picture goes back into its cut's card, while that is in sight;
         // what else flew into the panel is let go where it is.
+        self.stage.update(cx, |stage, _| stage.cancel_scrub());
         self.send_picture_back(cx);
         self.let_flights_go();
         self.panel_open = false;

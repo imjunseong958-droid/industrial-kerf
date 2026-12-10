@@ -761,6 +761,68 @@ pub fn opening_window(cx: &App) -> bool {
         .is_some_and(|opening| opening.0 > 0)
 }
 
+/// Marks an asynchronous `open_window` call as in flight so closing an old
+/// window to replace it does not quit the app.
+pub fn begin_window_open(cx: &mut App) {
+    cx.default_global::<OpeningWindows>().0 += 1;
+}
+
+/// Marks an asynchronous `open_window` call complete and quits if no windows
+/// remain and no other window open is in flight.
+pub fn finish_window_open(cx: &mut App) {
+    let opening = cx.default_global::<OpeningWindows>();
+    opening.0 = opening.0.saturating_sub(1);
+    if cx.windows().is_empty() && !opening_window(cx) {
+        cx.quit();
+    }
+}
+
+/// Projects whose `open_window` task is still in flight, along with any
+/// `kerf://` links that arrived while opening so concurrent requests coalesce
+/// onto the single window being created.
+#[derive(Default)]
+struct OpeningProjects(Vec<(PathBuf, Vec<editor_state::links::Link>)>);
+
+impl Global for OpeningProjects {}
+
+fn take_opening_links(project: &Path, cx: &mut App) -> Vec<editor_state::links::Link> {
+    let opening = cx.default_global::<OpeningProjects>();
+    let mut links = Vec::new();
+    opening.0.retain_mut(|(path, pending)| {
+        if same_folder(path, project) {
+            links.append(pending);
+            false
+        } else {
+            true
+        }
+    });
+    links
+}
+
+/// Conversation ids queued for a project window that is opening asynchronously
+/// (e.g. clicking a conversation under another folder in the sidebar).
+#[derive(Default)]
+struct PendingConversations(Vec<(PathBuf, Option<String>)>);
+
+impl Global for PendingConversations {}
+
+/// Queues conversation `id` (None: a new conversation) to open as soon as
+/// `folder`'s window is built.
+pub fn open_conversation_on_open(folder: PathBuf, id: Option<String>, cx: &mut App) {
+    let pending = cx.default_global::<PendingConversations>();
+    pending.0.retain(|(path, _)| !same_folder(path, &folder));
+    pending.0.push((folder, id));
+}
+
+fn take_pending_conversation(folder: &Path, cx: &mut App) -> Option<Option<String>> {
+    let pending = cx.default_global::<PendingConversations>();
+    let at = pending
+        .0
+        .iter()
+        .position(|(path, _)| same_folder(path, folder))?;
+    Some(pending.0.remove(at).1)
+}
+
 /// Whether `--render-preview` was requested before the first project window
 /// finished opening.
 #[derive(Default)]
@@ -859,6 +921,24 @@ fn open_at(
         raise(&open, link, cx);
         return;
     }
+    // Coalesce concurrent requests (e.g. multiple kerf:// links arriving in
+    // one tick) while the window for this project is still opening.
+    {
+        let opening = cx.default_global::<OpeningProjects>();
+        if let Some((_, pending)) = opening
+            .0
+            .iter_mut()
+            .find(|(path, _)| same_folder(path, &project))
+        {
+            if let Some(link) = link {
+                pending.push(link);
+            }
+            return;
+        }
+        opening
+            .0
+            .push((project.clone(), link.into_iter().collect()));
+    }
     let warnings = take_warnings(&project, cx);
     let mut prefs = Prefs::load();
     prefs.opened(&project);
@@ -868,7 +948,7 @@ fn open_at(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Industrial Kerf".into());
     let options = options_at(&title, place, cx);
-    cx.default_global::<OpeningWindows>().0 += 1;
+    begin_window_open(cx);
     let made: Rc<Cell<Option<WeakEntity<Session>>>> = Rc::new(Cell::new(None));
     let made_in = made.clone();
     let project_for_open = project.clone();
@@ -882,8 +962,17 @@ fn open_at(
             }
         })
         .detach();
-        if let Some(link) = link {
-            session.update(cx, |session, _| session.follow(link));
+        let links = take_opening_links(&project, cx);
+        let pending_conversation = take_pending_conversation(&project, cx);
+        if !links.is_empty() || pending_conversation.is_some() {
+            session.update(cx, |session, _| {
+                for link in links {
+                    session.follow(link);
+                }
+                if let Some(id) = pending_conversation {
+                    session.open_conversation(id);
+                }
+            });
         }
         say_when_up(&session, warnings, cx);
         if cx
@@ -905,8 +994,7 @@ fn open_at(
     cx.spawn(async move |cx| {
         let result = window.await;
         cx.update(|cx| {
-            let opening = cx.default_global::<OpeningWindows>();
-            opening.0 = opening.0.saturating_sub(1);
+            let _ = take_opening_links(&project_for_open, cx);
             match (result, made.take()) {
                 (Ok(window), Some(session)) => cx.default_global::<Opened>().0.push(OpenProject {
                     project: project_for_open,
@@ -914,13 +1002,12 @@ fn open_at(
                     session,
                 }),
                 (Err(error), _) => {
+                    let _ = take_pending_conversation(&project_for_open, cx);
                     log::error!("could not open the editor: {error}");
-                    if cx.windows().is_empty() && !opening_window(cx) {
-                        cx.quit();
-                    }
                 }
                 (Ok(_), None) => {}
             }
+            finish_window_open(cx);
         });
     })
     .detach();
@@ -949,7 +1036,7 @@ pub fn represent_project(window: &Window, project: &Path) {
 fn open_launcher(problem: Option<String>, kerfd: Option<PathBuf>, cx: &mut App) {
     let prefs = Prefs::load();
     let options = launcher_options(None, cx);
-    cx.default_global::<OpeningWindows>().0 += 1;
+    begin_window_open(cx);
     let window = cx.open_window(options, move |window, cx| {
         let launcher = cx.new(|cx| LauncherView::new(prefs, window, cx).with_kerfd(kerfd.clone()));
         if let Some(problem) = problem {
@@ -986,14 +1073,10 @@ fn open_launcher(problem: Option<String>, kerfd: Option<PathBuf>, cx: &mut App) 
     cx.spawn(async move |cx| {
         let result = window.await;
         cx.update(|cx| {
-            let opening = cx.default_global::<OpeningWindows>();
-            opening.0 = opening.0.saturating_sub(1);
             if let Err(error) = result {
                 log::error!("could not open the launcher: {error}");
-                if cx.windows().is_empty() && !opening_window(cx) {
-                    cx.quit();
-                }
             }
+            finish_window_open(cx);
         });
     })
     .detach();

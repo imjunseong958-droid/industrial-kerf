@@ -285,20 +285,27 @@ impl StageView {
         }
     }
 
-    /// Click on the picture toggles play/pause.
+    /// Click on the picture closes an open zoom menu first, else toggles
+    /// play/pause without stealing focus or raising an error toast when
+    /// playback is unavailable.
     fn press(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle, cx);
+        if self.zoom_menu.take().is_some() {
+            window.prevent_default();
+            cx.notify();
+            return;
+        }
         let Some(picture) = self.picture.get() else {
             return;
         };
         if !picture.contains(&event.position) {
             return;
         }
+        window.prevent_default();
         self.end_skim(cx);
-        window.dispatch_action(
-            Box::new(editor_session::commands::RunCommand::new("playback.toggle")),
-            cx,
-        );
+        self.session.update(cx, |session, cx| {
+            session.toggle_playback();
+            cx.notify();
+        });
     }
 
     /// Moving the pointer over the picture skims the program while paused.
