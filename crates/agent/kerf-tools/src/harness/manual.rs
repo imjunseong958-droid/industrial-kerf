@@ -227,12 +227,12 @@ Physics & cinematography solvers returning ready-to-run `tx` scripts (a cloth re
     },
     Topic {
         name: "python",
-        summary: "Python authoring with the `kpy` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`) through the `script` tool.",
+        summary: "Python authoring with the `kpy` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`) through the sandboxed `python` tool.",
         body: "\
 # Python authoring with the `kpy` SDK
 
-Use `observe`, `solve`, `tx`, `produce` for quick timeline edits, deterministic inspection, `.kpb` bundles, and neural preview.
-Use the **`script` tool** with the **`kpy` SDK** (Blender `bpy`-style Kerf Python) for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, authored 4D worlds (`World`), programmable shaders (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), and Posterior v2 packets (`kpy.posterior`). Pass the source as `script(script=..., name=...)`: it is kept as `scripts/<name>.py` and run in the project folder (relative paths are the project's), and the result carries `stdout`/`stderr`, `exit`, and the files it `wrote`. Reuse `name` to revise a script; `script(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, nothing is written into the project, and the user starts it themself by sending `/run scripts/<name>.py` in the chat (the editor offers it as a button; it is then kept in `scripts/` and run, and you are told what it did), or by switching the chat to Auto.
+Kerf exposes a code-first 3-tool surface: `observe` (read), `python` (compute/solve/stage via `kpy`), and `produce` (render/export/make).
+Use the **`python` tool** with the **`kpy` SDK** (Blender `bpy`-style Kerf Python) for timeline edits, procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, authored 4D worlds (`World`), programmable shaders (`Kernel`/`Transition`) & `.cube` LUTs, Rust solvers (`kpy.solve`), and Posterior v2 packets (`kpy.posterior`). Pass the source as `python(script=..., name=...)`: it runs in an OS-sandboxed subprocess (isolated `TMPDIR`, credential scrubbing, Unix `rlimit` CPU/fsize/fd caps) inside the project folder, and the result carries `stdout`/`stderr`, `exit`, `wrote`, `sandbox`, and automatically collected `proposals` + `casAttachments` staged via `Project.submit()` / `World.submit()`. Reuse `name` to revise a script; `python(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, nothing is written into the project, and the user starts it themself by sending `/run scripts/<name>.py` in the chat, or by switching the chat to Auto.
 
 ```python
 import kpy

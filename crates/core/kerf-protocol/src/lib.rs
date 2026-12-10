@@ -24,14 +24,17 @@ mod state;
 mod status;
 mod view;
 
-/// The canonical agent tool names exposed by Kerf's harness and MCP server: `observe` and
-/// `solve` read, `tx` is the one way to change the project, `produce` makes deliverables and
-/// media, `script` runs Python.
-pub const TOOL_NAMES: &[&str] = &["observe", "solve", "tx", "produce", "script"];
+/// The canonical code-first agent tool names exposed by Kerf's harness and MCP server:
+/// `observe` reads state/frames/measures/catalog, `python` runs sandboxed `kpy` authoring &
+/// solver scripts with automatic CAS proposal collection, and `produce` makes deliverables
+/// and media.
+pub const TOOL_NAMES: &[&str] = &["observe", "python", "produce"];
 
-/// Names the harness still answers to, each a view of the tools above, though it lists none
-/// of them: what an agent or a saved conversation from before them calls.
-pub const FORMER_TOOL_NAMES: &[&str] = &["look", "edit", "render", "make", "run"];
+/// Names the harness still answers to for legacy chats and internal in-process callers,
+/// though MCP `tools/list` and external `tools/call` expose none of them.
+pub const FORMER_TOOL_NAMES: &[&str] = &[
+    "look", "edit", "render", "make", "run", "solve", "tx", "script",
+];
 
 pub use author::{Author, AuthorKind};
 pub use canonical::{canonical_json, canonicalize_json, to_canonical_json_string};

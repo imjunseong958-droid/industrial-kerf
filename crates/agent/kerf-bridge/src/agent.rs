@@ -736,7 +736,7 @@ fn person_ran(
     events.hear(
         AgentEvent::ToolCallStarted {
             id: id.clone(),
-            name: "script".to_owned(),
+            name: "python".to_owned(),
             targets: Default::default(),
         },
         unit,
@@ -756,7 +756,7 @@ fn person_ran(
     events.hear(
         AgentEvent::ToolCallFinished {
             id,
-            name: "script".to_owned(),
+            name: "python".to_owned(),
             ok,
             summary: Box::new(kerf_providers::summarize_tool_result(&answer)),
         },

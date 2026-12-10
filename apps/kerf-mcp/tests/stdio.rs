@@ -120,7 +120,7 @@ fn a_script_the_agent_runs_is_given_no_provider_key() {
         said['keys'] = sorted(k for k, v in os.environ.items() if v.startswith('secret-'))\n\
         print(json.dumps(said))\n";
     let call = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "script", "arguments": {"script": script, "name": "environment"}}});
+        "params": {"name": "python", "arguments": {"script": script, "name": "environment"}}});
     let mut input = mcp.stdin.take().unwrap();
     for message in [
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"stdio-test","version":"0"}}}"#.to_owned(),

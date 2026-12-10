@@ -23,7 +23,9 @@ impl KerfMcpRouter {
             "edit" => self.former_edit(given),
             "render" => self.produce(with_op(given, render_op)),
             "make" => self.produce(with_op(given, make_op)),
-            "run" => self.run(Value::Object(given)),
+            "run" | "script" => self.run(Value::Object(given)),
+            "solve" => self.solve(Value::Object(given)),
+            "tx" => self.tx(Value::Object(given)),
             _ => Err(McpError::new(
                 McpCode::UnknownTool,
                 format!(

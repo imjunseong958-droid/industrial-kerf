@@ -757,7 +757,7 @@ impl KerfMcpRouter {
             "edit" => self.edit(arguments),
             "render" => self.render(arguments),
             "make" => self.make(arguments),
-            "run" | "script" => self.run(arguments),
+            "run" | "script" | "python" => self.run(arguments),
             "tx" => self.tx(arguments),
             "observe" => self.observe(arguments),
             "solve" => self.solve(arguments),

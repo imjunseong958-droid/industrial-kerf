@@ -42,27 +42,106 @@ use std::time::{Duration, Instant, SystemTime};
 /// The folder of a project its scripts are kept in.
 const SCRIPTS: &str = "scripts";
 
-/// The variables Kerf reads a provider's key from: the agent providers' (`kerf-providers`, and
-/// the editor's settings), the account token Claude Code would take, and the generation key
-/// (`kerf-generate`). A script an agent runs is started without them, so that printing its
-/// environment puts no key in a tool's answer and the transcript.
+/// Sensitive environment variables stripped before running agent-authored Python scripts so
+/// printing `os.environ` never leaks provider/cloud/git credentials into tool transcripts.
 pub const KEY_VARIABLES: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "OPENAI_API_KEY",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
     kerf_generate::KEY_ENV,
 ];
 
+/// Max bytes a sandboxed agent Python script may write to a single file (`RLIMIT_FSIZE`).
+const SANDBOX_MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Max open file descriptors for a sandboxed agent Python process (`RLIMIT_NOFILE`).
+const SANDBOX_MAX_NOFILE: u64 = 4096;
+
 impl KerfMcpRouter {
     /// What a script this router's agent runs is started with: who it acts as
-    /// ([`Self::acting_env`]), no provider key ([`KEY_VARIABLES`]), and the keychain off for
-    /// the `kerf` it calls (`KERF_SECRETS=off`). What would need a key there (a making, a
-    /// render model) is the agent's to ask with its own tools, whose host holds the key.
+    /// ([`Self::acting_env`]), no provider/cloud keys ([`KEY_VARIABLES`]), hardened Python
+    /// flags, and the keychain off for the `kerf` it calls (`KERF_SECRETS=off`).
     fn agents_env(&self) -> Result<Vec<(&'static str, Option<String>)>, McpError> {
         let mut told = self.acting_env()?;
         told.extend(KEY_VARIABLES.iter().map(|name| (*name, None)));
         told.push(("KERF_SECRETS", Some("off".to_owned())));
+        told.push(("PYTHONDONTWRITEBYTECODE", Some("1".to_owned())));
+        told.push(("PYTHONNOUSERSITE", Some("1".to_owned())));
+        told.push(("PYTHONUTF8", Some("1".to_owned())));
+        // Pin `KERF_RUNTIME_DIR` before overriding `TMPDIR` so child `kpy` -> `kerf` processes
+        // still find the parent `kerfd` Unix socket on macOS and long project paths.
+        if std::env::var_os("KERF_RUNTIME_DIR").is_none()
+            && let Some(sock) = self.runtime.endpoint().as_path()
+            && let Some(parent) = sock.parent()
+            && parent != self.dir
+            && let Some(dir) = parent.to_str()
+        {
+            told.push(("KERF_RUNTIME_DIR", Some(dir.to_owned())));
+        }
         Ok(told)
+    }
+
+    /// Snapshot pending/settled proposals keyed by `proposal_id -> version` so the `python` tool
+    /// can automatically collect any proposals (and CAS attachments) staged during the script run.
+    /// Avoids booting `kerfd` when no runtime state exists yet so read-only scripts never touch
+    /// `project.kerf` or pay daemon startup overhead.
+    fn proposal_versions(&self) -> BTreeMap<String, u32> {
+        if !has_runtime_state(&self.dir, self.runtime.endpoint()) {
+            return BTreeMap::new();
+        }
+        let Ok(state) = self.runtime.get_state() else {
+            return BTreeMap::new();
+        };
+        state
+            .proposals
+            .into_iter()
+            .map(|entry| (entry.proposal_id, entry.version))
+            .collect()
+    }
+
+    /// Collect proposals created or advanced while a `python` script ran, along with their CAS
+    /// attachment paths.
+    fn collect_staged_proposals(
+        &self,
+        before: &BTreeMap<String, u32>,
+    ) -> (Vec<Value>, Vec<String>) {
+        if !has_runtime_state(&self.dir, self.runtime.endpoint()) {
+            return (Vec::new(), Vec::new());
+        }
+        let Ok(state) = self.runtime.get_state() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut collected = Vec::new();
+        let mut cas_files = Vec::new();
+        for entry in state.proposals {
+            let changed = match before.get(&entry.proposal_id) {
+                None => true,
+                Some(&prev_ver) => entry.version > prev_ver,
+            };
+            if !changed {
+                continue;
+            }
+            let files: Vec<String> = entry.files.iter().map(|f| f.path.clone()).collect();
+            for path in &files {
+                if !cas_files.contains(path) {
+                    cas_files.push(path.clone());
+                }
+            }
+            collected.push(json!({
+                "proposal": entry.proposal_id,
+                "version": entry.version,
+                "status": entry.status,
+                "baseRevision": entry.base_revision,
+                "author": entry.author.name,
+                "diff": entry.document_diff,
+                "files": files,
+            }));
+        }
+        (collected, cas_files)
     }
 }
 const DEFAULT_TIMEOUT_SECONDS: u64 = 300;
@@ -98,7 +177,7 @@ struct RunInput {
 
 pub(super) fn metadata() -> (&'static str, Value, ToolAnnotations) {
     (
-        "Run a Python authoring script with the `kpy` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), authored 4D scenes (`World`), math-computed filters/transitions (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), and atomic `tx` proposals (`Project.submit()` / `World.submit()`). Returns exit status, the end of stdout/stderr, and the files it `wrote`. Runs in `auto` mode; otherwise nothing is written and the user is asked (`asked`). See `observe` `catalog` `help: \"python\"`.",
+        "Run a sandboxed Python authoring script with the `kpy` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), authored 4D scenes (`World`), math-computed filters/transitions (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), and atomic CAS proposals (`Project.submit()` / `World.submit()`). Returns exit status, stdout/stderr, `wrote`, `sandbox`, and automatically collected `proposals` + `casAttachments`. Runs in `auto` mode; otherwise nothing is written and the user is asked (`asked`). See `observe` `catalog` `help: \"python\"`.",
         input_schema::<RunInput>(),
         ToolAnnotations {
             read_only_hint: Some(false),
@@ -156,14 +235,24 @@ impl KerfMcpRouter {
         if !permissions.runs_scripts() {
             return Ok(asked(&shown));
         }
-        execute(
+        let before_proposals = self.proposal_versions();
+        let mut answer = execute(
             &self.dir,
             &shown,
             &input.args,
             input.timeout_seconds,
             Some(&self.cancel),
             &self.agents_env()?,
-        )
+            true,
+        )?;
+        let (proposals, cas_files) = self.collect_staged_proposals(&before_proposals);
+        // `kerf-runtime` lists proposals newest-first, so index 0 is the latest staged proposal.
+        if let Some(latest) = proposals.first().and_then(|p| p.get("proposal")).cloned() {
+            answer["proposal"] = latest;
+        }
+        answer["proposals"] = json!(proposals);
+        answer["casAttachments"] = json!(cas_files);
+        Ok(answer)
     }
 
     /// Where `source` is kept: `scripts/<name>.py`. Nothing is written.
@@ -408,13 +497,127 @@ pub fn run_for_person(
         None,
         Some(stop),
         &[(super::ACTING_AS, None), (super::ACTING_IN, None)],
+        false,
     )
     .map_err(|error| error.message)
 }
 
+/// Whether `kerfd` has already initialized state in `directory` (so querying proposals will
+/// not spawn a fresh daemon or normalize `project.kerf` on read-only script runs).
+fn has_runtime_state(directory: &Path, endpoint: &kerf_runtime::EndpointAddress) -> bool {
+    endpoint.as_path().is_some_and(Path::exists)
+        || directory.join(".kerfd.sock").exists()
+        || directory.join(".kerf-runtime.journal").exists()
+        || directory.join(".kerf-runtime.checkpoint.json").exists()
+}
+
+/// RAII temporary scratch directory inside `.kerf/cache/py-tmp/` (or user cache dir if `.kerf`
+/// or `.kerf/cache` is symlinked) cleaned up when the script exits.
+struct IsolatedTmp(Option<PathBuf>);
+
+impl IsolatedTmp {
+    fn new(project: &Path) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let run_name = format!(
+            "run-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let safe_project_tmp = || -> Option<PathBuf> {
+            let root = kerf_paths::canonicalize(project).ok()?;
+            for rel in [".kerf", ".kerf/cache", ".kerf/cache/py-tmp"] {
+                let candidate = project.join(rel);
+                if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return None;
+                    }
+                    let real = kerf_paths::canonicalize(&candidate).ok()?;
+                    if !real.starts_with(&root) {
+                        return None;
+                    }
+                }
+            }
+            let base = project.join(".kerf/cache/py-tmp");
+            fs::create_dir_all(&base).ok()?;
+            let dir = base.join(&run_name);
+            // Exclusive leaf creation ensures an existing symlink or pre-created directory
+            // cannot redirect writes.
+            fs::create_dir(&dir).ok()?;
+            if fs::symlink_metadata(&dir).ok()?.file_type().is_symlink() {
+                return None;
+            }
+            let real = kerf_paths::canonicalize(&dir).ok()?;
+            real.starts_with(&root).then_some(dir)
+        };
+        if let Some(dir) = safe_project_tmp() {
+            return Self(Some(dir));
+        }
+        if let Some(base) = kerf_paths::cache_dir() {
+            let parent = base.join("py-tmp");
+            if fs::create_dir_all(&parent).is_ok() {
+                let dir = parent.join(&run_name);
+                if fs::create_dir(&dir).is_ok() {
+                    return Self(Some(dir));
+                }
+            }
+        }
+        Self(None)
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.0.as_deref()
+    }
+}
+
+impl Drop for IsolatedTmp {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Zero-`unsafe` Python bootstrap that applies OS POSIX `setrlimit` caps (`RLIMIT_CPU`,
+/// `RLIMIT_FSIZE`, `RLIMIT_CORE`, `RLIMIT_NOFILE`) inside the child Python process before
+/// executing the user script with `runpy.run_path(..., run_name="__main__")`.
+const SANDBOX_BOOTSTRAP: &str = r#"import os, runpy, sys
+try:
+    import resource
+    def _cap(res, soft, hard):
+        try:
+            cur_s, cur_h = resource.getrlimit(res)
+            if cur_h != resource.RLIM_INFINITY:
+                hard = min(hard, cur_h)
+            if cur_s != resource.RLIM_INFINITY:
+                soft = min(soft, cur_s)
+            soft = min(soft, hard)
+            resource.setrlimit(res, (soft, hard))
+        except (OSError, ValueError):
+            pass
+    cpu = int(sys.argv[1])
+    fsize = int(sys.argv[2])
+    nofile = int(sys.argv[3])
+    _cap(resource.RLIMIT_CPU, cpu, cpu + 5)
+    _cap(resource.RLIMIT_FSIZE, fsize, fsize)
+    _cap(resource.RLIMIT_CORE, 0, 0)
+    _cap(resource.RLIMIT_NOFILE, nofile, nofile)
+except ImportError:
+    pass
+target = sys.argv[4]
+sys.argv = [target] + sys.argv[5:]
+script_dir = os.path.dirname(os.path.abspath(target))
+if script_dir:
+    if sys.path and sys.path[0] == '':
+        sys.path[0] = script_dir
+    elif script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+runpy.run_path(target, run_name='__main__')
+"#;
+
 /// Run the script `shown` names from `directory`, in it, and say what it did. It is started
 /// with the variables `told` names set, or removed where they have no value: who it acts as
-/// ([`super::ACTING_AS`]).
+/// ([`super::ACTING_AS`]). When `sandboxed` is true, isolates `TMPDIR` inside `.kerf/cache/py-tmp`
+/// and applies OS resource limits (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_CORE`, `RLIMIT_NOFILE`).
 fn execute(
     directory: &Path,
     shown: &str,
@@ -422,6 +625,7 @@ fn execute(
     timeout_seconds: Option<u64>,
     stop: Option<&CancellationToken>,
     told: &[(&str, Option<String>)],
+    sandboxed: bool,
 ) -> Result<Value, McpError> {
     let timeout = Duration::from_secs(
         timeout_seconds
@@ -433,7 +637,36 @@ fn execute(
     // It runs in the project folder, so it is named from there: the folder itself may be
     // a relative path, which would be read from inside it otherwise.
     let project = std::path::absolute(directory).unwrap_or_else(|_| directory.to_path_buf());
-    let mut command = python_command(Path::new(shown), args, None, Some(&project), None);
+    let mut command = if sandboxed {
+        let mut cmd = python_command(Path::new(shown), &[], None, Some(&project), None);
+        // Replace the trailing script arg with `-c <SANDBOX_BOOTSTRAP> <cpu> <fsize> <nofile> <shown> <args...>`
+        // while keeping `python_command`'s exact interpreter & PYTHONPATH/KERF_BIN setup.
+        let program = cmd.get_program().to_os_string();
+        let envs: Vec<(OsString, Option<OsString>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+            .collect();
+        let mut boxed = Command::new(program);
+        for (k, v) in envs {
+            match v {
+                Some(val) => boxed.env(k, val),
+                None => boxed.env_remove(k),
+            };
+        }
+        boxed.args([
+            "-c",
+            SANDBOX_BOOTSTRAP,
+            &timeout.as_secs().to_string(),
+            &SANDBOX_MAX_FILE_BYTES.to_string(),
+            &SANDBOX_MAX_NOFILE.to_string(),
+            shown,
+        ]);
+        boxed.args(args);
+        cmd = boxed;
+        cmd
+    } else {
+        python_command(Path::new(shown), args, None, Some(&project), None)
+    };
     command.current_dir(directory);
     for (name, value) in told {
         match value {
@@ -441,6 +674,17 @@ fn execute(
             None => command.env_remove(name),
         };
     }
+    let isolated_tmp = if sandboxed {
+        let tmp = IsolatedTmp::new(&project);
+        if let Some(tmp_path) = tmp.path() {
+            command.env("TMPDIR", tmp_path);
+            command.env("TEMP", tmp_path);
+            command.env("TMP", tmp_path);
+        }
+        Some(tmp)
+    } else {
+        None
+    };
     // It ends when it is done, when its time is up, or when it is stopped: whichever is first.
     let ending = CancellationToken::new();
     let done = Arc::new(AtomicBool::new(false));
@@ -465,6 +709,8 @@ fn execute(
     let output = output_cancellable(&mut command, &ending);
     done.store(true, Ordering::SeqCst);
     let _ = watch.join();
+    let isolated_tmp_active = isolated_tmp.as_ref().is_some_and(|t| t.path().is_some());
+    drop(isolated_tmp);
     let output = match output {
         Ok(output) => Some(output),
         Err(EngineError::Cancelled) => None,
@@ -480,6 +726,14 @@ fn execute(
     };
     let wrote = wrote(directory, &before, started);
     let mut answer = json!({"script": shown, "wrote": wrote});
+    if sandboxed {
+        answer["sandbox"] = json!({
+            "isolatedTmp": isolated_tmp_active,
+            "rlimits": cfg!(unix),
+            "cpuLimitSeconds": timeout.as_secs(),
+            "maxFileBytes": SANDBOX_MAX_FILE_BYTES,
+        });
+    }
     match output {
         Some(output) => {
             answer["status"] = json!(if output.status.success() {
