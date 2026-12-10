@@ -553,9 +553,10 @@ fn composited_play_goes_on_from_the_frame_showing() {
     )
     .expect("open playback session");
 
-    // The paused seek's frame has arrived before playing starts.
-    session.seek(0.5).expect("seek");
-    let showing = next_frame(&session, |time| (time - 0.5).abs() < 1e-6).timeline_time;
+    // The paused seek's frame has arrived before playing starts. From the start, the pause
+    // below has most of the program to land in before it ends.
+    session.seek(0.0).expect("seek");
+    let showing = next_frame(&session, |time| time.abs() < 1e-6).timeline_time;
     session.play().expect("play");
     let played = next_frame(&session, |_| true).timeline_time;
     assert!(played > showing, "played {played} after the seek showed {showing}");
