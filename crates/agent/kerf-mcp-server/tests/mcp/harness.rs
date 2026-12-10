@@ -13166,3 +13166,98 @@ fn a_kpb2_file_is_produced_as_kerf_posterior_pack_writes_it() {
         produced["revision"]
     );
 }
+
+#[test]
+fn surface_contract_fixes_measure_handoff_and_3d_tx_ops() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\nproject name=\"SurfaceContract\"\n\
+         sequence s1 rate=24 size=160x90 audio=48000\n\
+         \x20 track V1 video\n\
+         \x20   clip cam gen=camera@1 at=0f dur=24f\n\
+         \x20 track V2 video\n\
+         \x20   clip box1 gen=mesh@1 at=0f dur=24f\n\
+         \x20     set kind=box\n\
+         \x20 track V3 video\n\
+         \x20   clip cloth1 gen=solid@1 at=0f dur=24f\n\
+         \x20     set three_d=true\n",
+    )
+    .unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd));
+
+    // 1. `observe` schema must not advertise phantom top-level `pauses` or `subjects`.
+    let tools = router.list_tools();
+    let observe_tool = tools.iter().find(|t| t.name == "observe").unwrap();
+    let props = observe_tool.input_schema["properties"].as_object().unwrap();
+    assert!(
+        !props.contains_key("pauses") && !props.contains_key("subjects"),
+        "observe schema must not advertise phantom top-level pauses/subjects"
+    );
+
+    // 2. `tx` typed 3D/4D ops accept cubic, camera framing/headroom/frameX/avoid, and soft-surface gravity/drag/friction.
+    let state = ok(&router, "observe", json!({"op": "state"}));
+    let rev = state["revision"].as_u64().unwrap();
+    let staged = ok(
+        &router,
+        "tx",
+        json!({
+            "baseRevision": rev,
+            "mode": "stage",
+            "ops": [
+                {
+                    "op": "set-pose",
+                    "clip": "box1",
+                    "position": [0.1, 0.0, 2.0],
+                    "geodesic": true,
+                    "cubic": true
+                },
+                {
+                    "op": "set-camera",
+                    "clip": "cam",
+                    "lookAt": "box1",
+                    "geodesic": true,
+                    "cubic": true,
+                    "framing": "medium",
+                    "headroom": 0.14,
+                    "frameX": -0.1,
+                    "avoid": "bottom"
+                },
+                {
+                    "op": "set-soft-surface",
+                    "clip": "cloth1",
+                    "stretch": 15.0,
+                    "worldGravity": 2.4,
+                    "linearDrag": 0.12,
+                    "friction": 0.5
+                }
+            ]
+        }),
+    );
+    let proposal_id = staged["proposal"].as_str().unwrap().to_owned();
+    let script = staged["detail"]["script"].as_str().unwrap();
+    assert!(script.contains("cubic=true"), "{script}");
+    assert!(script.contains("framing=medium"), "{script}");
+    assert!(script.contains("headroom=0.14"), "{script}");
+    assert!(script.contains("frame_x=-0.1"), "{script}");
+    assert!(script.contains("avoid=\"bottom\""), "{script}");
+    assert!(script.contains("world_gravity=2.4"), "{script}");
+    assert!(script.contains("linear_drag=0.12"), "{script}");
+    assert!(script.contains("friction=0.5"), "{script}");
+
+    // 3. `produce(op="handoff", proposal=...)` must accept a pending proposal id.
+    let handoff = ok(
+        &router,
+        "produce",
+        json!({"op": "handoff", "handoff": "otio", "proposal": proposal_id}),
+    );
+    assert_eq!(handoff["proposal"], proposal_id, "{handoff}");
+    assert!(
+        handoff["output"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with(".otio"),
+        "{handoff}"
+    );
+}

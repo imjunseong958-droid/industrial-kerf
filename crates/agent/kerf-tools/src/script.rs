@@ -81,7 +81,7 @@ const UNSEEN: &[&str] = &[".git", "target", "node_modules", "__pycache__"];
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RunInput {
-    /// Python source to save as `scripts/<name>.py` and run. `from kerf import Scene3D, Material, Project, World, Kernel, Transition` is available (`look(help="python")`).
+    /// Python source to save as `scripts/<name>.py` and run. `from kerf import Scene3D, Material, Project, World, Kernel, Transition` is available (`observe(op="catalog", help="python")`).
     script: Option<String>,
     /// Instead of `script`: a `.py` file already in the project (relative path) to run.
     file: Option<String>,

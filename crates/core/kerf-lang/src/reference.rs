@@ -129,7 +129,7 @@ refused, naming it.
 
 const COMPACT_GRAMMAR: &str = r#"# Kerf edit script
 
-One operation per line, in order, all or none. Full grammar & docs: `kerf://reference` or `look(help="reference")`.
+One operation per line, in order, all or none. Full grammar & docs: `kerf://reference` or `observe(op="catalog", help="reference")`.
 
 - Positions: timecode (`01:00:04:12`), offset (`96f`, `4.5s`), or anchor (`end`, `c3.start`, `c3.end`, `beat1`, `c3@00:12:04:10`) + optional `±delta`.
 - Keyframes: `{0f:0 12f:1:ease}` (`linear|hold|ease-in|ease-out|ease|x1,y1,x2,y2`); expr `(t*90)` with math + `audio/bass/mid/high/onset(A1[,dt])`.
@@ -140,7 +140,7 @@ One operation per line, in order, all or none. Full grammar & docs: `kerf://refe
 /// Compact Turn-0 language reference for agents: keeps the edit script summary,
 /// core clip properties, 3D/4D generators, audio DSP, and unified `kernel.fx@1` /
 /// `kernel.transition@1` surface inline while directing full parameter docs to
-/// `look(effect="...")` or `kerf://reference`.
+/// `observe(op="catalog", effect="...")` or `kerf://reference`.
 pub fn reference_compact(catalog: &Catalog) -> String {
     let mut out = String::from(COMPACT_GRAMMAR);
     let colors: Vec<&str> = MarkerColor::ALL.iter().map(|c| c.name()).collect();
@@ -156,7 +156,7 @@ pub fn reference_compact(catalog: &Catalog) -> String {
             names.push(format!("`{}={}`", param.name, print_value(&param.default)));
         }
         let extra = if domain == Domain::Video {
-            "\n- Physics/PBR/cel/ink/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `stretch`, `bending`, `cloth_pin`, `wind_x`, `wind_z`, `roughness`, `metallic`, `emissive`, `cel_bands`, `ink`, `ink_color`, `border_mode`): `look(effect=\"<prop>\")`."
+            "\n- Physics/PBR/cel/ink/border props (`vel_x..z`, `mass`, `restitution`, `friction`, `world_gravity`, `linear_drag`, `pin_distance`, `stretch`, `bending`, `cloth_pin`, `wind_x`, `wind_z`, `roughness`, `metallic`, `emissive`, `cel_bands`, `ink`, `ink_color`, `border_mode`): `observe(op=\"catalog\", effect=\"<prop>\")`."
         } else {
             ""
         };
@@ -171,8 +171,8 @@ pub fn reference_compact(catalog: &Catalog) -> String {
 
     writeln!(
         out,
-        "\n## Unified programmable kernels (DSL guide: `look(help=\"kernel\")`)\n\
-         - `kernel.fx@1` (video): `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface`, `stdlib`, `code`, `p0..p7`, `c0`, `c1`, `mix`. `map` reads 3D AOVs (`depth`, `normal`, `velocity`, `ids`) on `gen=camera@1`; `surface` shades `gen=mesh@1` vertices (`world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, DEC `curvature`).\n\
+        "\n## Unified programmable kernels (DSL guide: `observe(op=\"catalog\", help=\"kernel\")`)\n\
+         - `kernel.fx@1` (video): `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface`, `stdlib`, `code`, `aux`, `p0..p7`, `c0`, `c1`, `mix`. `map` reads optional external track `aux` (`sample(aux, uv)`) and 3D AOVs (`depth`, `normal`, `velocity`, `ids`) on `gen=camera@1`; `surface` shades `gen=mesh@1` vertices (`world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, DEC `curvature`).\n\
          - `kernel.transition@1` (video): `stdlib=transition.dissolve`, `code`, `p0..p7`, `c0`, `c1` mixing `a`, `b`, and progress `u`."
     )
     .expect("writing to a String cannot fail");
@@ -257,7 +257,7 @@ pub fn reference(catalog: &Catalog) -> String {
 
     writeln!(
         out,
-        "\n## Kernel stdlib (`stdlib=...`, inspect parameters with `look(effect=id)`)"
+        "\n## Kernel stdlib (`stdlib=...`, inspect parameters with `observe(op=\"catalog\", effect=id)`)"
     )
     .expect("writing to a String cannot fail");
     for (heading, kind) in [

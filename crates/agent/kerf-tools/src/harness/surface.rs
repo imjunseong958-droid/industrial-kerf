@@ -43,9 +43,7 @@ pub(super) const MEASURE_FIELDS: &[&str] = &[
     "contrast",
     "loudness",
     "cuts",
-    "pauses",
     "eye",
-    "subjects",
     "shows",
     "stands",
     "cost",
@@ -87,7 +85,12 @@ const PRODUCE: &[(&str, &str, &[&str], &[&str])] = &[
         &["quality", "from", "to", "sequence", "proposal"],
         &[],
     ),
-    ("handoff", "render", &["handoff", "sequence"], &["handoff"]),
+    (
+        "handoff",
+        "render",
+        &["handoff", "sequence", "proposal"],
+        &["handoff"],
+    ),
     // `bundle` (a `.kpb`) or `kpb2` (a `.kpb2`), the one the op is refused without.
     (
         "export_kpb",

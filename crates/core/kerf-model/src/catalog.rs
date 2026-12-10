@@ -794,6 +794,25 @@ fn builtin_catalog() -> Catalog {
                 "darken",
                 "lighten",
                 "difference",
+                "dissolve",
+                "color-burn",
+                "linear-burn",
+                "darker-color",
+                "color-dodge",
+                "lighter-color",
+                "soft-light",
+                "hard-light",
+                "vivid-light",
+                "linear-light",
+                "pin-light",
+                "hard-mix",
+                "exclusion",
+                "subtract",
+                "divide",
+                "hue",
+                "saturation",
+                "color",
+                "luminosity",
             ],
         )
         .doc("How it combines with what is beneath it."),
@@ -817,7 +836,7 @@ fn builtin_catalog() -> Catalog {
                 "kernel.fx",
                 FxKind::Effect,
                 Domain::Video,
-                "Programmable unified kernel (CPU/GPU/AD E-Graph fused). Pick an operator with `op` (`map`, `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, `surface`) and write Kerf Kernel DSL in `code` or pick a standard-library kernel in `stdlib` (e.g. `optics.depth_fog`, `grade.filmic`, `surface.curvature_cavity`). On `gen=camera`, `op=map` reads 3D AOVs (`depth`, `normal`, `velocity`, `ids`); on `gen=mesh`, `op=surface` evaluates 3D manifold shaders reading `world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, and DEC mean `curvature`.",
+                "Programmable unified kernel (CPU/GPU/AD E-Graph fused). Choose `op`, inline `code`, or `stdlib`, and optional `aux=<track>`.",
             )
             .category("Kernel")
             .param(
@@ -834,16 +853,20 @@ fn builtin_catalog() -> Catalog {
                     ],
                 )
                 .doc(
-                    "Unified 7-operator basis: `map` (2D E-Graph-fused Kernel DSL reading color+depth+normal+velocity+ids), `blur` (Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (HDR anamorphic bloom), `bokeh` (SVD polygonal bokeh), `sdf_outline` (JFA distance-field outline), `surface` (3D manifold Kernel DSL on `gen=mesh` reading `world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, DEC `curvature`).",
+                    "Operator: `map` (2D DSL + `aux` + camera AOVs), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, or `surface` (3D mesh DSL + DEC `curvature`).",
                 ),
             )
             .param(
                 P::text("stdlib", "")
-                    .doc("Standard-library kernel id (e.g. `optics.depth_fog`, `grade.filmic`, `surface.curvature_cavity`). Used when `op=map` or `op=surface`; ignored when `code` is non-empty."),
+                    .doc("Stdlib kernel id (ignored when `code` is non-empty)."),
             )
             .param(
                 P::text("code", "")
-                    .doc("Inline Kerf Kernel DSL expression returning `vec4` (RGBA) or `vec3` (RGB)."),
+                    .doc("Inline Kernel DSL expression returning `vec4` or `vec3`."),
+            )
+            .param(
+                P::track("aux")
+                    .doc("Optional video track bound as `aux`/`b` for `op=map` (track mattes, displacement)."),
             )
             .param(P::number("p0", 0.0).doc("User parameter 0 (animatable)."))
             .param(P::number("p1", 0.0).doc("User parameter 1 (animatable)."))

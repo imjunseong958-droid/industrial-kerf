@@ -3,7 +3,72 @@
 
 use super::*;
 
+use std::cell::RefCell;
+
+thread_local! {
+    static AUX_TRACK_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// RAII cycle guard preventing recursive `aux=<track>` evaluation (`V1 -> V2 -> V1`).
+pub(super) struct AuxTrackGuard {
+    active: bool,
+}
+
+impl AuxTrackGuard {
+    pub(super) fn enter(track_id: &str) -> Option<Self> {
+        AUX_TRACK_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if stack.iter().any(|id| id == track_id) {
+                return None;
+            }
+            stack.push(track_id.to_owned());
+            Some(Self { active: true })
+        })
+    }
+}
+
+impl Drop for AuxTrackGuard {
+    fn drop(&mut self) {
+        if self.active {
+            AUX_TRACK_STACK.with(|stack| {
+                stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
 impl Drawing {
+    /// Render a referenced video track `id` (even when disabled) into a canvas-sized [`Image`]
+    /// for `kernel.fx@1 aux=<track>` shaders, returning `None` on missing track or cycle.
+    pub(super) fn render_aux_track_cpu(
+        &self,
+        sequence: &SequencePlan,
+        id: &str,
+        at: Time,
+        scale: f64,
+    ) -> Option<Image> {
+        let _guard = AuxTrackGuard::enter(id)?;
+        let track = sequence
+            .tracks
+            .iter()
+            .find(|track| track.id.as_str() == id)?;
+        self.with_pass(Pass::Picture, || {
+            let (w, h) = output_size(sequence.width, sequence.height, scale);
+            let mut canvas = Image::new(w, h);
+            let in_depth = track.shown.iter().any(|shown| shown.plan.three_d);
+            let scene = in_depth.then(|| self.scene(sequence, &[track], at, scale, (w, h)));
+            let moment = Moment {
+                at,
+                scale,
+                scene: scene.as_ref(),
+                clears: false,
+                radiance: false,
+            };
+            self.track(&mut canvas, sequence, track, &moment);
+            Some(canvas)
+        })
+    }
+
     /// Run a clip's effects on its picture at clip time `time`, placed as `placed` says.
     pub(super) fn effects(
         &self,
@@ -21,6 +86,9 @@ impl Drawing {
             audio,
             onset,
             (None, None, None, None),
+            |track_id| {
+                self.render_aux_track_cpu(placed.sequence, track_id, placed.at, placed.scale)
+            },
         );
     }
 
@@ -37,7 +105,16 @@ impl Drawing {
     ) {
         let time = camera.clip.time_at(at);
         let (audio, onset) = kernel::sequence_audio_at(sequence, at);
-        kernel::run_effects_cpu(canvas, &camera.effects, time, scale, audio, onset, aovs);
+        kernel::run_effects_cpu(
+            canvas,
+            &camera.effects,
+            time,
+            scale,
+            audio,
+            onset,
+            aovs,
+            |track_id| self.render_aux_track_cpu(sequence, track_id, at, scale),
+        );
     }
 
     /// An adjustment layer: its effects on the picture beneath it, weighed

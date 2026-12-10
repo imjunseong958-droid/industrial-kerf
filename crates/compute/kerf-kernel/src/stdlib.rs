@@ -561,6 +561,36 @@ let m = mix(raw_m, 1.0 - raw_m, clamp(p2, 0.0, 1.0));
 vec4(color.xyz * m, a * m)
 "#,
     },
+    StdlibKernel {
+        id: "matte.track_luma",
+        kind: StdlibKind::Effect,
+        summary: "External track luminance matte using `aux=<track>` (p0=low, p1=high, p2=invert).",
+        defaults: [0.05, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        code: r#"
+let aux_px = sample(aux, uv);
+let aux_rgb = aux_px.xyz / max(aux_px.w, 1e-5);
+let lum = clamp(luma(aux_rgb) * aux_px.w, 0.0, 1.0);
+let lo = clamp(p0, 0.0, 0.99);
+let hi = max(lo + 0.01, clamp(p1, 0.01, 1.0));
+let raw_m = smoothstep(lo, hi, lum);
+let m = mix(raw_m, 1.0 - raw_m, clamp(p2, 0.0, 1.0));
+vec4(color.xyz * m, color.w * m)
+"#,
+    },
+    StdlibKernel {
+        id: "matte.track_alpha",
+        kind: StdlibKind::Effect,
+        summary: "External track alpha matte using `aux=<track>` (p0=low, p1=high, p2=invert).",
+        defaults: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        code: r#"
+let a_aux = clamp(sample(aux, uv).w, 0.0, 1.0);
+let lo = clamp(p0, 0.0, 0.99);
+let hi = max(lo + 0.01, clamp(p1, 0.01, 1.0));
+let raw_m = clamp((a_aux - lo) / (hi - lo), 0.0, 1.0);
+let m = mix(raw_m, 1.0 - raw_m, clamp(p2, 0.0, 1.0));
+vec4(color.xyz * m, color.w * m)
+"#,
+    },
     // ----------------------------------------------------------------- 3D Surface Manifold Shaders
     StdlibKernel {
         id: "surface.curvature_cavity",

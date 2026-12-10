@@ -149,7 +149,7 @@ Fit an authored 3D proxy to measurements of the reference video, and check it. A
 - `proxy.autoBlock`: places a built-in `kind` proxy and fits it to the reference in one call (`kind`: `car|human|box|room`, `inside`/`outside`/`box`, `from`/`to`, `groundY`, `smooth`, `knots`, `refine`, `addRoom`, `matteOut`, `trustOut`) — measures the horizon, tracks the subject's silhouette, lifts its ground contacts into a path, fits the proxy to the silhouette, and returns the `script`.
 - `proxy.horizon: true` (optional `at`): measures the horizon from the vanishing lines of the program frame at `at`: `v` (row, `0` top .. `1` bottom), `tiltDeg` (camera pitch; roll is not measured), `confidence`, `pairs`, and `suggestedGroundY`.
 - `proxy.compare` (`reference` video or media id, `at` or `frames`, optional `weigh`, `overlay`): with no matte, how well the scene reproduces the reference, frame by frame with `worstFrame`: `edgePx`, how far its region boundaries sit from the reference's colour edges (the measure to lower; about 0 once every boundary is within a compared pixel of an edge), and `bitsPerPx`, the bits a pixel of the reference costs said region by region. Both tell a scene far off from one near; neither tells apart versions within a pixel or so of each other, so a scene at 0 `edgePx` may still be off in what the picture does not fix (`unconstrained`). Neither compares between scenes. `weigh: [clip ids]` adds `sensitivity` (pixels a step of `x`/`y`/`z`/`scale`/`rotate_y` moves the picture) and `unconstrained` (per clip, combinations the picture does not fix, as distance against size: pin them by floor contact or a known size, never by the loss; numbers worked out from time are `skipped`). `overlay` writes the worst frame with the scene's boundaries in red.
-- `proxy.fitScene` (`reference`, `at`/`frames`, `numbers: [{clip, params, stand}]`, `prior`, `photoWeight`, `evals`, `overlay`): you decide what is there and roughly where; it sets the named numbers (`x`, `y`, `z`, `scale`, `rotate_x`, `rotate_y`, `rotation`, a box's `width`/`height`/`length`, a person's `height`, a shape's `width`/`height`, and a camera clip's `pan`/`tilt`/`roll`/`fov`; a keyed one as a whole) in seconds to a minute, coarse to fine (code length plus `0.25 * photoWeight` consistency to bring a draft far off near, kept only where the edges agree, then edges plus optional multi-frame interior `photoWeight` consistency), projected off coupled `unconstrained` Fisher nullspace directions (damped when `photoWeight > 0`) and held near where you put it; `stand: true` keeps a clip's bottom where it is as its `scale` or `height` moves. Returns `before`/`after`, `moves`, `gaugeRank`, optional `photoBefore`/`photoAfter`, a `script` of `set` lines to apply (auto-staged when `proxy.stage: true`), and with `overlay` the fitted scene's worst frame to look at, in the same call.
+- `proxy.fitScene` (`reference`, `at`/`frames`, `numbers: [{clip, params, stand}]`, `prior`, `photoWeight`, `evals`, `overlay`): you decide what is there and roughly where; it sets the named numbers (`x`, `y`, `z`, `scale`, `rotate_x`, `rotate_y`, `rotation`, a box's `width`/`height`/`length`, a person's `height`, a shape's `width`/`height`, and a camera clip's `pan`/`tilt`/`roll`/`fov`; a keyed one as a whole) in seconds to a minute, coarse to fine (code length plus `0.25 * photoWeight` consistency to bring a draft far off near, kept only where the edges agree, then edges plus optional multi-frame interior `photoWeight` consistency), projected off coupled `unconstrained` Fisher nullspace directions (damped when `photoWeight > 0`) and held near where you put it; `stand: true` keeps a clip's bottom where it is as its `scale` or `height` moves. Returns `before`/`after`, `moves`, `gaugeRank`, optional `photoBefore`/`photoAfter`, a `script` of `set` lines (apply the returned `patch` with `tx`), and with `overlay` the fitted scene's worst frame to look at, in the same call.
 - Units: `x` is in frame widths; `y` (down), `z` (away) and sizes in frame heights; `z=0` is the camera's resting distance, and a camera clip at `z` sees from `z - 1.3737`.
 - Fastest loop: write the whole scene once from a few frames (every object, rough place and size, the tracked camera), run one `fitScene` with every clip's numbers and `overlay`, apply its `script`, look at the overlay; fix only what is structurally wrong (a missing or extra object, the wrong kind), then fit once more. Do not tune numbers by hand.
 - `proxy.matte` (+ optional `clips`): silhouette IoU & Chamfer score of the rendered proxies against a matte video (white on black).
@@ -260,7 +260,7 @@ script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
 ```
 
 - **Dual-layer compute rule**: compute geometry, physics, curves, matrices, beat keyframes, and procedural Kernel DSL expressions in Python (`NumPy` + `Scene3D`, `World`, `Kernel`, `Transition`); execute every pixel on Rust/WGSL via `kernel.fx@1` and `kernel.transition@1`. `proj.check()` and `compile_check(...)` compile-check all inline DSL `code` against the real Rust compiler.
-- **Rust solver bridge (`kerf.look`)**: call `from kerf import look` inside a Python script to pull structured dicts directly from any built-in Rust analyzer or solver (`solve(matchGrade=...)`, `solve(matchSensor=...)`, `solve(direct=...)`, `solve(fit=...)`, `solve(trackCamera=...)`, `observe(op=\"frame\", at=[\"24f\"], scopes=True)`, `observe(op=\"frame\", at=[\"24f\"], shows=True)`, `look(from_=\"0f\", to=\"48f\", flicker=True)`), then blend/transform those numbers with NumPy before emitting `Kernel` / `Transition` / keyframes.
+- **Rust solver bridge (`kerf.look`)**: call `from kerf import look` inside a Python script to pull structured dicts directly from any built-in Rust analyzer or solver (`look(matchGrade=...)`, `look(matchSensor=...)`, `look(direct=...)`, `look(fit=...)`, `look(trackCamera=...)`, `look(at=[\"24f\"], scopes=True)`, `look(at=[\"24f\"], shows=True)`, `look(from_=\"0f\", to=\"48f\", flicker=True)`), then blend/transform those numbers with NumPy before emitting `Kernel` / `Transition` / keyframes.
 - `Project.stage_proposal()` / `World.stage_proposal()` compiles into canonical `.kerf` edit operations so untouched user tracks stay intact and the change appears as a reviewable proposal, exactly as one from `tx` does; `print()` the receipt to read it in the result.
 - `Project.submit(ops, mode=...)` is one `tx` call (`kerf tx`): the compiled project and the `tx` `ops` you give, as one `TransactionEnvelope` written on the `revision` that `Project.observe()` (`kerf observe`, your `observe` tool) reads, so all of it is one proposal; a project that moved on refuses it (`REVISION_CONFLICT`).
 - The `kerf` a script calls is told your session and mode (`KERF_ACTING_AS`) and holds itself to them: what it stages is yours to `tx` revise or reject; it accepts or rejects only what `tx` would let you; it writes into the project only where your tools may; and it refuses what only the person does (`sync`, `make`, `carry`, `takes --use`, `load`, a direct `edit` without `--propose`). It has no provider key. The script itself runs as the person's OS user: one that drops the variables or speaks to kerfd directly has their authority, which is why running scripts is the person's grant (`runs`, or `auto`).
@@ -279,7 +279,7 @@ script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
         body: "\
 # Kerf Kernel DSL (`kernel.fx@1` & `kernel.transition@1`)
 
-Every video filter and transition runs through `kernel.fx@1` (7-operator basis: `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface`) and `kernel.transition@1`. All 35 `stdlib` ids (`observe(op=\"catalog\", effects=\"...\")`) are pure Kernel DSL expressions compiled through the same E-Graph SSA pipeline to CPU bytecode VM, GPU WGSL/OpenCL compute shaders, and forward-mode AD.
+Every video filter and transition runs through `kernel.fx@1` (7-operator basis: `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface`) and `kernel.transition@1`. All 37 `stdlib` ids (`observe(op=\"catalog\", effects=\"...\")`) are pure Kernel DSL expressions compiled through the same E-Graph SSA pipeline to CPU bytecode VM, GPU WGSL/OpenCL compute shaders, and forward-mode AD.
 
 ## Language & return value
 - Pure functional expression returning `vec4` or `vec3` (for `op=map` / `kernel.transition`: premultiplied linear RGBA; for `op=surface`: straight linear RGB albedo/emission — `.w` chains across `op=surface` stages and is discarded after the final stage).
@@ -294,7 +294,7 @@ Every video filter and transition runs through `kernel.fx@1` (7-operator basis: 
 - Time & transition: `t` or `time` (seconds), `u` (transition progress `0..1`).
 - Pixels (`op=map`): `color` or `a` (`vec4` primary input, premultiplied linear), `b` (`vec4` incoming clip in `kernel.transition@1`).
 - 3D surface manifold (`op=surface` on `gen=mesh@1`): `base_color`/`color` (`vec4`), `world_pos`/`pos` (`vec3` in frame heights), `normal` (`vec3`), `view_dir` (`vec3`), `roughness`, `metallic`, DEC mean `curvature` (`1/R` in `1/frame_height`), `uv` (`vec2`). Attaching `op=surface` to a non-mesh clip reports `check.findings` code `kernel.no_mesh`.
-- Parameters: `p0`..`p7` (`float`, animatable via keyframes/expressions), `c0`, `c1` (`vec4` linear RGBA colors).
+- Parameters: `p0`..`p7` (`float`, animatable via keyframes/expressions), `c0`, `c1` (`vec4` linear RGBA colors), `aux` (optional video track id whose rendered frame is bound to `sample(aux, uv)`, even when that track is `enabled=false` — use for track mattes like `matte.track_luma` / `matte.track_alpha` or displacement maps).
 - Audio reactive (reads real sequence audio envelopes): `audio` (`vec4(rms, bass, mid, high)` in `[0,1]`), `onset` (`float` in `[0,1]`).
 - Constants: `pi`/`PI`, `tau`/`TAU`, `e`/`E`.
 
@@ -315,6 +315,9 @@ Only a camera's effects are given `depth`, `normal`, `velocity` and `ids`. On an
 ```kerf
 # Custom audio-reactive clip filter
 fx c1 add kernel.fx@1 code=\"let pulse = 1.0 + p0 * audio.y; vec4(color.rgb * pulse, color.a)\" p0=0.35
+
+# External track luma matte (V4 can have enabled=false so it is hidden from the main composite)
+fx title1 add kernel.fx@1 stdlib=\"matte.track_luma\" aux=V4 p0=0.1 p1=0.9
 
 # Custom 3D camera depth + rim highlight on gen=camera@1
 fx cam add kernel.fx@1 code=\"let z = depth(uv); let n = normalize(normal(uv)); let rim = pow(clamp(1.0 - max(n.z, 0.0), 0.0, 1.0), 2.5); vec4(color.rgb + c0.rgb * (rim * z * p0), color.a)\" p0=0.8 c0=#66ccff
@@ -345,7 +348,7 @@ Measures temporal instability over `from`–`to` (default full sequence, up to `
   - `verdict`: `stable`, `global_flicker`, `local_shimmer`, `mixed_instability`, or `isolated_glitches`.
 
 ## 2. L5 camera sensor & optical matching (`matchSensor`)
-`solve(matchSensor={\"clip\": \"<id>\", \"at\"?, \"targetAt\"?, \"targetMedia\"?, \"stage\"?})`:
+`solve(matchSensor={\"clip\": \"<id>\", \"at\"?, \"targetAt\"?, \"targetMedia\"?})`:
 - Automatically selects non-clipped flat blocks (zero manual boxes) and coherent slanted edges on both source and target at native resolution.
 - Measures high-frequency/midband luma & R−B chroma noise, Gaussian-ACF grain correlation length, heteroscedastic Poisson–Gaussian NLF (`readSigmaU8`, `shotGainU8`, `zoneSigmaU8`), and 10–90% edge PSF sigma + halo overshoot.
 - Solves closed-form `kernel.fx@1` (`op=blur` Gaussian semigroup, `op=unsharp`, and `stdlib=\"grade.film_grain\"` strength/size/monochrome) and returns a ready-to-apply `script` (pair with `matchGrade` for complete L3–L5 CG-to-footage matching).",
@@ -374,12 +377,12 @@ The one way to change the project. `baseRevision` (or `base_revision`) is the re
 ## Ops
 Positions and amounts in timeline ops are frames from the sequence start (`at`) or the clip (`frames`); `*?` is optional.
 - `script`: `script` (lines of the edit language, for what has no typed op, or `snap=`/`said=`/`captions`).
-- `set-pose`: `clip`, `position?` `[x,y,z]` (x in frame widths, y/z in frame heights), `rotation?` `[rotate_x,rotate_y,rotation]` degrees, `scale?`, `keys?` `[{at, position?, rotation?, scale?, interp?}]` (sequence positions), `geodesic?`.
-- `set-camera`: `clip` (`gen=camera@1`), `position?`, `pan?`, `tilt?`, `roll?`, `fov?`, `focus?`, `aperture?`, `lookAt?`, `geodesic?`.
+- `set-pose`: `clip`, `position?` `[x,y,z]` (x in frame widths, y/z in frame heights), `rotation?` `[rotate_x,rotate_y,rotation]` degrees, `scale?`, `keys?` `[{at, position?, rotation?, scale?, interp?}]` (sequence positions), `geodesic?`, `cubic?`.
+- `set-camera`: `clip` (`gen=camera@1`), `position?`, `pan?`, `tilt?`, `roll?`, `fov?`, `focus?`, `aperture?`, `lookAt?`, `geodesic?`, `cubic?`, `framing?`, `headroom?`, `frameX?`, `avoid?`.
 - `set-handles`: `clip` (`gen=mesh@1`), `handles` (`id:dx,dy,dz[,rx,ry,rz] …`).
-- `set-soft-surface`: `clip`, `stretch?`, `bending?`, `pin?`, `mass?`, `windX?`, `windZ?` (DEC cloth).
+- `set-soft-surface`: `clip`, `stretch?`, `bending?`, `pin?`, `mass?`, `windX?`, `windZ?`, `worldGravity?`, `linearDrag?`, `friction?` (DEC cloth).
 - `upsert-light`: `clip`; to place a new one `track`, `at`, `dur`; `kind?`, `position?`, `color?`, `intensity?`, `shadow?`, `size?`, `shCoeffs?`, `image?`.
-- `upsert-kernel`: `clip` (`index?` sets that effect, else adds `kernel.fx@1`) or `transition`; `params` (`op`, `stdlib`, `code`, `p0`..`p7`, `c0`, `c1`, `mix`).
+- `upsert-kernel`: `clip` (`index?` sets that effect, else adds `kernel.fx@1`) or `transition`; `params` (`op`, `stdlib`, `code`, `aux`, `p0`..`p7`, `c0`, `c1`, `mix`).
 - `bind-field`: `clip`, `param`, `path` (a project file, or one this transaction attaches).
 - `set-cast`: `lines` (`cast <name> \"…\"`, `style <name> \"…\"`), written to the cast file with the transaction.
 - `media-add` / `media-replace`: `id`, `path`, `rate`, `dur`, `tc?`, `video?`, `alpha?`, `audio?`, `reel?`; `media-relink`: `id`, `path`; `media-remove`: `id`; `media-sync`: `id`, `with?` (`m1@1.5s`, empty for none).

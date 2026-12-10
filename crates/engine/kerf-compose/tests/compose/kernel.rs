@@ -401,8 +401,8 @@ sequence main rate=24 size=160x90
 fn all_stdlib_kernels_compile_valid_gpu_compute_pipelines() {
     assert_eq!(
         kerf_kernel::stdlib::ALL.len(),
-        35,
-        "expected all 35 stdlib kernels"
+        37,
+        "expected all 37 stdlib kernels"
     );
     assert_eq!(
         kerf_model::kernel_stdlib::ALL.len(),
@@ -1034,4 +1034,114 @@ sequence main rate=24 size=160x90
       fx kernel.fx@1 op=surface stdlib="grade.filmic"
 "#;
     assert!(parse_document(bad_surface_stdlib, Catalog::builtin()).is_err());
+}
+
+#[test]
+fn aux_track_matte_luma_and_alpha_cutout_cpu_and_gpu() {
+    // V3 is disabled so it never appears directly in the main composite, yet `aux=V3`
+    // samples its rendered frame to cut out the red foreground on V2 over the blue bg on V1.
+    for stdlib in ["matte.track_luma", "matte.track_alpha"] {
+        let doc = format!(
+            r#"kerf 1
+project name="AuxTrackMatte"
+sequence main rate=24 size=64x64
+  track V1 video
+    clip bg gen=solid@1 at=0f dur=24f
+      set color=#0000ff
+  track V2 video
+    clip fg gen=solid@1 at=0f dur=24f
+      set color=#ff0000
+      fx kernel.fx@1 stdlib="{stdlib}" aux=V3 p0=0.1 p1=0.9
+  track V3 video enabled=false
+    clip matte gen=shape@1 at=0f dur=24f
+      set kind=rect width=0.5 height=0.5 fill=#ffffff
+"#
+        );
+        let cpu = render(&doc, Accel::Never, 0);
+        let px = |f: &Frame, x: usize, y: usize| {
+            let i = (y * f.width as usize + x) * 4;
+            [f.rgba[i], f.rgba[i + 1], f.rgba[i + 2], f.rgba[i + 3]]
+        };
+        // Center pixel is inside the white matte -> red foreground shows through.
+        let center = px(&cpu, 32, 32);
+        assert!(
+            center[0] > 200 && center[2] < 30,
+            "{stdlib}: expected red center, got {center:?}"
+        );
+        // Corner pixel is outside the matte -> cut out to blue background.
+        let corner = px(&cpu, 2, 2);
+        assert!(
+            corner[2] > 200 && corner[0] < 30,
+            "{stdlib}: expected blue corner, got {corner:?}"
+        );
+        if kerf_gpu::shared().is_some() {
+            let gpu = render(&doc, Accel::Always, 0);
+            let diff = max_channel_diff(&cpu, &gpu);
+            assert!(diff <= 2, "{stdlib}: CPU vs GPU mismatch max_diff={diff}");
+        }
+        // During guide/AOV passes (e.g. Pass::Ids), `aux` must still render in Pass::Picture so
+        // the luma/alpha matte keeps the center clip ID distinct from the cut-out background ID.
+        let ids_cpu = render_pass(&doc, Accel::Never, Pass::Ids, 0);
+        assert_ne!(
+            px(&ids_cpu, 32, 32),
+            px(&ids_cpu, 2, 2),
+            "{stdlib}: Pass::Ids lost aux matte cutout"
+        );
+    }
+
+    // Self-reference `aux=V1` on track V1 is rejected at parse/validation time.
+    let self_ref_doc = r#"kerf 1
+project name="AuxSelfRef"
+sequence main rate=24 size=32x32
+  track V1 video
+    clip c1 gen=solid@1 at=0f dur=24f
+      set color=#ff0000
+      fx kernel.fx@1 stdlib="matte.track_luma" aux=V1
+"#;
+    assert!(parse_document(self_ref_doc, Catalog::builtin()).is_err());
+
+    // Mutual cycle: V1 reading aux=V2 while V2 reads aux=V1 is also rejected at validation time.
+    let mutual_cycle_doc = r#"kerf 1
+project name="AuxMutualCycle"
+sequence main rate=24 size=32x32
+  track V1 video
+    clip c1 gen=solid@1 at=0f dur=24f
+      set color=#ff0000
+      fx kernel.fx@1 stdlib="matte.track_luma" aux=V2
+  track V2 video enabled=false
+    clip c2 gen=solid@1 at=0f dur=24f
+      set color=#ffffff
+      fx kernel.fx@1 stdlib="matte.track_luma" aux=V1
+"#;
+    assert!(parse_document(mutual_cycle_doc, Catalog::builtin()).is_err());
+}
+
+#[test]
+fn all_27_blend_modes_parse_and_compose() {
+    assert_eq!(kerf_draw::Blend::ALL.len(), 27);
+    for blend in kerf_draw::Blend::ALL {
+        let name = blend.name();
+        let doc = format!(
+            r#"kerf 1
+project name="BlendModeTest"
+sequence main rate=24 size=32x32
+  track V1 video
+    clip bg gen=solid@1 at=0f dur=24f
+      set color=#2a589e
+  track V2 video
+    clip fg gen=solid@1 at=0f dur=24f
+      set color=#d4703a blend={name}
+"#
+        );
+        let cpu = render(&doc, Accel::Never, 0);
+        assert_eq!(cpu.width, 32, "blend={name}");
+        if kerf_gpu::shared().is_some() {
+            let gpu = render(&doc, Accel::Always, 0);
+            let diff = max_channel_diff(&cpu, &gpu);
+            assert!(
+                diff <= 3,
+                "blend={name}: CPU vs GPU mismatch max_diff={diff}"
+            );
+        }
+    }
 }

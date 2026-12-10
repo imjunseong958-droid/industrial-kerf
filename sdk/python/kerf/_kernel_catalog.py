@@ -28,13 +28,14 @@ OPS = (
 )
 """Each `op` of `kernel.fx`, in the engine's order."""
 
-OPS_DOC = "Unified 7-operator basis: `map` (2D E-Graph-fused Kernel DSL reading color+depth+normal+velocity+ids), `blur` (Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (HDR anamorphic bloom), `bokeh` (SVD polygonal bokeh), `sdf_outline` (JFA distance-field outline), `surface` (3D manifold Kernel DSL on `gen=mesh` reading `world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, DEC `curvature`)."
+OPS_DOC = "Operator: `map` (2D DSL + `aux` + camera AOVs), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, or `surface` (3D mesh DSL + DEC `curvature`)."
 """What the engine says of the operators."""
 
 FX_PARAMS = (
-    ("op", "enum", "map", "Unified 7-operator basis: `map` (2D E-Graph-fused Kernel DSL reading color+depth+normal+velocity+ids), `blur` (Dual-Kawase pyramid blur), `unsharp` (pyramid unsharp mask), `bloom` (HDR anamorphic bloom), `bokeh` (SVD polygonal bokeh), `sdf_outline` (JFA distance-field outline), `surface` (3D manifold Kernel DSL on `gen=mesh` reading `world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, DEC `curvature`)."),
-    ("stdlib", "text", "", "Standard-library kernel id (e.g. `optics.depth_fog`, `grade.filmic`, `surface.curvature_cavity`). Used when `op=map` or `op=surface`; ignored when `code` is non-empty."),
-    ("code", "text", "", "Inline Kerf Kernel DSL expression returning `vec4` (RGBA) or `vec3` (RGB)."),
+    ("op", "enum", "map", "Operator: `map` (2D DSL + `aux` + camera AOVs), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, or `surface` (3D mesh DSL + DEC `curvature`)."),
+    ("stdlib", "text", "", "Stdlib kernel id (ignored when `code` is non-empty)."),
+    ("code", "text", "", "Inline Kernel DSL expression returning `vec4` or `vec3`."),
+    ("aux", "track", "", "Optional video track bound as `aux`/`b` for `op=map` (track mattes, displacement)."),
     ("p0", "number", 0.0, "User parameter 0 (animatable)."),
     ("p1", "number", 0.0, "User parameter 1 (animatable)."),
     ("p2", "number", 0.0, "User parameter 2 (animatable)."),
@@ -321,6 +322,22 @@ STDLIB = (
         "map",
         "Luminance matte keyer modulating premultiplied RGBA by smoothstepped luma (p0=low, p1=high, p2=invert).",
         (0.05, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    ),
+    (
+        "matte.track_luma",
+        "effect",
+        "kernel.fx@1",
+        "map",
+        "External track luminance matte using `aux=<track>` (p0=low, p1=high, p2=invert).",
+        (0.05, 0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    ),
+    (
+        "matte.track_alpha",
+        "effect",
+        "kernel.fx@1",
+        "map",
+        "External track alpha matte using `aux=<track>` (p0=low, p1=high, p2=invert).",
+        (0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
     ),
     (
         "surface.curvature_cavity",

@@ -2927,11 +2927,11 @@ class WorldUnits(unittest.TestCase):
 
 
 class KernelAuthoringTests(unittest.TestCase):
-    def test_stdlib_catalog_constants_cover_all_32_unique_ids(self):
+    def test_stdlib_catalog_constants_cover_all_34_unique_ids(self):
         from kerf import STDLIB_ALL, STDLIB_EFFECTS, STDLIB_FX, STDLIB_OPTICS, STDLIB_TRANSITIONS
 
-        self.assertEqual(len(STDLIB_ALL), 32)
-        self.assertEqual(len(set(STDLIB_ALL)), 32)
+        self.assertEqual(len(STDLIB_ALL), 34)
+        self.assertEqual(len(set(STDLIB_ALL)), 34)
         self.assertEqual(STDLIB_FX, STDLIB_OPTICS + STDLIB_EFFECTS)
         self.assertEqual(STDLIB_ALL, STDLIB_FX + STDLIB_TRANSITIONS)
 

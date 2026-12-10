@@ -290,7 +290,7 @@ impl TxOp {
     }
 }
 
-/// Lines of the edit language, run as they are: what has no typed op, or reads analysis (`snap=`, `said=`, `captions`).
+/// Edit-language lines for ops without a typed form (`snap=`, `said=`, `captions`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ScriptOp {
@@ -298,7 +298,7 @@ pub(crate) struct ScriptOp {
     pub(crate) script: String,
 }
 
-/// Media: `media-add`/`media-replace` (`id`, `path`, `rate`, `dur`, `tc`, `video`, `alpha`, `audio`, `reel`), `media-relink` (`id`, `path`), `media-remove` (`id`), `media-sync` (`id`, `with`: `m1@1.5s` or empty).
+/// `media-add`/`replace`/`relink`/`remove`/`sync` (`with`: `m1@1.5s` or empty).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MediaOp {
@@ -315,7 +315,7 @@ pub(crate) struct MediaOp {
     pub(crate) with: Option<String>,
 }
 
-/// A media's making step: `step-add` (`media`, `step`, `index`?), `step-set` (`media`, `index`, `step`), `step-remove` (`media`, `index`); `index` from 1, `step` as written (`render s1 {out} size=160x90`).
+/// Making step (`index` from 1; `step` e.g. `render s1 {out} size=160x90`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StepOp {
@@ -325,7 +325,7 @@ pub(crate) struct StepOp {
     pub(crate) step: Option<String>,
 }
 
-/// A pose key: where the clip is at `at`.
+/// Pose key at `at`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PoseKey {
@@ -334,11 +334,11 @@ pub(crate) struct PoseKey {
     pub(crate) position: Option<[f64; 3]>,
     pub(crate) rotation: Option<[f64; 3]>,
     pub(crate) scale: Option<f64>,
-    /// `linear` (default), `ease`, `hold`, or cubic handles `x1,y1,x2,y2`.
+    /// `linear`, `ease`, `hold`, or `x1,y1,x2,y2`.
     pub(crate) interp: Option<String>,
 }
 
-/// A clip's 3D pose: `position` `[x, y, z]` (`x` in frame widths, `y`, `z` in heights), `rotation` `[rotate_x, rotate_y, rotation]` degrees, `scale`; static, or keyed by `keys`. `geodesic`: SE(3) between keys.
+/// 3D pose (`position` `[x,y,z]` in frame widths/heights, `rotation` deg; `geodesic`/`cubic` SE(3)).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetPose {
@@ -349,9 +349,10 @@ pub(crate) struct SetPose {
     #[serde(default)]
     pub(crate) keys: Vec<PoseKey>,
     pub(crate) geodesic: Option<bool>,
+    pub(crate) cubic: Option<bool>,
 }
 
-/// A `gen=camera@1` clip: `position`, `pan`, `tilt`, `roll`, `fov` (degrees), `focus`, `aperture`, `lookAt` (a clip id), `geodesic` (kept unless given).
+/// `gen=camera@1` (`fov` deg, `lookAt` clip id, `framing`: `none|ecu|closeup|mcu|medium|full|wide`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct SetCamera {
@@ -365,9 +366,14 @@ pub(crate) struct SetCamera {
     pub(crate) aperture: Option<f64>,
     pub(crate) look_at: Option<String>,
     pub(crate) geodesic: Option<bool>,
+    pub(crate) cubic: Option<bool>,
+    pub(crate) framing: Option<String>,
+    pub(crate) headroom: Option<f64>,
+    pub(crate) frame_x: Option<f64>,
+    pub(crate) avoid: Option<String>,
 }
 
-/// A `gen=mesh@1` clip's joint handles, as the language writes `handles=` (`id:dx,dy,dz[,rx,ry,rz] …`).
+/// `gen=mesh@1` joint handles (`id:dx,dy,dz[,rx,ry,rz] …`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetHandles {
@@ -375,7 +381,7 @@ pub(crate) struct SetHandles {
     pub(crate) handles: String,
 }
 
-/// A clip as a DEC cloth surface (`physics=cloth`): `stretch`, `bending`, `pin` (`top`, `corners`, `left`, `right`, `none`), `mass`, `windX`, `windZ`.
+/// DEC cloth (`physics=cloth`; `pin`: `top|corners|left|right|none`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct SetSoftSurface {
@@ -386,9 +392,12 @@ pub(crate) struct SetSoftSurface {
     pub(crate) mass: Option<f64>,
     pub(crate) wind_x: Option<f64>,
     pub(crate) wind_z: Option<f64>,
+    pub(crate) world_gravity: Option<f64>,
+    pub(crate) linear_drag: Option<f64>,
+    pub(crate) friction: Option<f64>,
 }
 
-/// A `gen=light@1` clip, set where `clip` is one, else placed on `track` at `at` for `dur`: `kind` (`point`, `ambient`, `directional`, `environment`, `sh`), `position`, `color` (`#rrggbb`), `intensity`, `shadow`, `size`, `shCoeffs` (27 numbers), `image`.
+/// `gen=light@1` (updates `clip` or adds on `track`/`at`/`dur`; `kind`: `point|ambient|directional|environment|sh`; `shCoeffs`: 27 numbers).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct UpsertLight {
@@ -406,7 +415,7 @@ pub(crate) struct UpsertLight {
     pub(crate) image: Option<String>,
 }
 
-/// A `kernel.fx@1` effect on `clip` (the one at `index` set, else one added), or `kernel.transition@1` `transition`'s parameters. `params`: `op`, `stdlib`, `code`, `p0`..`p7`, `c0`, `c1`, `mix`.
+/// `kernel.fx@1` on `clip` (`index` or append) or `kernel.transition@1`; `params`: `op`, `stdlib`, `code`, `aux`, `p0`..`p7`, `c0`, `c1`, `mix`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpsertKernel {
@@ -417,7 +426,7 @@ pub(crate) struct UpsertKernel {
     pub(crate) params: BTreeMap<String, Value>,
 }
 
-/// Bind a file parameter of `clip` (`file`, `image`, …) to `path`, a project file or one this transaction attaches.
+/// Bind a clip file param (`file`, `image`, …) to a project or attached `path`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BindField {
@@ -426,7 +435,7 @@ pub(crate) struct BindField {
     pub(crate) path: String,
 }
 
-/// A sequence's 4D `world` block: `world-set` (`fields` of its line, `lines` under it, as written); `world-remove`.
+/// 4D `world` block (`world-set` `fields`/`lines`, or `world-remove`).
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorldOp {
@@ -453,7 +462,7 @@ pub(crate) enum RoleName {
     Plate,
 }
 
-/// Lines to add to the project's cast file (`cast <name> "…"`, `style <name> "…"`), written with the transaction.
+/// Cast lines (`cast <name> "…"`, `style <name> "…"`) written with the tx.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetCast {
@@ -1127,16 +1136,29 @@ impl KerfMcpRouter {
                     ("fov", camera.fov),
                     ("focus", camera.focus),
                     ("aperture", camera.aperture),
+                    ("headroom", camera.headroom),
+                    ("frame_x", camera.frame_x),
                 ] {
                     put_number(&mut props, name, value);
                 }
                 if let Some(target) = &camera.look_at {
                     props.insert("look_at".into(), EditParam::Value(json!(target)));
                 }
+                if let Some(framing) = &camera.framing {
+                    props.insert("framing".into(), EditParam::Value(json!(framing)));
+                }
+                if let Some(avoid) = &camera.avoid {
+                    props.insert("avoid".into(), EditParam::Value(json!(avoid)));
+                }
                 if let Some(geodesic) = camera.geodesic
                     && has_param(state, catalog, &camera.clip, "geodesic")
                 {
                     props.insert("geodesic".into(), EditParam::Value(json!(geodesic)));
+                }
+                if let Some(cubic) = camera.cubic
+                    && has_param(state, catalog, &camera.clip, "cubic")
+                {
+                    props.insert("cubic".into(), EditParam::Value(json!(cubic)));
                 }
                 edits(vec![set(&camera.clip, props)])
             }
@@ -1153,6 +1175,9 @@ impl KerfMcpRouter {
                 put_number(&mut props, "mass", surface.mass);
                 put_number(&mut props, "wind_x", surface.wind_x);
                 put_number(&mut props, "wind_z", surface.wind_z);
+                put_number(&mut props, "world_gravity", surface.world_gravity);
+                put_number(&mut props, "linear_drag", surface.linear_drag);
+                put_number(&mut props, "friction", surface.friction);
                 if let Some(pin) = &surface.pin {
                     props.insert("cloth_pin".into(), EditParam::Value(json!(pin)));
                 }
@@ -1489,6 +1514,11 @@ fn set_pose(project: &Project, catalog: &Catalog, pose: &SetPose) -> Result<Edit
         && has_param(project, catalog, &pose.clip, "geodesic")
     {
         props.insert("geodesic".into(), EditParam::Value(json!(geodesic)));
+    }
+    if let Some(cubic) = pose.cubic
+        && has_param(project, catalog, &pose.clip, "cubic")
+    {
+        props.insert("cubic".into(), EditParam::Value(json!(cubic)));
     }
     Ok(set(&pose.clip, props))
 }
