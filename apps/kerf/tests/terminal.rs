@@ -1453,7 +1453,7 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
         .collect();
     assert_eq!(schemas, ["kerf.world.v2", "kerf.world.sheet.v1"]);
 
-    let package = include_str!("../../../sdk/python/kerf/contract.py");
+    let package = include_str!("../../../sdk/python/kpy/contract.py");
     let says = |line: String| assert!(package.contains(&line), "contract.py lacks `{line}`");
     says(format!("__version__ = \"{}\"", env!("CARGO_PKG_VERSION")));
     says(format!("CLI_CONTRACT = {}", said["cli"]));

@@ -135,7 +135,7 @@ accepted as unlisted aliases):
 | `solve` | Read-only analysis and inverse solvers (`track`, `trackCamera`, `fit`, `direct`, `proxy`, `matchGrade`, `matchSensor`, `mesh`, `sync`, `signal`). Returns diagnostics, cached artifacts, and a `tx` `patch` without mutating the project. |
 | `tx` | The single atomic mutation entry point (`baseRevision`, `mode`, `ops`, `attachments`, `verify`). Applies timeline, effect, audio, 3D/4D world, and file changes as one reviewable proposal with one journal record and atomic undo. |
 | `produce` | Deliverables and external execution (`op`: `render`, `handoff`, `export_kpb`, `make`, `preview`, `job`, `scene`, `save_preset`). |
-| `script` | Runs Python authoring scripts with the bundled `kerf` SDK (`sdk/python/kerf`) for procedural `.glb` assets, 4D `World` scenes, programmable kernels, and staged proposals. Gated by permissions before writing. |
+| `script` | Runs Python authoring scripts with the bundled `kpy` SDK (`sdk/python/kpy`, backward-compatible alias `kerf`) for procedural `.glb` assets, 4D `World` scenes, programmable kernels, Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), and atomic `tx` proposals. Gated by permissions before writing. |
 
 When media is imported, `kerfd` indexes scene cuts and loudness in the
 background and builds a 960 px proxy in `.kerf/cache/derived` for fast draft
@@ -143,7 +143,7 @@ frames and previews. Editorial playbooks live in `skills/*/SKILL.md` (overridden
 by `~/.kerf/skills` and `.kerf/skills`; list with `kerf --skills`, read via
 `observe` `op: "catalog"` or `kerf://skill/<name>`).
 
-The Python SDK is bundled with Kerf so an installed build needs only Python 3
+The `kpy` Python SDK (with backward-compatible `kerf` alias) is bundled with Kerf so an installed build needs only Python 3
 (plus NumPy and Pillow for image/mask helpers; `KERF_PYTHON_SDK` overrides the
 path, `KERF_WORKER=0` disables the persistent `kerf worker` subprocess).
 

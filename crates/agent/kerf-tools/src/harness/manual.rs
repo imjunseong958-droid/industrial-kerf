@@ -227,55 +227,52 @@ Physics & cinematography solvers returning ready-to-run `tx` scripts (a cloth re
     },
     Topic {
         name: "python",
-        summary: "Python authoring with the `kerf` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`) through the `script` tool & `stage_proposal()`.",
+        summary: "Python authoring with the `kpy` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`; alias `kerf`) through the `script` tool.",
         body: "\
-# Python authoring with the `kerf` SDK
+# Python authoring with the `kpy` SDK (alias `kerf`)
 
-Use `observe`, `solve`, `tx`, `produce` for timeline edits, deterministic inspection, Rust fitting/tracking, `.kpb` bundles, neural preview, and quick changes.
-Use the **`script` tool** with the `kerf` SDK for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, and authored 4D scenes (`World`). Pass the source as `script(script=..., name=...)`: it is kept as `scripts/<name>.py` and run in the project folder (relative paths are the project's), and the result carries `stdout`/`stderr`, `exit`, and the files it `wrote`. Reuse `name` to revise a script; `script(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, nothing is written into the project, and the user starts it themself by sending `/run scripts/<name>.py` in the chat (the editor offers it as a button; it is then kept in `scripts/` and run, and you are told what it did), or by switching the chat to Auto.
+Use `observe`, `solve`, `tx`, `produce` for quick timeline edits, deterministic inspection, `.kpb` bundles, and neural preview.
+Use the **`script` tool** with the **`kpy` SDK** (Blender `bpy`-style Kerf Python; `import kerf` remains a 100% compatible alias) for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, authored 4D worlds (`World`), programmable shaders (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), and Posterior v2 packets (`kpy.posterior`). Pass the source as `script(script=..., name=...)`: it is kept as `scripts/<name>.py` and run in the project folder (relative paths are the project's), and the result carries `stdout`/`stderr`, `exit`, and the files it `wrote`. Reuse `name` to revise a script; `script(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, nothing is written into the project, and the user starts it themself by sending `/run scripts/<name>.py` in the chat (the editor offers it as a button; it is then kept in `scripts/` and run, and you are told what it did), or by switching the chat to Auto.
 
 ```python
-import numpy as np
-from kerf import Kernel, Material, Project, Scene3D, Transition, World, compile_check
+import kpy
+from kpy import Kernel, Material, Project, Scene3D, Transition, World, compile_check
 
 # 1. Procedural 3D asset (.glb) + timeline + custom math filters/transitions
-
 scene = Scene3D()
 scene.box(size=(1.0, 0.5, 1.0), mat=Material(color=\"#d08040\", roughness=0.4))
 scene.save(\"assets/prop.glb\")
 
 proj = Project(\"demo\", dir=\".\")
-seq = proj.sequence(\"s1\", rate=24, size=(1280, 720))
+seq = proj.sequence(\"s1\", rate=24, size=(1280, 720), metres=2.0)
 c1 = seq.mesh(\"prop1\", file=\"assets/prop.glb\", track=\"V_3d\", at=\"0f\", dur=\"48f\", y=0.2, z=2.0)
 
-# Compute color matrix / tone curve / FIR stencil / custom DSL in Python (NumPy), execute at GPU speed in Rust/WGSL:
+# Compute color matrix / tone curve / FIR stencil / track matte / custom DSL in Python, run on Rust/WGSL:
 c1.fx(Kernel.color_matrix([[1.08, 0.02, 0.0], [0.0, 1.0, 0.0], [0.0, -0.02, 0.94]]))
 c1.fx(Kernel.dsl(\"let g = 1.0 + p0 * audio.y; vec4(color.rgb * g, color.a)\", p0=0.4))
 compile_check(Kernel.dsl(\"vec4(color.rgb * 1.1, color.a)\"))  # optional pre-flight check
 
-# Preferred: stage non-destructively as a kerfd proposal (preserves untouched tracks & undo!)
-receipt = proj.stage_proposal(author=\"python-sdk\")
-# Or emit canonical edit script directly:
-script = proj.to_edit_script(existing_doc=open(\"project.kerf\").read())
+# Preferred: submit atomically as ONE kerfd transaction (`kerf tx`)
+receipt = proj.submit(mode=\"stage\")
 ```
 
 - **Dual-layer compute rule**: compute geometry, physics, curves, matrices, beat keyframes, and procedural Kernel DSL expressions in Python (`NumPy` + `Scene3D`, `World`, `Kernel`, `Transition`); execute every pixel on Rust/WGSL via `kernel.fx@1` and `kernel.transition@1`. `proj.check()` and `compile_check(...)` compile-check all inline DSL `code` against the real Rust compiler.
-- **Rust solver bridge (`kerf.look`)**: call `from kerf import look` inside a Python script to pull structured dicts directly from any built-in Rust analyzer or solver (`look(matchGrade=...)`, `look(matchSensor=...)`, `look(direct=...)`, `look(fit=...)`, `look(trackCamera=...)`, `look(at=[\"24f\"], scopes=True)`, `look(at=[\"24f\"], shows=True)`, `look(from_=\"0f\", to=\"48f\", flicker=True)`), then blend/transform those numbers with NumPy before emitting `Kernel` / `Transition` / keyframes.
-- `Project.stage_proposal()` / `World.stage_proposal()` compiles into canonical `.kerf` edit operations so untouched user tracks stay intact and the change appears as a reviewable proposal, exactly as one from `tx` does; `print()` the receipt to read it in the result.
-- `Project.submit(ops, mode=...)` is one `tx` call (`kerf tx`): the compiled project and the `tx` `ops` you give, as one `TransactionEnvelope` written on the `revision` that `Project.observe()` (`kerf observe`, your `observe` tool) reads, so all of it is one proposal; a project that moved on refuses it (`REVISION_CONFLICT`).
+- **Rust solver bridge (`kpy.solve` & `kpy.look`)**: call `kpy.solve.track_camera(video)`, `kpy.solve.world_sheet()`, `kpy.solve.segment_layers(video)`, `kpy.solve.match_grade(...)`, `kpy.solve.match_sensor(...)`, `kpy.solve.fit_scene(...)`, `kpy.solve.fit(...)`, `kpy.solve.direct(...)`, `kpy.solve.horizon()`, `kpy.solve.proxy_coverage()`, `kpy.solve.proxy_auto_block(...)` — or `kpy.look(...)` (`look(at=[\"24f\"], scopes=True)`, `look(at=[\"24f\"], shows=True)`, `look(from_=\"0f\", to=\"48f\", flicker=True)`) — then blend/transform those numbers with NumPy before emitting `Kernel` / `Transition` / keyframes.
+- **Posterior v2 (`kpy.posterior`)**: `kpy.posterior.pack(...)`, `kpy.posterior.inspect(..., verify=True)`, `kpy.posterior.stream(...)`, `kpy.posterior.contract()`, `kpy.posterior.check()`, `kpy.posterior.probe()`, and `proj.export_kpb2(...)`.
+- **`Project.submit()` / `World.submit()`**: commits the compiled project/world and any `tx` `ops` as ONE `TransactionEnvelope` (`kerf tx`) written on the `revision` that `Project.observe()` reads (`REVISION_CONFLICT` if the project moved). `World.submit()` attaches new `.glb` bytes via CAS `attachments` so rejected proposals never dirty `assets/`. (`Project.stage_proposal()` / `World.stage_proposal()` remain supported.)
 - The `kerf` a script calls is told your session and mode (`KERF_ACTING_AS`) and holds itself to them: what it stages is yours to `tx` revise or reject; it accepts or rejects only what `tx` would let you; it writes into the project only where your tools may; and it refuses what only the person does (`sync`, `make`, `carry`, `takes --use`, `load`, a direct `edit` without `--propose`). It has no provider key. The script itself runs as the person's OS user: one that drops the variables or speaks to kerfd directly has their authority, which is why running scripts is the person's grant (`runs`, or `auto`).
 - Two spaces meet here. A `.glb` is glTF's: `+Y` up, `+Z` toward the viewer, any unit. The timeline is Kerf's: `+X` right, `+Y` down, `+Z` away, in frame heights. A mesh clip does not place a file's coordinates in the world: it centres the file's box and scales it to the clip's `height`, then puts that at the clip's `x`/`y`/`z`. So build a model about its own middle at any size, and place and size it with the clip.
-- The package runs the `kerf` program for what only the engine knows, and first asks it what it speaks (`kerf contract`): a `kerf` of another version of the commands is refused as `kerf.ContractMismatch`, which names both. `kerf.__version__` is the package's, and `kerf.engine_contract(path)` what a `kerf` says. A command of the engine's that fails raises `kerf.KerfError`, whose `code` says which failure it is (`RUNTIME_UNAVAILABLE`, `REVISION_CONFLICT`, ..., or `FAILED`) and whose `engine_unreachable` whether kerfd was out of reach: decide by those, not by the words.
-- A shot that follows a reference video is authored, not taken from it. Measure the reference: `solve(trackCamera={...})` for the camera (`WorldCamera.from_track_camera(report)` reads it), `kerf.world.segment_video(path)` for what moves apart from the background, `solve(proxy={\"horizon\": True})`, `solve(matchGrade=...)`. Build the scene from `Scene3D` models, lights and that camera (`World.add_scene3d`, `World.add_light`), render its passes, compare them with the measurements (`solve(proxy={\"matte\": ...})`, `solve(fit=...)`), refine, and let a model make the pixels with a `generate` step. A measurement is a target to fit, never the result.
-- Give `trackCamera` an `fov` when the lens is known: without it a camera moving past a flat scene cannot be told from one that turns, and is solved as a turn.
+- The package runs the `kerf` program for what only the engine knows, and first asks it what it speaks (`kerf contract`): a `kerf` of another version of the commands is refused as `kpy.ContractMismatch`, which names both. `kpy.__version__` is the package's, and `kpy.engine_contract(path)` what a `kerf` says. A command of the engine's that fails raises `kpy.KerfError`, whose `code` says which failure it is (`RUNTIME_UNAVAILABLE`, `REVISION_CONFLICT`, ..., or `FAILED`) and whose `engine_unreachable` whether kerfd was out of reach: decide by those, not by the words.
+- A shot that follows a reference video is authored, not taken from it. Measure the reference: `kpy.solve.track_camera(video)` (`WorldCamera.from_track_camera(report)` reads it), `kpy.world.segment_video(path)` for what moves apart from the background, `kpy.solve.horizon()`, `kpy.solve.match_grade(...)`. Build the scene from `Scene3D` models, lights and that camera (`World.add_scene3d`, `World.add_light`), render its passes, compare them with the measurements (`kpy.solve.fit(...)`), refine, and let a model make the pixels with a `generate` step. A measurement is a target to fit, never the result.
+- Give `track_camera` an `fov` when the lens is known: without it a camera moving past a flat scene cannot be told from one that turns, and is solved as a turn.
 - `Scene3D` makes `box`, `beveled_box`, `plane`, `quad`, `sphere`, `cylinder`, `cone`, `torus`, `lathe`, `tube`, `strut`, `truss_span`, `mesh` and `skinned_mesh`, under a `group` if wanted, most with `pos`, `rot` (degrees) and `scale` (`tube`, `strut`, `truss_span` and `skinned_mesh` are placed by their own points), and all with `mat=Material(color, roughness, metallic, emissive, texture=tex_checker()/tex_wood()/..., unlit, alpha)`; `animate_node` keys a node, and `add_texture` and `set_node_extras` carry the rest. Sizes are each maker's own first arguments (`box((w, h, d))`, `plane(width, depth)`, `sphere(radius)`): print `help(Scene3D.plane)` in a script rather than guess one. `Project.save()` warns of what the engine would refuse in the document it wrote.
-- Read before you compute: `kerf.read_project()` is the project's document as the engine reads it (sequences, tracks, clips in whole frames, parameters with keyframes), and `read_glb(path).meshes()` gives each mesh of a `.glb` as NumPy `positions` `(N, 3)` and `triangles` `(T, 3)` (with `normals`, `uvs`, `colors`). `Scene3D.mesh(positions, triangles)` takes the same arrays back, so a mesh can be read, changed with NumPy (`.copy()` an array first: what is read is a read-only view of the file) and written again.
+- Read before you compute: `kpy.read_project()` is the project's document as the engine reads it (sequences, tracks, clips in whole frames, parameters with keyframes), and `read_glb(path).meshes()` gives each mesh of a `.glb` as NumPy `positions` `(N, 3)` and `triangles` `(T, 3)` (with `normals`, `uvs`, `colors`). `Scene3D.mesh(positions, triangles)` takes the same arrays back, so a mesh can be read, changed with NumPy (`.copy()` an array first: what is read is a read-only view of the file) and written again.
 - `World.save()` writes the world into `project.kerf` (its clips and the `.glb` files they name), which `observe(op=\"measure\", world=true)` reads.
 - `Project.save()` writes a standalone `project.kerf` from scratch (for batch/headless creation when no daemon is active).",
     },
     Topic {
         name: "kernel",
-        summary: "Kerf Kernel DSL syntax, builtins, 3D AOV samplers, audio uniforms, transitions, and Python `Kernel`/`Transition` authoring.",
+        summary: "Kerf Kernel DSL syntax, builtins, 3D AOV samplers, audio uniforms, transitions, and Python `kpy.Kernel`/`Transition` authoring.",
         body: "\
 # Kerf Kernel DSL (`kernel.fx@1` & `kernel.transition@1`)
 
@@ -325,7 +322,7 @@ fx cam add kernel.fx@1 code=\"let z = depth(uv); let n = normalize(normal(uv)); 
 # Custom radial swirl transition mixing a, b, and u
 transition add from=c1 to=c2 fx=kernel.transition@1 dur=18f code=\"let d = uv - vec2(0.5, 0.5); let ang = (1.0 - smoothstep(0.0, 0.7, length(d))) * sin(u * pi) * p0; let cs = cos(ang); let sn = sin(ang); let ruv = vec2(d.x * cs - d.y * sn, d.x * sn + d.y * cs) + vec2(0.5, 0.5); mix(sample(a, ruv), sample(b, ruv), smoothstep(0.0, 1.0, u))\" p0=2.2
 ```
-- **Python workflow**: for complex math (3×3 color matrices, polynomial tone curves, FIR/Gaussian stencils, multi-clip parameterized VFX/transitions), compute in Python with `kerf.Kernel` / `kerf.Transition` (`observe(op=\"catalog\", help=\"python\")`) and execute at full speed on Rust/WGSL.",
+- **Python workflow**: for complex math (3×3 color matrices, polynomial tone curves, FIR/Gaussian stencils, multi-clip parameterized VFX/transitions), compute in Python with `kpy.Kernel` / `kpy.Transition` (`observe(op=\"catalog\", help=\"python\")`) and execute at full speed on Rust/WGSL.",
     },
     Topic {
         name: "stability",

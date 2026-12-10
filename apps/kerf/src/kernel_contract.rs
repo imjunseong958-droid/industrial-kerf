@@ -1,7 +1,7 @@
 //! What `kerf contract kernel` prints: the programmable kernel surface as the engine's catalog
 //! says it (`kernel.fx` and `kernel.transition` in [`Catalog::builtin`], and every
 //! standard-library kernel of [`kernel_stdlib::ALL`]), as JSON or as the Python module the SDK
-//! builds `kerf.kernel` from (`sdk/python/kerf/_kernel_catalog.py`).
+//! builds `kpy.kernel` from (`sdk/python/kpy/_kernel_catalog.py`).
 //!
 //! The catalog is the one place the surface is said; the JSON and the Python are two
 //! projections of it, so the SDK cannot name an operator, a parameter or a kernel the engine
@@ -14,11 +14,11 @@ use serde_json::{json, Value as Json};
 
 /// The command that writes the SDK's module, as its header and a failing test say it.
 pub(crate) const PYTHON_COMMAND: &str =
-    "cargo run -p kerf-cli -- contract kernel --python --out sdk/python/kerf/_kernel_catalog.py";
+    "cargo run -p kerf-cli -- contract kernel --python --out sdk/python/kpy/_kernel_catalog.py";
 
 /// The SDK's module, from the repository's root.
 #[cfg(test)]
-const PYTHON_MODULE: &str = "sdk/python/kerf/_kernel_catalog.py";
+const PYTHON_MODULE: &str = "sdk/python/kpy/_kernel_catalog.py";
 
 fn kernel_fx() -> &'static FxDef {
     Catalog::builtin()

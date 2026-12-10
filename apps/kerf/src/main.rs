@@ -407,7 +407,7 @@ enum Command {
     },
     /// Measure a reference video and read an authored world: camera tracking (`track`), motion layers (`segment`), and a world's matrix sheet (`sheet`).
     World(direct::WorldArgs),
-    /// Execute a standard Python authoring script with the `kerf` SDK (`sdk/python/kerf`) on `PYTHONPATH`.
+    /// Execute a standard Python authoring script with the `kpy` SDK (`sdk/python/kpy`, alias `kerf`) on `PYTHONPATH`.
     Run(direct::RunArgs),
     /// Print, as one line of JSON, what this `kerf` speaks: its version, the version of
     /// what its commands print (`cli`), kerfd's protocol (`ipc`), MCP's (`mcp`), the
@@ -442,8 +442,8 @@ enum ContractPart {
     /// standard-library kernel with its kind, the effect and `op` that run it, and its
     /// defaults.
     Kernel {
-        /// Print the Python module the SDK builds `kerf.kernel` from
-        /// (`sdk/python/kerf/_kernel_catalog.py`) instead of JSON.
+        /// Print the Python module the SDK builds `kpy.kernel` from
+        /// (`sdk/python/kpy/_kernel_catalog.py`) instead of JSON.
         #[arg(long)]
         python: bool,
         /// Write it to this file, as UTF-8 with one newline at the end, instead of printing

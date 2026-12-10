@@ -266,7 +266,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
         "script" => {
             let (_, schema, annotations) = crate::script::metadata();
             (
-                "Run a Python authoring script with the `kerf` SDK in the project folder (procedural `.glb` scenes, `World` 4D scenes, `Kernel`/`Transition` math, proposals via `Project.stage_proposal()`). Where the person lets scripts run, it is kept in `scripts/` and run; otherwise nothing is written and the person is asked to run it (`asked`).",
+                "Run a Python authoring script with the `kpy` SDK (alias `kerf`) in the project folder (procedural `.glb` scenes, `World` 4D scenes, `Kernel`/`Transition` math, `kpy.solve`, `kpy.posterior`, atomic proposals via `Project.submit()` / `World.submit()`). Where the person lets scripts run, it is kept in `scripts/` and run; otherwise nothing is written and the person is asked to run it (`asked`).",
                 schema,
                 annotations,
             )

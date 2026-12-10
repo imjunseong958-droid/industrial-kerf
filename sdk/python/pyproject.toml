@@ -1,22 +1,23 @@
-# The `kerf` package as Python's tools know it. A Kerf program carries the package itself
-# and puts it on a script's path, so nothing need be installed to use it; this is for an
-# editor's completion and for `pip install -e sdk/python` in a checkout.
+# The `kpy` package (with backward-compatible `kerf` alias) as Python's tools know it.
+# A Kerf binary carries both packages itself and puts them on a script's PYTHONPATH, so
+# nothing need be installed to use `import kpy`; this is for editor completion and
+# `pip install -e sdk/python` in a checkout.
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "kerf"
-description = "Author, read and edit Kerf projects, 3D scenes and worlds from Python."
+name = "kpy"
+description = "Kerf Python SDK (kpy): author, solve, and edit Kerf projects, 3D scenes, and 4D worlds."
 requires-python = ">=3.10"
 dynamic = ["version"]
 
 [project.optional-dependencies]
-# Motion layers of a video (`segment_video`), pictures (`kerf.vision`), and reading meshes as arrays.
+# Motion layers of a video (`segment_video`), pictures (`kpy.vision`), and reading meshes as arrays.
 world = ["numpy", "pillow"]
 
 [tool.setuptools]
-packages = ["kerf"]
+packages = ["kpy", "kerf"]
 
 [tool.setuptools.dynamic]
-version = { attr = "kerf.contract.__version__" }
+version = { attr = "kpy.contract.__version__" }
