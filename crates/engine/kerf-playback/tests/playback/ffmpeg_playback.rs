@@ -1145,7 +1145,7 @@ fn a_nested_sequence_sound_at_another_speed_plays_exactly() {
     let plan = kerf_playback::preview_plan(&project);
     assert_eq!(
         plan.mode,
-        kerf_core::preview::PreviewMode::NativeExact,
+        kerf_playback::PreviewMode::NativeExact,
         "{:#?}",
         plan.reasons
     );
