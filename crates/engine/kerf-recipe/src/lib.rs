@@ -942,7 +942,9 @@ fn notes(project: &kerf_model::Project, recipe: &Recipe, catalog: &model::Catalo
             let other_rate = takes
                 .rate
                 .is_some_and(|wanted| rate.is_none_or(|rate| (rate.fps() - wanted).abs() > 1e-3));
-            if other_size || other_rate {
+            // Packets are packed at a scale of the sequence and its own rate, so no size or
+            // rate of a model's is to be asked of them.
+            if (other_size || other_rate) && !kerf_model::making::names_packets(to) {
                 let mut line = format!("render {sequence} {{{to}}}");
                 let mut what = Vec::new();
                 if let Some((width, height)) = takes.size {

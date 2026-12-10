@@ -338,8 +338,13 @@ impl SurfaceTimeline {
         if self.obstacles_streamed && at > last {
             return None;
         }
-        let at = at.min(last);
-        Some((&self.obstacles[at], &self.obstacles[at.saturating_sub(1)]))
+        // Past the table its last entry holds, so nothing has moved since the tick before.
+        let before = if at > last {
+            last
+        } else {
+            at.saturating_sub(1)
+        };
+        Some((&self.obstacles[at.min(last)], &self.obstacles[before]))
     }
 
     /// Drive each tick by its own [`SurfaceStepDrive`]: entry `k` holds what the tick from step
