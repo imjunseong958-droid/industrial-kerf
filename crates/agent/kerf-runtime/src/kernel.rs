@@ -2251,10 +2251,9 @@ fn param_value(
     })
 }
 
-/// Refuse keyframes on sound that playback and renders cannot follow. The
-/// program (kerf-core) lowers keyframed clip gain to a volume expression;
-/// it refuses keyframed pan and keyframed sound-effect parameters, so an
-/// edit that makes them is refused here, with the reason, before it lands.
+/// Refuse keyframes on sound other than a clip's gain: an edit that makes
+/// them on pan or on a sound effect's parameters is refused here, with the
+/// reason, before it lands.
 fn sound_keyframes(
     fx: Option<&str>,
     name: &str,

@@ -1,28 +1,5 @@
-//! What a clip's drawing reads of its place in a sequence: how far its
-//! transitions reach, and the seed its effects draw their chance from.
-
-use kerf_model::{Clip, Time, Track};
-
-/// How far the clip's transitions reach before and after it.
-pub fn handles(track: &Track, clip: &Clip) -> (Time, Time) {
-    track
-        .transitions
-        .iter()
-        .fold((Time::ZERO, Time::ZERO), |(pre, post), t| {
-            (
-                if t.to == clip.id {
-                    pre.max(t.duration)
-                } else {
-                    pre
-                },
-                if t.from == clip.id {
-                    post.max(t.duration)
-                } else {
-                    post
-                },
-            )
-        })
-}
+//! What a clip's drawing reads of its place in a sequence: the seed its effects draw their
+//! chance from.
 
 /// The seed of a clip's effects: FNV-1a of its id, so random effects differ
 /// between clips and are the same in a render, in playback, and in a

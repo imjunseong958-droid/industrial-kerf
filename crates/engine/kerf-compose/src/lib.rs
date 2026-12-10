@@ -10,7 +10,6 @@ mod draw;
 pub(crate) use kerf_decode::footage;
 mod frames;
 mod worldsheet;
-pub use kerf_decode::ramps;
 pub(crate) use kerf_decode::sound;
 
 use kerf_model::{Catalog, Project, Rate, Time};

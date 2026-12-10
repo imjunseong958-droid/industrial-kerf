@@ -15,8 +15,5 @@ kerf-model = { path = "../kerf-model" }
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 
-[dev-dependencies]
-kerf-lang = { path = "../kerf-lang" }
-
 [lints]
 workspace = true

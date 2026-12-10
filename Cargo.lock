@@ -3707,7 +3707,6 @@ dependencies = [
 name = "kerf-core"
 version = "0.1.8"
 dependencies = [
- "kerf-lang",
  "kerf-model",
  "serde",
  "thiserror 2.0.21",
@@ -3719,10 +3718,8 @@ version = "0.1.8"
 dependencies = [
  "ffmpeg-next",
  "kerf-color",
- "kerf-core",
  "kerf-draw",
  "kerf-model",
- "kerf-paths",
  "kerf-raster",
  "log",
  "tempfile",

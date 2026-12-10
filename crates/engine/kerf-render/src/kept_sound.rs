@@ -4,12 +4,10 @@
 //! Two things are kept, beside the picture's stretches ([`crate::sections`]):
 //!
 //! - **The media's sound, decoded.** Opening a file once for each clip was
-//!   most of what mixing took. Where FFmpeg mixes, what each media clip reads
-//!   of its file is kept, as stereo floats at the program's rate, named by
-//!   the file and the part of it read. Where the mixer mixes
-//!   ([`crate::mixed`]), each file is kept in blocks of ten seconds, named by
-//!   the file and where the block is, which every clip of it shares however
-//!   the clips are cut, slowed or moved.
+//!   most of what mixing took. Each file the mixer reads ([`crate::mixed`])
+//!   is kept in blocks of ten seconds, as stereo floats at the program's
+//!   rate, named by the file and where the block is, which every clip of it
+//!   shares however the clips are cut, slowed or moved.
 //! - **The encoded sound, in pieces.** AAC is frames of 1024 samples on a
 //!   grid that starts with the program, each overlapping its neighbours, so
 //!   a piece is a run of whole frames on that grid, named by the samples it
@@ -33,7 +31,7 @@
 
 use crate::sections::{self, Kept};
 use crate::{ffmpeg_version, finished_well};
-use kerf_core::program::{decoded_filters, secs, SoundInput, SAMPLE_RATE};
+use kerf_core::program::{secs, SAMPLE_RATE};
 use kerf_media::error::{EngineError, Result};
 use kerf_media::process::ffmpeg::{hidden_command, resolve_ffmpeg_bin};
 use kerf_media::process::sidecar::{self, CancellationToken};
@@ -66,32 +64,18 @@ const MAGIC: &[u8; 8] = b"KERFAAC1";
 /// What a render's sound is mixed from and how it is encoded.
 #[derive(Debug)]
 pub struct Mix {
-    pub source: Source,
+    /// What the mixer playback plays ([`crate::mixed`]) mixes, from sample `from` of the
+    /// sequence.
+    pub program: kerf_audio::Program,
+    pub from: i64,
+    /// The media decoded for the render, kept with its stretches.
+    pub decodes: std::sync::Arc<crate::mixed::Decodes>,
     /// How the sound is encoded: `-c:a` and `-b:a` with their values, or
     /// nothing for what the file's kind encodes by default.
     pub codec: Vec<String>,
     /// What else the sound's file is told.
     pub wrap: Vec<String>,
     pub duration: Time,
-}
-
-/// What mixes a render's sound.
-#[derive(Debug)]
-pub enum Source {
-    /// FFmpeg running the graph a render compiles.
-    Graph {
-        /// What the graph reads of each file.
-        inputs: Vec<SoundInput>,
-        /// The graph, for inputs already decoded, and the stream of it to write.
-        graph: Vec<String>,
-    },
-    /// The mixer playback plays ([`crate::mixed`]), from sample `from` of the sequence.
-    Mixer {
-        program: kerf_audio::Program,
-        from: i64,
-        /// The media decoded for the render, kept with its stretches.
-        decodes: std::sync::Arc<crate::mixed::Decodes>,
-    },
 }
 
 /// A render's sound, made.
@@ -188,74 +172,6 @@ fn named(hash: Sha256) -> String {
     hex::encode(&hash.finalize()[..16])
 }
 
-/// The name a clip's decoded sound is kept by: the FFmpeg that decodes it,
-/// the file as it is now, and the part of it read.
-fn clip_name(input: &SoundInput) -> Result<String> {
-    let file = std::fs::metadata(&input.path)?;
-    let changed = file
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| EngineError::msg("a file older than time"))?;
-    let mut hash = Sha256::new();
-    hash.update(format!(
-        "clip\n{}\n{}\n{}\n{} {}\n{} {}",
-        resolve_ffmpeg_bin(),
-        ffmpeg_version(),
-        input.path,
-        file.len(),
-        changed.as_nanos(),
-        input.seek.flicks(),
-        input.span.flicks(),
-    ));
-    Ok(named(hash))
-}
-
-/// Each input's sound decoded, in the inputs' order: the kept file, or one
-/// made now and kept.
-fn clips(
-    inputs: &[SoundInput],
-    kept: &Kept,
-    cancellation: &CancellationToken,
-) -> Result<Vec<PathBuf>> {
-    let names: Vec<String> = inputs.iter().map(clip_name).collect::<Result<_>>()?;
-    let mut files: Vec<Option<PathBuf>> = names.iter().map(|name| kept.find(name, "f32")).collect();
-    let missing: Vec<usize> = (0..files.len()).filter(|at| files[*at].is_none()).collect();
-    sections::count_sound_clips(files.len() - missing.len(), missing.len());
-    let decoded = at_once(&missing, cancellation, |at| {
-        let input = &inputs[*at];
-        let making = kept.making("f32");
-        let mut args = input.args();
-        args.extend(["-i".to_owned(), input.path.clone(), "-vn".to_owned()]);
-        args.extend(["-af".to_owned(), decoded_filters(input.span)]);
-        args.extend(strings(["-f", "f32le"]));
-        args.push(making.to_string_lossy().into_owned());
-        let made = ffmpeg(&args, cancellation)
-            .and_then(|()| Ok(kept.keep(&making, &names[*at], "f32")?));
-        if made.is_err() {
-            // There may be none to take away; nothing reads one that stays.
-            let _ = std::fs::remove_file(&making);
-        }
-        made
-    })?;
-    for (at, file) in missing.into_iter().zip(decoded) {
-        files[at] = Some(file);
-    }
-    Ok(files.into_iter().flatten().collect())
-}
-
-/// FFmpeg's arguments to mix the decoded `clips`, up to where the sound's
-/// encoding and file follow.
-fn mix_args(graph: &[String], clips: &[PathBuf]) -> Vec<String> {
-    let mut args = Vec::new();
-    for clip in clips {
-        args.extend(raw_input());
-        args.push(clip.to_string_lossy().into_owned());
-    }
-    args.extend(graph.iter().cloned());
-    args.push("-vn".to_owned());
-    args
-}
-
 /// What FFmpeg is told to read a file of the mix's samples; the file follows.
 pub(crate) fn raw_input() -> Vec<String> {
     let mut args = strings(["-f", "f32le", "-ar"]);
@@ -286,30 +202,24 @@ pub fn make(
 ) -> Result<Made> {
     let mut scratch = Scratch::default();
     let samples = kerf_core::program::samples(mix.duration).max(0) as u64;
-    // The mixer writes the samples first, which FFmpeg then reads; FFmpeg's graph mixes them
-    // into what it encodes.
-    let (mut args, mut used, mixed) = match &mix.source {
-        Source::Graph { inputs, graph } => {
-            let clips = clips(inputs, kept, cancellation)?;
-            (mix_args(graph, &clips), clips, None)
-        }
-        Source::Mixer {
-            program,
-            from,
-            decodes,
-        } => {
-            let pcm = scratch.file(kept, "f32");
-            crate::mixed::write(program, decodes, *from, samples, &pcm, cancellation)?;
-            let mut args = raw_input();
-            args.push(pcm.to_string_lossy().into_owned());
-            args.push("-vn".to_owned());
-            (args, decodes.used(), Some(pcm))
-        }
-    };
+    // The mixer writes the samples first, which FFmpeg then reads.
+    let pcm = scratch.file(kept, "f32");
+    crate::mixed::write(
+        &mix.program,
+        &mix.decodes,
+        mix.from,
+        samples,
+        &pcm,
+        cancellation,
+    )?;
+    let mut used = mix.decodes.used();
     let file = kept.making(extension);
     let lasts = ["-t".to_owned(), secs(mix.duration)];
     if !is_aac(&mix.codec, extension) {
         // Nothing of such a sound is kept encoded: PCM takes no time to encode.
+        let mut args = raw_input();
+        args.push(pcm.to_string_lossy().into_owned());
+        args.push("-vn".to_owned());
         args.extend(mix.codec.iter().cloned());
         args.extend(mix.wrap.iter().cloned());
         args.extend(lasts);
@@ -320,17 +230,6 @@ pub fn make(
         scratch.0.pop();
         return Ok(Made { file, used });
     }
-    let pcm = match mixed {
-        Some(pcm) => pcm,
-        None => {
-            let pcm = scratch.file(kept, "f32");
-            args.extend(lasts.iter().cloned());
-            args.extend(strings(["-f", "f32le"]));
-            args.push(pcm.to_string_lossy().into_owned());
-            ffmpeg(&args, cancellation)?;
-            pcm
-        }
-    };
     if std::fs::metadata(&pcm)?.len() != samples * BYTES {
         return Err(EngineError::msg("the mix is not as long as the program"));
     }

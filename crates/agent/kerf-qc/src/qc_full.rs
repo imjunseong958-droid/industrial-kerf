@@ -649,8 +649,8 @@ const PEAK_OVERSAMPLE: u32 = 4;
 /// Where `sequence`'s sound goes over `limit` dBTP: the stretch around its
 /// highest peak. `ebur128` gives only the programme's highest true peak,
 /// so this mixes the sound again, oversampled four times as BS.1770 does,
-/// and reads the peak of every 100 ms block. `None` when the program maps
-/// no sound graph or the pass finds no block over the limit.
+/// and reads the peak of every 100 ms block. `None` when the pass finds no
+/// block over the limit.
 fn locate_peak(
     project: &Project,
     catalog: &Catalog,
@@ -670,35 +670,27 @@ fn locate_peak(
     // The program mixes its sound at one rate whatever the media's.
     let rate = kerf_engine::program::SAMPLE_RATE * PEAK_OVERSAMPLE;
     let block = (f64::from(rate) * PEAK_BLOCK_SECONDS).round() as u32;
-    let Some(args) = peak_args(&sound.argv, rate, block) else {
-        return Ok(None);
-    };
+    let args = peak_args(&sound.input, rate, block);
     sound.ready(cancel)?;
     let blocks = run_ffmpeg_lines(&args, dir, cancel, parse_peaks)?;
     Ok(stretch_over(&blocks, limit))
 }
 
-/// The FFmpeg arguments that run the program's sound graph `argv` through
-/// an oversampled peak meter into nothing.
-fn peak_args(argv: &[String], rate: u32, block: u32) -> Option<Vec<String>> {
-    let mut args: Vec<String> = argv.iter().skip(1).cloned().collect();
-    let graph = args.iter().position(|arg| arg == "-filter_complex")? + 1;
-    let map = args.iter().rposition(|arg| arg == "-map")? + 1;
-    let sound = args.get(map)?.clone();
-    if graph >= args.len() || !(sound.starts_with('[') && sound.ends_with(']')) {
-        return None;
-    }
-    args[graph] = format!(
-        "{};{sound}aresample={rate},asetnsamples=n={block}:p=0,\
-         astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,\
-         ametadata=mode=print:key=lavfi.astats.Overall.Peak_level[peaks]",
-        args[graph]
-    );
-    args[map] = "[peaks]".into();
+/// The FFmpeg arguments that run the program's sound, read as `input` says, through an
+/// oversampled peak meter into nothing.
+fn peak_args(input: &[String], rate: u32, block: u32) -> Vec<String> {
     let mut measured = vec!["-hide_banner".to_owned(), "-nostats".to_owned()];
-    measured.extend(args);
+    measured.extend(input.iter().cloned());
+    measured.extend([
+        "-af".to_owned(),
+        format!(
+            "aresample={rate},asetnsamples=n={block}:p=0,\
+             astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,\
+             ametadata=mode=print:key=lavfi.astats.Overall.Peak_level"
+        ),
+    ]);
     measured.extend(["-f", "null", "-"].map(String::from));
-    Some(measured)
+    measured
 }
 
 /// `(start seconds, peak dBFS)` of each block FFmpeg printed.
