@@ -1370,12 +1370,12 @@ impl Drawing {
                         clears: false,
                         radiance: false,
                     };
-                    self.crossing_run(plan, &tracks[next..], &moment)
+                    self.crossing_run(plan, &tracks, next, &moment)
                 }
-                None => Vec::new(),
+                None => Crossing::default(),
             };
-            if let (false, Some(depth)) = (crossing.is_empty(), &mut depth) {
-                next += crossing.len();
+            if let (false, Some(depth)) = (crossing.run.is_empty(), &mut depth) {
+                next += crossing.run.len();
                 canvas = self.gpu_crossing(frame, canvas, plan, &crossing, depth, (at, scale))?;
                 continue;
             }
@@ -2421,15 +2421,19 @@ impl Drawing {
     ///   bins via `draw_gbuffer_bins`.
     /// - Runs still exceeding a single stacked GPU batch (e.g. >28 4K or >32 1080p layers) are
     ///   merged in bounded-VRAM chunks using carried nearest-depth output.
+    /// - The clips that hide those of the run ([`Drawing::crossing_run`]) are laid with them and
+    ///   drawn by none, so a run with any goes down in one batch, each mesh a layer of it or the
+    ///   meshes drawn together one. One too long for a batch goes to the CPU.
     fn gpu_crossing(
         &self,
         frame: &mut GpuFrame<'static>,
         canvas: GpuPicture,
         sequence: &SequencePlan,
-        run: &[&Shown],
+        crossing: &Crossing,
         depth: &mut Depth,
         (at, scale): (Time, f64),
     ) -> Option<GpuPicture> {
+        let (run, hides) = (crossing.run.as_slice(), crossing.hides.as_slice());
         let size = (canvas.w, canvas.h);
         let max_dim = frame.gpu().max_texture_dimension();
         let max_rows = (max_dim / size.1.max(1)).max(1) as usize;
@@ -2489,7 +2493,9 @@ impl Drawing {
                 );
             }
             let mesh_layers = usize::from(!gpu_raster_specs.is_empty()) + mesh_bins.len();
-            if others.is_empty() && mesh_layers <= 1 {
+            // With nothing to hide them and nothing to cross, the meshes drawn together are
+            // the picture.
+            if others.is_empty() && mesh_layers <= 1 && hides.is_empty() {
                 if !gpu_raster_specs.is_empty() {
                     if let Some(drawn) = self.gpu_raster_meshes(
                         frame,
@@ -2546,12 +2552,30 @@ impl Drawing {
         };
 
         let has_gpu_raster = !gpu_raster_specs.is_empty();
-        let total_layers = active_run.len() + usize::from(has_gpu_raster) + mesh_bins.len();
-        if total_layers == 0 {
+        let total_layers =
+            hides.len() + active_run.len() + usize::from(has_gpu_raster) + mesh_bins.len();
+        if total_layers == hides.len() {
             return Some(canvas);
+        }
+        // What is merged a batch at a time is one picture to the next batch, which those that
+        // hide would then hide a second time.
+        if total_layers > max_batch && !hides.is_empty() {
+            return None;
         }
         if total_layers <= max_batch {
             let mut layers = frame.depth_layers(size, total_layers as u32);
+            // Those that hide first, so that a clip of the run at the depth of one is over it,
+            // as its track is.
+            self.gpu_crossing_lay(
+                frame,
+                sequence,
+                hides,
+                depth,
+                &mut layers,
+                (at, scale),
+                size,
+            )?;
+            layers.hide();
             self.gpu_crossing_lay(
                 frame,
                 sequence,

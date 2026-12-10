@@ -233,6 +233,51 @@ fn crossing_clips_hold_to_the_cpu() {
 }
 
 #[test]
+fn clips_in_depth_a_flat_layer_is_between_hold_to_the_cpu() {
+    // A red square near the camera on the lowest track, a flat layer over it, and over that
+    // what is behind the square: the square hides it, from under the flat layer.
+    let parted = |near: &str, between: &str, far: &str| {
+        format!(
+            "  track V1 video\n    clip near gen=solid@1 at=0f dur=24f\n      set color=#ff0000 scale=0.5 x=-0.15 three_d=true {near}\n  track V2 video\n    clip between {between}\n  track V3 video\n    clip far {far}\n"
+        )
+    };
+    let flat = "gen=solid@1 at=0f dur=24f\n      set color=#00ff00 scale=0.3 x=0.1 opacity=0.8";
+    let greys = "gen=adjustment@1 at=0f dur=24f\n      fx kernel.fx@1 stdlib=\"grade.basic\" p2=0";
+    let wall = "gen=solid@1 at=0f dur=24f\n      set color=#0000ff three_d=true z=0.5";
+    let scenes = [
+        ("parted by a flat clip", parted("z=-0.2", flat, wall)),
+        ("parted by an adjustment", parted("z=-0.2", greys, wall)),
+        ("parted, the nearer half there", parted("z=-0.2 opacity=0.6", flat, wall)),
+        (
+            "parted, the farther blended",
+            parted("z=-0.2", flat, &format!("{wall} blend=screen opacity=0.7")),
+        ),
+        // The square turned through the wall, which it is before on one side only.
+        ("parted and crossing", parted("z=0.5 rotate_y=50", flat, wall)),
+        (
+            "parted, a mesh behind",
+            parted(
+                "z=-0.2",
+                flat,
+                "gen=mesh@1 at=0f dur=24f\n      set kind=box width=0.9 height=0.3 length=0.2 color=#0000ff z=0.4 rotate_x=20",
+            ),
+        ),
+        (
+            "parted twice",
+            format!(
+                "{}  track V4 video\n    clip over gen=solid@1 at=0f dur=24f\n      set color=#ffff00 scale=0.2 y=0.2\n  track V5 video\n    clip mid gen=solid@1 at=0f dur=24f\n      set color=#00ffff three_d=true scale=0.6 y=0.15 z=0.1 rotate_x=30\n",
+                parted("z=-0.2", flat, wall)
+            ),
+        ),
+    ];
+    for (name, scene) in &scenes {
+        holds(name, scene);
+        holds_pass(&format!("{name}, ids"), scene, Pass::Ids);
+        holds_pass(&format!("{name}, depth"), scene, Pass::Depth);
+    }
+}
+
+#[test]
 fn hard_shadows_hold_to_the_cpu() {
     holds("lit", &wall("kind=directional x=0.2 z=1", SQUARE));
     holds(

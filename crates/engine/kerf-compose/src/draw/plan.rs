@@ -326,6 +326,14 @@ impl TrackPlan {
         })
     }
 
+    /// Whether it shows a clip in depth at `at`: a flat clip's or an adjustment's track does
+    /// not, and is a flat layer among the tracks.
+    pub(super) fn in_depth(&self, at: Time) -> bool {
+        self.shown
+            .iter()
+            .any(|shown| shown.shows(at) && shown.plan.three_d)
+    }
+
     /// The one clip in depth it shows at `at`, drawing a picture of its own: not in a transition,
     /// whose mixes are of whole pictures, which cannot be cut.
     pub(super) fn lone_in_depth(&self, at: Time) -> Option<&Shown> {

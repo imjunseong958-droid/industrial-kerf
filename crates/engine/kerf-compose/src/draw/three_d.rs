@@ -2208,6 +2208,12 @@ impl Plane {
         dot(minus(point, self.origin), self.normal)
     }
 
+    /// How far along the way `scene` is seen the rectangle `crop` of this plane is: the least and
+    /// the most of it.
+    pub fn ahead(&self, crop: Rect, scene: &Scene) -> (f64, f64) {
+        ahead_of(scene, self.corners(crop).iter().copied())
+    }
+
     /// Whether the rectangle `crop` of this plane, drawn before `other_crop` of `other` since its
     /// middle is the farther, is behind it wherever one is over the other as `scene` is seen: all of
     /// it is past the other's plane, or all of the other is on the eye's side of this one. When
@@ -2843,6 +2849,17 @@ impl Caster {
         }
         1.0 - self.picture.sample_bilinear(u as f32, v as f32)[3] * self.opacity
     }
+}
+
+/// How far along the way `scene` is seen `points` of the world are: the least and the most.
+pub(super) fn ahead_of(scene: &Scene, points: impl Iterator<Item = Vector>) -> (f64, f64) {
+    points.fold(
+        (f64::INFINITY, f64::NEG_INFINITY),
+        |(least, most), point| {
+            let ahead = dot(minus(point, scene.camera.eye), scene.camera.forward);
+            (least.min(ahead), most.max(ahead))
+        },
+    )
 }
 
 /// `picture` as a clip in depth on an output picture of `(w, h)`, transparent around it. What it is
@@ -3571,6 +3588,10 @@ pub(super) struct Layer {
     /// It draws nothing, and what is behind it at a pixel is made clear by as much of the pixel
     /// as it covers: a clip a model films, in a sequence drawn as a clip of another.
     pub clears: bool,
+    /// It draws nothing here, having gone down already under a flat layer, and what is behind
+    /// it at a pixel among those laid with it is drawn by as much less of the pixel as it
+    /// covers: a clip in depth from under a flat layer, before clips in depth over that layer.
+    pub hides: bool,
 }
 
 /// `layer`'s picture over `canvas`, a picture of its size, with its opacity and `blend`, mixed
@@ -3639,8 +3660,14 @@ fn cover(far: &Layer, near: &Layer, (x, y): (usize, usize), (w, h): (usize, usiz
 /// the nearest last, each with its opacity and blend. `hard`, a pixel the line where two meet goes
 /// through is the one of them that covers the more of it, not shared, as an ids pass drawn hard has
 /// it.
+///
+/// One that hides ([`Layer::hides`]) is not drawn. Each of the others is drawn by as much less
+/// as those that hide cover of the pixel in front of it: all that one nearer covers, but for a
+/// pixel the line where the two meet goes through, which they share, on either side of the line.
+/// `hard`, one with any that hides nearer is not drawn at all.
 pub(super) fn composite_by_depth(canvas: &mut Image, layers: &[Layer], hard: bool) {
     let (w, h) = (canvas.w, canvas.h);
+    let hiding = layers.iter().any(|layer| layer.hides);
     canvas
         .px
         .par_chunks_mut(w.max(1) * 4)
@@ -3663,16 +3690,26 @@ pub(super) fn composite_by_depth(canvas: &mut Image, layers: &[Layer], hard: boo
                         .unwrap_or(here.len());
                     here.insert(place, index);
                 }
+                // The one drawn before, which is the one the next shares a pixel with.
+                let mut before: Option<usize> = None;
                 for (place, index) in here.iter().enumerate() {
                     let layer = &layers[*index];
-                    let shared = match place {
-                        0 => 1.0,
-                        _ => cover(&layers[here[place - 1]], layer, (x, y), (w, h)),
+                    if layer.hides {
+                        continue;
+                    }
+                    let shared = match before {
+                        None => 1.0,
+                        Some(before) => cover(&layers[before], layer, (x, y), (w, h)),
+                    };
+                    before = Some(*index);
+                    let seen = match hiding {
+                        true => seen_past(layers, &here, place, (x, y), (w, h), hard),
+                        false => 1.0,
                     };
                     let shared = match hard {
-                        true if shared < 0.5 => continue,
+                        true if shared < 0.5 || seen <= 0.0 => continue,
                         true => 1.0,
-                        false => shared,
+                        false => shared * seen,
                     };
                     let picture = &layer.picture.px[at * 4..at * 4 + 4];
                     let by = layer.opacity * shared;
@@ -3693,6 +3730,42 @@ pub(super) fn composite_by_depth(canvas: &mut Image, layers: &[Layer], hard: boo
                 }
             }
         });
+}
+
+/// How much of a pixel is seen of the one at `place` among `here`, the layers there far to near,
+/// past those of them that hide ([`Layer::hides`]): each takes as much of it as it covers of the
+/// pixel in front of it. `hard`, none of it is seen past one that is nearer, and all of it past
+/// one that is farther.
+fn seen_past(
+    layers: &[Layer],
+    here: &[usize],
+    place: usize,
+    (x, y): (usize, usize),
+    size: (usize, usize),
+    hard: bool,
+) -> f32 {
+    let layer = &layers[here[place]];
+    let at = (y * size.0 + x) * 4 + 3;
+    let mut seen = 1.0;
+    for (other, index) in here.iter().enumerate() {
+        let hider = &layers[*index];
+        if !hider.hides {
+            continue;
+        }
+        let nearer = other > place;
+        if hard {
+            if nearer {
+                return 0.0;
+            }
+            continue;
+        }
+        let before = match nearer {
+            true => cover(layer, hider, (x, y), size),
+            false => 1.0 - cover(hider, layer, (x, y), size),
+        };
+        seen *= 1.0 - (hider.picture.px[at] * hider.opacity).clamp(0.0, 1.0) * before;
+    }
+    seen
 }
 
 #[cfg(test)]

@@ -897,6 +897,14 @@ impl Layers {
         ((slot % self.cols) * self.w, (slot / self.cols) * self.h)
     }
 
+    /// Those laid so far hide and are not drawn: what is behind one of them at a pixel is drawn
+    /// by as much less of the pixel as it covers (`by_depth.wgsl`).
+    pub fn hide(&mut self) {
+        for layer in &mut self.laid {
+            layer[8..12].copy_from_slice(&1u32.to_le_bytes());
+        }
+    }
+
     /// Where the next one's depth goes.
     pub fn next_depths(&self) -> Depths {
         let (first_col, first_row) = self.tile_origin(self.laid.len() as u32);
