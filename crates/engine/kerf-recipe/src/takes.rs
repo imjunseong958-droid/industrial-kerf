@@ -383,7 +383,17 @@ fn file_hash(file: &Path) -> String {
         return hash;
     }
     let mut hasher = Sha256::new();
-    let read = std::fs::File::open(file).and_then(|mut file| std::io::copy(&mut file, &mut hasher));
+    let read = std::fs::File::open(file).and_then(|mut file| {
+        use std::io::Read;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            hasher.update(&buf[..n]);
+        }
+    });
     if read.is_err() {
         return "absent".to_owned();
     }
