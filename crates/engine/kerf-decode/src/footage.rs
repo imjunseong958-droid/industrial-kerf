@@ -139,13 +139,49 @@ pub fn frame_count(rate: Rate, duration: Time) -> i64 {
     (-(-span).div_euclid(per)) as i64
 }
 
-/// Open decoders, shared by reads on several threads, and the files that
-/// could not be read, with why.
+/// File length and last-modified timestamp (nanoseconds since UNIX_EPOCH) used to invalidate
+/// process-shared decoders and cached frames whenever a file on disk is replaced or rewritten.
+type FileStamp = (u64, u128);
+
+fn file_stamp(path: &str) -> FileStamp {
+    std::fs::metadata(path)
+        .map(|meta| {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            (meta.len(), mtime)
+        })
+        .unwrap_or((0, 0))
+}
+
+fn deep_key(deep: Option<&'static InputTransform>) -> usize {
+    deep.map_or(0, |transform| (transform as *const InputTransform) as usize)
+}
+
+/// Process-wide shared decoder pool and decoded frame caches so short-lived compositors
+/// (such as `tx(stage)` before/after preview sheets) reuse warm libav decoders and frames.
+struct SharedFootage {
+    pool: DecoderPool,
+    cache: Mutex<FrameCache<Picture>>,
+    decoded: Mutex<FrameCache<frame::Video>>,
+}
+
+fn shared_footage() -> &'static SharedFootage {
+    static SHARED: OnceLock<SharedFootage> = OnceLock::new();
+    SHARED.get_or_init(|| SharedFootage {
+        pool: DecoderPool::new(),
+        cache: Mutex::new(FrameCache::new(CACHE_BUDGET, picture_bytes)),
+        decoded: Mutex::new(FrameCache::new(DECODED_BUDGET, decoded_bytes)),
+    })
+}
+
+/// Open decoders, shared by reads on several threads.
 pub struct DecoderPool {
     decoders: Mutex<Decoders>,
     /// Signalled when a decoder comes back.
     returned: Condvar,
-    problems: Mutex<BTreeMap<String, String>>,
 }
 
 /// Open decoders: those free, and those being read with the frame each
@@ -153,14 +189,15 @@ pub struct DecoderPool {
 #[derive(Default)]
 struct Decoders {
     idle: Vec<Decoder>,
-    busy: Vec<(u64, String, i64)>,
+    busy: Vec<(u64, String, FileStamp, Rate, i64)>,
     lent: u64,
 }
 
 impl Decoders {
-    fn lend(&mut self, path: &str, index: i64) -> u64 {
+    fn lend(&mut self, path: &str, stamp: FileStamp, rate: Rate, index: i64) -> u64 {
         self.lent += 1;
-        self.busy.push((self.lent, path.to_owned(), index));
+        self.busy
+            .push((self.lent, path.to_owned(), stamp, rate, index));
         self.lent
     }
 }
@@ -170,34 +207,22 @@ impl DecoderPool {
         Self {
             decoders: Mutex::new(Decoders::default()),
             returned: Condvar::new(),
-            problems: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Files that could not be read, with why.
-    pub fn problems(&self) -> Vec<(String, String)> {
-        lock(&self.problems)
-            .iter()
-            .map(|(path, problem)| (path.clone(), problem.clone()))
-            .collect()
-    }
-
     /// Frame `index` of `clip`'s file as straight RGBA at `size`, 16 bits a component for deep
-    /// footage; none for a file that could not be read, whose problem is kept.
-    fn picture(&self, clip: &ClipSource, index: i64, size: (u32, u32)) -> Option<frame::Video> {
-        let (loan, mut decoder) = match self.checkout(clip, index) {
-            Ok(checked_out) => checked_out,
-            Err(problem) => {
-                lock(&self.problems).insert(clip.path.clone(), problem);
-                return None;
-            }
-        };
+    /// footage.
+    fn picture(
+        &self,
+        clip: &ClipSource,
+        stamp: FileStamp,
+        index: i64,
+        size: (u32, u32),
+    ) -> Result<frame::Video, String> {
+        let (loan, mut decoder) = self.checkout(clip, stamp, index)?;
         let read = decoder.picture(index, size, clip.deep.is_some());
         self.give_back(loan, decoder);
-        read.inspect_err(|problem| {
-            lock(&self.problems).insert(clip.path.clone(), problem.clone());
-        })
-        .ok()
+        read
     }
 
     /// Frame `index` of `clip`'s file for the GPU at `size`: as it decoded if the GPU can take it so,
@@ -205,16 +230,11 @@ impl DecoderPool {
     fn for_gpu(
         &self,
         clip: &ClipSource,
+        stamp: FileStamp,
         index: i64,
         size: (u32, u32),
-    ) -> Option<Arc<frame::Video>> {
-        let (loan, mut decoder) = match self.checkout(clip, index) {
-            Ok(checked_out) => checked_out,
-            Err(problem) => {
-                lock(&self.problems).insert(clip.path.clone(), problem);
-                return None;
-            }
-        };
+    ) -> Result<Arc<frame::Video>, String> {
+        let (loan, mut decoder) = self.checkout(clip, stamp, index)?;
         let read = decoder.shown(index).cloned().and_then(|shown| {
             if !clip.alpha && (shown.width(), shown.height()) == size && yuv_of(&shown).is_some() {
                 Ok(shown)
@@ -225,10 +245,7 @@ impl DecoderPool {
             }
         });
         self.give_back(loan, decoder);
-        read.inspect_err(|problem| {
-            lock(&self.problems).insert(clip.path.clone(), problem.clone());
-        })
-        .ok()
+        read
     }
 
     /// Frame `index` of a clip at `size`: raw 10/12-bit planar YUV when `yuv_of` supports it
@@ -238,16 +255,11 @@ impl DecoderPool {
     fn picture_or_yuv16(
         &self,
         clip: &ClipSource,
+        stamp: FileStamp,
         index: i64,
         size: (u32, u32),
-    ) -> Option<Arc<frame::Video>> {
-        let (loan, mut decoder) = match self.checkout(clip, index) {
-            Ok(checked_out) => checked_out,
-            Err(problem) => {
-                lock(&self.problems).insert(clip.path.clone(), problem);
-                return None;
-            }
-        };
+    ) -> Result<Arc<frame::Video>, String> {
+        let (loan, mut decoder) = self.checkout(clip, stamp, index)?;
         let read = decoder.shown(index).cloned().and_then(|shown| {
             if !clip.alpha
                 && (shown.width(), shown.height()) == size
@@ -261,26 +273,34 @@ impl DecoderPool {
             }
         });
         self.give_back(loan, decoder);
-        read.inspect_err(|problem| {
-            lock(&self.problems).insert(clip.path.clone(), problem.clone());
-        })
-        .ok()
+        read
     }
 
     /// A decoder for `clip`'s file, lent with a token to give it back by:
     /// the free one that reads on to `index` soonest; else, after it, one
     /// being read to just before `index`; else one that seeks, or a new
     /// one.
-    fn checkout(&self, clip: &ClipSource, index: i64) -> Result<(u64, Decoder), String> {
+    fn checkout(
+        &self,
+        clip: &ClipSource,
+        stamp: FileStamp,
+        index: i64,
+    ) -> Result<(u64, Decoder), String> {
         let ahead = i64::from(clip.rate.num()) * READ_AHEAD_SECONDS / i64::from(clip.rate.den());
         let reads_on = |at: i64| at <= index && index - at <= ahead.max(1);
         let mut decoders = lock(&self.decoders);
+        // Drop any stale idle decoders for this path if the underlying file changed on disk.
+        decoders
+            .idle
+            .retain(|decoder| decoder.path != clip.path || decoder.stamp == stamp);
         loop {
             let free = decoders
                 .idle
                 .iter()
                 .enumerate()
-                .filter(|(_, decoder)| decoder.path == clip.path)
+                .filter(|(_, decoder)| {
+                    decoder.path == clip.path && decoder.stamp == stamp && decoder.rate == clip.rate
+                })
                 .filter_map(|(at, decoder)| {
                     decoder
                         .position()
@@ -291,13 +311,18 @@ impl DecoderPool {
                 .map(|(at, _)| at);
             if let Some(at) = free {
                 let decoder = decoders.idle.remove(at);
-                return Ok((decoders.lend(&clip.path, index), decoder));
+                return Ok((decoders.lend(&clip.path, stamp, clip.rate, index), decoder));
             }
             // One being read to around it has it or soon will, whichever finishes first.
-            let coming = decoders.busy.iter().any(|(_, path, to)| {
-                *path == clip.path
-                    && (reads_on(*to) || (index..=index + KEPT_BEHIND as i64).contains(to))
-            });
+            let coming = decoders
+                .busy
+                .iter()
+                .any(|(_, path, busy_stamp, busy_rate, to)| {
+                    *path == clip.path
+                        && *busy_stamp == stamp
+                        && *busy_rate == clip.rate
+                        && (reads_on(*to) || (index..=index + KEPT_BEHIND as i64).contains(to))
+                });
             if !coming {
                 break;
             }
@@ -306,16 +331,14 @@ impl DecoderPool {
                 .wait(decoders)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        let loan = decoders.lend(&clip.path, index);
-        if let Some(at) = decoders
-            .idle
-            .iter()
-            .rposition(|decoder| decoder.path == clip.path)
-        {
+        let loan = decoders.lend(&clip.path, stamp, clip.rate, index);
+        if let Some(at) = decoders.idle.iter().rposition(|decoder| {
+            decoder.path == clip.path && decoder.stamp == stamp && decoder.rate == clip.rate
+        }) {
             return Ok((loan, decoders.idle.remove(at)));
         }
         drop(decoders);
-        Decoder::open(&clip.path, clip.rate)
+        Decoder::open(&clip.path, stamp, clip.rate)
             .map(|decoder| (loan, decoder))
             .inspect_err(|_| {
                 lock(&self.decoders).busy.retain(|(lent, ..)| *lent != loan);
@@ -342,28 +365,33 @@ impl DecoderPool {
 }
 
 /// The frames the compositor reads: each media clip's, in linear light, by
-/// the clip's place in the scene.
+/// the clip's place in the scene. Backed by the process-shared decoder pool and
+/// file-fingerprint-validated frame caches, with isolated per-instance errors.
 pub struct Pictures {
     clips: Vec<ClipSource>,
-    pool: DecoderPool,
-    cache: Mutex<FrameCache<Picture>>,
-    /// The frames the GPU draws from, as they decoded.
-    decoded: Mutex<FrameCache<frame::Video>>,
+    shared: &'static SharedFootage,
+    problems: Mutex<BTreeMap<String, String>>,
 }
 
 impl Pictures {
     pub fn new(clips: Vec<ClipSource>) -> Self {
         Self {
             clips,
-            pool: DecoderPool::new(),
-            cache: Mutex::new(FrameCache::new(CACHE_BUDGET, picture_bytes)),
-            decoded: Mutex::new(FrameCache::new(DECODED_BUDGET, decoded_bytes)),
+            shared: shared_footage(),
+            problems: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// Files that could not be read, with why.
     pub fn problems(&self) -> Vec<(String, String)> {
-        self.pool.problems()
+        lock(&self.problems)
+            .iter()
+            .map(|(path, problem)| (path.clone(), problem.clone()))
+            .collect()
+    }
+
+    fn record_problem(&self, path: &str, problem: String) {
+        lock(&self.problems).insert(path.to_owned(), problem);
     }
 
     /// Which frame of its media clip `index` shows at clip time `at`, counted from 0. No
@@ -390,8 +418,19 @@ impl Pictures {
         between: u16,
         size: (u32, u32),
     ) -> Option<Arc<Picture>> {
-        let key = (clip.path.clone(), first, size, between);
-        if let Some(picture) = lock(&self.cache).get(&key) {
+        let stamp = file_stamp(&clip.path);
+        let key = (
+            clip.path.clone(),
+            stamp,
+            (clip.rate.num(), clip.rate.den()),
+            clip.retime.id(),
+            first,
+            size,
+            between,
+            clip.alpha,
+            deep_key(clip.deep),
+        );
+        if let Some(picture) = lock(&self.shared.cache).get(&key) {
             return Some(picture);
         }
         let from_pic = self.whole(clip, first, size)?;
@@ -415,7 +454,7 @@ impl Pictures {
                 }
             }
         };
-        lock(&self.cache).insert(key, picture.clone());
+        lock(&self.shared.cache).insert(key, picture.clone());
         Some(picture)
     }
 
@@ -439,9 +478,7 @@ impl Pictures {
             Ok((w as usize, h as usize, file.rgba(frame)?))
         });
         let (w, h, mut px) = read
-            .inspect_err(|problem| {
-                lock(&self.pool.problems).insert(clip.path.clone(), problem.clone());
-            })
+            .inspect_err(|problem| self.record_problem(&clip.path, problem.clone()))
             .ok()?;
         if let Some(input) = clip.deep {
             for pixel in px.as_chunks_mut::<4>().0 {
@@ -459,16 +496,33 @@ impl Pictures {
     }
 
     fn whole(&self, clip: &ClipSource, frame: i64, size: (u32, u32)) -> Option<Arc<Picture>> {
-        let key = (clip.path.clone(), frame, size, 0);
-        if let Some(picture) = lock(&self.cache).get(&key) {
+        let stamp = file_stamp(&clip.path);
+        let key = (
+            clip.path.clone(),
+            stamp,
+            (clip.rate.num(), clip.rate.den()),
+            clip.retime.id(),
+            frame,
+            size,
+            0,
+            clip.alpha,
+            deep_key(clip.deep),
+        );
+        if let Some(picture) = lock(&self.shared.cache).get(&key) {
             return Some(picture);
         }
         if crate::packets::names_packets(&clip.path) {
             let picture = Arc::new(self.made(clip, frame, size)?);
-            lock(&self.cache).insert(key, picture.clone());
+            lock(&self.shared.cache).insert(key, picture.clone());
             return Some(picture);
         }
-        let decoded = self.pool.picture_or_yuv16(clip, frame, size)?;
+        let decoded = match self.shared.pool.picture_or_yuv16(clip, stamp, frame, size) {
+            Ok(decoded) => decoded,
+            Err(problem) => {
+                self.record_problem(&clip.path, problem);
+                return None;
+            }
+        };
         let picture = Arc::new(
             if let Some(yuv) = yuv_of(&decoded).filter(|yuv| yuv.bits > 8) {
                 let planes = kerf_raster::Yuv16Planes {
@@ -513,7 +567,7 @@ impl Pictures {
                 }
             },
         );
-        lock(&self.cache).insert(key, picture.clone());
+        lock(&self.shared.cache).insert(key, picture.clone());
         Some(picture)
     }
 
@@ -528,18 +582,34 @@ impl Pictures {
         if crate::packets::names_packets(&clip.path) {
             return None;
         }
+        let stamp = file_stamp(&clip.path);
         let size = (size.0.max(1), size.1.max(1));
         let frame = |frame: i64| {
-            let key = (clip.path.clone(), frame, size, 0);
+            let key = (
+                clip.path.clone(),
+                stamp,
+                (clip.rate.num(), clip.rate.den()),
+                clip.retime.id(),
+                frame,
+                size,
+                0,
+                clip.alpha,
+                deep_key(clip.deep),
+            );
             // Not held while decoding: other frames go on.
-            let kept = lock(&self.decoded).get(&key);
+            let kept = lock(&self.shared.decoded).get(&key);
             match kept {
                 Some(picture) => Some(picture),
-                None => {
-                    let picture = self.pool.for_gpu(clip, frame, size)?;
-                    lock(&self.decoded).insert(key, picture.clone());
-                    Some(picture)
-                }
+                None => match self.shared.pool.for_gpu(clip, stamp, frame, size) {
+                    Ok(picture) => {
+                        lock(&self.shared.decoded).insert(key, picture.clone());
+                        Some(picture)
+                    }
+                    Err(problem) => {
+                        self.record_problem(&clip.path, problem);
+                        None
+                    }
+                },
             }
         };
         let (picture, toward) = match clip.showing(at) {
@@ -565,10 +635,19 @@ impl Pictures {
         if crate::packets::names_packets(&clip.path) {
             return None;
         }
-        let picture = self
-            .pool
-            .picture(clip, clip.frame_at_time(at), (clip.width, clip.height))?;
-        Some(packed(&picture))
+        let stamp = file_stamp(&clip.path);
+        match self.shared.pool.picture(
+            clip,
+            stamp,
+            clip.frame_at_time(at),
+            (clip.width, clip.height),
+        ) {
+            Ok(picture) => Some(packed(&picture)),
+            Err(problem) => {
+                self.record_problem(&clip.path, problem);
+                None
+            }
+        }
     }
 }
 
@@ -588,8 +667,18 @@ pub struct Decoded {
     pub deep: Option<&'static InputTransform>,
 }
 
-/// A file, its frame, the size, and how far on toward the next frame.
-type FrameKey = (String, i64, (u32, u32), u16);
+/// A file, its `(len, mtime)` stamp, frame rate, retime mode, frame index, size, sub-frame fraction, alpha flag, and input transform.
+type FrameKey = (
+    String,
+    FileStamp,
+    (u32, u32),
+    &'static str,
+    i64,
+    (u32, u32),
+    u16,
+    bool,
+    usize,
+);
 
 /// Decoded frames, the least recently used dropped first past the budget.
 struct FrameCache<T> {
@@ -742,6 +831,7 @@ pub fn init() -> Result<(), String> {
 /// One open file, read forward frame by frame.
 struct Decoder {
     path: String,
+    stamp: FileStamp,
     input: Input,
     decoder: decoder::Video,
     stream: usize,
@@ -764,7 +854,7 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn open(path: &str, rate: Rate) -> Result<Self, String> {
+    fn open(path: &str, stamp: FileStamp, rate: Rate) -> Result<Self, String> {
         init()?;
         let failed = |error: ffmpeg::Error| format!("{path}: {error}");
         let input = ffmpeg::format::input(&path).map_err(failed)?;
@@ -800,6 +890,7 @@ impl Decoder {
             .map_err(failed)?;
         Ok(Self {
             path: path.to_owned(),
+            stamp,
             input,
             decoder,
             stream,
@@ -932,7 +1023,7 @@ impl Decoder {
         let micros = micros as i64;
         if self.input.seek(micros, ..micros).is_err() {
             // Some files cannot seek; read them again from the top.
-            *self = Self::open(&self.path, self.rate)?;
+            *self = Self::open(&self.path, self.stamp, self.rate)?;
             return Ok(());
         }
         self.decoder.flush();
@@ -1167,10 +1258,11 @@ mod tests {
             return;
         };
         let clip = file_clip(&path);
+        let stamp = file_stamp(&clip.path);
         let pool = DecoderPool::new();
         for index in drawers_order(90) {
             assert!(
-                pool.picture(&clip, index, (64, 64)).is_some(),
+                pool.picture(&clip, stamp, index, (64, 64)).is_ok(),
                 "frame {index}"
             );
         }

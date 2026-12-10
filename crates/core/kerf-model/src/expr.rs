@@ -239,6 +239,11 @@ impl Expression {
         self
     }
 
+    /// Optional `(min, max)` clamp bounds on this expression's evaluated output.
+    pub fn range(&self) -> (Option<f64>, Option<f64>) {
+        self.range
+    }
+
     /// Whether any node reads an audio-reactive signal (`audio`, `bass`, `mid`, `high`, `onset`).
     pub fn reads_audio(&self) -> bool {
         reads_audio(&self.node)

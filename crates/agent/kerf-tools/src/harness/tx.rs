@@ -891,7 +891,8 @@ impl KerfMcpRouter {
             base_revision: Some(envelope.base_revision),
             ..EditInput::default()
         };
-        let mut answer = self.run_edit(input, false)?;
+        let mut answer =
+            self.run_edit_preloaded(input, revision, before.clone(), lowered.after.clone())?;
         if let Some(object) = answer.as_object_mut() {
             object.extend(lowered.said);
             // What `apply` left waiting, it says why.
@@ -974,13 +975,17 @@ impl KerfMcpRouter {
         // The script is what is kept: it has to make what the ops made.
         let replayed = apply_script_with(before, &catalog, &facts, &script)
             .map_err(|errors| McpError::new(McpCode::ScriptRefused, super::diagnostics(&errors)))?;
-        let printed =
-            |project: &Project| print_document(project, &catalog, PrintOptions::default());
-        if printed(&replayed.project) != printed(&state) {
-            return Err(McpError::new(
-                McpCode::ScriptRefused,
-                "the ops, written as one script, make something else than they make one by one; split the transaction",
-            ));
+        if kerf_model::ProjectMerkle::compute(&replayed.project).root
+            != kerf_model::ProjectMerkle::compute(&state).root
+        {
+            let printed =
+                |project: &Project| print_document(project, &catalog, PrintOptions::default());
+            if printed(&replayed.project) != printed(&state) {
+                return Err(McpError::new(
+                    McpCode::ScriptRefused,
+                    "the ops, written as one script, make something else than they make one by one; split the transaction",
+                ));
+            }
         }
         if !snapped.is_empty() {
             said.insert("snapped".into(), json!(snapped));

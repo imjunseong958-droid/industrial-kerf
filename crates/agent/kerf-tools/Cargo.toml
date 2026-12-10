@@ -9,6 +9,7 @@ description = "Project-scoped agent tool implementations and harness (look, edit
 [dependencies]
 base64.workspace = true
 hex.workspace = true
+image = { workspace = true, features = ["jpeg"] }
 kerf-color = { path = "../../core/kerf-color" }
 kerf-compose = { path = "../../engine/kerf-compose" }
 kerf-engine = { path = "../../engine/kerf-engine", default-features = false }

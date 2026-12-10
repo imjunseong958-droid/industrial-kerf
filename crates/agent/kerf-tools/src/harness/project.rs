@@ -136,6 +136,13 @@ impl KerfMcpRouter {
     /// `waiting` says that `project` is what a proposal not yet accepted would make: a making
     /// is asked of the project, so of such a media only once its proposal is accepted.
     pub(super) fn to_make(&self, project: &Project, waiting: bool) -> Vec<Value> {
+        if !project
+            .media
+            .iter()
+            .any(|media| !media.steps.is_empty() || media.recipe.is_some())
+        {
+            return Vec::new();
+        }
         let first = if waiting {
             "once this proposal is accepted, "
         } else {

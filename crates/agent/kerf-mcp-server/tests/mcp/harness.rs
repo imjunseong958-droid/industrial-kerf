@@ -13386,3 +13386,75 @@ fn code_first_3_tool_surface_sandbox_and_auto_cas_proposals() {
     );
     let _ = dir;
 }
+
+#[test]
+fn phase3_merkle_proxy_tx_stage_is_fast_and_produces_valid_preview_sheets() {
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"Phase3Perf\"\n",
+        "sequence s1 rate=24 size=1920x1080 audio=48000\n",
+        "  track V1 video\n",
+        "    clip bg1 gen=solid@1 at=0f dur=48f\n",
+        "      set color=#1e2d44\n",
+        "    clip bg2 gen=solid@1 at=48f dur=48f\n",
+        "      set color=#2d4436\n",
+        "  track V2 video\n",
+        "    clip title1 gen=title@1 at=6f dur=36f\n",
+        "      set text=\"MERKLE PROXY\" size=0.08 color=#f5f5f5\n",
+    );
+    let (_dir, router) = open_test_doc(doc);
+    let rev = revision_of(&router);
+
+    // 1. Cold stage at 1080p (renders at 0.25x proxy scale = 480x270 in-process, 0 ffmpeg spawns).
+    let t0 = std::time::Instant::now();
+    let staged1 = ok(
+        &router,
+        "tx",
+        json!({
+            "baseRevision": rev,
+            "mode": "stage",
+            "ops": [{"op": "script", "script": "set title1 opacity=0.85"}]
+        }),
+    );
+    let cold_ms = t0.elapsed().as_millis();
+    assert_eq!(staged1["status"], "awaiting_review", "{staged1}");
+    assert_eq!(staged1["detail"]["check"]["valid"], true, "{staged1}");
+    let before_sheet = &staged1["detail"]["preview"]["before"];
+    let after_sheet = &staged1["detail"]["preview"]["after"];
+    assert!(
+        has_image(before_sheet) && is_jpeg(before_sheet),
+        "{before_sheet}"
+    );
+    assert!(
+        has_image(after_sheet) && is_jpeg(after_sheet),
+        "{after_sheet}"
+    );
+
+    // 2. Warm incremental stage revising the same proposal (`before` hits Merkle frame cache!).
+    let p1 = staged1["proposal"].as_str().unwrap().to_owned();
+    let t1 = std::time::Instant::now();
+    let staged2 = ok(
+        &router,
+        "tx",
+        json!({
+            "baseRevision": rev,
+            "mode": "revise",
+            "proposal": p1,
+            "ops": [{"op": "script", "script": "set title1 opacity=0.65"}]
+        }),
+    );
+    let warm_ms = t1.elapsed().as_millis();
+    assert_eq!(staged2["detail"]["version"], 2, "{staged2}");
+    assert_eq!(staged2["detail"]["check"]["valid"], true, "{staged2}");
+    assert!(
+        has_image(&staged2["detail"]["preview"]["after"])
+            && is_jpeg(&staged2["detail"]["preview"]["after"]),
+        "{staged2}"
+    );
+    eprintln!("PHASE 3 1080p tx(stage): cold={cold_ms}ms warm={warm_ms}ms");
+    // Even in unoptimized debug builds, warm 1080p staging should complete well under 1s.
+    assert!(
+        warm_ms < 1500,
+        "expected fast 1080p warm tx(stage) in debug build, took {warm_ms}ms (cold={cold_ms}ms)"
+    );
+}
