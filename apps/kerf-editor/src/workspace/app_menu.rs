@@ -241,11 +241,15 @@ const APP_MENU_SHADOW: f32 = 12.0;
 
 /// The room a window `window_height` tall has for the app's menu: its top
 /// and height. Over the sidebar's account, from just under the window's
-/// top to just over the account; under the toolbar's ⋯, from the
+/// top to just over the account (the sidebar's card stands `INSET` up
+/// from the window's foot); under the toolbar's ⋯, from the
 /// toolbar's foot to just over the window's.
 pub fn app_menu_room(above_account: bool, window_height: f32) -> (f32, f32) {
     let (top, foot) = if above_account {
-        (APP_MENU_GAP, layout::SIDEBAR_FOOT + APP_MENU_GAP)
+        (
+            APP_MENU_GAP,
+            layout::INSET + layout::SIDEBAR_FOOT + APP_MENU_GAP,
+        )
     } else {
         (layout::TOOLBAR - 2.0, APP_MENU_GAP)
     };
