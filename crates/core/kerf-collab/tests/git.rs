@@ -550,15 +550,6 @@ fn names_and_urls_become_folders_and_github_pages() {
         git::repository_name("git@github.com:kerf/short-film.git").as_deref(),
         Some("short-film")
     );
-    assert_eq!(
-        git::github_web_url("git@github.com:kerf/short-film.git").as_deref(),
-        Some("https://github.com/kerf/short-film")
-    );
-    assert_eq!(
-        git::github_web_url("https://github.com/kerf/short-film").as_deref(),
-        Some("https://github.com/kerf/short-film")
-    );
-    assert_eq!(git::github_web_url("https://gitlab.com/kerf/x.git"), None);
     assert_eq!(scaffold::repository_slug("내 영상 Project!"), "Project");
     assert_eq!(scaffold::folder_name("a/b: c").unwrap(), "a-b- c");
     assert!(scaffold::folder_name("  ").is_err());

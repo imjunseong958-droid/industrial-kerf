@@ -34,11 +34,9 @@ pub use media::index::{
     MediaIndex, Peak, Tempo,
 };
 pub use media::probe::{
-    cached_exact_frames, cached_filmstrip, cached_waveform, cached_waveform_range,
-    create_contact_sheet, create_labelled_contact_sheet, detect_scenes, extract_exact_frames,
-    extract_frames, info, media_info, parse_scene_times, parse_silencedetect, FilmstripResult,
-    FrameGrab, FrameGrabSet, MediaInfo, ProbeInfo, SceneRange, SilenceRange, WaveformBucket,
-    WaveformResult,
+    cached_exact_frames, create_contact_sheet, create_labelled_contact_sheet, detect_scenes,
+    extract_exact_frames, extract_frames, info, media_info, parse_scene_times, parse_silencedetect,
+    FrameGrab, FrameGrabSet, MediaInfo, ProbeInfo, SceneRange, SilenceRange,
 };
 pub use media::proxy::{
     cached_proxy, create_proxy_cache_key, make_proxy, proxy_ffmpeg_args, PROXY_WIDTH,

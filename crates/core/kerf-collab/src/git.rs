@@ -288,14 +288,6 @@ pub struct Pushed {
     pub set_upstream: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct PullRequest {
-    pub url: String,
-    /// `false` when the branch already had one, or when the URL only opens
-    /// GitHub's compare page because `gh` is not available.
-    pub created: bool,
-}
-
 /// What this process gives every git and gh it runs over its own environment:
 /// variables set (`Some`) or taken away (`None`), by [`set_env`] and
 /// [`remove_env`].
@@ -1328,119 +1320,10 @@ fn validate_branch(dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Open a pull request for the current branch with `gh`, or, without it,
-/// return GitHub's compare page for the branch.
-pub fn pull_request(dir: &Path, title: &str, body: &str) -> Result<PullRequest> {
-    let branch = branch(dir)
-        .ok_or_else(|| CollabError::new(CollabCode::NoBranch, "the project is not on a branch"))?;
-    if default_branch(dir).as_deref() == Some(branch.as_str()) {
-        return Err(CollabError::new(
-            CollabCode::DefaultBranch,
-            format!("`{branch}` is the main branch; make a branch for this change first"),
-        ));
-    }
-    let mut gh_failure = None;
-    if local_tools().gh_signed_in {
-        let mut command = program("gh");
-        command
-            .current_dir(dir)
-            .env("GH_PROMPT_DISABLED", "1")
-            .args([
-                "pr", "create", "--head", &branch, "--title", title, "--body", body,
-            ]);
-        non_interactive(&mut command, dir);
-        let out = output(command, "gh")?;
-        let text = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if let Some(url) = first_url(&text) {
-            return Ok(PullRequest {
-                url,
-                created: out.status.success(),
-            });
-        }
-        if !out.status.success() {
-            gh_failure = Some(failure(&out));
-        }
-    }
-    let remote = remote_name(dir)
-        .and_then(|name| git_text(dir, &["remote", "get-url", &name]))
-        .ok_or_else(|| {
-            CollabError::new(
-                CollabCode::NoRemote,
-                "the project has no remote to open a pull request on",
-            )
-        })?;
-    let web = github_web_url(&remote).ok_or_else(|| {
-        if let Some(failure) = &gh_failure {
-            return CollabError::new(CollabCode::GhFailed, failure.clone());
-        }
-        CollabError::new(
-            CollabCode::NotGithub,
-            format!("{remote} is not a GitHub repository; install gh or open the pull request on its site"),
-        )
-    })?;
-    Ok(PullRequest {
-        url: format!("{web}/compare/{branch}?expand=1"),
-        created: false,
-    })
-}
-
 fn first_url(text: &str) -> Option<String> {
     text.split_whitespace()
         .find(|word| word.starts_with("https://"))
         .map(|url| url.trim_end_matches(['.', ',']).to_owned())
-}
-
-/// The remote's default branch, as `origin/HEAD` names it, else `main` or
-/// `master` when one exists.
-pub fn default_branch(dir: &Path) -> Option<String> {
-    let remote = remote_name(dir)?;
-    git_text(
-        dir,
-        &[
-            "symbolic-ref",
-            "--short",
-            "-q",
-            &format!("refs/remotes/{remote}/HEAD"),
-        ],
-    )
-    .and_then(|name| name.split_once('/').map(|(_, branch)| branch.to_owned()))
-    .or_else(|| {
-        ["main", "master"]
-            .into_iter()
-            .find(|name| {
-                git_ok(
-                    dir,
-                    &[
-                        "rev-parse",
-                        "--verify",
-                        "-q",
-                        &format!("refs/remotes/{remote}/{name}"),
-                    ],
-                )
-            })
-            .map(str::to_owned)
-    })
-}
-
-/// `https://github.com/owner/repo` for a GitHub remote URL in any of its
-/// forms.
-pub fn github_web_url(remote: &str) -> Option<String> {
-    let rest = remote
-        .strip_prefix("https://github.com/")
-        .or_else(|| remote.strip_prefix("http://github.com/"))
-        .or_else(|| remote.strip_prefix("git@github.com:"))
-        .or_else(|| remote.strip_prefix("ssh://git@github.com/"))?;
-    let rest = rest.trim_end_matches('/').trim_end_matches(".git");
-    let mut parts = rest.split('/');
-    let (owner, repo) = (parts.next()?, parts.next()?);
-    if owner.is_empty() || repo.is_empty() || parts.next().is_some() {
-        return None;
-    }
-    Some(format!("https://github.com/{owner}/{repo}"))
 }
 
 /// Make `dir` a repository on `main` if it is not in one yet. `true` when

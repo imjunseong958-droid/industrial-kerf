@@ -38,8 +38,8 @@ renders did before; it cannot animate an effect's parameters, and it seeks into 
 frame (about 20 ms) off where a clip starts past the file's start.
 
 ffmpeg/ffprobe paths, encoder listings, and hwaccel flags are resolved once per
-process. Multi-frame `probe frames` seeks in bounded parallel. Exact frame,
-filmstrip, waveform, and timeline-capture artifacts use the project-local
+process. Multi-frame `probe frames` seeks in bounded parallel. Exact frame
+and timeline-capture artifacts use the project-local
 `.kerf/cache/derived` cache and publish a manifest only after generation
 completes. Compile regexes are cached.
 
@@ -47,7 +47,7 @@ Commands:
 
 | Command | Role |
 |---|---|
-| `probe info/silence/scenes/frames/frame/filmstrip/waveform` | ffprobe/ffmpeg analysis, exact frames, contact sheets, and waveform derivatives |
+| `probe info/silence/scenes/frames/frame` | ffprobe/ffmpeg analysis and exact frames |
 | `probe transcribe/listen` | Optional local whisper.cpp transcription and explicitly bounded listening observations |
 | `encoders` / `select-encoder` | hardware encoder discovery (`select-encoder` stays opt-in) |
 | `resources` | laptop CPU/encode budget |
