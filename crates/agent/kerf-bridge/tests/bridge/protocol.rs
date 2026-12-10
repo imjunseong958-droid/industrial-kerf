@@ -891,6 +891,7 @@ fn pass(front: std::os::unix::net::UnixStream, to: &Path, ways: &Ways) {
     }
 }
 
+#[cfg(unix)]
 impl Editor {
     /// The next state snapshot that `matches` within `seconds`.
     fn state_within(
