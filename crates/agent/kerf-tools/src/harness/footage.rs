@@ -1076,14 +1076,31 @@ fn preview_frame_cache() -> &'static Mutex<VecDeque<PreviewCacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(PREVIEW_FRAME_CACHE_CAP)))
 }
 
+static PREVIEW_FRAME_CACHE_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static PREVIEW_FRAME_CACHE_MISSES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Return cumulative `(hits, misses)` for the process-wide Merkle-keyed preview frame LRU.
+pub(crate) fn preview_frame_cache_stats() -> (u64, u64) {
+    (
+        PREVIEW_FRAME_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        PREVIEW_FRAME_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 fn preview_frame_get(key: &PreviewFrameKey) -> Option<Arc<PreviewRgb>> {
     let mut guard = preview_frame_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let pos = guard.iter().position(|(k, _)| k == key)?;
+    let Some(pos) = guard.iter().position(|(k, _)| k == key) else {
+        PREVIEW_FRAME_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    };
     let entry = guard.remove(pos)?;
     let hit = Arc::clone(&entry.1);
     guard.push_back(entry);
+    PREVIEW_FRAME_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(hit)
 }
 

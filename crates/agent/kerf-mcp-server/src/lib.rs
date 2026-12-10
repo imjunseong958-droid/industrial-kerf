@@ -29,12 +29,15 @@ const MANUAL_URI_PREFIX: &str = "kerf://manual/";
 /// when it is run as one.
 pub fn serve_stdio(directory: &Path, kerfd: Option<&Path>) -> Result<(), String> {
     let router = KerfMcpRouter::new(directory, kerfd)?.held();
-    let served = McpServer::new(router.clone())
+    let server = McpServer::new(router.clone());
+    let served = server
         .serve(
             std::io::BufReader::new(std::io::stdin().lock()),
             std::io::BufWriter::new(std::io::stdout().lock()),
         )
         .map_err(|error| error.to_string());
+    // Stop the local worker endpoint and clean up its socket before shutting down background jobs.
+    drop(server);
     // The client closed stdin: nobody is left to read a render's job, so
     // stop the ones still running rather than orphan their ffmpeg.
     router.finish_renders(true);
@@ -51,6 +54,9 @@ pub struct McpServer {
     instructions: String,
     /// Whether the client has named itself: it does so once, in its first `initialize`.
     named: AtomicBool,
+    /// Persistent local worker endpoint attached to `router` so sandboxed `python` tool runs
+    /// reuse this process's warm Phase 3 caches across turns; cleaned up when dropped.
+    worker: Option<kerf_tools::worker::WorkerServerHandle>,
 }
 
 impl McpServer {
@@ -58,6 +64,13 @@ impl McpServer {
     /// `initialize`, what it does is by an unnamed MCP client.
     pub fn new(router: KerfMcpRouter) -> Self {
         router.set_author(client_author(None));
+        let worker = match router.start_worker_server() {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                eprintln!("kerf-mcp: worker IPC endpoint unavailable: {error}");
+                None
+            }
+        };
         Self {
             name: "kerf-mcp".into(),
             version: env!("CARGO_PKG_VERSION").into(),
@@ -68,7 +81,16 @@ impl McpServer {
             ),
             router,
             named: AtomicBool::new(false),
+            worker,
         }
+    }
+
+    /// Return the local worker IPC endpoint (Unix socket path or Windows named pipe) exposed to
+    /// sandboxed `python` tool runs, when active.
+    pub fn worker_endpoint(&self) -> Option<&str> {
+        self.worker
+            .as_ref()
+            .map(kerf_tools::worker::WorkerServerHandle::endpoint)
     }
 
     pub fn handle(&self, request: &Value) -> Option<Value> {

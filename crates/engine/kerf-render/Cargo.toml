@@ -21,6 +21,7 @@ kerf-sidecar = { path = "../../core/kerf-sidecar" }
 kerf-text = { path = "../../core/kerf-text" }
 kerf-track = { path = "../../compute/kerf-track" }
 hex.workspace = true
+image = { workspace = true, features = ["png"] }
 log.workspace = true
 rayon.workspace = true
 serde = { workspace = true, features = ["derive"] }

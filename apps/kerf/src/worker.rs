@@ -24,6 +24,16 @@ use clap::Parser;
 
 use crate::{direct, error_json, requested_project, Args, Command};
 
+#[derive(Debug, clap::Args)]
+pub(crate) struct WorkerArgs {
+    /// Serve project-scoped NDJSON RPC on stdin/stdout instead of a socket.
+    #[arg(long, conflicts_with = "socket")]
+    pub(crate) stdio: bool,
+    /// Bind and serve project-scoped NDJSON RPC on a local Unix socket path (or Windows named pipe).
+    #[arg(long, value_name = "PATH", conflicts_with = "stdio")]
+    pub(crate) socket: Option<PathBuf>,
+}
+
 thread_local! {
     /// What the command being answered has said, while a worker answers one.
     static SAID: RefCell<Option<String>> = const { RefCell::new(None) };

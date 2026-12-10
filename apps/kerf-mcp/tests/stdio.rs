@@ -415,3 +415,150 @@ fn an_agent_streams_frames_through_a_render_model_as_a_preview_runs() {
     );
     assert!(!directory.join("assets/none.kpb2").exists());
 }
+
+/// Two consecutive MCP `python` tool turns talk to `kerf-mcp`'s embedded worker endpoint
+/// (`KERF_WORKER_ENDPOINT`), share the exact same `kerf-mcp` PID, hit warm Phase 3 caches
+/// (`PREVIEW_FRAME_CACHE`, `CompiledWorldsheet`, `QcCache`) on turn 2, and clean up the socket
+/// when `kerf-mcp` exits.
+#[test]
+fn python_tool_reuses_mcp_worker_and_warm_caches_across_turns() {
+    let directory = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        directory.path().join("project.kerf"),
+        concat!(
+            "kerf 1\n",
+            "project name=\"McpWarmCache\"\n",
+            "sequence s1 name=\"Main\" rate=24 size=320x180 audio=48000 start=00:00:00:00\n",
+            "  track V1 video\n",
+            "    clip bg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#1e2d44\n",
+            "  track V2 video\n",
+            "    clip title1 gen=title@1 at=0f dur=24f\n",
+            "      set text=\"WARM\" size=0.08 color=#f5f5f5\n",
+        ),
+    )
+    .unwrap();
+
+    let turn1_script = concat!(
+        "import json, os, kpy\n",
+        "from kpy import _worker\n",
+        "ep = os.environ.get('KERF_WORKER_ENDPOINT', '')\n",
+        "w = _worker.get_worker('.')\n",
+        "assert w is not None and w.is_endpoint, f'expected endpoint worker, got {w}'\n",
+        "before = w.ping()\n",
+        "proj = kpy.Project('McpWarmCache', dir='.')\n",
+        "st = proj.observe('state')\n",
+        "rev = int(st['revision'])\n",
+        "proj.observe('frame', at=['0f'])\n",
+        "staged = proj.submit([{'op': 'script', 'script': 'set title1 opacity=0.8'}], mode='stage', base_revision=rev, compile_project=False)\n",
+        "w.call('tx', {'mode': 'validate'})\n",
+        "after = w.ping()\n",
+        "print(json.dumps({\n",
+        "    'endpoint': ep,\n",
+        "    'worker_pid': after['pid'],\n",
+        "    'py_pid': os.getpid(),\n",
+        "    'proposal': staged.get('proposal'),\n",
+        "    'before': before['cacheStats'],\n",
+        "    'after': after['cacheStats'],\n",
+        "}))\n",
+    );
+
+    let turn2_script = concat!(
+        "import json, os, kpy\n",
+        "from kpy import _worker\n",
+        "ep = os.environ.get('KERF_WORKER_ENDPOINT', '')\n",
+        "w = _worker.get_worker('.')\n",
+        "assert w is not None and w.is_endpoint, f'expected endpoint worker, got {w}'\n",
+        "before = w.ping()\n",
+        "proj = kpy.Project('McpWarmCache', dir='.')\n",
+        "st = proj.observe('state')\n",
+        "rev = int(st['revision'])\n",
+        "prop = st['proposals'][0]['id']\n",
+        "# Validate first (hits warm QcCache from Turn 1 before new derived frames are written),\n",
+        "# then query overlapping frame set ['0f', '12f'] (hits warm PREVIEW_FRAME_CACHE + CompiledWorldsheet).\n",
+        "w.call('tx', {'mode': 'validate'})\n",
+        "proj.observe('frame', at=['0f', '12f'])\n",
+        "staged = proj.submit([{'op': 'script', 'script': 'set title1 opacity=0.65'}], mode='revise', proposal=prop, base_revision=rev, compile_project=False)\n",
+        "after = w.ping()\n",
+        "print(json.dumps({\n",
+        "    'endpoint': ep,\n",
+        "    'worker_pid': after['pid'],\n",
+        "    'py_pid': os.getpid(),\n",
+        "    'proposal': staged.get('proposal'),\n",
+        "    'before': before['cacheStats'],\n",
+        "    'after': after['cacheStats'],\n",
+        "}))\n",
+    );
+
+    let (bodies, printed) = answers(
+        directory.path(),
+        &[
+            ("KERF_AGENT_PERMISSIONS", "auto"),
+            ("KERF_AGENT_RUN_SCRIPTS", "true"),
+        ],
+        &[
+            serde_json::json!({
+                "name": "python",
+                "arguments": {"name": "turn1", "script": turn1_script}
+            }),
+            serde_json::json!({
+                "name": "python",
+                "arguments": {"name": "turn2", "script": turn2_script}
+            }),
+        ],
+    );
+    assert_eq!(bodies[0]["ok"], true, "turn1 failed: {printed}");
+    assert_eq!(bodies[0]["result"]["status"], "ran", "turn1: {printed}");
+    assert_eq!(bodies[1]["ok"], true, "turn2 failed: {printed}");
+    assert_eq!(bodies[1]["result"]["status"], "ran", "turn2: {printed}");
+
+    let t1: Value = serde_json::from_str(bodies[0]["result"]["stdout"].as_str().unwrap().trim())
+        .unwrap_or_else(|e| panic!("turn1 stdout json {e}: {printed}"));
+    let t2: Value = serde_json::from_str(bodies[1]["result"]["stdout"].as_str().unwrap().trim())
+        .unwrap_or_else(|e| panic!("turn2 stdout json {e}: {printed}"));
+
+    let endpoint = t1["endpoint"].as_str().unwrap();
+    assert!(
+        !endpoint.is_empty(),
+        "KERF_WORKER_ENDPOINT must be set: {t1}"
+    );
+    assert_eq!(
+        t1["endpoint"], t2["endpoint"],
+        "both turns must share endpoint"
+    );
+    assert_eq!(
+        t1["worker_pid"], t2["worker_pid"],
+        "both turns must talk to the same kerf-mcp process"
+    );
+    assert_ne!(
+        t1["py_pid"], t2["py_pid"],
+        "turns must execute in separate sandboxed Python subprocesses"
+    );
+
+    // Turn 2 must hit warm Phase 3 caches populated by Turn 1.
+    let pf_before = t2["before"]["previewFrame"]["hits"].as_u64().unwrap();
+    let pf_after = t2["after"]["previewFrame"]["hits"].as_u64().unwrap();
+    assert!(
+        pf_after > pf_before,
+        "expected warm PREVIEW_FRAME_CACHE hit on turn 2: before={pf_before}, after={pf_after} (t1={t1}, t2={t2})"
+    );
+    let ws_before = t2["before"]["worldsheet"]["hits"].as_u64().unwrap();
+    let ws_after = t2["after"]["worldsheet"]["hits"].as_u64().unwrap();
+    assert!(
+        ws_after > ws_before,
+        "expected warm CompiledWorldsheet cache hit on turn 2: before={ws_before}, after={ws_after}"
+    );
+    let qc_before = t2["before"]["qc"]["hits"].as_u64().unwrap();
+    let qc_after = t2["after"]["qc"]["hits"].as_u64().unwrap();
+    assert!(
+        qc_after > qc_before,
+        "expected warm QcCache hit on turn 2: before={qc_before}, after={qc_after}"
+    );
+
+    // After `kerf-mcp` exits (answers() already waited for exit), the Unix socket must be cleaned up.
+    #[cfg(unix)]
+    assert!(
+        !std::path::Path::new(endpoint).exists(),
+        "kerf-mcp worker socket should be removed on exit: {endpoint}"
+    );
+}

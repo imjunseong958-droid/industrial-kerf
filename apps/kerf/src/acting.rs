@@ -206,8 +206,8 @@ fn class(command: Option<&Command>, requested: Option<&Path>) -> Class {
             None | Some(ContractPart::Kernel { out: None, .. }) => Reads,
             Some(ContractPart::Kernel { out: Some(out), .. }) => writes([out.as_path()], requested),
         },
-        // Each command it answers is classed as this one is.
-        Command::Worker => Gated,
+        // Each command or RPC request it answers runs through the router's own gates.
+        Command::Worker(_) => Gated,
         Command::Cache {
             action: CacheAction::Clean,
         } => Refused("clears Kerf's caches, which are the person's"),

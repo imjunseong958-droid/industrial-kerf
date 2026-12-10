@@ -72,6 +72,9 @@ impl KerfMcpRouter {
         told.push(("PYTHONDONTWRITEBYTECODE", Some("1".to_owned())));
         told.push(("PYTHONNOUSERSITE", Some("1".to_owned())));
         told.push(("PYTHONUTF8", Some("1".to_owned())));
+        if let Some(endpoint) = self.worker_endpoint() {
+            told.push((crate::worker::WORKER_ENDPOINT_ENV, Some(endpoint)));
+        }
         // Pin `KERF_RUNTIME_DIR` before overriding `TMPDIR` so child `kpy` -> `kerf` processes
         // still find the parent `kerfd` Unix socket on macOS and long project paths.
         if std::env::var_os("KERF_RUNTIME_DIR").is_none()
@@ -496,7 +499,11 @@ pub fn run_for_person(
         &[],
         None,
         Some(stop),
-        &[(super::ACTING_AS, None), (super::ACTING_IN, None)],
+        &[
+            (super::ACTING_AS, None),
+            (super::ACTING_IN, None),
+            (crate::worker::WORKER_ENDPOINT_ENV, None),
+        ],
         false,
     )
     .map_err(|error| error.message)
@@ -578,9 +585,10 @@ impl Drop for IsolatedTmp {
 }
 
 /// Zero-`unsafe` Python bootstrap that applies OS POSIX `setrlimit` caps (`RLIMIT_CPU`,
-/// `RLIMIT_FSIZE`, `RLIMIT_CORE`, `RLIMIT_NOFILE`) inside the child Python process before
-/// executing the user script with `runpy.run_path(..., run_name="__main__")`.
+/// `RLIMIT_FSIZE`, `RLIMIT_CORE`, `RLIMIT_NOFILE`) inside the child Python process while
+/// preserving `KERF_WORKER_ENDPOINT` before executing the user script via `runpy.run_path`.
 const SANDBOX_BOOTSTRAP: &str = r#"import os, runpy, sys
+_kerf_worker_endpoint = os.environ.get('KERF_WORKER_ENDPOINT')
 try:
     import resource
     def _cap(res, soft, hard):
@@ -603,6 +611,8 @@ try:
     _cap(resource.RLIMIT_NOFILE, nofile, nofile)
 except ImportError:
     pass
+if _kerf_worker_endpoint:
+    os.environ['KERF_WORKER_ENDPOINT'] = _kerf_worker_endpoint
 target = sys.argv[4]
 sys.argv = [target] + sys.argv[5:]
 script_dir = os.path.dirname(os.path.abspath(target))
@@ -889,6 +899,10 @@ const SDK_FILES: &[(&str, &str)] = &[
     (
         "kpy/_kernel_catalog.py",
         include_str!("../../../../sdk/python/kpy/_kernel_catalog.py"),
+    ),
+    (
+        "kpy/_worker.py",
+        include_str!("../../../../sdk/python/kpy/_worker.py"),
     ),
     (
         "kpy/contract.py",

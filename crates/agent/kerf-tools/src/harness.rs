@@ -30,6 +30,7 @@ mod tools;
 mod track;
 mod tx;
 
+pub(crate) use footage::preview_frame_cache_stats;
 pub use project::{models_listed, render_models_listed, ListedModel};
 pub(crate) use surface::disclosed;
 pub use tools::system_prompt;
@@ -291,6 +292,47 @@ fn program_position(project: &Project, sequence: &Sequence, text: &str) -> Resul
         .map_err(|error| McpError::new(McpCode::InvalidArguments, error))
 }
 
+fn pending_in(state: &StateSnapshot, id: &str) -> Result<(String, String, u64), McpError> {
+    // Proposals staged before they kept their source wrote none.
+    let written =
+        |source: &str, script: &str| if source.is_empty() { script } else { source }.to_owned();
+    // Any version of an open proposal: the current one, or one the
+    // user can still accept in its place.
+    for entry in state.proposals.iter().filter(|entry| entry.is_pending()) {
+        if entry.proposal_id == id {
+            return Ok((
+                entry.script.clone(),
+                written(&entry.source, &entry.script),
+                entry.base_revision,
+            ));
+        }
+        if let Some(version) = entry
+            .versions
+            .iter()
+            .find(|version| version.proposal_id == id)
+        {
+            return Ok((
+                version.script.clone(),
+                written(&version.source, &version.script),
+                version.base_revision,
+            ));
+        }
+    }
+    if !state.proposals.is_empty() {
+        return Err(not_pending(id));
+    }
+    match &state.pending_proposal {
+        Some(PendingProposal::Pending {
+            proposal_id,
+            script,
+            source,
+            base_revision,
+            ..
+        }) if proposal_id == id => Ok((script.clone(), written(source, script), *base_revision)),
+        _ => Err(not_pending(id)),
+    }
+}
+
 impl KerfMcpRouter {
     /// When `id` is an earlier version of an open proposal: its version,
     /// and the newest version and its id.
@@ -313,52 +355,7 @@ impl KerfMcpRouter {
     /// script as it was written, and its base revision.
     fn pending(&self, id: &str) -> Result<(String, String, u64), McpError> {
         let state = self.runtime.get_state()?;
-        // Proposals staged before they kept their source wrote none.
-        let written =
-            |source: &str, script: &str| if source.is_empty() { script } else { source }.to_owned();
-        // Any version of an open proposal: the current one, or one the
-        // user can still accept in its place.
-        for entry in state.proposals.iter().filter(|entry| entry.is_pending()) {
-            if entry.proposal_id == id {
-                return Ok((
-                    entry.script.clone(),
-                    written(&entry.source, &entry.script),
-                    entry.base_revision,
-                ));
-            }
-            if let Some(version) = entry
-                .versions
-                .iter()
-                .find(|version| version.proposal_id == id)
-            {
-                return Ok((
-                    version.script.clone(),
-                    written(&version.source, &version.script),
-                    version.base_revision,
-                ));
-            }
-        }
-        if !state.proposals.is_empty() {
-            return Err(not_pending(id));
-        }
-        match state.pending_proposal {
-            Some(PendingProposal::Pending {
-                proposal_id,
-                script,
-                source,
-                base_revision,
-                ..
-            }) if proposal_id == id => {
-                // Proposals staged before they kept their source wrote none.
-                let source = if source.is_empty() {
-                    script.clone()
-                } else {
-                    source
-                };
-                Ok((script, source, base_revision))
-            }
-            _ => Err(not_pending(id)),
-        }
+        pending_in(&state, id)
     }
 
     /// The current revision and the project, or what the pending
@@ -382,6 +379,35 @@ impl KerfMcpRouter {
             ));
         }
         let proposed = apply_script(&project, &catalog, &script)
+            .map_err(|errors| McpError::new(McpCode::ProposalStale, diagnostics(&errors)))?;
+        Ok((revision, proposed.project))
+    }
+
+    /// The current revision and project decoded from an already-fetched `StateSnapshot`,
+    /// avoiding a second `kerfd` round-trip when the caller already has `state`.
+    pub(crate) fn project_at_from_state(
+        &self,
+        state: &StateSnapshot,
+        catalog: &Catalog,
+        proposal: Option<&str>,
+    ) -> Result<(u64, Project), McpError> {
+        let revision = state.revision;
+        let project = parse(&state.document, catalog)?;
+        let Some(id) = proposal else {
+            return Ok((revision, project));
+        };
+        let (script, _, base_revision) = pending_in(state, id)?;
+        if base_revision != revision {
+            return Err(McpError::new(
+                McpCode::ProposalStale,
+                format!(
+                    "proposal {id} was made at revision {base_revision} and the project is \
+                     at revision {revision}; bring it forward (`tx` `mode: \"forward\"`) \
+                     or revise it"
+                ),
+            ));
+        }
+        let proposed = apply_script(&project, catalog, &script)
             .map_err(|errors| McpError::new(McpCode::ProposalStale, diagnostics(&errors)))?;
         Ok((revision, proposed.project))
     }

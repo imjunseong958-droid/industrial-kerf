@@ -18,6 +18,7 @@ pub mod script;
 mod set_scale;
 mod stands;
 pub mod three_d;
+pub mod worker;
 
 pub use making::{kept_ask, MakingAsk, MakingEvent, MakingWatcher};
 pub use presets::{
@@ -276,6 +277,9 @@ pub struct KerfMcpRouter {
     /// Cooperative cancellation token for synchronous tool calls (scripts, neural previews,
     /// indexing, transcription, loudness).
     cancel: kerf_engine::CancellationToken,
+    /// Active local worker IPC endpoint attached to this router, shared by every copy so
+    /// sandboxed `python` tool runs reuse this process's warm Phase 3 caches.
+    worker_endpoint: Arc<Mutex<Option<String>>>,
 }
 
 /// What a router is about to begin, for the host it runs in to let or refuse
@@ -341,7 +345,47 @@ impl KerfMcpRouter {
             })),
             drawing: Arc::default(),
             cancel: kerf_engine::CancellationToken::new(),
+            worker_endpoint: Arc::default(),
         })
+    }
+
+    /// Return the active local worker IPC endpoint attached to this router, if any.
+    pub fn worker_endpoint(&self) -> Option<String> {
+        self.worker_endpoint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(crate) fn set_worker_endpoint(&self, endpoint: String) {
+        *self
+            .worker_endpoint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(endpoint);
+    }
+
+    pub(crate) fn clear_worker_endpoint(&self, endpoint: &str) {
+        let mut guard = self
+            .worker_endpoint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.as_deref() == Some(endpoint) {
+            *guard = None;
+        }
+    }
+
+    /// Start a managed background local worker socket/pipe attached to this router so
+    /// sandboxed `python` tool runs reuse this process's warm Phase 3 caches across turns.
+    pub fn start_worker_server(&self) -> Result<worker::WorkerServerHandle, String> {
+        worker::spawn_background_server(self, None, worker::WorkerConfig::managed())
+    }
+
+    /// Start a managed background local worker server bound to an explicit socket/pipe path.
+    pub fn start_worker_server_at(
+        &self,
+        socket_path: &Path,
+    ) -> Result<worker::WorkerServerHandle, String> {
+        worker::spawn_background_server(self, Some(socket_path), worker::WorkerConfig::managed())
     }
 
     /// Return a cloned router sharing this connection and state but bound to `cancel` for
@@ -701,7 +745,7 @@ impl KerfMcpRouter {
     }
 
     /// What the tool `tools/list` presented as `presented_name` answers, or its refusal.
-    fn answer(&self, presented_name: &str, arguments: Value) -> Result<Value, McpError> {
+    pub(crate) fn answer(&self, presented_name: &str, arguments: Value) -> Result<Value, McpError> {
         self.call_base(self.base_name(presented_name), arguments)
     }
 

@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Maximum cached compiled worldsheets retained in process memory.
 const WORLDSHEET_CACHE_CAP: usize = 32;
 
+static WORLDSHEET_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WORLDSHEET_CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A program's sound as the mixer plans it, with what it leaves out; or why it cannot plan it.
 type Heard = Result<(kerf_audio::Program, Vec<kerf_audio::PlanError>), kerf_audio::PlanError>;
 
@@ -94,9 +97,11 @@ impl CompiledWorldsheet {
             {
                 let hit = Arc::clone(&entry.1);
                 guard.push_back(entry);
+                WORLDSHEET_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Ok(hit);
             }
         }
+        WORLDSHEET_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let compiled = Arc::new(Self::compile(project, catalog, Some(top.id.as_str()))?);
         let mut guard = cache
             .lock()
@@ -109,6 +114,14 @@ impl CompiledWorldsheet {
         }
         guard.push_back((key, Arc::clone(&compiled)));
         Ok(compiled)
+    }
+
+    /// Return cumulative `(hits, misses)` for [`Self::compile_cached`].
+    pub fn cache_stats() -> (u64, u64) {
+        (
+            WORLDSHEET_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+            WORLDSHEET_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// [`Self::compile`] of a document and catalog already shared, which it keeps as they are.

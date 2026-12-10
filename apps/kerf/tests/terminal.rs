@@ -4980,3 +4980,195 @@ fn the_terminal_agent_decides_only_its_own_proposals_and_stages_as_an_agent() {
     assert!(staged.author.session.is_some(), "{staged:?}");
     assert_ne!(staged.author.session, cursor.session);
 }
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test spawns kerf worker --dir --stdio and waits for it"
+)]
+fn persistent_kerf_worker_stdio_handles_rpc_methods_and_keeps_caches_warm() {
+    use std::io::{BufRead, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"PersistentWorker\"\n",
+        "sequence s1 name=\"Main\" rate=24 size=160x90 audio=48000 start=00:00:00:00\n",
+        "  track V1 video\n",
+        "    clip bg gen=solid@1 at=0f dur=24f\n",
+        "      set color=#203040\n",
+        "  track V2 video\n",
+        "    clip cube gen=mesh@1 at=0f dur=24f\n",
+        "      set kind=box z=2.0 width=0.5 height=0.5 length=0.5\n",
+        "  track V3 video\n",
+        "    clip title1 gen=title@1 at=0f dur=24f\n",
+        "      set text=\"IPC\" size=0.08 color=#f5f5f5\n",
+    );
+    std::fs::write(dir.path().join("project.kerf"), doc).unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/kerfd");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_kerf"));
+    cmd.args(["worker", "--dir", dir.path().to_str().unwrap(), "--stdio"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if kerfd.is_file() {
+        cmd.args(["--kerfd", kerfd.to_str().unwrap()]);
+    }
+    let mut worker = cmd.spawn().expect("kerf worker starts");
+    let mut to_worker = worker.stdin.take().unwrap();
+    let mut from_worker = std::io::BufReader::new(worker.stdout.take().unwrap());
+    let mut call = |id: u64, method: &str, params: serde_json::Value| -> serde_json::Value {
+        let req = serde_json::json!({"id": id, "method": method, "params": params});
+        writeln!(to_worker, "{req}").unwrap();
+        to_worker.flush().unwrap();
+        let mut line = String::new();
+        from_worker.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}"))
+    };
+
+    let ping1 = call(1, "ping", serde_json::json!({}));
+    assert_eq!(ping1["ok"], true, "{ping1}");
+    assert_eq!(ping1["result"]["pong"], true);
+
+    let chk = call(2, "tx", serde_json::json!({"mode": "check"}));
+    assert_eq!(chk["ok"], true, "{chk}");
+    assert_eq!(chk["result"]["ok"], true);
+
+    let val1 = call(3, "tx", serde_json::json!({"mode": "validate"}));
+    assert_eq!(val1["ok"], true, "{val1}");
+    assert_eq!(val1["result"]["valid"], true);
+    let ping2 = call(4, "ping", serde_json::json!({}));
+    let qc_hits_before = ping2["result"]["cacheStats"]["qc"]["hits"]
+        .as_u64()
+        .unwrap();
+
+    // Second validate hits warm QcCache in the same persistent worker.
+    let val2 = call(5, "tx", serde_json::json!({"mode": "validate"}));
+    assert_eq!(val2["ok"], true, "{val2}");
+    let ping3 = call(6, "ping", serde_json::json!({}));
+    let qc_hits_after = ping3["result"]["cacheStats"]["qc"]["hits"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        qc_hits_after > qc_hits_before,
+        "expected warm QcCache hit: before={qc_hits_before}, after={qc_hits_after}"
+    );
+
+    let out_png = dir.path().join("still.png");
+    let frame = call(
+        7,
+        "frame",
+        serde_json::json!({"out": out_png.to_str().unwrap(), "at": "0f"}),
+    );
+    assert_eq!(frame["ok"], true, "{frame}");
+    assert!(out_png.is_file());
+
+    let sheet = call(8, "solve", serde_json::json!({"op": "world-sheet"}));
+    assert_eq!(sheet["ok"], true, "{sheet}");
+    assert_eq!(sheet["result"]["schema"], "kerf.world.sheet.v1");
+
+    if kerfd.is_file() {
+        let obs = call(9, "observe", serde_json::json!({"op": "state"}));
+        assert_eq!(obs["ok"], true, "{obs}");
+        let rev = obs["result"]["revision"].as_u64().unwrap();
+
+        let kd = call(10, "kerfd", serde_json::json!({}));
+        assert_eq!(kd["ok"], true, "{kd}");
+        assert_eq!(kd["result"]["running"], true);
+
+        let staged = call(
+            11,
+            "tx",
+            serde_json::json!({
+                "baseRevision": rev,
+                "mode": "stage",
+                "ops": [{"op": "script", "script": "set title1 opacity=0.7"}]
+            }),
+        );
+        assert_eq!(staged["ok"], true, "{staged}");
+        assert!(staged["result"]["proposal"].is_string());
+
+        let presets = call(12, "preset", serde_json::json!({"op": "list"}));
+        assert_eq!(presets["ok"], true, "{presets}");
+    }
+
+    let shut = call(13, "shutdown", serde_json::json!({}));
+    assert_eq!(shut["ok"], true, "{shut}");
+    assert_eq!(shut["result"]["shutdown"], true);
+    drop(to_worker);
+    assert!(worker.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test spawns kerf worker --socket and shuts it down cleanly"
+)]
+fn persistent_kerf_worker_unix_socket_enforces_0600_and_cleans_up_on_shutdown() {
+    use std::io::{BufRead, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("project.kerf"),
+        "kerf 1\nproject name=\"SockWorker\"\nsequence s1 rate=24 size=160x90 audio=48000\n  track V1 video\n    clip bg gen=solid@1 at=0f dur=24f\n",
+    )
+    .unwrap();
+    let sock_path = dir.path().join("worker.sock");
+
+    let worker = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .args([
+            "worker",
+            "--dir",
+            dir.path().to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("kerf worker --socket starts");
+
+    // Wait up to 5s for the socket to become ready.
+    let mut stream = None;
+    for _ in 0..100 {
+        if let Ok(conn) = UnixStream::connect(&sock_path) {
+            stream = Some(conn);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let mut stream = stream.expect("connected to worker unix socket");
+
+    let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "worker socket mode must be 0600, got {mode:o}");
+
+    stream
+        .write_all(b"{\"id\":1,\"method\":\"ping\"}\n{\"id\":2,\"method\":\"shutdown\"}\n")
+        .unwrap();
+    stream.flush().unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    let mut l1 = String::new();
+    let mut l2 = String::new();
+    reader.read_line(&mut l1).unwrap();
+    reader.read_line(&mut l2).unwrap();
+    let r1: serde_json::Value = serde_json::from_str(&l1).unwrap();
+    let r2: serde_json::Value = serde_json::from_str(&l2).unwrap();
+    assert_eq!(r1["result"]["pong"], true, "{r1}");
+    assert_eq!(r2["result"]["shutdown"], true, "{r2}");
+    drop(reader);
+
+    let output = worker.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "worker stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !sock_path.exists(),
+        "socket must be cleaned up on shutdown: {}",
+        sock_path.display()
+    );
+}

@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+from . import _worker as _ipc_worker
 from . import contract as _contract
 
 _HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
@@ -394,11 +395,11 @@ def _kerf_ran(kerf: str, args: list[str], *, input_text: str | None = None) -> s
     failed. A failure is asked for as JSON, whose code says which failure it is.
 
     A command is asked of a worker (`_Worker`), which is given its input with it, and started
-    by itself where the worker does not run it or is gone. `KERF_WORKER=0` starts every
-    command by itself.
+    by itself where the worker does not run it or is gone. `KERF_NO_WORKER=1` or
+    `KERF_WORKER=0` starts every command by itself.
     """
     proc = None
-    if os.environ.get("KERF_WORKER", "1") != "0":
+    if not _ipc_worker.worker_disabled():
         proc = _workers.ran(kerf, args, input_text)
     if proc is None:
         proc = subprocess.run(
@@ -419,6 +420,38 @@ def _kerf_ran(kerf: str, args: list[str], *, input_text: str | None = None) -> s
             actual_revision=error.get("actualRevision") if error is not None else None,
         )
     return proc
+
+
+def _call_project_worker(
+    project_dir: str | Path | None,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    kerfd: str | Path | None = None,
+    kerf_bin: str | Path | None = None,
+    match_dir: bool = True,
+) -> dict[str, Any] | None:
+    """Invoke `method` on the persistent project worker (endpoint or lazy `--stdio`), or return
+    `None` when workers are disabled/unavailable so the caller falls back to one-shot CLI.
+
+    Application errors returned by the worker raise `KerfError` directly without fallback.
+    """
+    if _ipc_worker.worker_disabled():
+        return None
+    exe = _spoken_for(kerf_bin) if kerf_bin is not None else None
+    worker = _ipc_worker.get_worker(
+        project_dir,
+        kerf_bin=exe,
+        kerfd=kerfd,
+        locate_kerf=_find_kerf_bin,
+        match_dir=match_dir,
+    )
+    if worker is None:
+        return None
+    try:
+        return worker.call(method, params)
+    except _ipc_worker.WorkerUnavailable:
+        return None
 
 
 def _locate_kerf_bin() -> str:
@@ -471,38 +504,52 @@ def _read_document_lenient(
     pose keys of a sequence at another rate (`poseKeys`). Kept for the last few texts: a save asks about the same
     document more than once.
     """
-    kerf = _find_kerf_bin()
-    with tempfile.TemporaryDirectory(prefix="kerf-read-") as empty:
-        args = ["check", "-", "--view", "--dir", folder or empty]
-        args += [] if fps is None else ["--view-fps", repr(float(fps))]
-        # A worker that is already running reads it, where there is one: a save reads a
-        # document several times over, and starting `kerf` costs more than the reading.
-        ran = None
-        if os.environ.get("KERF_WORKER", "1") != "0":
-            ran = _workers.ran(kerf, args, doc_text)
-        if ran is not None and ran.stdout:
-            error = _contract.error_of(ran.stderr)
-            stdout, stderr = ran.stdout, str(error.get("message", "")) if error is not None else ran.stderr
-            proc = ran
-        else:
-            proc = subprocess.run(
-                [kerf, *args],
-                # Bytes, not text: text mode would turn each newline about on Windows.
-                input=doc_text.encode("utf-8"),
-                capture_output=True,
-            )
-            stdout = proc.stdout.decode("utf-8", "replace")
-            stderr = proc.stderr.decode("utf-8", "replace")
-    # A newline alone ends the answer: a title may hold any other line break.
-    first = stdout.split("\n", 1)[0]
-    try:
-        said = json.loads(first)
-        if not isinstance(said, dict):
-            raise ValueError(first)
-    except ValueError:
-        raise EngineUnavailable(
-            f"`kerf check --view` gave no answer (code {proc.returncode}): {stderr.strip()}"
-        ) from None
+    said: dict[str, Any] | None = None
+    stderr = ""
+    if folder is not None and not _ipc_worker.worker_disabled():
+        check_params: dict[str, Any] = {"document": doc_text, "view": True}
+        if fps is not None:
+            check_params["viewFps"] = float(fps)
+        try:
+            via_worker = _call_project_worker(folder, "check", check_params)
+            if isinstance(via_worker, dict):
+                said = via_worker
+        except KerfError:
+            said = None
+    if said is None:
+        kerf = _find_kerf_bin()
+        with tempfile.TemporaryDirectory(prefix="kerf-read-") as empty:
+            args = ["check", "-", "--view", "--dir", folder or empty]
+            args += [] if fps is None else ["--view-fps", repr(float(fps))]
+            # A worker that is already running reads it, where there is one: a save reads a
+            # document several times over, and starting `kerf` costs more than the reading.
+            ran = None
+            if not _ipc_worker.worker_disabled():
+                ran = _workers.ran(kerf, args, doc_text)
+            if ran is not None and ran.stdout:
+                error = _contract.error_of(ran.stderr)
+                stdout, stderr = ran.stdout, str(error.get("message", "")) if error is not None else ran.stderr
+                proc = ran
+            else:
+                proc = subprocess.run(
+                    [kerf, *args],
+                    # Bytes, not text: text mode would turn each newline about on Windows.
+                    input=doc_text.encode("utf-8"),
+                    capture_output=True,
+                )
+                stdout = proc.stdout.decode("utf-8", "replace")
+                stderr = proc.stderr.decode("utf-8", "replace")
+        # A newline alone ends the answer: a title may hold any other line break.
+        first = stdout.split("\n", 1)[0]
+        try:
+            parsed = json.loads(first)
+            if not isinstance(parsed, dict):
+                raise ValueError(first)
+            said = parsed
+        except ValueError:
+            raise EngineUnavailable(
+                f"`kerf check --view` gave no answer (code {proc.returncode}): {stderr.strip()}"
+            ) from None
     refused = None
     if not said.get("ok"):
         errors = "; ".join(
@@ -545,10 +592,11 @@ def read_project(path: str | Path | None = None) -> dict[str, Any]:
         target = target / "project.kerf"
     # A file some editors save opens with a byte-order mark, which is no part of the document.
     text = target.read_text(encoding="utf-8-sig")
-    try:
-        _find_kerf_bin()
-    except FileNotFoundError as missing:
-        raise EngineUnavailable(str(missing)) from None
+    if not (os.environ.get(_ipc_worker.WORKER_ENDPOINT_ENV) and not _ipc_worker.worker_disabled()):
+        try:
+            _find_kerf_bin()
+        except FileNotFoundError as missing:
+            raise EngineUnavailable(str(missing)) from None
     return json.loads(json.dumps(_read_document(text, str(target.resolve().parent))))
 
 
@@ -592,6 +640,19 @@ def look(
             payload[k] = v
 
     project_dir = Path(dir) if dir is not None else Path(os.environ.get("KERF_PROJECT_DIR") or ".")
+    worker_payload = dict(payload)
+    if include_images:
+        worker_payload["includeImages"] = True
+    via_worker = _call_project_worker(
+        project_dir,
+        "look",
+        worker_payload,
+        kerfd=kerfd,
+        kerf_bin=kerf_bin,
+    )
+    if via_worker is not None:
+        return via_worker
+
     cmd: list[str] = ["--dir", str(project_dir)]
     kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
     if kerfd_bin:
@@ -2421,6 +2482,21 @@ class Project:
 
     def check(self, path: str | Path | None = None, *, fix: bool = False) -> dict[str, Any]:
         doc = self.save(path)
+        via_worker = _call_project_worker(
+            self.dir,
+            "tx",
+            {"mode": "check", "path": str(doc), "fix": bool(fix)},
+        )
+        if via_worker is not None:
+            if not via_worker.get("ok"):
+                errors = via_worker.get("errors", [])
+                detail = json.dumps(via_worker)
+                raise KerfError(
+                    f"`kerf check {doc}` failed ({len(errors)} validation error(s)):\n{detail}",
+                    code="FAILED",
+                    message=f"{len(errors)} validation error(s) in {doc}",
+                )
+            return via_worker
         cmd = ["check", str(doc)]
         if fix:
             cmd.append("--fix")
@@ -2465,6 +2541,19 @@ class Project:
         kerf_bin: str | Path | None = None,
     ) -> dict[str, Any]:
         """`kerf <command> -` on `self.dir`, given `arguments` as JSON: an agent tool's answer."""
+        if command in ("observe", "tx", "look"):
+            payload = dict(arguments)
+            if include_images:
+                payload["includeImages"] = True
+            via_worker = _call_project_worker(
+                self.dir,
+                command,
+                payload,
+                kerfd=kerfd,
+                kerf_bin=kerf_bin,
+            )
+            if via_worker is not None:
+                return via_worker
         cmd: list[str] = ["--dir", str(self.dir)]
         kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
         if kerfd_bin:
@@ -2632,7 +2721,31 @@ class Project:
         doc = self._doc_path(path)
         out_p = Path(out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        cmd = ["frame", str(doc), "--at", _fmt_time(at, float(self.rate)), "--out", str(out_p)]
+        at_str = _fmt_time(at, float(self.rate))
+        worker_params: dict[str, Any] = {
+            "project": str(doc),
+            "out": str(out_p.resolve()),
+            "at": at_str,
+            "captions": bool(captions),
+            "gpu": bool(gpu),
+        }
+        if sequence:
+            worker_params["sequence"] = sequence
+        if pass_kind:
+            worker_params["pass"] = pass_kind
+        if matte:
+            worker_params["matte"] = [matte] if isinstance(matte, str) else list(matte)
+        if frames is not None:
+            worker_params["frames"] = int(frames)
+        if sheet is not None:
+            worker_params["sheet"] = int(sheet)
+        if scale is not None:
+            worker_params["scale"] = float(scale)
+        via_worker = _call_project_worker(self.dir, "frame", worker_params)
+        if via_worker is not None:
+            return out_p
+
+        cmd = ["frame", str(doc), "--at", at_str, "--out", str(out_p)]
         if sequence:
             cmd.extend(["--sequence", sequence])
         if pass_kind:
@@ -2792,6 +2905,20 @@ class Project:
         out_p = Path(out_path)
         resolved = out_p if out_p.is_absolute() else (self.dir / out_p)
         resolved.parent.mkdir(parents=True, exist_ok=True)
+        worker_params: dict[str, Any] = {"op": "save", "file": str(out_p)}
+        if sequence is not None:
+            worker_params["sequence"] = str(sequence)
+        if name is not None:
+            worker_params["name"] = str(name)
+        via_worker = _call_project_worker(
+            self.dir,
+            "preset",
+            worker_params,
+            kerfd=kerfd,
+            kerf_bin=kerf_bin,
+        )
+        if via_worker is not None:
+            return resolved
         cmd: list[str] = ["--dir", str(self.dir)]
         kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
         if kerfd_bin:
@@ -2812,6 +2939,15 @@ class Project:
         kerf_bin: str | Path | None = None,
     ) -> dict[str, Any]:
         """Inspect a `.kerfpreset` (v1 or v2) file via `kerf preset show`."""
+        via_worker = _call_project_worker(
+            self.dir,
+            "preset",
+            {"op": "show", "file": str(preset)},
+            kerfd=kerfd,
+            kerf_bin=kerf_bin,
+        )
+        if via_worker is not None:
+            return via_worker
         cmd: list[str] = ["--dir", str(self.dir)]
         kerfd_bin = str(kerfd) if kerfd is not None else os.environ.get("KERFD_BIN")
         if kerfd_bin:
