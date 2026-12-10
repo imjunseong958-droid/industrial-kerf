@@ -1,6 +1,5 @@
 //! What two views of a scene say of it, from Hartley & Zisserman, *Multiple View Geometry* (2nd ed.)
-//! and Ma et al., *An Invitation to 3-D Vision*, as EffectCraft's `track/src/camtrack/geometry.rs` has
-//! it: the essential matrix by RANSAC, a flat scene's homography taken apart, triangulation, and the
+//! and Ma et al., *An Invitation to 3-D Vision*: the essential matrix by RANSAC, a flat scene's homography taken apart, triangulation, and the
 //! rotation that best turns one set of rays to another.
 //!
 //! Points here are calibrated: pixels from the middle of the frame over the focal length. A view is

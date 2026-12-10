@@ -10,25 +10,12 @@ pub struct Shot {
     pub focal: f64,
 }
 
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
+use super::math::{cross, dot, minus};
 
-fn minus(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
+/// `a` over its length (divided by it, not multiplied by its inverse as [`super::math::unit`] is).
 fn unit(a: [f64; 3]) -> [f64; 3] {
     let long = dot(a, a).sqrt();
-    [a[0] / long, a[1] / long, a[2] / long]
+    a.map(|v| v / long)
 }
 
 impl Shot {
@@ -185,22 +172,21 @@ pub fn point_at(surfaces: &[Surface], shot: &Shot, at: [f64; 2]) -> Option<[f64;
     ])
 }
 
-fn hash(i: i64, j: i64) -> f64 {
-    let mut x = (i.wrapping_mul(73_856_093) ^ j.wrapping_mul(19_349_663)) as u64;
-    x ^= x >> 13;
-    x = x.wrapping_mul(0x5bd1_e995);
-    x ^= x >> 15;
-    (x % 1000) as f64 / 1000.0
-}
-
+/// Value noise in 0..1: hashed values on the integer lattice, blended with a smoothstep.
 fn noise(x: f64, y: f64) -> f64 {
-    let (i, j) = (x.floor(), y.floor());
-    let (tx, ty) = (x - i, y - j);
-    let (sx, sy) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty));
-    let (i, j) = (i as i64, j as i64);
-    let a = hash(i, j) + (hash(i + 1, j) - hash(i, j)) * sx;
-    let b = hash(i, j + 1) + (hash(i + 1, j + 1) - hash(i, j + 1)) * sx;
-    a + (b - a) * sy
+    let lattice = |i: i64, j: i64| -> f64 {
+        let key = (i.wrapping_mul(73_856_093) ^ j.wrapping_mul(19_349_663)) as u64;
+        let mixed = (key ^ (key >> 13)).wrapping_mul(0x5bd1_e995);
+        ((mixed ^ (mixed >> 15)) % 1000) as f64 / 1000.0
+    };
+    let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
+    let blend = |from: f64, to: f64, t: f64| from + (to - from) * t;
+    let (cx, cy) = (x.floor(), y.floor());
+    let (sx, sy) = (smooth(x - cx), smooth(y - cy));
+    let (i, j) = (cx as i64, cy as i64);
+    let near = blend(lattice(i, j), lattice(i + 1, j), sx);
+    let far = blend(lattice(i, j + 1), lattice(i + 1, j + 1), sx);
+    blend(near, far, sy)
 }
 
 fn texture(u: f64, v: f64, seed: f64) -> f64 {

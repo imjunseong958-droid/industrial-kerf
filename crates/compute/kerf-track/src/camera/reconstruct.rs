@@ -1,5 +1,5 @@
-//! From paths on the picture to cameras and points in space: structure from motion, as EffectCraft's
-//! `track/src/camtrack/solver.rs` does it. Key frames are chosen by how far things moved; two of them
+//! From paths on the picture to cameras and points in space: incremental structure from motion
+//! (Hartley & Zisserman, *Multiple View Geometry*; Snavely et al., "Photo Tourism", 2006). Key frames are chosen by how far things moved; two of them
 //! start a reconstruction, from the essential matrix or, for a scene that is mostly flat, a homography;
 //! the others are added one at a time, each found from the points already placed, which then place
 //! more; bundle adjustment settles it all; and the frames between are found last. The focal length is

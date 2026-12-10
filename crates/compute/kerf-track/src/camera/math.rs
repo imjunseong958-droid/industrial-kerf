@@ -1,8 +1,10 @@
-//! Small dense linear algebra for solving a camera, from the textbook methods: rotations by
-//! Rodrigues' formula and its inverse, the one-sided Jacobi SVD (Golub & Van Loan, *Matrix
-//! Computations*, 8.6.4), and, from `kerf_geom::linalg` where every crate finds them, cyclic
-//! Jacobi for symmetric matrices (8.5) and Cholesky for the normal equations of
-//! [`super::adjust`]. EffectCraft's `track/src/camtrack/linalg.rs`, reduced to what a solve takes.
+//! The 3 × 3 algebra a camera solve takes, and dense SVD for its linear steps: rotations by
+//! Rodrigues' formula and its inverse (through `kerf_geom::lie::Quat`), the one-sided Jacobi SVD of
+//! Hestenes (Golub & Van Loan, *Matrix Computations*, 8.6.4), and, from `kerf_geom::linalg` where
+//! every crate finds them, cyclic Jacobi for symmetric matrices (8.5) and Cholesky for the normal
+//! equations of [`super::adjust`].
+//!
+//! Sums of three products are taken in index order everywhere, so that every caller rounds alike.
 
 pub type Vector = [f64; 3];
 pub type Matrix = [[f64; 3]; 3];
@@ -10,27 +12,28 @@ pub type Matrix = [[f64; 3]; 3];
 pub const IDENTITY: Matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
 pub fn add(a: Vector, b: Vector) -> Vector {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+    std::array::from_fn(|k| a[k] + b[k])
 }
 
 pub fn minus(a: Vector, b: Vector) -> Vector {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    std::array::from_fn(|k| a[k] - b[k])
 }
 
 pub fn times(a: Vector, by: f64) -> Vector {
-    [a[0] * by, a[1] * by, a[2] * by]
+    a.map(|v| v * by)
 }
 
 pub fn dot(a: Vector, b: Vector) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    // −0 is the exact identity of addition, so this is a₀b₀ + a₁b₁ + a₂b₂ to the last bit.
+    a.iter().zip(b).fold(-0.0, |sum, (x, y)| sum + x * y)
 }
 
 pub fn cross(a: Vector, b: Vector) -> Vector {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
+    // Component k is a_{k+1} b_{k+2} − a_{k+2} b_{k+1}, indices taken cyclically.
+    std::array::from_fn(|k| {
+        let (next, after) = ((k + 1) % 3, (k + 2) % 3);
+        a[next] * b[after] - a[after] * b[next]
+    })
 }
 
 pub fn length(a: Vector) -> f64 {
@@ -48,82 +51,63 @@ pub fn unit(a: Vector) -> Vector {
 
 /// `m v`.
 pub fn apply(m: &Matrix, v: Vector) -> Vector {
-    [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
+    m.map(|row| dot(row, v))
 }
 
 /// `mᵀ v`.
 pub fn apply_back(m: &Matrix, v: Vector) -> Vector {
-    [
-        m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2],
-        m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2],
-        m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2],
-    ]
+    std::array::from_fn(|j| dot(column(m, j), v))
 }
 
 /// `a b`.
 pub fn product(a: &Matrix, b: &Matrix) -> Matrix {
-    let mut out = [[0.0; 3]; 3];
-    for (i, row) in out.iter_mut().enumerate() {
-        for (j, value) in row.iter_mut().enumerate() {
-            *value = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
-        }
-    }
-    out
+    a.map(|row| std::array::from_fn(|j| dot(row, column(b, j))))
 }
 
 pub fn transposed(a: &Matrix) -> Matrix {
-    [
-        [a[0][0], a[1][0], a[2][0]],
-        [a[0][1], a[1][1], a[2][1]],
-        [a[0][2], a[1][2], a[2][2]],
-    ]
+    std::array::from_fn(|j| column(a, j))
 }
 
 /// `a + b by`.
 pub fn plus_scaled(a: &Matrix, b: &Matrix, by: f64) -> Matrix {
-    let mut out = *a;
-    for i in 0..3 {
-        for j in 0..3 {
-            out[i][j] += by * b[i][j];
-        }
-    }
-    out
+    std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] + by * b[i][j]))
 }
 
 pub fn scaled(a: &Matrix, by: f64) -> Matrix {
+    // Added to zeros rather than only multiplied, which also makes every −0 a +0.
     plus_scaled(&[[0.0; 3]; 3], a, by)
 }
 
+/// Laplace expansion along the first row. The middle minor is taken as it stands and the product
+/// subtracted, rather than its cofactor added: the two differ in the sign of a zero.
 pub fn determinant(m: &Matrix) -> f64 {
-    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    let minor = |a: usize, b: usize| m[1][a] * m[2][b] - m[1][b] * m[2][a];
+    m[0][0] * minor(1, 2) - m[0][1] * minor(0, 2) + m[0][2] * minor(0, 1)
 }
 
+/// The matrix of `v ×`.
 pub fn skew(v: Vector) -> Matrix {
-    [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]]
+    let [x, y, z] = v;
+    [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]]
 }
 
 pub fn column(m: &Matrix, j: usize) -> Vector {
-    [m[0][j], m[1][j], m[2][j]]
+    m.map(|row| row[j])
 }
 
 pub fn from_columns(a: Vector, b: Vector, c: Vector) -> Matrix {
-    [[a[0], b[0], c[0]], [a[1], b[1], c[1]], [a[2], b[2], c[2]]]
+    transposed(&[a, b, c])
 }
 
+/// The adjugate over the determinant: row `i` of the adjugate is the cross product of the two
+/// columns after column `i`.
 pub fn inverse(m: &Matrix) -> Option<Matrix> {
     let det = determinant(m);
     if det.abs() < 1e-300 {
         return None;
     }
-    let minor =
-        |r0: usize, c0: usize, r1: usize, c1: usize| m[r0][c0] * m[r1][c1] - m[r0][c1] * m[r1][c0];
-    let adjugate = [
-        [minor(1, 1, 2, 2), -minor(0, 1, 2, 2), minor(0, 1, 1, 2)],
-        [-minor(1, 0, 2, 2), minor(0, 0, 2, 2), -minor(0, 0, 1, 2)],
-        [minor(1, 0, 2, 1), -minor(0, 0, 2, 1), minor(0, 0, 1, 1)],
-    ];
+    let columns = transposed(m);
+    let adjugate = std::array::from_fn(|i| cross(columns[(i + 1) % 3], columns[(i + 2) % 3]));
     Some(scaled(&adjugate, 1.0 / det))
 }
 
@@ -150,12 +134,12 @@ pub fn axis_of(r: &Matrix) -> Vector {
 /// The rotation nearest `m`.
 pub fn nearest_rotation(m: &Matrix) -> Matrix {
     let (mut u, _, v) = svd3(m);
-    if determinant(&product(&u, &transposed(&v))) < 0.0 {
-        for row in u.iter_mut() {
-            row[2] = -row[2];
-        }
+    let back = transposed(&v);
+    // A reflection is not a rotation: turn the least singular direction around.
+    if determinant(&product(&u, &back)) < 0.0 {
+        u.iter_mut().for_each(|row| row[2] = -row[2]);
     }
-    product(&u, &transposed(&v))
+    product(&u, &back)
 }
 
 /// A rotation part way from `a` to `b`.
@@ -164,87 +148,100 @@ pub fn between(a: &Matrix, b: &Matrix, t: f64) -> Matrix {
     product(&rotation(times(turn, t)), a)
 }
 
+/// Most sweeps of the Jacobi SVD, and how far from orthogonal two columns may stay.
+const SWEEPS: usize = 60;
+const ORTHOGONAL: f64 = 1e-15;
+
+/// The plane rotation `(cos, sin)` that makes columns `x` and `y` orthogonal, or `None` when they
+/// already are; `worst` is raised to how far from orthogonal they were.
+fn jacobi_turn(x: &[f64], y: &[f64], worst: &mut f64) -> Option<(f64, f64)> {
+    let (mut xx, mut yy, mut xy) = (0.0, 0.0, 0.0);
+    for (a, b) in x.iter().zip(y) {
+        xx += a * a;
+        yy += b * b;
+        xy += a * b;
+    }
+    if xy == 0.0 {
+        return None;
+    }
+    let cosine = xy.abs() / (xx * yy).sqrt().max(1e-300);
+    *worst = worst.max(cosine);
+    if cosine < ORTHOGONAL {
+        return None;
+    }
+    // The smaller root of t² + 2ζt − 1 = 0 (Golub & Van Loan 8.5.2), for the smaller angle.
+    let zeta = (yy - xx) / (2.0 * xy);
+    let tangent = if zeta == 0.0 {
+        1.0
+    } else {
+        zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt())
+    };
+    let cos = 1.0 / (1.0 + tangent * tangent).sqrt();
+    Some((cos, cos * tangent))
+}
+
+/// Turn columns `p` and `q` of `columns` by `(cos, sin)`.
+fn turn_pair(columns: &mut [Vec<f64>], p: usize, q: usize, (cos, sin): (f64, f64)) {
+    let (left, right) = columns.split_at_mut(q);
+    for (a, b) in left[p].iter_mut().zip(right[0].iter_mut()) {
+        let (x, y) = (*a, *b);
+        *a = cos * x - sin * y;
+        *b = sin * x + cos * y;
+    }
+}
+
 /// The SVD `A = U diag(s) Vᵀ` of an `m` by `n` matrix in rows (one-sided Jacobi): `U` has
 /// `max(m, n)` rows and `n` columns, `s` comes largest first, and `V` is `n` by `n`.
 pub fn svd(a: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let rows = m.max(n);
-    let mut u = vec![0.0; rows * n];
-    u[..m * n].copy_from_slice(&a[..m * n]);
-    let mut v = vec![0.0; n * n];
-    for i in 0..n {
-        v[i * n + i] = 1.0;
-    }
-    for _ in 0..60 {
-        let mut off = 0.0f64;
+    // Columns of A, padded with zero rows to at least square, are turned until orthogonal; the
+    // same turns applied to the identity give V, and the columns' lengths are the singular values.
+    let mut left: Vec<Vec<f64>> = (0..n)
+        .map(|j| {
+            (0..rows)
+                .map(|r| if r < m { a[r * n + j] } else { 0.0 })
+                .collect()
+        })
+        .collect();
+    let mut right: Vec<Vec<f64>> = (0..n)
+        .map(|j| (0..n).map(|r| if r == j { 1.0 } else { 0.0 }).collect())
+        .collect();
+    for _ in 0..SWEEPS {
+        let mut worst = 0.0f64;
         for p in 0..n {
             for q in p + 1..n {
-                let (mut alpha, mut beta, mut gamma) = (0.0, 0.0, 0.0);
-                for r in 0..rows {
-                    let (x, y) = (u[r * n + p], u[r * n + q]);
-                    alpha += x * x;
-                    beta += y * y;
-                    gamma += x * y;
-                }
-                if gamma == 0.0 {
-                    continue;
-                }
-                let tilt = f64::abs(gamma) / f64::max(f64::sqrt(alpha * beta), 1e-300);
-                off = off.max(tilt);
-                if tilt < 1e-15 {
-                    continue;
-                }
-                let zeta: f64 = (beta - alpha) / (2.0 * gamma);
-                let t = if zeta == 0.0 {
-                    1.0
-                } else {
-                    zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt())
-                };
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = c * t;
-                for r in 0..rows {
-                    let (x, y) = (u[r * n + p], u[r * n + q]);
-                    u[r * n + p] = c * x - s * y;
-                    u[r * n + q] = s * x + c * y;
-                }
-                for r in 0..n {
-                    let (x, y) = (v[r * n + p], v[r * n + q]);
-                    v[r * n + p] = c * x - s * y;
-                    v[r * n + q] = s * x + c * y;
+                if let Some(turn) = jacobi_turn(&left[p], &left[q], &mut worst) {
+                    turn_pair(&mut left, p, q, turn);
+                    turn_pair(&mut right, p, q, turn);
                 }
             }
         }
-        if off < 1e-15 {
+        if worst < ORTHOGONAL {
             break;
         }
     }
-    let values: Vec<f64> = (0..n)
-        .map(|j| {
-            (0..rows)
-                .map(|r| u[r * n + j] * u[r * n + j])
-                .sum::<f64>()
-                .sqrt()
-        })
+    let lengths: Vec<f64> = left
+        .iter()
+        .map(|c| c.iter().map(|x| x * x).sum::<f64>().sqrt())
         .collect();
-    for (j, value) in values.iter().enumerate() {
-        if *value > 1e-300 {
-            for r in 0..rows {
-                u[r * n + j] /= value;
-            }
+    for (c, length) in left.iter_mut().zip(&lengths) {
+        if *length > 1e-300 {
+            c.iter_mut().for_each(|x| *x /= length);
         }
     }
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|a, b| values[*b].total_cmp(&values[*a]));
-    let (mut sorted_u, mut sorted_v) = (vec![0.0; rows * n], vec![0.0; n * n]);
-    for (k, j) in order.iter().enumerate() {
-        for r in 0..rows {
-            sorted_u[r * n + k] = u[r * n + j];
-        }
-        for r in 0..n {
-            sorted_v[r * n + k] = v[r * n + j];
-        }
-    }
-    let sorted = order.iter().map(|j| values[*j]).collect();
-    (sorted_u, sorted, sorted_v)
+    order.sort_by(|&i, &j| lengths[j].total_cmp(&lengths[i]));
+    // Back to matrices in rows, the columns largest first.
+    let in_rows = |columns: &[Vec<f64>], height: usize| -> Vec<f64> {
+        (0..height)
+            .flat_map(|r| order.iter().map(move |j| columns[*j][r]))
+            .collect()
+    };
+    (
+        in_rows(&left, rows),
+        order.iter().map(|j| lengths[*j]).collect(),
+        in_rows(&right, n),
+    )
 }
 
 /// The SVD of a 3 by 3 matrix: `U`, its singular values largest first, and `V`.
@@ -266,7 +263,10 @@ pub fn svd3(m: &Matrix) -> (Matrix, Vector, Matrix) {
 /// The unit vector `x` that makes `A x`, of an `m` by `n` matrix in rows, smallest.
 pub fn null_vector(a: &[f64], m: usize, n: usize) -> Vec<f64> {
     let (_, _, v) = svd(a, m, n);
-    (0..n).map(|r| v[r * n + n - 1]).collect()
+    // The last column of V, which goes with the least singular value.
+    v.chunks(n.max(1))
+        .filter_map(|row| row.last().copied())
+        .collect()
 }
 
 /// The eigenvalues of a symmetric `n` by `n` matrix, smallest first, and their eigenvectors as the
@@ -300,40 +300,53 @@ pub fn solve_positive(a: &mut [f64], n: usize, b: &mut [f64]) -> bool {
 mod tests {
     use super::*;
 
+    /// Row `r` of an `n`-column matrix held in rows.
+    fn row(a: &[f64], n: usize, r: usize) -> &[f64] {
+        &a[r * n..r * n + n]
+    }
+
     #[test]
     fn an_svd_gives_back_what_it_took() {
-        let a = [3.0, 1.0, 2.0, -1.0, 4.0, 0.5, 2.0, 2.0, 7.0, 0.1, -3.0, 1.0];
-        let (u, s, v) = svd(&a, 4, 3);
-        for r in 0..4 {
-            for c in 0..3 {
-                let x: f64 = (0..3).map(|k| u[r * 3 + k] * s[k] * v[c * 3 + k]).sum();
-                assert!((x - a[r * 3 + c]).abs() < 1e-10);
+        let tall = [
+            [3.0, 1.0, 2.0],
+            [-1.0, 4.0, 0.5],
+            [2.0, 2.0, 7.0],
+            [0.1, -3.0, 1.0],
+        ];
+        let (u, s, v) = svd(tall.as_flattened(), 4, 3);
+        for (r, wanted) in tall.iter().enumerate() {
+            for (c, entry) in wanted.iter().enumerate() {
+                // (U diag(s) Vᵀ)_rc
+                let rebuilt: f64 = row(&u, 3, r)
+                    .iter()
+                    .zip(&s)
+                    .zip(row(&v, 3, c))
+                    .map(|((left, value), right)| left * value * right)
+                    .sum();
+                assert!((rebuilt - entry).abs() < 1e-10);
             }
         }
-        assert!(s[0] >= s[1] && s[1] >= s[2]);
+        assert!(s.windows(2).all(|pair| pair[0] >= pair[1]));
     }
 
     #[test]
     fn eigenvectors_and_cholesky_solve_what_they_were_given() {
-        let a = [4.0, 1.0, 0.5, 1.0, 3.0, 0.2, 0.5, 0.2, 2.0];
-        let (values, vectors) = symmetric_eigen(&a, 3);
-        for k in 0..3 {
-            let v = [vectors[k], vectors[3 + k], vectors[6 + k]];
-            let image = [
-                dot([a[0], a[1], a[2]], v),
-                dot([a[3], a[4], a[5]], v),
-                dot([a[6], a[7], a[8]], v),
-            ];
-            assert!(length(minus(image, times(v, values[k]))) < 1e-10);
-        }
-        let mut m = a;
-        let mut b = [1.0, 2.0, 3.0];
-        assert!(solve_positive(&mut m, 3, &mut b));
-        let back = [
-            dot([a[0], a[1], a[2]], b),
-            dot([a[3], a[4], a[5]], b),
-            dot([a[6], a[7], a[8]], b),
+        let spd = [[4.0, 1.0, 0.5], [1.0, 3.0, 0.2], [0.5, 0.2, 2.0]];
+        let flat = spd.as_flattened();
+        let (values, vectors) = symmetric_eigen(flat, 3);
+        let eigen: Matrix = [
+            [vectors[0], vectors[1], vectors[2]],
+            [vectors[3], vectors[4], vectors[5]],
+            [vectors[6], vectors[7], vectors[8]],
         ];
-        assert!(length(minus(back, [1.0, 2.0, 3.0])) < 1e-12);
+        for (k, value) in values.iter().enumerate() {
+            let v = column(&eigen, k);
+            assert!(length(minus(apply(&spd, v), times(v, *value))) < 1e-10);
+        }
+        let mut factored = flat.to_vec();
+        let wanted = [1.0, 2.0, 3.0];
+        let mut solved = wanted;
+        assert!(solve_positive(&mut factored, 3, &mut solved));
+        assert!(length(minus(apply(&spd, solved), wanted)) < 1e-12);
     }
 }

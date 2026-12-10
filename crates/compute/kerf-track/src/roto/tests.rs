@@ -6,28 +6,29 @@ const W: usize = 200;
 const H: usize = 150;
 const R: f64 = 32.0;
 
-/// Smooth value noise in 0..1.
+/// Value noise in 0..1: two octaves, each a lattice of hashed values blended with a smoothstep.
 fn noise(x: f64, y: f64, seed: u32) -> f64 {
-    fn h(i: i64, j: i64, s: u32) -> f64 {
-        let mut v = (i.wrapping_mul(73856093)
+    let lattice = |i: i64, j: i64| -> f64 {
+        let key = i.wrapping_mul(73856093)
             ^ j.wrapping_mul(19349663)
-            ^ i64::from(s).wrapping_mul(83492791)) as u64;
-        v ^= v >> 13;
-        v = v.wrapping_mul(0x5bd1_e995);
-        v ^= v >> 15;
-        (v % 10_000) as f64 / 10_000.0
-    }
-    let mut out = 0.0;
-    for (cell, amp) in [(9.0, 0.6), (3.5, 0.4)] {
-        let (fx, fy) = (x / cell, y / cell);
-        let (i, j) = (fx.floor() as i64, fy.floor() as i64);
-        let (tx, ty) = (fx - i as f64, fy - j as f64);
-        let (sx, sy) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty));
-        let a = h(i, j, seed) + (h(i + 1, j, seed) - h(i, j, seed)) * sx;
-        let b = h(i, j + 1, seed) + (h(i + 1, j + 1, seed) - h(i, j + 1, seed)) * sx;
-        out += amp * (a + (b - a) * sy);
-    }
-    out
+            ^ i64::from(seed).wrapping_mul(83492791);
+        let mixed = (key as u64 ^ (key as u64 >> 13)).wrapping_mul(0x5bd1_e995);
+        ((mixed ^ (mixed >> 15)) % 10_000) as f64 / 10_000.0
+    };
+    let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
+    let blend = |from: f64, to: f64, t: f64| from + (to - from) * t;
+    let octave = |cell: f64| {
+        let (gx, gy) = (x / cell, y / cell);
+        let (cx, cy) = (gx.floor(), gy.floor());
+        let (sx, sy) = (smooth(gx - cx), smooth(gy - cy));
+        let (i, j) = (cx as i64, cy as i64);
+        let near = blend(lattice(i, j), lattice(i + 1, j), sx);
+        let far = blend(lattice(i, j + 1), lattice(i + 1, j + 1), sx);
+        blend(near, far, sy)
+    };
+    [(9.0, 0.6), (3.5, 0.4)]
+        .into_iter()
+        .fold(0.0, |sum, (cell, weight)| sum + weight * octave(cell))
 }
 
 fn center(frame: usize) -> [f64; 2] {
@@ -296,6 +297,10 @@ impl Hard {
     }
 
     /// The frame as a shutter sees it, and how much of each pixel the subject covers.
+    #[expect(
+        clippy::needless_range_loop,
+        reason = "one position fills a pixel of two rows held apart"
+    )]
     fn scene(&self, (w, h): (usize, usize), frame: usize) -> (Vec<u8>, Vec<f32>) {
         let moments: Vec<Moment> = if self.shutter > 0.0 {
             (0..8)
@@ -518,7 +523,7 @@ fn a_subject_under_an_open_shutter_is_kept_up_with() {
 /// RGB, or `None` when `KERF_REAL_FOOTAGE` does not say where it is.
 #[expect(
     clippy::type_complexity,
-    reason = "carried from EffectCraft, whose tests spell out nested types"
+    reason = "the decoded footage is spelt out as nested types"
 )]
 #[expect(
     clippy::disallowed_methods,
