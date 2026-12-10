@@ -1,6 +1,6 @@
 //! Clips in depth: where they land, what is in front, and how they are lit.
 
-use kerf_compose::{Accel, ComposeOptions, Compositor, Frame};
+use kerf_compose::{Accel, ComposeOptions, Compositor, Frame, Pass};
 use kerf_lang::parse_document;
 use kerf_model::{Catalog, Rate};
 
@@ -1968,4 +1968,243 @@ fn analytical_3d_motion_pass_matches_rigid_body_velocity_under_moving_camera() {
         g_pan.abs_diff(g) <= 2,
         "pure horizontal pan should preserve vertical flow: static_g={g}, pan_g={g_pan}"
     );
+}
+
+/// The scene drawn for `pass`, on the CPU or wherever it would be.
+fn drawn(body: &str, pass: Pass, accel: Accel) -> Compositor {
+    let project = parse_document(
+        &format!(
+            "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n{body}"
+        ),
+        Catalog::builtin(),
+    )
+    .unwrap_or_else(|errors| panic!("{errors:?}"))
+    .project;
+    Compositor::new(
+        &project,
+        Catalog::builtin(),
+        &ComposeOptions {
+            accel,
+            pass,
+            ..ComposeOptions::default()
+        },
+    )
+    .expect("composes")
+}
+
+/// A red square near the camera on the lowest track, left of the middle, `between` over it,
+/// and over that a blue wall far off, with what `wall` says. Along the middle row the square is
+/// alone before the wall at 50 across, under where [`FLAT`] is at 170, and gone by 230, where
+/// the wall and the flat square still are.
+fn parted(between: &str, wall: &str) -> String {
+    format!(
+        "  track V1 video\n    clip near gen=solid@1 at=0f dur=24f\n      set color=#ff0000 scale=0.5 x=-0.15 three_d=true z=-0.2\n{between}  track V3 video\n    clip far gen=solid@1 at=0f dur=24f\n      set color=#0000ff three_d=true z=0.5 {wall}\n"
+    )
+}
+
+/// A green square out of depth, over the red square's right edge.
+const FLAT: &str =
+    "  track V2 video\n    clip flat gen=solid@1 at=0f dur=24f\n      set color=#00ff00 scale=0.3 x=0.1\n";
+/// An adjustment that takes the color out of what is under it.
+const GREYS: &str = "  track V2 video\n    clip greys gen=adjustment@1 at=0f dur=24f\n      fx kernel.fx@1 stdlib=\"grade.basic\" p2=0\n";
+
+const BOTH: [Accel; 2] = [Accel::Never, Accel::Auto];
+
+#[test]
+fn a_flat_layer_between_clips_in_depth_does_not_part_them() {
+    for accel in BOTH {
+        let frame =
+            drawn(&parted(FLAT, ""), Pass::Picture, accel).frame(Rate::FPS_24.time_of(3), 1.0);
+        // The square is nearer than the wall, which is on a track over it and over the flat one.
+        assert_eq!(pixel(&frame, 50, 90), [255, 0, 0], "{accel:?}");
+        // The flat layer is over the square, whose track is under its own, and the wall behind
+        // the square is not drawn there.
+        assert_eq!(pixel(&frame, 170, 90), [0, 255, 0], "{accel:?}");
+        // And it is under the wall where the wall shows, whose track is over its own.
+        assert_eq!(pixel(&frame, 230, 90), [0, 0, 255], "{accel:?}");
+        assert_eq!(pixel(&frame, 230, 60), [0, 0, 255], "{accel:?}");
+        // A wall half there lets the flat layer show through it, and not through the square.
+        let frame = drawn(&parted(FLAT, "opacity=0.5"), Pass::Picture, accel)
+            .frame(Rate::FPS_24.time_of(3), 1.0);
+        assert_eq!(pixel(&frame, 50, 90), [255, 0, 0], "{accel:?}");
+        assert_eq!(pixel(&frame, 170, 90), [0, 255, 0], "{accel:?}");
+        let [r, g, b] = pixel(&frame, 230, 90);
+        assert!(r == 0 && g > 150 && b > 150, "{accel:?}: {r} {g} {b}");
+    }
+}
+
+#[test]
+fn an_adjustment_between_clips_in_depth_does_not_part_them() {
+    for accel in BOTH {
+        let frame =
+            drawn(&parted(GREYS, ""), Pass::Picture, accel).frame(Rate::FPS_24.time_of(3), 1.0);
+        // The square, under the adjustment, is grey, and is before the wall as it was.
+        let [r, g, b] = pixel(&frame, 50, 90);
+        assert!(
+            r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1 && r > 20,
+            "{accel:?}: {r} {g} {b}"
+        );
+        // The wall, over it, keeps its color.
+        assert_eq!(pixel(&frame, 230, 90), [0, 0, 255], "{accel:?}");
+    }
+}
+
+#[test]
+fn the_passes_say_what_the_picture_shows_of_clips_in_depth_a_flat_layer_is_between() {
+    let at = Rate::FPS_24.time_of(3);
+    let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 1);
+    for accel in BOTH {
+        for hard_edges in [false, true] {
+            let project = parse_document(
+                &format!(
+                    "kerf 1\nproject name=\"t\"\nsequence s1 rate=24 size=320x180 audio=48000\n{}",
+                    parted(FLAT, "")
+                ),
+                Catalog::builtin(),
+            )
+            .unwrap_or_else(|errors| panic!("{errors:?}"))
+            .project;
+            let options = ComposeOptions {
+                accel,
+                pass: Pass::Ids,
+                hard_edges,
+                ..ComposeOptions::default()
+            };
+            let ids = Compositor::new(&project, Catalog::builtin(), &options).expect("composes");
+            let colors = ids.ids();
+            let color = |id: &str| colors.iter().find(|(told, _)| told == id).unwrap().1;
+            let frame = ids.frame(at, 1.0);
+            for (x, id) in [(50, "near"), (170, "flat"), (230, "far")] {
+                assert!(
+                    close(pixel(&frame, x, 90), color(id)),
+                    "{accel:?}, hard {hard_edges}: {x} across is not `{id}`"
+                );
+            }
+        }
+        // How far off the square is where it shows, and the wall where it does: each as it is
+        // with the other gone.
+        let depth = |body: &str| drawn(body, Pass::Depth, accel).frame(at, 1.0);
+        let both = depth(&parted(FLAT, ""));
+        let near_alone = depth(&parted(FLAT, "opacity=0"));
+        let far_alone = depth(
+            "  track V3 video\n    clip far gen=solid@1 at=0f dur=24f\n      set color=#0000ff three_d=true z=0.5\n",
+        );
+        assert!(
+            close(pixel(&both, 50, 90), pixel(&near_alone, 50, 90)),
+            "{accel:?}"
+        );
+        assert!(
+            close(pixel(&both, 230, 60), pixel(&far_alone, 230, 60)),
+            "{accel:?}"
+        );
+        assert!(
+            !close(pixel(&both, 50, 90), pixel(&far_alone, 50, 90)),
+            "{accel:?}: the square and the wall are as far off"
+        );
+    }
+}
+
+/// Numbers that look random and are the same each time.
+struct Numbers(u64);
+
+impl Numbers {
+    /// The next, from 0 up to 1.
+    fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn between(&mut self, least: f64, most: f64) -> f64 {
+        least + (most - least) * self.next()
+    }
+}
+
+/// Squares in depth facing the camera, one to a track from `V1` up, each `z` away and as `set`
+/// has it, with a flat layer that draws nothing on a track of its own under square `under`.
+fn stack(squares: &[(f64, String)], under: Option<usize>) -> String {
+    let mut body = String::new();
+    for (index, (z, set)) in squares.iter().enumerate() {
+        if under == Some(index) {
+            body += &format!(
+                "  track F{index} video\n    clip flat gen=solid@1 at=0f dur=24f\n      set color=#00ff00 opacity=0\n"
+            );
+        }
+        body += &format!(
+            "  track V{index} video\n    clip c{index} gen=solid@1 at=0f dur=24f\n      set three_d=true z={z:.3} {set}\n"
+        );
+    }
+    body
+}
+
+#[test]
+fn a_flat_layer_that_draws_nothing_leaves_clips_in_depth_as_they_were() {
+    let at = Rate::FPS_24.time_of(3);
+    let mut numbers = Numbers(7);
+    let colors = ["#ff0000", "#00ff00", "#0000ff", "#ffff00", "#ff00ff"];
+    for round in 0..24 {
+        let count = 2 + (numbers.next() * 3.0) as usize;
+        let ordered = round % 2 == 0;
+        let mut squares: Vec<(f64, String)> = (0..count)
+            .map(|index| {
+                let set = format!(
+                    "color={} scale={:.3} x={:.3} y={:.3}",
+                    colors[index],
+                    numbers.between(0.3, 0.7),
+                    numbers.between(-0.2, 0.2),
+                    numbers.between(-0.2, 0.2),
+                );
+                // Each a way off the next, so that no two are at one depth.
+                (index as f64 * 0.3 - 0.4 + numbers.between(0.0, 0.2), set)
+            })
+            .collect();
+        if ordered {
+            // The higher the track the nearer, each drawn any way a clip is laid down.
+            squares.reverse();
+            let blends = ["normal", "screen", "multiply", "difference"];
+            for (_, set) in &mut squares {
+                let blend = blends[(numbers.next() * 4.0) as usize];
+                let opacity = [1.0, 0.5][(numbers.next() * 2.0) as usize];
+                *set += &format!(" blend={blend} opacity={opacity}");
+            }
+        } else {
+            // Any track may be the nearer.
+            for place in (1..count).rev() {
+                let other = (numbers.next() * (place + 1) as f64) as usize;
+                let z = squares[place].0;
+                squares[place].0 = squares[other].0;
+                squares[other].0 = z;
+            }
+        }
+        let under = 1 + (numbers.next() * (count - 1) as f64) as usize;
+        for accel in BOTH {
+            let frame = |body: &str| drawn(body, Pass::Picture, accel).frame(at, 1.0);
+            let whole = frame(&stack(&squares, None));
+            let parted = frame(&stack(&squares, Some(under)));
+            if ordered {
+                // Where the tracks are far to near already, the layer changes no byte.
+                assert!(
+                    whole.rgba == parted.rgba,
+                    "{accel:?}, round {round}: {squares:?} parted under {under}"
+                );
+                continue;
+            }
+            // Where they are not, the nearer is still before the farther all over. Along the
+            // edge of one that hides another a pixel is shared, and may differ.
+            let off = whole
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(parted.rgba.as_chunks::<4>().0)
+                .filter(|(a, b)| (0..3).any(|k| a[k].abs_diff(b[k]) > 2))
+                .count();
+            assert!(
+                off <= 4 * (320 + 180),
+                "{accel:?}, round {round}: {off} pixels differ, {squares:?} parted under {under}"
+            );
+        }
+    }
 }
