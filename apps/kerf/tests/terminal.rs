@@ -1055,13 +1055,15 @@ fn a_kpb2_file_is_never_written_over_a_file_the_document_names() {
     // Empty, as a file a pack would otherwise write over.
     let plate = directory.join("plate.bin");
     std::fs::write(&plate, b"").unwrap();
-    let mut spellings = vec![directory.join("missing").join("..").join("plate.bin")];
+    let through_a_folder = directory.join("missing").join("..").join("plate.bin");
     #[cfg(unix)]
-    {
+    let spellings = {
         let link = directory.join("link.kpb2");
         std::os::unix::fs::symlink(&plate, &link).unwrap();
-        spellings.push(link);
-    }
+        vec![through_a_folder, link]
+    };
+    #[cfg(not(unix))]
+    let spellings = vec![through_a_folder];
     for out in &spellings {
         for action in ["pack", "stream"] {
             let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
