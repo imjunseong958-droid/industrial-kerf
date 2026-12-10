@@ -266,8 +266,15 @@ fn fallback_dense_2d_zoom_pan(
     let deltas: Vec<(f64, f64, f64, usize, usize, f64)> = (1..n)
         .into_par_iter()
         .map(|k| {
-            let flow =
-                crate::interior_flow::compute_dense_flow_pyr(&lumas[k - 1], &lumas[k], dw, dh);
+            // What is read of this flow is three numbers fitted to the whole frame, and a pan
+            // moves all of it many pixels: the wide pyramid, which reaches them.
+            let flow = crate::interior_flow::compute_dense_flow_with(
+                &lumas[k - 1],
+                &lumas[k],
+                dw,
+                dh,
+                crate::interior_flow::FlowPyramid::WIDE,
+            );
             let mut samples: Vec<(f64, f64, f64, f64)> = Vec::new();
             for y in (4..dh.saturating_sub(4)).step_by(3) {
                 let yn = y as f64 / dh as f64;
@@ -1954,6 +1961,83 @@ mod tests {
                 (w, h, rgba)
             })
             .collect()
+    }
+
+    /// A picture with no period, of blobs from `cell` pixels across up to eight times that,
+    /// `shift` pixels to the right of where it is at none.
+    fn render_panned_frame(w: usize, h: usize, cell: f64, shift: (f64, f64)) -> Frame {
+        fn corner(x: i64, y: i64, octave: u64) -> f64 {
+            let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+                ^ octave;
+            h ^= h >> 29;
+            h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h ^= h >> 32;
+            (h & 0xFF_FFFF) as f64 / 16_777_215.0
+        }
+        let noise = |x: f64, y: f64, cell: f64, octave: u64| {
+            let (gx, gy) = (x / cell, y / cell);
+            let (x0, y0) = (gx.floor(), gy.floor());
+            let (fx, fy) = (gx - x0, gy - y0);
+            let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+            let (i, j) = (x0 as i64, y0 as i64);
+            let top = corner(i, j, octave) * (1.0 - sx) + corner(i + 1, j, octave) * sx;
+            let bot = corner(i, j + 1, octave) * (1.0 - sx) + corner(i + 1, j + 1, octave) * sx;
+            top * (1.0 - sy) + bot * sy
+        };
+        let mut rgba = vec![255u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let (u, v) = (x as f64 - shift.0, y as f64 - shift.1);
+                let lum = 0.5 * noise(u, v, cell * 8.0, 1)
+                    + 0.3 * noise(u, v, cell * 2.0, 2)
+                    + 0.2 * noise(u, v, cell, 3);
+                let level = (lum * 255.0).clamp(0.0, 255.0) as u8;
+                let o = (y * w + x) * 4;
+                rgba[o..o + 3].fill(level);
+            }
+        }
+        (w, h, rgba)
+    }
+
+    /// A pan that moves the picture 4% or 9% of its width between one sampled frame and the
+    /// next is read off the dense flow as that many pixels, pair by pair, whatever the size of
+    /// what is in the picture: none is left at no motion, and none is a fraction of it.
+    #[test]
+    fn fallback_dense_2d_zoom_pan_follows_a_pan_of_a_tenth_of_the_frame_between_frames() {
+        let (w, h, n) = (320usize, 180usize, 5usize);
+        let times: Vec<f64> = (0..n).map(|i| i as f64 / 24.0).collect();
+        let fov = KERF_RESTING_FOV_DEG;
+        // The flow is taken at half this size, 160x90: its pixels, and its focal length.
+        let f_px = 0.5 * 90.0 / (0.5 * fov.to_radians()).tan();
+        for cell in [2.0f64, 6.0, 12.0] {
+            for share in [0.04f64, 0.09] {
+                let step = (share * w as f64, 0.5 * share * w as f64);
+                let frames: Vec<Frame> = (0..n)
+                    .map(|k| {
+                        render_panned_frame(w, h, cell, (step.0 * k as f64, step.1 * k as f64))
+                    })
+                    .collect();
+                let fb = fallback_dense_2d_zoom_pan(&frames, &times, fov, None)
+                    .unwrap_or_else(|| panic!("cell {cell}, pan {share}: no motion was found"));
+                for pair in fb.keyframes.windows(2) {
+                    let tx = -(pair[1].pan - pair[0].pan).to_radians().tan() * f_px;
+                    let ty = (pair[1].tilt - pair[0].tilt).to_radians().tan() * f_px;
+                    assert!(
+                        (tx - 0.5 * step.0).hypot(ty - 0.5 * step.1) < 0.3,
+                        "cell {cell}, pan {share}: a pair moved ({tx:.2}, {ty:.2}) px, not ({:.2}, {:.2})",
+                        0.5 * step.0,
+                        0.5 * step.1
+                    );
+                }
+                assert!(
+                    fb.inlier_points * 2 > fb.tracked_points,
+                    "cell {cell}, pan {share}: {} of {} samples agree",
+                    fb.inlier_points,
+                    fb.tracked_points
+                );
+            }
+        }
     }
 
     #[test]
