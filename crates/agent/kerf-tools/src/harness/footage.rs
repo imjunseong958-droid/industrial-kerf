@@ -8,12 +8,17 @@ use super::{
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::media::derivatives::{DerivativeCache, SourceIdentity};
 use kerf_engine::render::still;
-use kerf_lang::{print_document, Clock, PrintOptions};
-use kerf_model::{Clip, Content, Media, Project, Time};
+use kerf_lang::Clock;
+use kerf_model::{
+    catalog_digest, file_stamps_digest, Clip, Content, Media, MerkleHash, Project, ProjectMerkle,
+    Time,
+};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::BufWriter;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Onsets a media index lists without a range.
 const MAX_INDEX_ONSETS: usize = 100;
@@ -665,9 +670,9 @@ impl KerfMcpRouter {
     }
 
     /// A cache entry for what `sequence` of `project`, whose media paths
-    /// are resolved, renders to; refused when it cannot be rendered. Its
-    /// key is the whole document, so each revision makes new ones: keep a
-    /// few with [`DerivativeCache::keep_newest`].
+    /// are resolved, renders to; refused when it cannot be rendered. Keyed by
+    /// the sequence's Merkle-DAG root and catalog digest so edits outside this
+    /// sequence hit the cache without re-serializing the project.
     pub(super) fn program_entry(
         &self,
         project: &Project,
@@ -678,7 +683,12 @@ impl KerfMcpRouter {
         let catalog = self.catalog();
         kerf_engine::render::renderable_with_catalog(project, &catalog, Some(sequence))
             .map_err(|error| McpError::new(McpCode::Unrenderable, error.to_string()))?;
-        let document = print_document(project, &catalog, PrintOptions::default());
+        let merkle = ProjectMerkle::compute(project);
+        let seq_hash = merkle
+            .sequence(sequence)
+            .map_or(merkle.root, |seq| seq.root)
+            .to_hex();
+        let cat_hash = catalog_digest(&catalog).to_hex();
         let identities = kerf_qc::qc::used_media(project)
             .map(|media| {
                 SourceIdentity::from_path(std::path::Path::new(&media.path)).map_err(|error| {
@@ -691,8 +701,14 @@ impl KerfMcpRouter {
             .collect::<Result<Vec<_>, _>>()?;
         let mut options = options.clone();
         options["sequence"] = json!(sequence);
+        let files_hash = file_stamps_digest(project, &catalog).to_hex();
+        let key_doc = json!({
+            "seqMerkle": seq_hash,
+            "catalog": cat_hash,
+            "files": files_hash,
+        });
         DerivativeCache::new(&self.dir)
-            .project_entry(&json!(document), &identities, kind, &options)
+            .project_entry(&key_doc, &identities, kind, &options)
             .map_err(engine_error)
     }
 
@@ -836,91 +852,115 @@ impl KerfMcpRouter {
             required.push("sheet.jpg");
         }
         if !entry.is_complete(&required) && !times.is_empty() {
-            // Draw every requested frame directly through one shared settled-GPU compositor
-            // (preserving open decoders, 3D caches, and GPU texture pools across the whole
-            // batch) and stream raw RGBA into one FFmpeg JPEG scaler/encoder — zero MP4
-            // round-trips, zero audio graph compiles, zero subprocesses per frame.
+            // 1. Key each preview frame by the sequence's Merkle-DAG root, catalog digest,
+            //    external file stamps (media + meshes + LUTs), timestamp, preview width, and pass
+            //    so repeated iterative edits (where `before` matches the previous edit's `after`)
+            //    hit in O(1).
             let catalog = self.catalog();
-            let compositor = if pass == kerf_compose::Pass::Picture {
-                still::drawer_settled_with_catalog(project, &catalog, Some(sequence.id.as_str()))
-                    .map_err(engine_error)?
-            } else {
-                kerf_compose::Compositor::new(
-                    project,
-                    &catalog,
-                    &kerf_compose::ComposeOptions {
-                        sequence: Some(sequence.id.to_string()),
-                        pass,
-                        captions: false,
-                        hard_edges: true,
-                        keep_frames: true,
-                        frame_folder: kerf_compose::default_frame_folder(),
-                        accel: kerf_compose::Accel::Settled,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?
-            };
-            let size = compositor.size();
-            let out_dir = entry.path(&names[0]);
-            let out_dir = out_dir.parent().unwrap_or_else(|| Path::new("."));
-            let monotonic = times.windows(2).all(|w| w[0] <= w[1]);
-            if monotonic {
-                still::write_jpegs_from(size, out_dir, width, |emit| {
-                    let mut last: Option<(Time, still::Frame)> = None;
-                    for &at in times {
-                        let frame = match &last {
-                            Some((prev, cached)) if *prev == at => cached,
-                            _ => {
-                                let drawn = compositor.frame(at, 1.0);
-                                last = Some((at, drawn));
-                                &last.as_ref().expect("just stored").1
-                            }
-                        };
-                        emit(frame)?;
-                    }
-                    Ok(())
-                })
-                .map_err(engine_error)?;
-            } else {
-                // Draw unique timestamps in chronological order so video decoders stream forward
-                // without back-seeks, then emit in the caller's requested order.
-                let mut unique: Vec<Time> = times.to_vec();
-                unique.sort_unstable();
-                unique.dedup();
-                let mut by_time: HashMap<i64, still::Frame> = HashMap::with_capacity(unique.len());
-                for at in unique {
-                    by_time.insert(at.flicks(), compositor.frame(at, 1.0));
+            let merkle = ProjectMerkle::compute(project);
+            let seq_hash = merkle
+                .sequence(sequence.id.as_str())
+                .map_or(merkle.root, |seq| seq.root);
+            let cat_hash = catalog_digest(&catalog);
+            let files_stamp = file_stamps_digest(project, &catalog);
+            let pass_name = pass.name();
+
+            let mut unique: Vec<Time> = times.to_vec();
+            unique.sort_unstable();
+            unique.dedup();
+
+            let mut frames_by_time: HashMap<i64, Arc<PreviewRgb>> =
+                HashMap::with_capacity(unique.len());
+            let mut missing: Vec<Time> = Vec::new();
+            for &at in &unique {
+                let key = PreviewFrameKey {
+                    seq_hash,
+                    cat_hash,
+                    files_stamp,
+                    flicks: at.flicks(),
+                    width,
+                    pass: pass_name,
+                };
+                if let Some(hit) = preview_frame_get(&key) {
+                    frames_by_time.insert(at.flicks(), hit);
+                } else {
+                    missing.push(at);
                 }
-                still::write_jpegs_from(size, out_dir, width, |emit| {
-                    for &at in times {
-                        if let Some(frame) = by_time.get(&at.flicks()) {
-                            emit(frame)?;
-                        }
-                    }
-                    Ok(())
-                })
-                .map_err(engine_error)?;
+            }
+
+            // 2. Render only cache-missing timestamps directly at proxy scale (e.g. 0.25x for
+            //    480px at 1080p -> 480x270 < SMALLEST_PIXELS, skipping GPU warmup and shading 16x
+            //    fewer pixels) using a cached CompiledWorldsheet and process-shared DecoderPool.
+            if !missing.is_empty() {
+                let compositor = if pass == kerf_compose::Pass::Picture {
+                    still::drawer_settled_with_catalog(
+                        project,
+                        &catalog,
+                        Some(sequence.id.as_str()),
+                    )
+                    .map_err(engine_error)?
+                } else {
+                    let plan = kerf_compose::CompiledWorldsheet::compile_cached(
+                        project,
+                        &catalog,
+                        Some(sequence.id.as_str()),
+                    )
+                    .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+                    kerf_compose::Compositor::from_worldsheet(
+                        &plan,
+                        &kerf_compose::ComposeOptions {
+                            sequence: Some(sequence.id.to_string()),
+                            pass,
+                            captions: false,
+                            hard_edges: true,
+                            keep_frames: true,
+                            frame_folder: kerf_compose::default_frame_folder(),
+                            accel: kerf_compose::Accel::Settled,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?
+                };
+                let (canvas_w, _) = compositor.size();
+                let scale = if width > 0 && canvas_w > width {
+                    (f64::from(width) / f64::from(canvas_w)).clamp(1.0 / 16.0, 1.0)
+                } else {
+                    1.0
+                };
+                for at in missing {
+                    let drawn = compositor.frame(at, scale);
+                    let rgb = Arc::new(rgba_frame_to_rgb(&drawn));
+                    let key = PreviewFrameKey {
+                        seq_hash,
+                        cat_hash,
+                        files_stamp,
+                        flicks: at.flicks(),
+                        width,
+                        pass: pass_name,
+                    };
+                    preview_frame_put(key, Arc::clone(&rgb));
+                    frames_by_time.insert(at.flicks(), rgb);
+                }
+            }
+
+            // 3. Encode each frame JPEG and optional labelled contact sheet 100% in-process
+            //    (zero external `ffmpeg` subprocesses).
+            let mut ordered: Vec<Arc<PreviewRgb>> = Vec::with_capacity(times.len());
+            for (index, &at) in times.iter().enumerate() {
+                let rgb = frames_by_time.get(&at.flicks()).ok_or_else(|| {
+                    McpError::new(McpCode::HandlerFailed, "missing rendered preview frame")
+                })?;
+                write_rgb_jpeg(&entry.path(&names[index]), rgb)?;
+                ordered.push(Arc::clone(rgb));
             }
             if let Some(columns) = columns {
-                let paths: Vec<String> = names
-                    .iter()
-                    .map(|name| entry.path(name).to_string_lossy().into_owned())
-                    .collect();
-                // Each frame with its time on it, as the sequence counts time.
                 let clock = Clock::of_sequence(sequence);
                 let labels: Vec<String> = times
                     .iter()
                     .map(|time| clock.print_position(*time))
                     .collect();
-                kerf_engine::create_labelled_contact_sheet(
-                    &paths,
-                    &entry.path("sheet.jpg"),
-                    columns.min(times.len()),
-                    &labels,
-                    &sheet_font(),
-                )
-                .map_err(engine_error)?;
+                let sheet = build_labelled_sheet(&ordered, columns.min(times.len()), &labels);
+                write_rgb_jpeg(&entry.path("sheet.jpg"), &sheet)?;
             }
             entry.mark_complete(&required).map_err(engine_error)?;
         }
@@ -1008,4 +1048,216 @@ fn sheet_font() -> PathBuf {
         path
     })
     .clone()
+}
+
+/// Compact RGB8 preview frame kept in the process-wide Merkle-keyed preview frame LRU.
+struct PreviewRgb {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewFrameKey {
+    seq_hash: MerkleHash,
+    cat_hash: MerkleHash,
+    files_stamp: MerkleHash,
+    flicks: i64,
+    width: u32,
+    pass: &'static str,
+}
+
+const PREVIEW_FRAME_CACHE_CAP: usize = 128;
+
+type PreviewCacheEntry = (PreviewFrameKey, Arc<PreviewRgb>);
+
+fn preview_frame_cache() -> &'static Mutex<VecDeque<PreviewCacheEntry>> {
+    static CACHE: OnceLock<Mutex<VecDeque<PreviewCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(PREVIEW_FRAME_CACHE_CAP)))
+}
+
+fn preview_frame_get(key: &PreviewFrameKey) -> Option<Arc<PreviewRgb>> {
+    let mut guard = preview_frame_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pos = guard.iter().position(|(k, _)| k == key)?;
+    let entry = guard.remove(pos)?;
+    let hit = Arc::clone(&entry.1);
+    guard.push_back(entry);
+    Some(hit)
+}
+
+fn preview_frame_put(key: PreviewFrameKey, frame: Arc<PreviewRgb>) {
+    let mut guard = preview_frame_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+        guard.remove(pos);
+    }
+    if guard.len() >= PREVIEW_FRAME_CACHE_CAP {
+        guard.pop_front();
+    }
+    guard.push_back((key, frame));
+}
+
+fn rgba_frame_to_rgb(frame: &still::Frame) -> PreviewRgb {
+    let pixels = (frame.width as usize).saturating_mul(frame.height as usize);
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    for px in frame.rgba.as_chunks::<4>().0.iter().take(pixels) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    rgb.resize(pixels * 3, 0);
+    PreviewRgb {
+        width: frame.width,
+        height: frame.height,
+        rgb,
+    }
+}
+
+fn write_rgb_jpeg(path: &Path, frame: &PreviewRgb) -> Result<(), McpError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    }
+    let file = fs::File::create(path)
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(BufWriter::new(file), 82);
+    encoder
+        .encode(
+            &frame.rgb,
+            frame.width,
+            frame.height,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))
+}
+
+/// Composite `frames` into a `columns × rows` contact sheet RGB8 buffer with crisp high-contrast
+/// bottom-left timestamp badges, entirely in-process (zero `ffmpeg` subprocesses).
+fn build_labelled_sheet(
+    frames: &[Arc<PreviewRgb>],
+    columns: usize,
+    labels: &[String],
+) -> PreviewRgb {
+    let cols = columns.max(1);
+    let rows = frames.len().div_ceil(cols).max(1);
+    let tile_w = frames.iter().map(|f| f.width).max().unwrap_or(1).max(1);
+    let tile_h = frames.iter().map(|f| f.height).max().unwrap_or(1).max(1);
+    let sheet_w = tile_w * cols as u32;
+    let sheet_h = tile_h * rows as u32;
+    let mut rgb = vec![0u8; (sheet_w as usize) * (sheet_h as usize) * 3];
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let col = (idx % cols) as u32;
+        let row = (idx / cols) as u32;
+        let ox = col * tile_w;
+        let oy = row * tile_h;
+        let copy_w = frame.width.min(tile_w) as usize;
+        let copy_h = frame.height.min(tile_h) as usize;
+        for y in 0..copy_h {
+            let src = y * (frame.width as usize) * 3;
+            let dst = ((oy as usize + y) * (sheet_w as usize) + ox as usize) * 3;
+            rgb[dst..dst + copy_w * 3].copy_from_slice(&frame.rgb[src..src + copy_w * 3]);
+        }
+        if let Some(label) = labels.get(idx) {
+            draw_timestamp_badge(
+                &mut rgb,
+                (sheet_w, sheet_h),
+                (ox, oy),
+                (tile_w, tile_h),
+                label,
+            );
+        }
+    }
+
+    PreviewRgb {
+        width: sheet_w,
+        height: sheet_h,
+        rgb,
+    }
+}
+
+/// Draw a semi-transparent dark pill and crisp 5×7 bitmap timestamp in the bottom-left corner
+/// of a contact sheet tile.
+fn draw_timestamp_badge(
+    rgb: &mut [u8],
+    (sheet_w, sheet_h): (u32, u32),
+    (ox, oy): (u32, u32),
+    (tile_w, tile_h): (u32, u32),
+    label: &str,
+) {
+    let scale: u32 = if tile_w >= 320 { 2 } else { 1 };
+    let glyph_w = 5 * scale;
+    let glyph_h = 7 * scale;
+    let advance = 6 * scale;
+    let pad_x = 4 * scale;
+    let pad_y = 3 * scale;
+    let text_w = (label.len() as u32).saturating_mul(advance);
+    let box_w = (text_w + pad_x * 2).min(tile_w);
+    let box_h = (glyph_h + pad_y * 2).min(tile_h);
+    let margin = (4 * scale).min(tile_w.saturating_sub(box_w));
+    let bx = ox + margin;
+    let by = oy + tile_h.saturating_sub(box_h + margin.min(tile_h.saturating_sub(box_h)));
+
+    for y in by..(by + box_h).min(sheet_h) {
+        for x in bx..(bx + box_w).min(sheet_w) {
+            let idx = ((y as usize) * (sheet_w as usize) + (x as usize)) * 3;
+            rgb[idx] = (u16::from(rgb[idx]) * 3 / 10) as u8;
+            rgb[idx + 1] = (u16::from(rgb[idx + 1]) * 3 / 10) as u8;
+            rgb[idx + 2] = (u16::from(rgb[idx + 2]) * 3 / 10) as u8;
+        }
+    }
+
+    let mut cx = bx + pad_x;
+    let cy = by + pad_y;
+    for ch in label.chars() {
+        if cx + glyph_w > bx + box_w {
+            break;
+        }
+        let bits = bitmap_5x7(ch);
+        for (row, &row_bits) in bits.iter().enumerate() {
+            for col in 0..5u32 {
+                if (row_bits >> (4 - col)) & 1 != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = cx + col * scale + sx;
+                            let py = cy + (row as u32) * scale + sy;
+                            if px < sheet_w && py < sheet_h {
+                                let idx = ((py as usize) * (sheet_w as usize) + (px as usize)) * 3;
+                                rgb[idx] = 245;
+                                rgb[idx + 1] = 245;
+                                rgb[idx + 2] = 245;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += advance;
+    }
+}
+
+fn bitmap_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        ';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        'f' | 'F' => [0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08],
+        's' | 'S' => [0x0E, 0x11, 0x10, 0x0E, 0x01, 0x11, 0x0E],
+        _ => [0x00; 7],
+    }
 }

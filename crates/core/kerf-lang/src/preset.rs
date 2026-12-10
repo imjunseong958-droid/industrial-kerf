@@ -6,12 +6,24 @@
 //! Instantiation produces an ordinary edit script for the runtime to propose.
 
 use crate::{apply_script, parse_document, print_document, print_ops, PrintOptions};
+use base64::Engine as _;
 use kerf_model::making::{Named, Step};
 use kerf_model::{
     Catalog, Clip, ClipChange, Content, Id, Media, NewClip, Op, Param, ParamType, Project, Rate,
     Sequence, SequenceChange, Time, TrackChange, TrackKind, TrackRoleChange, Transition, Value,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// Header line for parameterized, self-contained `.kerfpreset` v2 bundles.
+pub const PRESET_V2_HEADER: &str = "kerf preset 2";
+/// URI prefix for bundled CAS assets inside a `.kerfpreset` v2 file (`asset:<id>`).
+pub const ASSET: &str = "asset:";
+/// URI prefix for named kernels inside a `.kerfpreset` v2 file (`preset:<name>`).
+pub const KERNEL_PREFIX: &str = "preset:";
+/// Maximum decoded byte length of a single embedded asset in a `.kerfpreset` v2 bundle (24 MiB).
+const MAX_ASSET_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Binding {
@@ -24,12 +36,109 @@ pub struct Binding {
     pub beats: Vec<Time>,
 }
 
-/// A read preset.
+/// Typed schema of a `.kerfpreset` v2 parameter (`param <name>: text|color|number|enum`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PresetParamType {
+    Text,
+    Color,
+    Number { min: Option<f64>, max: Option<f64> },
+    Enum { options: Vec<String> },
+}
+
+impl PresetParamType {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Color => "color",
+            Self::Number { .. } => "number",
+            Self::Enum { .. } => "enum",
+        }
+    }
+}
+
+/// A declared parameter in a `.kerfpreset` v2 header.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresetParam {
+    pub name: String,
+    pub ty: PresetParamType,
+    pub default: String,
+}
+
+/// Kind of a named embedded kernel in a `.kerfpreset` v2 header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetKernelKind {
+    Fx,
+    Transition,
+}
+
+impl PresetKernelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fx => "fx",
+            Self::Transition => "transition",
+        }
+    }
+}
+
+/// A named reusable kernel bundled in a `.kerfpreset` v2 header (`stdlib="preset:<name>"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetKernel {
+    pub name: String,
+    pub kind: PresetKernelKind,
+    pub op: Option<String>,
+    pub code: String,
+}
+
+/// A binary asset (`.glb`, `.cube`, texture, etc.) embedded in a `.kerfpreset` v2 bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresetAsset {
+    pub id: String,
+    pub path: String,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
+/// An asset materialized by instantiating a `.kerfpreset` v2 bundle, ready for atomic CAS staging.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedAsset {
+    pub path: String,
+    pub sha256: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Options for [`export_v2`].
+#[derive(Clone, Debug, Default)]
+pub struct ExportV2Options<'a> {
+    /// Declared parameters to emit in the `kerf preset 2` header.
+    pub params: &'a [PresetParam],
+    /// Declared named kernels to emit in the `kerf preset 2` header.
+    pub kernels: &'a [PresetKernel],
+    /// Project directory used to locate and bundle `ParamType::File` assets (`.glb`, `.cube`, etc.).
+    pub project_dir: Option<&'a Path>,
+}
+
+/// Result of instantiating a v1 or v2 `.kerfpreset`: edit script, pattern-to-project id map,
+/// and any bundled binary assets to stage atomically via CAS.
+#[derive(Clone, Debug)]
+pub struct InstantiatedPreset {
+    pub script: String,
+    pub ids: BTreeMap<String, String>,
+    pub assets: Vec<StagedAsset>,
+}
+
+/// A read preset (v1 `kerf 1` or v2 `kerf preset 2`).
 #[derive(Clone, Debug)]
 pub struct Preset {
+    pub version: u32,
     pub pattern: Project,
     /// The catalog the pattern was read against.
     pub catalog: Catalog,
+    /// Declared parameters (`kerf preset 2`; empty for v1).
+    pub params: Vec<PresetParam>,
+    /// Declared named kernels (`kerf preset 2`; empty for v1).
+    pub kernels: Vec<PresetKernel>,
+    /// Embedded CAS assets (`kerf preset 2`; empty for v1).
+    pub assets: Vec<PresetAsset>,
 }
 
 fn diagnostics(errors: impl IntoIterator<Item = kerf_model::Diagnostic>) -> String {
@@ -265,6 +374,16 @@ pub fn export(
     sequence: &Id,
     name: &str,
 ) -> Result<String, String> {
+    let pattern = export_pattern(project, catalog, sequence, name)?;
+    Ok(print_document(&pattern, catalog, PrintOptions::default()))
+}
+
+fn export_pattern(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: &Id,
+    name: &str,
+) -> Result<Project, String> {
     valid(project, catalog)?;
     let travel = travelling(project, sequence)?;
     let mut pattern = Project::new(name);
@@ -444,7 +563,46 @@ pub fn export(
         .chain(made)
         .collect();
     valid(&pattern, catalog)?;
-    Ok(print_document(&pattern, catalog, PrintOptions::default()))
+    Ok(pattern)
+}
+
+/// Export a sequence and its dependencies as a `.kerfpreset` v2 bundle when `options` specify
+/// parameters, named kernels, or a `project_dir` containing referenced `ParamType::File` assets
+/// (`.glb` meshes, `.cube` LUTs, textures). When none of those v2 features are present, emits
+/// standard `kerf 1` text for full backward compatibility.
+pub fn export_v2(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: &Id,
+    name: &str,
+    options: &ExportV2Options<'_>,
+) -> Result<String, String> {
+    let mut pattern = export_pattern(project, catalog, sequence, name)?;
+    for param in options.params {
+        validate_param_def(param)?;
+    }
+    for kernel in options.kernels {
+        validate_kernel_def(kernel)?;
+    }
+    let bundled_assets = match options.project_dir {
+        Some(dir) => bundle_file_assets(&mut pattern, catalog, dir)?,
+        None => Vec::new(),
+    };
+    valid(&pattern, catalog)?;
+    let body = print_document(&pattern, catalog, PrintOptions::default());
+    if options.params.is_empty() && options.kernels.is_empty() && bundled_assets.is_empty() {
+        return Ok(body);
+    }
+    let body_without_header = body
+        .strip_prefix("kerf 1\n")
+        .or_else(|| body.strip_prefix("kerf 1\r\n"))
+        .unwrap_or(&body);
+    Ok(format_v2_document(
+        options.params,
+        options.kernels,
+        &bundled_assets,
+        body_without_header,
+    ))
 }
 
 /// The source interval a clip plays plus the handles its transitions read
@@ -477,9 +635,59 @@ fn required_source(clip: &Clip, transitions: &[Transition], rate: Rate) -> Optio
     Some((low, high))
 }
 
-/// Read and validate a portable preset. Every media input must be a slot;
-/// unbound file paths and hidden, unused sequences are rejected.
+/// Read and validate a portable preset (`kerf 1` or `kerf preset 2`). Every media input must be
+/// a slot or a made media; unbound file paths and hidden, unused sequences are rejected.
 pub fn parse(document: &str, catalog: &Catalog) -> Result<Preset, String> {
+    parse_with_params(document, catalog, &BTreeMap::new())
+}
+
+fn parse_with_params(
+    document: &str,
+    catalog: &Catalog,
+    overrides: &BTreeMap<String, String>,
+) -> Result<Preset, String> {
+    if is_v2_document(document) {
+        let parsed_v2 = parse_v2_sections(document)?;
+        let resolved = resolve_param_values(&parsed_v2.params, overrides)?;
+        let expanded = expand_v2_body(
+            &parsed_v2.body,
+            &parsed_v2.params,
+            &resolved,
+            &parsed_v2.kernels,
+        )?;
+        let kerf_doc = format!("kerf 1\n{expanded}");
+        let project = parse_and_validate_pattern(&kerf_doc, catalog, &parsed_v2.assets)?;
+        return Ok(Preset {
+            version: 2,
+            pattern: project,
+            catalog: catalog.clone(),
+            params: parsed_v2.params,
+            kernels: parsed_v2.kernels,
+            assets: parsed_v2.assets,
+        });
+    }
+    if !overrides.is_empty() {
+        let unknown = overrides.keys().next().map(String::as_str).unwrap_or("");
+        return Err(format!(
+            "preset v1 declares no params; unknown param `{unknown}`"
+        ));
+    }
+    let project = parse_and_validate_pattern(document, catalog, &[])?;
+    Ok(Preset {
+        version: 1,
+        pattern: project,
+        catalog: catalog.clone(),
+        params: Vec::new(),
+        kernels: Vec::new(),
+        assets: Vec::new(),
+    })
+}
+
+fn parse_and_validate_pattern(
+    document: &str,
+    catalog: &Catalog,
+    assets: &[PresetAsset],
+) -> Result<Project, String> {
     let project = parse_document(document, catalog)
         .map_err(diagnostics)?
         .project;
@@ -544,10 +752,8 @@ pub fn parse(document: &str, catalog: &Catalog) -> Result<Preset, String> {
     if order_all(&project, &roots(&project))?.len() != project.sequences.len() {
         return Err("the preset contains sequences outside its pattern".into());
     }
-    Ok(Preset {
-        pattern: project,
-        catalog: catalog.clone(),
-    })
+    validate_asset_references(&project, catalog, assets)?;
+    Ok(project)
 }
 
 /// Where a pattern's sequences are reached from: its first, and each a step
@@ -713,11 +919,36 @@ pub fn instantiate_with_ids(
     bindings: &BTreeMap<String, Binding>,
     texts: &BTreeMap<String, String>,
 ) -> Result<(String, BTreeMap<String, String>), String> {
+    let inst = instantiate_v2(
+        project,
+        catalog,
+        document,
+        target,
+        bindings,
+        texts,
+        &BTreeMap::new(),
+    )?;
+    Ok((inst.script, inst.ids))
+}
+
+/// Instantiate a v1 or v2 `.kerfpreset`, applying `params` overrides (for `kerf preset 2`),
+/// slot `bindings`, and `texts`, and returning the edit script, id mapping, and any bundled
+/// binary assets (`.glb`, `.cube`, etc.) to stage atomically via CAS.
+pub fn instantiate_v2(
+    project: &Project,
+    catalog: &Catalog,
+    document: &str,
+    target: &Id,
+    bindings: &BTreeMap<String, Binding>,
+    texts: &BTreeMap<String, String>,
+    params: &BTreeMap<String, String>,
+) -> Result<InstantiatedPreset, String> {
     let Preset {
         mut pattern,
         catalog: carried,
+        assets: preset_assets,
         ..
-    } = parse(document, catalog)?;
+    } = parse_with_params(document, catalog, params)?;
     let catalog = &carried;
     let destination = project
         .sequence(target.as_str())
@@ -759,6 +990,7 @@ pub fn instantiate_with_ids(
             return Err(format!("unknown text slot `{key}`"));
         }
     }
+    let staged_assets = rewrite_asset_references(&mut pattern, catalog, &preset_assets)?;
     let root = pattern.sequences[0].id.clone();
     let sequence_order = order_all(&pattern, &roots(&pattern))?;
     let mut generator = project.id_gen();
@@ -960,7 +1192,11 @@ pub fn instantiate_with_ids(
             (pattern.to_string(), placed.to_string())
         })
         .collect();
-    Ok((script, ids))
+    Ok(InstantiatedPreset {
+        script,
+        ids,
+        assets: staged_assets,
+    })
 }
 
 /// Move each of `sequence`'s markers over a clip in `beats` to the onset of
@@ -1131,4 +1367,985 @@ fn append_sequence(sequence: &Sequence, ops: &mut Vec<Op>) {
             });
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// .kerfpreset v2 (`kerf preset 2`): params, named kernels, embedded CAS assets
+// ---------------------------------------------------------------------------
+
+struct ParsedV2 {
+    params: Vec<PresetParam>,
+    kernels: Vec<PresetKernel>,
+    assets: Vec<PresetAsset>,
+    body: String,
+}
+
+fn is_v2_document(document: &str) -> bool {
+    document
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        == Some(PRESET_V2_HEADER)
+}
+
+fn parse_v2_sections(document: &str) -> Result<ParsedV2, String> {
+    let lines: Vec<&str> = document.lines().collect();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            idx += 1;
+            continue;
+        }
+        if trimmed == PRESET_V2_HEADER {
+            idx += 1;
+            break;
+        }
+        return Err(format!("expected `{PRESET_V2_HEADER}` header"));
+    }
+
+    let mut params = Vec::new();
+    let mut param_names = BTreeSet::new();
+    let mut kernels = Vec::new();
+    let mut kernel_names = BTreeSet::new();
+    let mut assets = Vec::new();
+    let mut asset_ids = BTreeSet::new();
+    let mut asset_paths = BTreeSet::new();
+
+    while idx < lines.len() {
+        let raw = lines[idx];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            idx += 1;
+            continue;
+        }
+        if trimmed.starts_with("project ") || trimmed == "project" {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("param ") {
+            let param = parse_param_line(rest)?;
+            if !param_names.insert(param.name.clone()) {
+                return Err(format!("duplicate preset param `{}`", param.name));
+            }
+            params.push(param);
+            idx += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("kernel ") {
+            let kernel = parse_kernel_line(rest)?;
+            if !kernel_names.insert(kernel.name.clone()) {
+                return Err(format!("duplicate preset kernel `{}`", kernel.name));
+            }
+            kernels.push(kernel);
+            idx += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("asset ") {
+            let (id, path, sha256) = parse_asset_header(rest)?;
+            if !asset_ids.insert(id.clone()) {
+                return Err(format!("duplicate preset asset `{id}`"));
+            }
+            if !asset_paths.insert(path.clone()) {
+                return Err(format!("duplicate preset asset path `{path}`"));
+            }
+            idx += 1;
+            let mut b64 = String::new();
+            while idx < lines.len() {
+                let next = lines[idx];
+                let nt = next.trim();
+                if nt.is_empty() || nt.starts_with('#') {
+                    idx += 1;
+                    continue;
+                }
+                if !next.starts_with([' ', '\t']) {
+                    break;
+                }
+                let chunk = parse_quoted_str(nt).ok_or_else(|| {
+                    format!("asset `{id}` data line must be a quoted base64 string")
+                })?;
+                b64.push_str(&chunk);
+                idx += 1;
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.as_bytes())
+                .map_err(|e| format!("asset `{id}` invalid base64: {e}"))?;
+            if bytes.len() > MAX_ASSET_BYTES {
+                return Err(format!("asset `{id}` exceeds {MAX_ASSET_BYTES} bytes"));
+            }
+            let actual_sha = sha256_hex(&bytes);
+            if actual_sha != sha256 {
+                return Err(format!(
+                    "asset `{id}` sha256 mismatch: header says `{sha256}`, payload hashes to `{actual_sha}`"
+                ));
+            }
+            assets.push(PresetAsset {
+                id,
+                path,
+                sha256,
+                bytes,
+            });
+        } else {
+            return Err(format!(
+                "unexpected preset v2 header directive before `project`: `{trimmed}`"
+            ));
+        }
+    }
+
+    if idx >= lines.len() {
+        return Err("preset v2 is missing `project` body".into());
+    }
+    let body = lines[idx..].join("\n");
+    Ok(ParsedV2 {
+        params,
+        kernels,
+        assets,
+        body,
+    })
+}
+
+fn parse_param_line(rest: &str) -> Result<PresetParam, String> {
+    let (name_part, after_colon) = rest
+        .split_once(':')
+        .ok_or_else(|| format!("param declaration missing `:`: `param {rest}`"))?;
+    let name = name_part.trim().to_owned();
+    if !is_param_ident(&name) {
+        return Err(format!("invalid preset param name `{name}`"));
+    }
+    let tokens = split_kv_tokens(after_colon.trim())?;
+    let kind = tokens
+        .first()
+        .ok_or_else(|| format!("param `{name}` missing type (text|color|number|enum)"))?;
+    let mut default: Option<String> = None;
+    let mut min: Option<f64> = None;
+    let mut max: Option<f64> = None;
+    let mut options: Option<Vec<String>> = None;
+    for tok in &tokens[1..] {
+        let (k, v) = tok
+            .split_once('=')
+            .ok_or_else(|| format!("param `{name}` expected key=value, got `{tok}`"))?;
+        match k {
+            "default" => default = Some(unquote_if_quoted(v)?),
+            "min" => {
+                min = Some(
+                    v.parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .ok_or_else(|| format!("param `{name}` invalid min `{v}`"))?,
+                )
+            }
+            "max" => {
+                max = Some(
+                    v.parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .ok_or_else(|| format!("param `{name}` invalid max `{v}`"))?,
+                )
+            }
+            "options" => options = Some(parse_brace_list(v)?),
+            other => return Err(format!("param `{name}` has unknown attribute `{other}`")),
+        }
+    }
+    let ty = match kind.as_str() {
+        "text" => {
+            if min.is_some() || max.is_some() || options.is_some() {
+                return Err(format!("text param `{name}` does not take min/max/options"));
+            }
+            PresetParamType::Text
+        }
+        "color" => {
+            if min.is_some() || max.is_some() || options.is_some() {
+                return Err(format!(
+                    "color param `{name}` does not take min/max/options"
+                ));
+            }
+            PresetParamType::Color
+        }
+        "number" => {
+            if options.is_some() {
+                return Err(format!("number param `{name}` does not take options"));
+            }
+            if let (Some(lo), Some(hi)) = (min, max)
+                && lo > hi
+            {
+                return Err(format!("number param `{name}` has min > max"));
+            }
+            PresetParamType::Number { min, max }
+        }
+        "enum" => {
+            if min.is_some() || max.is_some() {
+                return Err(format!("enum param `{name}` does not take min/max"));
+            }
+            let opts = options
+                .ok_or_else(|| format!("enum param `{name}` requires options={{a,b,...}}"))?;
+            if opts.is_empty() {
+                return Err(format!("enum param `{name}` options cannot be empty"));
+            }
+            PresetParamType::Enum { options: opts }
+        }
+        other => {
+            return Err(format!(
+                "param `{name}` has unsupported type `{other}` (expected text|color|number|enum)"
+            ));
+        }
+    };
+    let default = default.ok_or_else(|| format!("param `{name}` requires `default=...`"))?;
+    let param = PresetParam { name, ty, default };
+    validate_param_def(&param)?;
+    Ok(param)
+}
+
+fn parse_kernel_line(rest: &str) -> Result<PresetKernel, String> {
+    let tokens = split_kv_tokens(rest.trim())?;
+    let name = tokens
+        .first()
+        .cloned()
+        .ok_or_else(|| "kernel declaration missing name".to_owned())?;
+    if !is_kernel_ident(&name) {
+        return Err(format!("invalid preset kernel name `{name}`"));
+    }
+    let mut kind: Option<PresetKernelKind> = None;
+    let mut op: Option<String> = None;
+    let mut code: Option<String> = None;
+    for tok in &tokens[1..] {
+        let (k, v) = tok
+            .split_once('=')
+            .ok_or_else(|| format!("kernel `{name}` expected key=value, got `{tok}`"))?;
+        match k {
+            "kind" => {
+                kind = Some(match unquote_if_quoted(v)?.as_str() {
+                    "fx" => PresetKernelKind::Fx,
+                    "transition" => PresetKernelKind::Transition,
+                    other => {
+                        return Err(format!(
+                            "kernel `{name}` invalid kind `{other}` (expected fx|transition)"
+                        ));
+                    }
+                });
+            }
+            "op" => op = Some(unquote_if_quoted(v)?),
+            "code" => code = Some(unquote_if_quoted(v)?),
+            other => return Err(format!("kernel `{name}` has unknown attribute `{other}`")),
+        }
+    }
+    let kernel = PresetKernel {
+        name: name.clone(),
+        kind: kind.ok_or_else(|| format!("kernel `{name}` requires `kind=fx|transition`"))?,
+        op,
+        code: code.ok_or_else(|| format!("kernel `{name}` requires `code=\"...\"`"))?,
+    };
+    validate_kernel_def(&kernel)?;
+    Ok(kernel)
+}
+
+fn parse_asset_header(rest: &str) -> Result<(String, String, String), String> {
+    let tokens = split_kv_tokens(rest.trim())?;
+    let id = tokens
+        .first()
+        .cloned()
+        .ok_or_else(|| "asset declaration missing id".to_owned())?;
+    if !is_asset_ident(&id) {
+        return Err(format!("invalid preset asset id `{id}`"));
+    }
+    let mut path: Option<String> = None;
+    let mut sha256: Option<String> = None;
+    let mut encoding: Option<String> = None;
+    for tok in &tokens[1..] {
+        let (k, v) = tok
+            .split_once('=')
+            .ok_or_else(|| format!("asset `{id}` expected key=value, got `{tok}`"))?;
+        match k {
+            "path" => path = Some(unquote_if_quoted(v)?),
+            "sha256" => sha256 = Some(unquote_if_quoted(v)?),
+            "encoding" => encoding = Some(unquote_if_quoted(v)?),
+            other => return Err(format!("asset `{id}` has unknown attribute `{other}`")),
+        }
+    }
+    let path = path.ok_or_else(|| format!("asset `{id}` requires `path=\"assets/...\"`"))?;
+    validate_asset_path(&path)?;
+    let sha256 = sha256.ok_or_else(|| format!("asset `{id}` requires `sha256=\"...\"`"))?;
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "asset `{id}` sha256 must be 64 lowercase hex characters"
+        ));
+    }
+    let encoding = encoding.unwrap_or_else(|| "base64".into());
+    if encoding != "base64" {
+        return Err(format!(
+            "asset `{id}` unsupported encoding `{encoding}` (expected base64)"
+        ));
+    }
+    Ok((id, path, sha256))
+}
+
+fn validate_param_def(param: &PresetParam) -> Result<(), String> {
+    if !is_param_ident(&param.name) {
+        return Err(format!("invalid preset param name `{}`", param.name));
+    }
+    validate_param_value(&param.name, &param.ty, &param.default)
+}
+
+fn validate_param_value(name: &str, ty: &PresetParamType, value: &str) -> Result<(), String> {
+    match ty {
+        PresetParamType::Text => Ok(()),
+        PresetParamType::Color => {
+            let hex = value.strip_prefix('#').ok_or_else(|| {
+                format!("color param `{name}` must start with `#` (got `{value}`)")
+            })?;
+            if (hex.len() != 6 && hex.len() != 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "color param `{name}` must be `#RRGGBB` or `#RRGGBBAA` (got `{value}`)"
+                ));
+            }
+            Ok(())
+        }
+        PresetParamType::Number { min, max } => {
+            let n = value
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| {
+                    format!("number param `{name}` must be a finite number (got `{value}`)")
+                })?;
+            if let Some(lo) = min
+                && n < *lo
+            {
+                return Err(format!("number param `{name}` value {n} is below min {lo}"));
+            }
+            if let Some(hi) = max
+                && n > *hi
+            {
+                return Err(format!("number param `{name}` value {n} is above max {hi}"));
+            }
+            Ok(())
+        }
+        PresetParamType::Enum { options } => {
+            if !options.iter().any(|opt| opt == value) {
+                return Err(format!(
+                    "enum param `{name}` value `{value}` is not one of {{{}}}",
+                    options.join(",")
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn validate_kernel_def(kernel: &PresetKernel) -> Result<(), String> {
+    if !is_kernel_ident(&kernel.name) {
+        return Err(format!("invalid preset kernel name `{}`", kernel.name));
+    }
+    if kernel.code.trim().is_empty() {
+        return Err(format!(
+            "preset kernel `{}` code cannot be empty",
+            kernel.name
+        ));
+    }
+    Ok(())
+}
+
+fn validate_asset_path(path: &str) -> Result<(), String> {
+    if !path.starts_with("assets/") || path.contains('\\') || path.contains("//") {
+        return Err(format!(
+            "preset asset path `{path}` must be a normalized relative path under `assets/`"
+        ));
+    }
+    let rest = &path["assets/".len()..];
+    if rest.is_empty() {
+        return Err(format!("preset asset path `{path}` has no filename"));
+    }
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "preset asset path `{path}` contains invalid segment"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_param_values(
+    defs: &[PresetParam],
+    overrides: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let by_name: BTreeMap<&str, &PresetParam> = defs.iter().map(|p| (p.name.as_str(), p)).collect();
+    for key in overrides.keys() {
+        if !by_name.contains_key(key.as_str()) {
+            return Err(format!("unknown preset param `{key}`"));
+        }
+    }
+    let mut resolved = BTreeMap::new();
+    for def in defs {
+        let value = overrides
+            .get(&def.name)
+            .cloned()
+            .unwrap_or_else(|| def.default.clone());
+        validate_param_value(&def.name, &def.ty, &value)?;
+        resolved.insert(def.name.clone(), value);
+    }
+    Ok(resolved)
+}
+
+fn expand_v2_body(
+    body: &str,
+    param_defs: &[PresetParam],
+    values: &BTreeMap<String, String>,
+    kernels: &[PresetKernel],
+) -> Result<String, String> {
+    let substituted = substitute_params(body, param_defs, values)?;
+    inline_preset_kernels(&substituted, kernels)
+}
+
+/// Lex-aware `$name` / `${name}` substitution with `$$` literal escape.
+fn substitute_params(
+    body: &str,
+    param_defs: &[PresetParam],
+    values: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let types: BTreeMap<&str, &PresetParamType> = param_defs
+        .iter()
+        .map(|p| (p.name.as_str(), &p.ty))
+        .collect();
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            if escaped {
+                out.push(c);
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if c == '\\' {
+                out.push(c);
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if c == '"' {
+                in_string = false;
+                out.push(c);
+                i += 1;
+                continue;
+            }
+        } else if c == '"' {
+            in_string = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+
+        if c == '$' {
+            if i + 1 < chars.len() && chars[i + 1] == '$' {
+                out.push('$');
+                i += 2;
+                continue;
+            }
+            if i + 1 < chars.len() && chars[i + 1] == '{' {
+                let mut end = i + 2;
+                while end < chars.len() && chars[end] != '}' {
+                    end += 1;
+                }
+                if end >= chars.len() {
+                    return Err("unclosed `${...}` preset param reference".into());
+                }
+                let name: String = chars[i + 2..end].iter().collect();
+                let value = values
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown preset param `{name}`"))?;
+                let ty = types[name.as_str()];
+                push_substituted_value(&mut out, value, ty, in_string);
+                i = end + 1;
+                continue;
+            }
+            if i + 1 < chars.len() && (chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_') {
+                let mut end = i + 1;
+                while end < chars.len()
+                    && (chars[end].is_ascii_alphanumeric()
+                        || chars[end] == '_'
+                        || chars[end] == '-')
+                {
+                    end += 1;
+                }
+                let name: String = chars[i + 1..end].iter().collect();
+                let value = values
+                    .get(&name)
+                    .ok_or_else(|| format!("unknown preset param `{name}`"))?;
+                let ty = types[name.as_str()];
+                push_substituted_value(&mut out, value, ty, in_string);
+                i = end;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn push_substituted_value(out: &mut String, value: &str, ty: &PresetParamType, in_string: bool) {
+    if in_string {
+        out.push_str(&escape_kerf_str(value));
+        return;
+    }
+    match ty {
+        PresetParamType::Text => {
+            out.push('"');
+            out.push_str(&escape_kerf_str(value));
+            out.push('"');
+        }
+        PresetParamType::Color | PresetParamType::Number { .. } => {
+            out.push_str(value);
+        }
+        PresetParamType::Enum { .. } => {
+            if !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                out.push_str(value);
+            } else {
+                out.push('"');
+                out.push_str(&escape_kerf_str(value));
+                out.push('"');
+            }
+        }
+    }
+}
+
+/// Inline `stdlib="preset:<name>"` or `stdlib=preset:<name>` references to declared v2 kernels.
+fn inline_preset_kernels(body: &str, kernels: &[PresetKernel]) -> Result<String, String> {
+    let by_name: BTreeMap<&str, &PresetKernel> =
+        kernels.iter().map(|k| (k.name.as_str(), k)).collect();
+    let mut out_lines = Vec::new();
+    for line in body.lines() {
+        if !line.contains("stdlib=") {
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        let mut expanded = line.to_owned();
+        while let Some(pos) = expanded.find("stdlib=") {
+            let after = &expanded[pos + "stdlib=".len()..];
+            let (raw_val, consumed) = if let Some(quoted) = after.strip_prefix('"') {
+                let Some(end_q) = quoted.find('"') else {
+                    break;
+                };
+                (&quoted[..end_q], 1 + end_q + 1)
+            } else {
+                let end = after.find(char::is_whitespace).unwrap_or(after.len());
+                (&after[..end], end)
+            };
+            let Some(kernel_name) = raw_val.strip_prefix(KERNEL_PREFIX) else {
+                break;
+            };
+            let kernel = by_name
+                .get(kernel_name)
+                .ok_or_else(|| format!("unknown preset kernel `{kernel_name}`"))?;
+            let is_transition = expanded.trim_start().starts_with("transition ");
+            if is_transition && kernel.kind != PresetKernelKind::Transition {
+                return Err(format!(
+                    "preset kernel `{kernel_name}` has kind=fx, cannot be used on a transition"
+                ));
+            }
+            if !is_transition && kernel.kind != PresetKernelKind::Fx {
+                return Err(format!(
+                    "preset kernel `{kernel_name}` has kind=transition, cannot be used on an effect"
+                ));
+            }
+            let mut replacement = String::new();
+            if let Some(op) = &kernel.op
+                && !expanded.contains(" op=")
+            {
+                replacement.push_str(&format!("op={op} "));
+            }
+            replacement.push_str(&format!("code=\"{}\"", escape_kerf_str(&kernel.code)));
+            expanded.replace_range(pos..pos + "stdlib=".len() + consumed, &replacement);
+        }
+        out_lines.push(expanded);
+    }
+    Ok(out_lines.join("\n"))
+}
+
+fn visit_file_params_mut(
+    project: &mut Project,
+    catalog: &Catalog,
+    mut f: impl FnMut(&mut String) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut visit_map = |fx_id: &str, params: &mut kerf_model::Params| -> Result<(), String> {
+        let Some(def) = catalog.fx(fx_id) else {
+            return Ok(());
+        };
+        for pdef in &def.params {
+            if matches!(pdef.ty, ParamType::File(_))
+                && let Some(Param::Static(Value::Text(text))) = params.get_mut(&pdef.name)
+                && !text.is_empty()
+            {
+                f(text)?;
+            }
+        }
+        Ok(())
+    };
+    for seq in &mut project.sequences {
+        for bus in &mut seq.buses {
+            for fx in &mut bus.effects {
+                visit_map(fx.fx.as_str(), &mut fx.params)?;
+            }
+        }
+        for track in &mut seq.tracks {
+            for clip in &mut track.clips {
+                if let Content::Generator { fx, params, .. } = &mut clip.content {
+                    visit_map(fx.as_str(), params)?;
+                }
+                for fx in &mut clip.effects {
+                    visit_map(fx.fx.as_str(), &mut fx.params)?;
+                }
+            }
+            for tr in &mut track.transitions {
+                visit_map(tr.fx.as_str(), &mut tr.params)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_asset_references(
+    project: &Project,
+    catalog: &Catalog,
+    assets: &[PresetAsset],
+) -> Result<(), String> {
+    let known: BTreeSet<&str> = assets.iter().map(|a| a.id.as_str()).collect();
+    let mut clone = project.clone();
+    visit_file_params_mut(&mut clone, catalog, |text| {
+        if let Some(asset_id) = text.strip_prefix(ASSET)
+            && !known.contains(asset_id)
+        {
+            return Err(format!(
+                "preset references unknown asset `{ASSET}{asset_id}`"
+            ));
+        }
+        Ok(())
+    })
+}
+
+fn rewrite_asset_references(
+    pattern: &mut Project,
+    catalog: &Catalog,
+    assets: &[PresetAsset],
+) -> Result<Vec<StagedAsset>, String> {
+    let by_id: BTreeMap<&str, &PresetAsset> = assets.iter().map(|a| (a.id.as_str(), a)).collect();
+    let mut staged = Vec::new();
+    let mut seen_paths = BTreeSet::new();
+    visit_file_params_mut(pattern, catalog, |text| {
+        if let Some(asset_id) = text.strip_prefix(ASSET) {
+            let asset = by_id
+                .get(asset_id)
+                .ok_or_else(|| format!("preset references unknown asset `{ASSET}{asset_id}`"))?;
+            *text = asset.path.clone();
+            if seen_paths.insert(asset.path.clone()) {
+                staged.push(StagedAsset {
+                    path: asset.path.clone(),
+                    sha256: asset.sha256.clone(),
+                    bytes: asset.bytes.clone(),
+                });
+            }
+        }
+        Ok(())
+    })?;
+    Ok(staged)
+}
+
+fn bundle_file_assets(
+    pattern: &mut Project,
+    catalog: &Catalog,
+    project_dir: &Path,
+) -> Result<Vec<PresetAsset>, String> {
+    let mut assets = Vec::new();
+    let mut by_sha: BTreeMap<String, String> = BTreeMap::new();
+    let mut used_paths: BTreeSet<String> = BTreeSet::new();
+    visit_file_params_mut(pattern, catalog, |text| {
+        if text.starts_with(SLOT) || text.starts_with(MADE) || text.starts_with(ASSET) {
+            return Ok(());
+        }
+        let resolved = if Path::new(text.as_str()).is_absolute() {
+            std::path::PathBuf::from(text.as_str())
+        } else {
+            project_dir.join(text.as_str())
+        };
+        if !resolved.is_file() {
+            return Ok(());
+        }
+        let bytes =
+            std::fs::read(&resolved).map_err(|e| format!("cannot bundle asset `{text}`: {e}"))?;
+        if bytes.len() > MAX_ASSET_BYTES {
+            return Err(format!(
+                "asset `{text}` exceeds {MAX_ASSET_BYTES} bytes limit for .kerfpreset v2"
+            ));
+        }
+        let sha256 = sha256_hex(&bytes);
+        if let Some(existing_id) = by_sha.get(&sha256) {
+            *text = format!("{ASSET}{existing_id}");
+            return Ok(());
+        }
+        let id = format!("asset{}", assets.len() + 1);
+        let file_name = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(sanitize_asset_filename)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| format!("{id}.bin"));
+        let mut rel_path = format!("assets/{file_name}");
+        if used_paths.contains(&rel_path) {
+            let short = &sha256[..8];
+            let (stem, ext) = match file_name.rfind('.') {
+                Some(dot) if dot > 0 => (&file_name[..dot], &file_name[dot..]),
+                _ => (file_name.as_str(), ""),
+            };
+            rel_path = format!("assets/{stem}_{short}{ext}");
+        }
+        validate_asset_path(&rel_path)?;
+        used_paths.insert(rel_path.clone());
+        by_sha.insert(sha256.clone(), id.clone());
+        assets.push(PresetAsset {
+            id: id.clone(),
+            path: rel_path,
+            sha256,
+            bytes,
+        });
+        *text = format!("{ASSET}{id}");
+        Ok(())
+    })?;
+    Ok(assets)
+}
+
+fn format_v2_document(
+    params: &[PresetParam],
+    kernels: &[PresetKernel],
+    assets: &[PresetAsset],
+    body_without_header: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str(PRESET_V2_HEADER);
+    out.push('\n');
+    for param in params {
+        out.push_str(&format!("param {}: {}", param.name, param.ty.kind_name()));
+        match &param.ty {
+            PresetParamType::Text => {
+                out.push_str(&format!(" default=\"{}\"", escape_kerf_str(&param.default)));
+            }
+            PresetParamType::Color => {
+                out.push_str(&format!(" default={}", param.default));
+            }
+            PresetParamType::Number { min, max } => {
+                out.push_str(&format!(" default={}", param.default));
+                if let Some(lo) = min {
+                    out.push_str(&format!(" min={lo}"));
+                }
+                if let Some(hi) = max {
+                    out.push_str(&format!(" max={hi}"));
+                }
+            }
+            PresetParamType::Enum { options } => {
+                out.push_str(&format!(
+                    " default={} options={{{}}}",
+                    param.default,
+                    options.join(",")
+                ));
+            }
+        }
+        out.push('\n');
+    }
+    for kernel in kernels {
+        out.push_str(&format!(
+            "kernel {} kind={}",
+            kernel.name,
+            kernel.kind.as_str()
+        ));
+        if let Some(op) = &kernel.op {
+            out.push_str(&format!(" op={op}"));
+        }
+        out.push_str(&format!(" code=\"{}\"\n", escape_kerf_str(&kernel.code)));
+    }
+    for asset in assets {
+        out.push_str(&format!(
+            "asset {} path=\"{}\" sha256=\"{}\" encoding=base64\n",
+            asset.id,
+            escape_kerf_str(&asset.path),
+            asset.sha256
+        ));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&asset.bytes);
+        for chunk in encoded.as_bytes().chunks(76) {
+            let s = std::str::from_utf8(chunk).expect("base64 is ASCII");
+            out.push_str(&format!("  \"{s}\"\n"));
+        }
+    }
+    out.push('\n');
+    out.push_str(body_without_header);
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+fn sanitize_asset_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_start_matches('.')
+        .to_owned()
+}
+
+fn is_param_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn is_kernel_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+fn is_asset_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn split_kv_tokens(input: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut brace_depth = 0usize;
+    for c in input.chars() {
+        if in_quotes {
+            cur.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_quotes = true;
+            cur.push(c);
+        } else if c == '{' {
+            brace_depth += 1;
+            cur.push(c);
+        } else if c == '}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            cur.push(c);
+        } else if c.is_whitespace() && brace_depth == 0 {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if in_quotes {
+        return Err("unterminated quoted string in preset v2 header".into());
+    }
+    if brace_depth > 0 {
+        return Err("unclosed `{...}` in preset v2 header".into());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
+fn parse_quoted_str(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+    unescape_kerf_str(inner).ok()
+}
+
+fn unquote_if_quoted(s: &str) -> Result<String, String> {
+    if let Some(inner) = s.strip_prefix('"') {
+        let inner = inner
+            .strip_suffix('"')
+            .ok_or_else(|| format!("unterminated string `{s}`"))?;
+        unescape_kerf_str(inner)
+    } else {
+        Ok(s.to_owned())
+    }
+}
+
+fn parse_brace_list(s: &str) -> Result<Vec<String>, String> {
+    let inner = s
+        .strip_prefix('{')
+        .and_then(|v| v.strip_suffix('}'))
+        .ok_or_else(|| format!("expected `{{a,b,...}}`, got `{s}`"))?;
+    let mut out = Vec::new();
+    for item in inner.split(',') {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() {
+            out.push(unquote_if_quoted(trimmed)?);
+        }
+    }
+    Ok(out)
+}
+
+fn escape_kerf_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_kerf_str(s: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    return Err(format!("invalid escape `\\{other}` in preset string"));
+                }
+                None => return Err("trailing backslash in preset string".into()),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }

@@ -40,6 +40,27 @@ impl KerfMcpRouter {
 
     /// Run the edit `input` asks for; `alone` where it was given no other argument.
     pub(super) fn run_edit(&self, input: EditInput, alone: bool) -> Result<Value, McpError> {
+        self.run_edit_inner(input, alone, None)
+    }
+
+    /// Run an edit whose `(revision, before, after)` were already lowered and verified by
+    /// `tx_stage`, avoiding redundant `kerfd` IPC round-trips and duplicate script replay.
+    pub(super) fn run_edit_preloaded(
+        &self,
+        input: EditInput,
+        revision: u64,
+        before: Project,
+        after: Project,
+    ) -> Result<Value, McpError> {
+        self.run_edit_inner(input, false, Some((revision, before, after)))
+    }
+
+    fn run_edit_inner(
+        &self,
+        input: EditInput,
+        alone: bool,
+        preloaded: Option<(u64, Project, Project)>,
+    ) -> Result<Value, McpError> {
         if let Some(id) = &input.forward {
             if !alone {
                 return Err(McpError::new(
@@ -65,54 +86,90 @@ impl KerfMcpRouter {
             self.own_proposal(id, "revising")?;
         }
         let prior = self.replaced_proposal(&input, replaced)?;
-        // `extend` runs the script on what the proposal makes; `revise` on
-        // the project.
-        let (revision, before) = self.project_at(input.extend.as_deref())?;
-        if let Some(expected) = input.base_revision
-            && expected != revision
-        {
-            return Err(super::revision_conflict(expected, revision));
-        }
-        // A preset's clips, markers and transitions are given ids of the
-        // project's own: the answer says which, by the ids its pattern has.
-        let mut preset_ids = None;
-        let source_script = match &input.preset {
-            Some(file) => {
-                let (script, ids) = self.preset_script(
-                    &before,
-                    file,
-                    input.sequence.as_deref(),
-                    &input.bindings,
-                    &input.texts,
-                )?;
-                preset_ids = Some(ids);
-                script
-            }
-            None => input.script.clone().unwrap_or_default(),
-        };
-        // A recipe carried into the document: the lines that write its steps under its
-        // media come first, so that the script's own lines can change them.
-        let carried = self.carried(&before, &input)?;
-        let source_script = with_carried(&carried, source_script);
         let catalog = self.catalog();
         let facts = CachedFacts::new(&self.dir);
-        let mut applied =
-            apply_script_with(&before, &catalog, &facts, &source_script).map_err(refused)?;
-        // A take gone back to changes steps: by lines of the script itself, after its own.
-        // No file says how a media is made, and undo takes them back with the rest of the
-        // edit. They are read from the steps as the script left them, so that a word it set
-        // on the same step stays.
-        let steps = self.shot_changes(&applied.project, &input)?;
-        let mut source_script = source_script;
-        if !steps.is_empty() {
-            source_script = with_shot_lines(&steps, &source_script);
-            applied =
+        let mut preset_ids = None;
+        let (
+            revision,
+            before,
+            source_script,
+            applied_project,
+            applied_snapped,
+            carried,
+            preset_files,
+        ) = if let Some((revision, before, after)) = preloaded {
+            (
+                revision,
+                before,
+                input.script.clone().unwrap_or_default(),
+                after,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            // `extend` runs the script on what the proposal makes; `revise` on
+            // the project.
+            let (revision, before) = self.project_at(input.extend.as_deref())?;
+            if let Some(expected) = input.base_revision
+                && expected != revision
+            {
+                return Err(super::revision_conflict(expected, revision));
+            }
+            let mut preset_files = Vec::new();
+            // A preset's clips, markers and transitions are given ids of the
+            // project's own: the answer says which, by the ids its pattern has.
+            let source_script = match &input.preset {
+                Some(file) => {
+                    let (script, ids, staged_assets) = self.preset_script(
+                        &before,
+                        file,
+                        input.sequence.as_deref(),
+                        &input.bindings,
+                        &input.texts,
+                        &input.params,
+                    )?;
+                    preset_ids = Some(ids);
+                    preset_files = staged_assets;
+                    script
+                }
+                None => input.script.clone().unwrap_or_default(),
+            };
+            // A recipe carried into the document: the lines that write its steps under its
+            // media come first, so that the script's own lines can change them.
+            let carried = self.carried(&before, &input)?;
+            let source_script = with_carried(&carried, source_script);
+            let mut applied =
                 apply_script_with(&before, &catalog, &facts, &source_script).map_err(refused)?;
-        }
+            // A take gone back to changes steps: by lines of the script itself, after its own.
+            // No file says how a media is made, and undo takes them back with the rest of the
+            // edit. They are read from the steps as the script left them, so that a word it set
+            // on the same step stays.
+            let steps = self.shot_changes(&applied.project, &input)?;
+            let mut source_script = source_script;
+            if !steps.is_empty() {
+                source_script = with_shot_lines(&steps, &source_script);
+                applied = apply_script_with(&before, &catalog, &facts, &source_script)
+                    .map_err(refused)?;
+            }
+            (
+                revision,
+                before,
+                source_script,
+                applied.project,
+                applied.snapped,
+                carried,
+                preset_files,
+            )
+        };
         // Who and what the edit's steps show that the project has not said yet is added to its
         // cast file, which asks for no shot again; one it has is the person's to change. The
         // file is written with the proposal, when it is accepted, and undo takes it back.
         let mut files = input.files.clone();
+        for asset_file in preset_files {
+            files.retain(|file| file.path != asset_file.path);
+            files.push(asset_file);
+        }
         let cast_added = if input.cast.is_empty() {
             Vec::new()
         } else {
@@ -123,8 +180,10 @@ impl KerfMcpRouter {
             added
         };
         if files.is_empty()
-            && print_document(&applied.project, &catalog, PrintOptions::default())
-                == print_document(&before, &catalog, PrintOptions::default())
+            && (kerf_model::ProjectMerkle::compute(&applied_project).root
+                == kerf_model::ProjectMerkle::compute(&before).root
+                || print_document(&applied_project, &catalog, PrintOptions::default())
+                    == print_document(&before, &catalog, PrintOptions::default()))
         {
             return Err(McpError::new(
                 McpCode::NoChange,
@@ -142,7 +201,7 @@ impl KerfMcpRouter {
             Some((operations, source, _)) => self.extended(
                 (operations.as_str(), source.as_str()),
                 &facts,
-                &applied.project,
+                &applied_project,
                 &source_script,
             )?,
             None => (source_script, None),
@@ -161,11 +220,11 @@ impl KerfMcpRouter {
         // The runtime lists the proposal it staged first.
         let staged = first_pending(&snapshot)?;
         let proposal_id = staged.proposal_id.clone();
-        let carried_said = self.takes_carried(&before, &applied.project, &carried)?;
-        let mut result = self.staged(staged, revision, &before, &applied.project)?;
+        let carried_said = self.takes_carried(&before, &applied_project, &carried)?;
+        let mut result = self.staged(staged, revision, &before, &applied_project)?;
         // Where `snap=` put each edge it moved, which the diff shows only as where it is.
-        if !applied.snapped.is_empty() {
-            result["snapped"] = json!(applied.snapped);
+        if !applied_snapped.is_empty() {
+            result["snapped"] = json!(applied_snapped);
         }
         if !carried_said.is_empty() {
             result["carried"] = json!(carried_said);
@@ -180,7 +239,7 @@ impl KerfMcpRouter {
         // in one call, where an edit and then a look took two.
         if !input.scopes.is_empty() {
             result["scopes"] =
-                self.scopes_after(&before, &applied.project, revision, &input.scopes);
+                self.scopes_after(&before, &applied_project, revision, &input.scopes);
         }
         if let Some(ids) = preset_ids {
             result["ids"] = json!(ids);
@@ -193,7 +252,7 @@ impl KerfMcpRouter {
         // names is mended here, not after someone has tried to run it. A making is asked of
         // the project, so while this waits for review it says that the proposal comes first.
         let waiting = result["status"] == kerf_providers::status::AWAITING_REVIEW;
-        let to_make = self.to_make(&applied.project, waiting);
+        let to_make = self.to_make(&applied_project, waiting);
         if !to_make.is_empty() {
             result["toMake"] = json!(to_make);
         }
@@ -497,8 +556,17 @@ impl KerfMcpRouter {
         after: &Project,
     ) -> Result<Value, McpError> {
         let catalog = self.catalog();
-        let (_, after_document) = self.runtime.proposal_documents(&staged.proposal_id)?;
-        let after_program = parse(&after_document, &catalog)?;
+        // When a proposal attaches CAS files, `proposal_documents` resolves those paths into
+        // `.kerf/cas/<sha256>` so preview & QC read the staged blobs. When no files are attached,
+        // `after` is already exact — skip the redundant IPC round-trip and full document re-parse.
+        let after_program = if staged.files.is_empty() {
+            let mut program = after.clone();
+            kerf_runtime::resolve_media_paths_with_catalog(&mut program, &catalog, &self.dir);
+            program
+        } else {
+            let (_, after_document) = self.runtime.proposal_documents(&staged.proposal_id)?;
+            parse(&after_document, &catalog)?
+        };
         let mut before_program = before.clone();
         kerf_runtime::resolve_media_paths_with_catalog(&mut before_program, &catalog, &self.dir);
         let check = kerf_qc::qc::check_with_catalog(&after_program, &catalog, &self.dir).to_json();

@@ -856,7 +856,8 @@ pub fn renderable_with_catalog(
     catalog: &kerf_model::Catalog,
     sequence: Option<&str>,
 ) -> Result<()> {
-    let plan = plan_to_draw(project, Arc::new(catalog.clone()), sequence)?;
+    let plan = CompiledWorldsheet::compile_cached(project, catalog, sequence)
+        .map_err(|error| ComposeError::Invalid(error.to_string()))?;
     plan.drawable()?;
     // The sound is judged by what mixes it.
     plan.sound().map_err(|error| unmixable(error.clone()))?;

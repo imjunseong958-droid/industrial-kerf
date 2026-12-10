@@ -837,6 +837,9 @@ pub(super) struct EditInput {
     /// Replacement text per template clip id for `preset`.
     #[serde(default)]
     pub(super) texts: BTreeMap<String, String>,
+    /// Named parameter overrides `{name: value}` for `.kerfpreset` v2 (`param <name>: ...`).
+    #[serde(default)]
+    pub(super) params: BTreeMap<String, String>,
     /// Pending proposal id (newest version) to append lines onto.
     pub(super) extend: Option<String>,
     /// Pending proposal id to replace from the base project.

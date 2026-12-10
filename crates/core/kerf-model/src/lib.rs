@@ -13,6 +13,7 @@ pub mod handles;
 pub mod id;
 pub mod kernel_stdlib;
 pub mod making;
+pub mod merkle;
 pub mod model;
 pub mod ops;
 mod path;
@@ -34,6 +35,10 @@ pub use features::parse_features;
 pub use id::{Id, IdGen, InvalidId};
 pub use kerf_color::ColorSpace;
 pub use making::Pass;
+pub use merkle::{
+    catalog_digest, file_stamps_digest, referenced_files, MerkleHash, ProjectMerkle,
+    SequenceMerkle, TrackMerkle,
+};
 pub use model::{
     track_role, Align, AudioInfo, Bus, Clip, ClipAt, Content, Effect, Marker, MarkerColor, Mask,
     MaskMode, MaskShape, Media, OutlineKey, Params, Project, Retime, Sequence, Synced, Track,

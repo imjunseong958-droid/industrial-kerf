@@ -611,9 +611,10 @@ pub fn drawer_settled_with_catalog(
     catalog: &Catalog,
     sequence: Option<&str>,
 ) -> Result<Compositor> {
-    Ok(Compositor::new(
-        project,
-        catalog,
+    let plan = kerf_compose::CompiledWorldsheet::compile_cached(project, catalog, sequence)
+        .map_err(|error| kerf_compose::ComposeError::Invalid(error.to_string()))?;
+    Ok(Compositor::from_worldsheet(
+        &plan,
         &ComposeOptions {
             sequence: sequence.map(str::to_owned),
             captions: true,
@@ -641,9 +642,10 @@ pub fn drawer_with_catalog(
     catalog: &Catalog,
     sequence: Option<&str>,
 ) -> Result<Compositor> {
-    Ok(Compositor::new(
-        project,
-        catalog,
+    let plan = kerf_compose::CompiledWorldsheet::compile_cached(project, catalog, sequence)
+        .map_err(|error| kerf_compose::ComposeError::Invalid(error.to_string()))?;
+    Ok(Compositor::from_worldsheet(
+        &plan,
         &ComposeOptions {
             sequence: sequence.map(str::to_owned),
             captions: true,

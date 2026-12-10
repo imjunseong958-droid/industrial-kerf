@@ -3879,9 +3879,11 @@ dependencies = [
 name = "kerf-lang"
 version = "0.1.8"
 dependencies = [
+ "base64",
  "kerf-model",
  "proptest",
  "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -3962,6 +3964,7 @@ dependencies = [
  "kerf-color",
  "kerf-geom",
  "proptest",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -4229,6 +4232,7 @@ version = "0.1.8"
 dependencies = [
  "base64",
  "hex",
+ "image",
  "kerf-color",
  "kerf-compose",
  "kerf-engine",

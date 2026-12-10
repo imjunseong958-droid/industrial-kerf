@@ -16,9 +16,14 @@
 
 use crate::draw::Planned;
 use crate::ComposeError;
+use kerf_model::merkle::{catalog_digest, file_stamps_digest, MerkleHash, ProjectMerkle};
 use kerf_model::program::{program_sequence, ProgramError};
 use kerf_model::{Catalog, Project, Rate, Sequence, Time};
-use std::sync::{Arc, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Maximum cached compiled worldsheets retained in process memory.
+const WORLDSHEET_CACHE_CAP: usize = 32;
 
 /// A program's sound as the mixer plans it, with what it leaves out; or why it cannot plan it.
 type Heard = Result<(kerf_audio::Program, Vec<kerf_audio::PlanError>), kerf_audio::PlanError>;
@@ -55,6 +60,55 @@ impl CompiledWorldsheet {
             Arc::new(catalog.clone()),
             sequence,
         )
+    }
+
+    /// Process-wide Merkle-keyed LRU version of [`Self::compile`]. Repeated checks, proxy setups,
+    /// and preview renders against the same `(sequence Merkle root, catalog digest, file stamps)`
+    /// share the compiled sound and picture plans in O(1).
+    pub fn compile_cached(
+        project: &Project,
+        catalog: &Catalog,
+        sequence: Option<&str>,
+    ) -> Result<Arc<Self>, ProgramError> {
+        let top = program_sequence(project, sequence)?;
+        let merkle = ProjectMerkle::compute(project);
+        let seq_hash = merkle
+            .sequence(top.id.as_str())
+            .map_or(merkle.root, |s| s.root);
+        let key: (MerkleHash, MerkleHash, MerkleHash) = (
+            seq_hash,
+            catalog_digest(catalog),
+            file_stamps_digest(project, catalog),
+        );
+
+        type CacheKey = (MerkleHash, MerkleHash, MerkleHash);
+        type CacheEntry = (CacheKey, Arc<CompiledWorldsheet>);
+        static CACHE: OnceLock<Mutex<VecDeque<CacheEntry>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(WORLDSHEET_CACHE_CAP)));
+        {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key)
+                && let Some(entry) = guard.remove(pos)
+            {
+                let hit = Arc::clone(&entry.1);
+                guard.push_back(entry);
+                return Ok(hit);
+            }
+        }
+        let compiled = Arc::new(Self::compile(project, catalog, Some(top.id.as_str()))?);
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            guard.remove(pos);
+        }
+        if guard.len() >= WORLDSHEET_CACHE_CAP {
+            guard.pop_front();
+        }
+        guard.push_back((key, Arc::clone(&compiled)));
+        Ok(compiled)
     }
 
     /// [`Self::compile`] of a document and catalog already shared, which it keeps as they are.

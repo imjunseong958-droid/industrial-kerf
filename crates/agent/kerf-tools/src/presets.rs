@@ -14,11 +14,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const MAX_PRESET_BYTES: u64 = 1024 * 1024;
+const MAX_PRESET_BYTES: u64 = 32 * 1024 * 1024;
 /// Where a project's presets live, the shared library first: `presets/`
 /// (which travels with the repository), then `.kerf/presets` and the
 /// project folder itself.
 pub const PRESET_FOLDERS: [&str; 3] = ["presets", ".kerf/presets", ""];
+
+type PresetScriptOutput = (
+    String,
+    BTreeMap<String, String>,
+    Vec<kerf_runtime::FileChange>,
+);
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +71,7 @@ impl KerfMcpRouter {
             .read_to_string(&mut document)
             .map_err(io_error)?;
         if document.len() as u64 > MAX_PRESET_BYTES {
-            return Err(invalid("preset exceeds 1 MiB"));
+            return Err(invalid("preset exceeds 32 MiB"));
         }
         let catalog = self.catalog();
         let preset = preset::parse(&document, &catalog).map_err(invalid)?;
@@ -105,7 +111,8 @@ impl KerfMcpRouter {
 
     /// The pattern, its text slots, each media slot with the clips that use
     /// it, the made media whose steps read it, and the project's imported
-    /// media that can fill it, and the media the preset makes (`made`).
+    /// media that can fill it, and the media the preset makes (`made`),
+    /// plus v2 `params`, `kernels`, and embedded CAS `assets`.
     pub(super) fn inspect_preset(
         &self,
         project: &Project,
@@ -136,14 +143,58 @@ impl KerfMcpRouter {
                     .collect(),
             })
             .collect();
+        let params = preset
+            .params
+            .iter()
+            .map(|p| {
+                let (min, max, options) = match &p.ty {
+                    preset::PresetParamType::Number { min, max } => (*min, *max, Vec::new()),
+                    preset::PresetParamType::Enum { options } => (None, None, options.clone()),
+                    preset::PresetParamType::Text | preset::PresetParamType::Color => {
+                        (None, None, Vec::new())
+                    }
+                };
+                InspectedParam {
+                    name: p.name.clone(),
+                    kind: p.ty.kind_name().to_owned(),
+                    default: p.default.clone(),
+                    min,
+                    max,
+                    options,
+                }
+            })
+            .collect();
+        let kernels = preset
+            .kernels
+            .iter()
+            .map(|k| InspectedKernel {
+                name: k.name.clone(),
+                kind: k.kind.as_str().to_owned(),
+                op: k.op.clone(),
+            })
+            .collect();
+        let assets = preset
+            .assets
+            .iter()
+            .map(|a| InspectedAsset {
+                id: a.id.clone(),
+                path: a.path.clone(),
+                sha256: a.sha256.clone(),
+                bytes: a.bytes.len(),
+            })
+            .collect();
         Ok(PresetInspection {
             preset: file.to_owned(),
+            version: preset.version,
             name: pattern.name.clone(),
             document,
             sequence: pattern.sequences[0].id.as_str().to_owned(),
             slots,
             made: made_media(pattern),
             text_slots: preset::text_slots(pattern),
+            params,
+            kernels,
+            assets,
         })
     }
 
@@ -161,11 +212,22 @@ impl KerfMcpRouter {
         .ok_or_else(|| invalid("no sequence to save"))?;
         let name = name.unwrap_or(&sequence.name);
         let catalog = self.catalog();
-        let document = preset::export(project, &catalog, &sequence.id, name).map_err(invalid)?;
+        let document = preset::export_v2(
+            project,
+            &catalog,
+            &sequence.id,
+            name,
+            &preset::ExportV2Options {
+                params: &[],
+                kernels: &[],
+                project_dir: Some(&self.dir),
+            },
+        )
+        .map_err(invalid)?;
         // Verify the exported document before writing; an empty sequence is not a preset.
         let preset = preset::parse(&document, &catalog).map_err(invalid)?;
         if document.len() as u64 > MAX_PRESET_BYTES {
-            return Err(invalid("preset exceeds 1 MiB"));
+            return Err(invalid("preset exceeds 32 MiB"));
         }
         let path = self.preset_path(file)?;
         let parent = path
@@ -190,13 +252,22 @@ impl KerfMcpRouter {
             let _ = fs::remove_file(&path);
             return Err(io_error(error));
         }
-        Ok(json!({"status": "saved", "preset": file, "name": name,
+        Ok(json!({
+            "status": "saved",
+            "preset": file,
+            "version": preset.version,
+            "name": name,
             "slots": preset::slots(&preset.pattern).count(),
-            "made": preset::made(&preset.pattern).count()}))
+            "made": preset::made(&preset.pattern).count(),
+            "params": preset.params.len(),
+            "kernels": preset.kernels.len(),
+            "assets": preset.assets.len(),
+        }))
     }
 
-    /// The script that applies a preset, and the id each thing of its
-    /// pattern is given in the project, by the id the pattern has for it.
+    /// The script that applies a preset, the id each thing of its pattern is
+    /// given in the project, and any bundled binary assets staged into CAS as
+    /// atomic [`kerf_runtime::FileChange`] entries.
     pub(super) fn preset_script(
         &self,
         project: &Project,
@@ -204,7 +275,8 @@ impl KerfMcpRouter {
         sequence: Option<&str>,
         inputs: &BTreeMap<String, BindingInput>,
         texts: &BTreeMap<String, String>,
-    ) -> Result<(String, BTreeMap<String, String>), McpError> {
+        params: &BTreeMap<String, String>,
+    ) -> Result<PresetScriptOutput, McpError> {
         let (document, preset) = self.read_preset(file)?;
         let pattern = &preset.pattern;
         let mut bindings = BTreeMap::new();
@@ -293,11 +365,21 @@ impl KerfMcpRouter {
         }
         .ok_or_else(|| invalid("no target sequence"))?;
         let catalog = self.catalog();
-        let (script, ids) = preset::instantiate_with_ids(
-            project, &catalog, &document, &target.id, &bindings, texts,
+        let instantiated = preset::instantiate_v2(
+            project, &catalog, &document, &target.id, &bindings, texts, params,
         )
         .map_err(invalid)?;
-        Ok((script, ids))
+        let mut staged_files = Vec::with_capacity(instantiated.assets.len());
+        for asset in instantiated.assets {
+            let sha256 = kerf_runtime::cas::put(&self.dir, &asset.bytes)
+                .map_err(|error| io_error(std::io::Error::other(error.message)))?;
+            staged_files.push(kerf_runtime::FileChange {
+                path: asset.path,
+                sha256: Some(sha256),
+                ..kerf_runtime::FileChange::default()
+            });
+        }
+        Ok((instantiated.script, instantiated.ids, staged_files))
     }
 }
 
@@ -352,20 +434,67 @@ fn slot_clips(pattern: &Project, slot: &Id) -> Vec<SlotClip> {
     clips
 }
 
+fn default_preset_version() -> u32 {
+    1
+}
+
 /// What a preset file holds, as `look` at a `preset` says it: the file as
 /// asked, the pattern's name, the document itself and the id of its first
-/// sequence; its media slots, the media it makes from steps (`made`), and its
-/// text slots (each clip's text, by clip id).
+/// sequence; its media slots, the media it makes from steps (`made`), its
+/// text slots (each clip's text, by clip id), and v2 `params`, `kernels`, and `assets`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PresetInspection {
     pub preset: String,
+    #[serde(default = "default_preset_version")]
+    pub version: u32,
     pub name: String,
     pub document: String,
     pub sequence: String,
     pub slots: Vec<InspectedSlot>,
     pub made: Vec<InspectedMade>,
     pub text_slots: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<InspectedParam>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kernels: Vec<InspectedKernel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<InspectedAsset>,
+}
+
+/// A declared `.kerfpreset` v2 parameter (`param <name>: text|color|number|enum`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct InspectedParam {
+    pub name: String,
+    pub kind: String,
+    pub default: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+}
+
+/// A named reusable kernel bundled inside a `.kerfpreset` v2 file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct InspectedKernel {
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+}
+
+/// A binary asset (`.glb`, `.cube`, etc.) bundled inside a `.kerfpreset` v2 file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct InspectedAsset {
+    pub id: String,
+    pub path: String,
+    pub sha256: String,
+    pub bytes: usize,
 }
 
 /// A media slot of a preset: which streams it needs and how long (as a

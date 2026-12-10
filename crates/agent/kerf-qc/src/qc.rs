@@ -437,10 +437,35 @@ pub fn check(project: &Project, dir: &Path) -> CheckReport {
 }
 
 /// [`check`] using an explicit project-scoped `catalog`.
+///
+/// Backed by a Merkle-DAG cache keyed by `(project Merkle root, catalog digest, media existence,
+/// brand/derived file stamps)` so repeated checks on identical project states return in O(1), and
+/// untouched sequences skip redundant `renderable_with_catalog` compiles.
 pub fn check_with_catalog(project: &Project, catalog: &Catalog, dir: &Path) -> CheckReport {
+    let merkle = kerf_model::ProjectMerkle::compute(project);
+    let cat_hash = kerf_model::catalog_digest(catalog);
+    let files_stamp = kerf_model::file_stamps_digest(project, catalog);
+    let used: Vec<&Media> = used_media(project).collect();
+    let mut media_presence: Vec<(String, bool)> = Vec::with_capacity(used.len());
+    for media in &used {
+        media_presence.push((media.path.clone(), Path::new(&media.path).is_file()));
+    }
+    let cache_key = QcCacheKey {
+        project_root: merkle.root,
+        catalog_hash: cat_hash,
+        files_stamp,
+        dir: dir.to_path_buf(),
+        media_presence: media_presence.clone(),
+        brand_stamp: path_stamp(&dir.join("brand.kerfbrand")),
+        derived_stamp: derived_dir_stamp(&dir.join(".kerf/cache/derived")),
+    };
+    if let Some(hit) = qc_cache_get(&cache_key) {
+        return hit;
+    }
+
     let mut findings = Vec::new();
-    for media in used_media(project) {
-        if !Path::new(&media.path).is_file() {
+    for (media, (_, exists)) in used.iter().zip(&media_presence) {
+        if !*exists {
             findings.push(Finding::new(
                 Severity::Error,
                 "missing_media",
@@ -545,13 +570,17 @@ pub fn check_with_catalog(project: &Project, catalog: &Catalog, dir: &Path) -> C
         if kernel_error_sequences.contains(id) {
             continue;
         }
-        if let Err(error) = kerf_engine::render::renderable_with_catalog(project, catalog, Some(id))
-        {
+        let seq_hash = merkle.sequence(id).map_or(merkle.root, |s| s.root);
+        let render_check = renderable_cached(seq_hash, cat_hash, files_stamp, || {
+            kerf_engine::render::renderable_with_catalog(project, catalog, Some(id))
+                .map_err(|error| (error.entity().map(str::to_owned), error.to_string()))
+        });
+        if let Err((entity, message)) = render_check {
             let mut finding = Finding::new(
                 Severity::Error,
                 "unrenderable",
-                Some(error.entity().unwrap_or(id)),
-                error.to_string(),
+                Some(entity.as_deref().unwrap_or(id)),
+                message,
             );
             finding.sequence = Some(id.to_owned());
             findings.push(finding);
@@ -574,7 +603,133 @@ pub fn check_with_catalog(project: &Project, catalog: &Catalog, dir: &Path) -> C
     for finding in &mut findings {
         place(project, finding);
     }
-    CheckReport::new(findings, ROWS)
+    let report = CheckReport::new(findings, ROWS);
+    qc_cache_put(cache_key, report.clone());
+    report
+}
+
+type PathStamp = Option<(u64, u128)>;
+
+fn path_stamp(path: &Path) -> PathStamp {
+    std::fs::metadata(path).ok().map(|meta| {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        (meta.len(), mtime)
+    })
+}
+
+/// Stamp `.kerf/cache/derived` including each 1-level child entry (`<kind>-<hash>/`) and its
+/// `manifest.json` so updating an existing derivative's manifest invalidates [`QcCacheKey`].
+fn derived_dir_stamp(root: &Path) -> Option<Vec<(String, PathStamp, PathStamp)>> {
+    let entries = std::fs::read_dir(root).ok()?;
+    let mut children = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let dir_stamp = path_stamp(&path);
+        let manifest_stamp = path_stamp(&path.join("manifest.json"));
+        children.push((name, dir_stamp, manifest_stamp));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(children)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct QcCacheKey {
+    project_root: kerf_model::MerkleHash,
+    catalog_hash: kerf_model::MerkleHash,
+    files_stamp: kerf_model::MerkleHash,
+    dir: std::path::PathBuf,
+    media_presence: Vec<(String, bool)>,
+    brand_stamp: PathStamp,
+    derived_stamp: Option<Vec<(String, PathStamp, PathStamp)>>,
+}
+
+const QC_CACHE_CAP: usize = 32;
+const RENDERABLE_CACHE_CAP: usize = 64;
+
+fn qc_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<(QcCacheKey, CheckReport)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(QcCacheKey, CheckReport)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(QC_CACHE_CAP))
+    })
+}
+
+fn qc_cache_get(key: &QcCacheKey) -> Option<CheckReport> {
+    let mut guard = qc_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pos = guard.iter().position(|(k, _)| k == key)?;
+    let entry = guard.remove(pos)?;
+    let hit = entry.1.clone();
+    guard.push_back(entry);
+    Some(hit)
+}
+
+fn qc_cache_put(key: QcCacheKey, report: CheckReport) {
+    let mut guard = qc_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+        guard.remove(pos);
+    }
+    if guard.len() >= QC_CACHE_CAP {
+        guard.pop_front();
+    }
+    guard.push_back((key, report));
+}
+
+type RenderableResult = Result<(), (Option<String>, String)>;
+
+fn renderable_cached(
+    seq_hash: kerf_model::MerkleHash,
+    catalog_hash: kerf_model::MerkleHash,
+    files_stamp: kerf_model::MerkleHash,
+    compute: impl FnOnce() -> RenderableResult,
+) -> RenderableResult {
+    type Key = (
+        kerf_model::MerkleHash,
+        kerf_model::MerkleHash,
+        kerf_model::MerkleHash,
+    );
+    type Entry = (Key, RenderableResult);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<Entry>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+            RENDERABLE_CACHE_CAP,
+        ))
+    });
+    let key = (seq_hash, catalog_hash, files_stamp);
+    {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key)
+            && let Some(entry) = guard.remove(pos)
+        {
+            let hit = entry.1.clone();
+            guard.push_back(entry);
+            return hit;
+        }
+    }
+    let result = compute();
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+        guard.remove(pos);
+    }
+    if guard.len() >= RENDERABLE_CACHE_CAP {
+        guard.pop_front();
+    }
+    guard.push_back((key, result.clone()));
+    result
 }
 
 /// Put a finding about a clip where the clip is, when nothing placed it.

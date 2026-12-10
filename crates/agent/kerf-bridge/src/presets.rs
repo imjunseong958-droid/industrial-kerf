@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const MAX_PRESET_BYTES: u64 = 1024 * 1024;
+const MAX_PRESET_BYTES: u64 = 32 * 1024 * 1024;
 /// The most presets a library lists.
 const MAX_LISTED: usize = 200;
 const EXTENSION: &str = "kerfpreset";
@@ -59,7 +59,7 @@ pub(crate) fn read_with_catalog(
         })
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     if document.len() as u64 > MAX_PRESET_BYTES {
-        return Err("preset exceeds 1 MiB".into());
+        return Err("preset exceeds 32 MiB".into());
     }
     let preset = preset::parse(&document, catalog)?;
     Ok((document, preset))

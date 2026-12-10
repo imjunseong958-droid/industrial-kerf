@@ -61,6 +61,7 @@ fn preset_request(action: &PresetAction) -> Result<(&'static str, Value)> {
             file,
             bindings,
             texts,
+            params,
             beats,
             sequence,
         } => {
@@ -98,9 +99,25 @@ fn preset_request(action: &PresetAction) -> Result<(&'static str, Value)> {
                     bail!("duplicate text for `{clip}`");
                 }
             }
+            let mut param_overrides = serde_json::Map::new();
+            for param in params {
+                let (name, value) = param.split_once('=').context("--param needs NAME=VALUE")?;
+                if name.is_empty() {
+                    bail!("empty param name");
+                }
+                if param_overrides.insert(name.into(), json!(value)).is_some() {
+                    bail!("duplicate param `{name}`");
+                }
+            }
             (
                 "edit",
-                json!({"preset": file, "bindings": media, "texts": overrides, "sequence": sequence}),
+                json!({
+                    "preset": file,
+                    "bindings": media,
+                    "texts": overrides,
+                    "params": param_overrides,
+                    "sequence": sequence,
+                }),
             )
         }
     })

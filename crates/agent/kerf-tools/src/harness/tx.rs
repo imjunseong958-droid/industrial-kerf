@@ -599,7 +599,7 @@ impl JsonSchema for TxOp {
     }
 }
 
-/// Apply a `.kerfpreset` (`observe` `catalog` `preset` first): slots bound in `bindings` (`{slot: {media, from}}`), text in `texts`; `sequence` to replace (default: new). Ids given: `detail.ids`.
+/// Apply a `.kerfpreset` (`observe` `catalog` `preset` first): slots bound in `bindings` (`{slot: {media, from}}`), text in `texts`, v2 params in `params`; `sequence` to replace (default: new). Ids given: `detail.ids`.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ApplyPreset {
@@ -609,6 +609,8 @@ pub(crate) struct ApplyPreset {
     pub(crate) bindings: BTreeMap<String, crate::presets::BindingInput>,
     #[serde(default)]
     pub(crate) texts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(crate) params: BTreeMap<String, String>,
 }
 
 /// Set a generated media's steps back to those a kept take (from 1) was made from.
@@ -891,7 +893,8 @@ impl KerfMcpRouter {
             base_revision: Some(envelope.base_revision),
             ..EditInput::default()
         };
-        let mut answer = self.run_edit(input, false)?;
+        let mut answer =
+            self.run_edit_preloaded(input, revision, before.clone(), lowered.after.clone())?;
         if let Some(object) = answer.as_object_mut() {
             object.extend(lowered.said);
             // What `apply` left waiting, it says why.
@@ -966,6 +969,22 @@ impl KerfMcpRouter {
                     }
                     _ => files.push(file),
                 },
+                One::OpsAndFiles(lowered, added_files) => {
+                    state = kerf_model::apply(&state, &catalog, &lowered)
+                        .map_err(|rejected| {
+                            McpError::new(
+                                McpCode::ScriptRefused,
+                                super::diagnostics(&rejected.diagnostics),
+                            )
+                        })
+                        .map_err(named)?
+                        .0;
+                    model_ops.extend(lowered);
+                    for file in added_files {
+                        files.retain(|had| had.path != file.path);
+                        files.push(file);
+                    }
+                }
             }
         }
         cas::check_changes(&self.dir, &files)
@@ -974,13 +993,17 @@ impl KerfMcpRouter {
         // The script is what is kept: it has to make what the ops made.
         let replayed = apply_script_with(before, &catalog, &facts, &script)
             .map_err(|errors| McpError::new(McpCode::ScriptRefused, super::diagnostics(&errors)))?;
-        let printed =
-            |project: &Project| print_document(project, &catalog, PrintOptions::default());
-        if printed(&replayed.project) != printed(&state) {
-            return Err(McpError::new(
-                McpCode::ScriptRefused,
-                "the ops, written as one script, make something else than they make one by one; split the transaction",
-            ));
+        if kerf_model::ProjectMerkle::compute(&replayed.project).root
+            != kerf_model::ProjectMerkle::compute(&state).root
+        {
+            let printed =
+                |project: &Project| print_document(project, &catalog, PrintOptions::default());
+            if printed(&replayed.project) != printed(&state) {
+                return Err(McpError::new(
+                    McpCode::ScriptRefused,
+                    "the ops, written as one script, make something else than they make one by one; split the transaction",
+                ));
+            }
         }
         if !snapped.is_empty() {
             said.insert("snapped".into(), json!(snapped));
@@ -1279,18 +1302,32 @@ impl KerfMcpRouter {
                 edits(vec![set(&bind.clip, props)])
             }
             TxOp::ApplyPreset(apply) => {
-                let (script, ids) = self.preset_script(
+                let (script, ids, asset_files) = self.preset_script(
                     state,
                     &apply.preset,
                     apply.sequence.as_deref(),
                     &apply.bindings,
                     &apply.texts,
+                    &apply.params,
                 )?;
                 let ids_said = said.entry("ids").or_insert_with(|| json!({}));
                 if let Some(ids_said) = ids_said.as_object_mut() {
                     ids_said.extend(ids.into_iter().map(|(from, to)| (from, json!(to))));
                 }
-                lines(script)
+                if !asset_files.is_empty() {
+                    let asset_paths: Vec<&str> =
+                        asset_files.iter().map(|f| f.path.as_str()).collect();
+                    said.insert("assets".into(), json!(asset_paths));
+                }
+                let applied =
+                    apply_script_with(state, catalog, facts, &script).map_err(|errors| {
+                        McpError::new(McpCode::ScriptRefused, super::diagnostics(&errors))
+                    })?;
+                if asset_files.is_empty() {
+                    Ok(One::Ops(applied.ops))
+                } else {
+                    Ok(One::OpsAndFiles(applied.ops, asset_files))
+                }
             }
             TxOp::RestoreTake(restore) => {
                 let input = EditInput {
@@ -1398,10 +1435,11 @@ pub(crate) fn cast_change(
     })
 }
 
-/// What one op lowers to: the model's operations, or a file.
+/// What one op lowers to: the model's operations, a file, or both (e.g. `.kerfpreset` v2 with bundled CAS assets).
 enum One {
     Ops(Vec<Op>),
     File(FileChange),
+    OpsAndFiles(Vec<Op>, Vec<FileChange>),
 }
 
 fn set(clip: &str, props: BTreeMap<String, EditParam>) -> EditOp {
