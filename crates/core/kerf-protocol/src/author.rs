@@ -21,7 +21,8 @@ const MAX_NAME_BYTES: usize = 256;
 
 /// Who wrote a proposal: `kind` is `kerf`, `mcp`, `person` or `qc`; `id` is a
 /// person's email or an agent's client id; `role` is shown beside the name
-/// (`MCP · via Kerf`).
+/// (`MCP · via Kerf`). `session` is the connection that staged it, which no client names:
+/// what an agent's own proposals are told by, never `name` or `id`, which a client gives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Author {
     pub kind: AuthorKind,
@@ -30,6 +31,8 @@ pub struct Author {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 impl Default for Author {
@@ -46,12 +49,19 @@ impl Author {
             name: name.into(),
             id: None,
             role: None,
+            session: None,
         }
     }
 
     /// Kerf's own agent.
     pub fn kerf() -> Self {
         Self::new(AuthorKind::Kerf, "Kerf")
+    }
+
+    /// The person whose project it is: what they stage themselves, and a proposal kept from
+    /// before proposals said who made them.
+    pub fn person() -> Self {
+        Self::new(AuthorKind::Person, "You")
     }
 
     /// Whether kerfd takes it: a kind it knows, and a name, id and role of a length it keeps.
@@ -63,7 +73,7 @@ impl Author {
         if self.name.trim().is_empty() || self.name.len() > MAX_NAME_BYTES {
             return Err(invalid("author name must be 1 to 256 bytes"));
         }
-        for text in [&self.id, &self.role].into_iter().flatten() {
+        for text in [&self.id, &self.role, &self.session].into_iter().flatten() {
             if text.len() > MAX_NAME_BYTES {
                 return Err(invalid("author id and role must be at most 256 bytes"));
             }

@@ -15,6 +15,31 @@ pub(crate) fn tool_name(name: &str) -> &str {
     name.strip_prefix(MCP_PREFIX).unwrap_or(name)
 }
 
+/// What kind of work a call of the tool `name` is, as its line says it: Kerf's tools by the
+/// names they had before they were five (`observe` and `solve` look, `tx` edits, `script`
+/// runs), and `produce` renders or makes as its answer says.
+pub(crate) fn kind<'a>(name: &'a str, summary: Option<&ToolResultSummary>) -> &'a str {
+    match tool_name(name) {
+        "observe" | "solve" => "look",
+        "tx" => "edit",
+        "script" => "run",
+        "produce" => match summary {
+            Some(summary)
+                if summary.media.is_some()
+                    || matches!(
+                        summary.status.as_deref(),
+                        Some(status::ASKED | "making" | "made" | "stopped")
+                    ) =>
+            {
+                "make"
+            }
+            Some(_) => "render",
+            None => "produce",
+        },
+        other => other,
+    }
+}
+
 /// What the call is about: its clips, media, tracks and times, a few of them.
 fn about(targets: &AgentTargetSummary) -> String {
     let all: Vec<&str> = targets
@@ -44,8 +69,9 @@ fn said(verb: &str, about: &str, alone: &str) -> String {
 /// The line while the call runs.
 pub(crate) fn running(name: &str, targets: &AgentTargetSummary) -> String {
     let about = about(targets);
-    match tool_name(name) {
+    match kind(name, None) {
         "look" => said("Looking at", &about, "Looking at the project"),
+        "produce" => "Producing".to_owned(),
         "edit" => said("Editing", &about, "Editing the cut"),
         "render" => "Rendering".to_owned(),
         "make" => "Preparing a making".to_owned(),
@@ -69,7 +95,7 @@ pub(crate) fn finished(
     summary: &ToolResultSummary,
 ) -> String {
     let about = about(targets);
-    let tool = tool_name(name);
+    let tool = kind(name, Some(summary));
     if !ok {
         let verb = match tool {
             "look" => "Looking",
@@ -105,6 +131,9 @@ pub(crate) fn finished(
         "edit" => match said_status {
             status::AWAITING_REVIEW => said("Proposed a change to", &about, "Proposed a change"),
             "accepted" => said("Changed", &about, "Changed the cut"),
+            "undone" => "Undid a change".to_owned(),
+            "redone" => "Redid a change".to_owned(),
+            "rejected" => "Rejected a proposal".to_owned(),
             _ => said("Edited", &about, "Edited the cut"),
         },
         "render" => {

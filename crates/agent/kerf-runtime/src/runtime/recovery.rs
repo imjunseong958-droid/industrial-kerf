@@ -2,7 +2,7 @@
 //! checkpoint, replaying the journal records written after it, and writing
 //! the checkpoint the next opening starts from.
 
-use super::edits::Direction;
+use super::edits::{settled, with_lines_of, Direction, Stepped};
 use super::proposals::{bound_bases, made_on};
 use super::renders::bound_jobs;
 use super::{
@@ -100,6 +100,7 @@ impl Runtime {
                 journal_records_since_checkpoint: 0,
                 projection_status: ProjectionStatus::Missing,
                 projection_digest: checkpoint.projection_digest,
+                journal_unsure: false,
             }
         } else {
             let project = load_bootstrap_project(directory, catalog)?;
@@ -124,6 +125,7 @@ impl Runtime {
                 journal_records_since_checkpoint: 0,
                 projection_status: ProjectionStatus::Missing,
                 projection_digest: None,
+                journal_unsure: false,
             }
         };
         bound_receipts(
@@ -151,6 +153,19 @@ impl Runtime {
             {
                 recognized_projection = true;
             }
+        }
+
+        // A change whose files a stop left written but not journaled has them put back. One
+        // that cannot be yet keeps its note, and each change refuses, naming it, until a try
+        // puts them back; a note no change of this journal's left is set aside. Either way
+        // the project opens as its journal says.
+        if let Err(error) = crate::cas::settle_intent(
+            runtime.directory(),
+            runtime.journal_sequence,
+            Some(&runtime.state.project),
+            true,
+        ) {
+            log::warn!("{}", error.message);
         }
 
         if recognized_projection {
@@ -245,6 +260,9 @@ impl Runtime {
                 self.state.past.push(HistoryEntry {
                     script: edited.script,
                     project: Arc::new(before),
+                    files: with_lines_of(&change.files, change.files_before.clone()),
+                    after: settled(&change.files, &change.files),
+                    by: change.by.clone(),
                 });
                 bound_history(&mut self.state.past);
                 self.state.future.clear();
@@ -267,7 +285,8 @@ impl Runtime {
                     .change
                     .as_ref()
                     .ok_or_else(|| missing(direction.name()))?;
-                let (project, past, future, _) = self.stepped(direction);
+                let (project, past, future, _) =
+                    self.stepped(direction, Stepped::Replayed(change))?;
                 verify_change(change, &project, &catalog, record.sequence)?;
                 self.state.project = project;
                 self.state.past = past;

@@ -91,6 +91,11 @@ named! {
         EditRejected = "EDIT_REJECTED",
         InvalidProject = "INVALID_PROJECT",
         UnknownSequence = "UNKNOWN_SEQUENCE",
+        /// An undo or redo would write over a file that holds other than its step left there:
+        /// changed since, by someone else.
+        HistoryStale = "HISTORY_STALE",
+        /// An agent asked to step history its own session did not make.
+        HistoryNotYours = "HISTORY_NOT_YOURS",
 
         // Media.
         InvalidImport = "INVALID_IMPORT",
@@ -115,6 +120,9 @@ named! {
         ProposalBaseGone = "PROPOSAL_BASE_GONE",
         ProposalBaseMismatch = "PROPOSAL_BASE_MISMATCH",
         ProposalNotForwarded = "PROPOSAL_NOT_FORWARDED",
+        /// An agent asked to decide a proposal its own session did not stage, or one brought
+        /// forward that no one reviewed: the person's to decide.
+        ProposalNotYours = "PROPOSAL_NOT_YOURS",
 
         // Renders.
         InvalidRenderRange = "INVALID_RENDER_RANGE",

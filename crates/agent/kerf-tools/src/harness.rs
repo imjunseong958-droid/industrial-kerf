@@ -1,4 +1,4 @@
-//! The agent harness on the kernel: `look`, `edit`, `render`, `make`, and `run`.
+//! The agent harness on the kernel: `observe`, `solve`, `tx`, `produce`, and `script`.
 //!
 //! An agent works from two pieces of context: the annotated `.kerf` document
 //! and the language reference. It looks at media and frames, changes the
@@ -12,6 +12,7 @@ mod autograde;
 mod director;
 mod edit;
 mod footage;
+mod former;
 mod look;
 pub mod manual;
 mod mesh;
@@ -24,12 +25,20 @@ mod readings;
 mod render;
 mod shots;
 mod stability;
+mod surface;
 mod tools;
 mod track;
+mod tx;
 
 pub use project::{models_listed, ListedModel};
+pub(crate) use surface::disclosed;
 pub use tools::system_prompt;
-pub(crate) use tools::{input, input_schema, metadata, PreviewInput};
+pub(crate) use tools::{input, input_schema, PreviewInput};
+
+/// The description, input schema and hints of the tool `name`, but `make` and `run`.
+pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, crate::ToolAnnotations)> {
+    tools::metadata(name).or_else(|| surface::metadata(name))
+}
 
 use super::{KerfMcpRouter, McpCode, McpError};
 use base64::Engine;
@@ -49,12 +58,82 @@ use std::time::{SystemTime, UNIX_EPOCH};
 static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
 const MAX_INLINE_ARTIFACT_BYTES: usize = 8 * 1024 * 1024;
 
-/// The tools every agent and MCP client uses.
-pub use kerf_protocol::TOOL_NAMES;
+/// The tools every agent and MCP client uses, and the names they had before.
+pub use kerf_protocol::{FORMER_TOOL_NAMES, TOOL_NAMES};
+
+/// Where a tool writes the file an agent named as its argument `field`, `rel`: in the project's
+/// cache (`.kerf/cache/`), or where an edit may write a file ([`kerf_runtime::cas::check_path`]:
+/// not the document, kerfd's own files, a hidden file or another place of the project);
+/// never through a link out of the project folder, and never over a file of the project's
+/// media, however its name is spelled. What is checked is the file the name really leads to,
+/// through every link inside the project too: a cache whose folder is a link to the project
+/// folder is no cache, and an `assets` that is a link to `.git` no place for assets; and a
+/// file with another name (a hard link) is no file to write, on Unix.
+///
+/// This checks the name once, as the tool takes it. The tool then writes the file itself,
+/// most in place, some through a renderer that opens it by name: a folder on its way swapped
+/// for a link between this check and that write is not seen. What an edit writes is narrower
+/// ([`kerf_runtime::cas::Staged`] checks again just before each rename); a tool's output is
+/// not, and is held to the cache or an edit's places so that what it can reach there is little.
+pub(super) fn safe_project_output(dir: &Path, field: &str, rel: &str) -> Result<PathBuf, McpError> {
+    const CACHE: &str = ".kerf/cache/";
+    let refused = |why: String| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!(
+                "`{field}` cannot be written at `{}`: {why}",
+                rel.escape_debug()
+            ),
+        )
+    };
+    let normal = rel.trim_start_matches("./");
+    let plain = |path: &str| {
+        !path.contains('\\')
+            && Path::new(path)
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+    };
+    let in_cache = normal.starts_with(CACHE) && plain(normal);
+    if !in_cache {
+        kerf_runtime::cas::check_path(normal).map_err(|error| refused(error.message))?;
+    }
+    let real = kerf_runtime::cas::real_path(dir, normal).map_err(|error| refused(error.message))?;
+    if in_cache {
+        kerf_runtime::cas::check_one_name(dir, normal).map_err(|error| refused(error.message))?;
+        if !(real.starts_with(CACHE) && real.len() > CACHE.len() && plain(&real)) {
+            return Err(refused(format!(
+                "a link on its way makes it `{}`, outside the cache",
+                real.escape_debug()
+            )));
+        }
+    } else {
+        kerf_runtime::cas::check_on_disk(dir, normal).map_err(|error| refused(error.message))?;
+    }
+    not_over_media(dir, normal).map_err(refused)?;
+    Ok(dir.join(normal))
+}
+
+/// Refuse a file `path` of the project in `dir` that is a file of its media, by the media
+/// the project's document names: whatever case its letters are in, through a link to its
+/// folder, or by another name of it.
+pub(super) fn not_over_media(dir: &Path, path: &str) -> Result<(), String> {
+    let text = match fs::read_to_string(dir.join("project.kerf")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("the project's media could not be read: {error}")),
+    };
+    let project = kerf_runtime::parse_document_with_catalog(&text, Catalog::builtin())
+        .map_err(|error| format!("the project's media could not be read: {}", error.message))?;
+    let file = kerf_runtime::FileChange {
+        path: path.to_owned(),
+        ..kerf_runtime::FileChange::default()
+    };
+    kerf_runtime::cas::check_not_media(dir, &project, &[file]).map_err(|error| error.message)
+}
 
 /// As many frames as one tool result carries to a model.
 const MAX_LOOK_FRAMES: usize = kerf_providers::MAX_TOOL_RESULT_IMAGES;
-/// The largest document carried as context; `look` returns all of it.
+/// The largest document carried as context; `observe` `state` returns all of it.
 const MAX_CONTEXT_DOCUMENT_BYTES: usize = 96 * 1024;
 const MAX_CONTEXT_DIFF_BYTES: usize = 8 * 1024;
 const MAX_SHEET_FRAMES: usize = 16;
@@ -72,7 +151,7 @@ pub fn context(runtime: &RuntimeClient) -> Result<String, String> {
         bounded_lines(
             &document,
             MAX_CONTEXT_DOCUMENT_BYTES,
-            "# … the document continues; `look` returns all of it"
+            "# … the document continues; `observe` `state` with `include: [\"document\"]` returns all of it"
         )
     );
     if let Some(status) = proposals_status(&state) {
@@ -84,7 +163,7 @@ pub fn context(runtime: &RuntimeClient) -> Result<String, String> {
 
 /// What is said of a proposal the project has changed under.
 const STALE: &str = " The project has changed since, so the user cannot accept it: bring it \
-                     forward with `edit` and its id as `forward`, or `revise` it.";
+                     forward with `tx` `mode: \"forward\"` and its id, or `revise` it.";
 
 /// The proposals waiting for review, each with who made it, its version,
 /// and its diff; with none waiting, what became of the last one.
@@ -297,7 +376,7 @@ impl KerfMcpRouter {
                 McpCode::ProposalStale,
                 format!(
                     "proposal {id} was made at revision {base_revision} and the project is \
-                     at revision {revision}; bring it forward (`edit` with it as `forward`) \
+                     at revision {revision}; bring it forward (`tx` `mode: \"forward\"`) \
                      or revise it"
                 ),
             ));
@@ -390,6 +469,17 @@ fn inline_image(object: &mut Value) -> Result<(), McpError> {
 
 fn io_error(error: io::Error) -> McpError {
     McpError::new(McpCode::HandlerFailed, error.to_string())
+}
+
+/// A transaction written on `expected` refused on the project at `actual`.
+fn revision_conflict(expected: u64, actual: u64) -> McpError {
+    McpError::new(
+        McpCode::RevisionConflict,
+        format!(
+            "the transaction was written on revision {expected} and the project is at revision {actual}: read it again (`observe` `state`) and write it there"
+        ),
+    )
+    .with_details(json!({"expectedRevision": expected, "actualRevision": actual}))
 }
 
 fn not_pending(id: &str) -> McpError {
@@ -544,8 +634,30 @@ sequence s1 rate=24 size=1920x1080
         }
     }
 
+    /// Every `op` a schema names, in `taken`: the ops of a tool, and those of a transaction.
+    fn ops_in(value: &Value, taken: &mut Vec<String>) {
+        match value {
+            Value::Object(fields) => {
+                if let Some(op) = fields.get("properties").and_then(|fields| fields.get("op")) {
+                    for word in op
+                        .get("enum")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        taken.extend(word.as_str().map(str::to_owned));
+                    }
+                    taken.extend(op.get("const").and_then(Value::as_str).map(str::to_owned));
+                }
+                fields.values().for_each(|value| ops_in(value, taken));
+            }
+            Value::Array(values) => values.iter().for_each(|value| ops_in(value, taken)),
+            _ => {}
+        }
+    }
+
     /// The playbooks for speech put what they name in backticks: a line of a script, a word of
-    /// one, an argument of `look` or `edit`, a field of an answer, a check's code. Each is one
+    /// one, an argument or `op` of a tool, a field of an answer, a check's code. Each is one
     /// the grammar, a tool's schema, a report, or a check has, so that a name changed there
     /// fails here, and not in an edit an agent wrote by a playbook.
     #[test]
@@ -553,9 +665,10 @@ sequence s1 rate=24 size=1920x1080
         let grammar = kerf_lang::reference(Catalog::builtin());
         let mut said = system_prompt(&[]);
         let mut taken = Vec::new();
-        for tool in ["look", "edit"] {
+        for tool in TOOL_NAMES {
             let (about, schema, _) = metadata(tool).unwrap();
             said.push_str(about);
+            ops_in(&schema, &mut taken);
             for (name, property) in schema["properties"].as_object().unwrap() {
                 taken.push(name.clone());
                 said.push_str(property["description"].as_str().unwrap_or_default());
@@ -628,7 +741,7 @@ sequence s1 rate=24 size=1920x1080
                 let first = parts.next().unwrap();
                 let there = if span.starts_with('{') {
                     let asked: Value = serde_json::from_str(span).unwrap();
-                    let cuts_prop = &metadata("look").unwrap().1["properties"]["cuts"];
+                    let cuts_prop = &metadata("observe").unwrap().1["properties"]["cuts"];
                     asked["pauses"].as_f64() >= Some(cuts::LEAST_PAUSE_SECONDS)
                         && cuts_prop["description"]
                             .as_str()

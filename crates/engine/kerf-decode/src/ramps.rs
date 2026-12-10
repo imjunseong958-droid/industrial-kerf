@@ -17,8 +17,6 @@ use kerf_model::{AudioInfo, Clip, Content, Id, IdGen, Media, Project, Speed, Tim
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Samples in a grain: about 43 ms at 48 kHz.
@@ -269,7 +267,6 @@ fn line_up(mono: &[f32], natural: i64, wanted: i64) -> i64 {
 
 /// A stereo WAV of 32-bit floats, written whole under a unique temp name before atomic rename.
 fn write_wav(path: &std::path::Path, samples: &[f32]) -> Option<()> {
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let data_bytes = samples.len().checked_mul(4)?;
     let bytes = u32::try_from(data_bytes).ok()?;
     let riff_size = bytes.checked_add(36)?;
@@ -289,19 +286,8 @@ fn write_wav(path: &std::path::Path, samples: &[f32]) -> Option<()> {
     for sample in samples {
         out.extend_from_slice(&sample.to_le_bytes());
     }
-    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    let stem = path.file_stem()?.to_string_lossy();
-    let partial: PathBuf =
-        path.with_file_name(format!("{stem}.{}.{seq}.partial", std::process::id()));
-    if std::fs::write(&partial, out).is_err() {
-        let _ = std::fs::remove_file(&partial);
-        return None;
-    }
-    if std::fs::rename(&partial, path).is_err() {
-        let _ = std::fs::remove_file(&partial);
-        return None;
-    }
-    Some(())
+    // Made new beside and renamed: a link at its name is replaced, never written through.
+    kerf_paths::write_replacing(path, &out).ok()
 }
 
 /// Delete the oldest files of `folder` past `budget`.
@@ -311,8 +297,15 @@ fn keep_within(folder: &std::path::Path, budget: u64) {
     };
     let mut files: Vec<_> = entries
         .flatten()
+        // Only the sound this keeps: the folder may be under one a variable moved.
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "wav")
+        })
         .filter_map(|entry| {
-            let metadata = entry.metadata().ok()?;
+            let metadata = entry.metadata().ok().filter(|meta| meta.is_file())?;
             Some((metadata.modified().ok()?, metadata.len(), entry.path()))
         })
         .collect();

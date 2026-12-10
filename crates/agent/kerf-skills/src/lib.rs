@@ -142,15 +142,15 @@ const PROMPT_SKILLS: usize = 16;
 
 /// Compose a Turn-0 system prompt using progressive disclosure: list each
 /// skill's name and one-line trigger description so the fixed prefix stays
-/// small and cache-friendly, while full playbooks load on demand via `look`
-/// (`skill: "<name>"`) or MCP resource `kerf://skill/<name>`.
+/// small and cache-friendly, while full playbooks load on demand via `observe`
+/// `catalog` (`skill: "<name>"`) or MCP resource `kerf://skill/<name>`.
 pub fn compose_system_prompt(base: &str, skills: &[Skill]) -> String {
     if skills.is_empty() {
         return base.to_owned();
     }
     let mut prompt = format!(
         "{base}\n\n# Editorial playbooks (load on demand)\n\n\
-         Read the matching playbook before starting with `look` (`skill: \"<name>\"`) or resource `kerf://skill/<name>`:"
+         Read the matching playbook before starting with `observe` `op: \"catalog\"` (`skill: \"<name>\"`) or resource `kerf://skill/<name>`:"
     );
     for skill in skills.iter().take(PROMPT_SKILLS) {
         prompt.push_str(&format!("\n- `{}`: {}", skill.name, skill.description));
@@ -159,7 +159,7 @@ pub fn compose_system_prompt(base: &str, skills: &[Skill]) -> String {
 }
 
 /// Format one skill's full editorial guidance, cut at a line boundary when
-/// past [`MAX_PROMPT_SKILL_BYTES`], for on-demand loading (`look(skill=...)`
+/// past [`MAX_PROMPT_SKILL_BYTES`], for on-demand loading (`observe` `catalog` `skill`
 /// or `kerf://skill/<name>`).
 pub fn format_skill(skill: &Skill) -> String {
     format!(

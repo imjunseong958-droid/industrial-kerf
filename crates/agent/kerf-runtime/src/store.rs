@@ -3,8 +3,8 @@
 
 use crate::kernel;
 use crate::{
-    io_error, Author, ErrorCode, PendingProposal, ProjectionStatus, ProposalVersion, RenderJob,
-    RuntimeError, StateSnapshot,
+    io_error, Author, ErrorCode, FileChange, PendingProposal, ProjectionStatus, ProposalVersion,
+    RenderJob, RuntimeError, StateSnapshot,
 };
 use fs2::FileExt;
 use kerf_model::{Catalog, Project};
@@ -85,6 +85,19 @@ impl Drop for RuntimeLock {
 pub(crate) struct HistoryEntry<P = Arc<Project>> {
     pub(crate) script: String,
     pub(crate) project: P,
+    /// The project files besides the document the edit wrote, as they are on the same side
+    /// as `project`. The cast file's is the lines the edit added to it, which an undo takes
+    /// out of it, and a redo adds, as it is then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) files: Vec<FileChange>,
+    /// Those files as the step left them on the other side, the project's now: what each must
+    /// still hold for the step to be taken back, so that it writes over no one's since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) after: Vec<FileChange>,
+    /// The session of the agent whose step it is, the last to take it: only it may step it
+    /// back as an agent. None for the person's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) by: Option<String>,
 }
 
 /// The project as it was at `revision`, kept from when the project moved on
@@ -106,6 +119,15 @@ pub(crate) struct Change {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) document: Option<String>,
     pub(crate) digest: String,
+    /// The project files besides the document as the change leaves them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) files: Vec<FileChange>,
+    /// Those files as they were before it: what undo, or redo after an undo, puts back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) files_before: Vec<FileChange>,
+    /// The session of the agent that made it, where one did: whose step it is in the history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) by: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +238,9 @@ impl PersistedCheckpoint {
                 .map(|entry| HistoryEntry {
                     script: entry.script.clone(),
                     project: kernel::print(&entry.project, catalog),
+                    files: entry.files.clone(),
+                    after: entry.after.clone(),
+                    by: entry.by.clone(),
                 })
                 .collect(),
             future: self
@@ -224,6 +249,9 @@ impl PersistedCheckpoint {
                 .map(|entry| HistoryEntry {
                     script: entry.script.clone(),
                     project: kernel::print(&entry.project, catalog),
+                    files: entry.files.clone(),
+                    after: entry.after.clone(),
+                    by: entry.by.clone(),
                 })
                 .collect(),
             journal_sequence: self.journal_sequence,
@@ -269,6 +297,9 @@ impl PersistedCheckpoint<String> {
                     Ok(HistoryEntry {
                         script: entry.script,
                         project: parse(entry.project)?,
+                        files: entry.files,
+                        after: entry.after,
+                        by: entry.by,
                     })
                 })
                 .collect::<Result<Vec<_>, RuntimeError>>()?,
@@ -279,6 +310,9 @@ impl PersistedCheckpoint<String> {
                     Ok(HistoryEntry {
                         script: entry.script,
                         project: parse(entry.project)?,
+                        files: entry.files,
+                        after: entry.after,
+                        by: entry.by,
                     })
                 })
                 .collect::<Result<Vec<_>, RuntimeError>>()?,
@@ -511,20 +545,68 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEAR_NEXT_APPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Have the next journal append on this thread write half its record, then fail, and fail to
+/// cut the journal back too: what a full disk or a pulled cable may leave.
+#[cfg(test)]
+pub(crate) fn tear_next_append() {
+    TEAR_NEXT_APPEND.with(|tear| tear.set(true));
+}
+
+#[cfg(test)]
 pub(crate) fn append_journal_record(
     path: &Path,
     record: &JournalRecord,
 ) -> Result<(), RuntimeError> {
-    let bytes = serde_json::to_vec(record)
-        .map_err(|error| RuntimeError::new(ErrorCode::SerializeError, error.to_string()))?;
+    append_journal_record_or_cut(path, record).map_err(|(error, _)| error)
+}
+
+/// Append `record` to the journal at `path`, synced. Where that fails, the journal is cut
+/// back to what it held before, so that the record is surely not in it; the error says too
+/// whether it is surely not (`true`), or may be, where cutting it back failed as well: a write
+/// can land and the sync after it fail, which leaves the record in the file.
+pub(crate) fn append_journal_record_or_cut(
+    path: &Path,
+    record: &JournalRecord,
+) -> Result<(), (RuntimeError, bool)> {
+    let bytes = serde_json::to_vec(record).map_err(|error| {
+        (
+            RuntimeError::new(ErrorCode::SerializeError, error.to_string()),
+            true,
+        )
+    })?;
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .map_err(io_error)?;
-    file.write_all(&bytes).map_err(io_error)?;
-    file.write_all(b"\n").map_err(io_error)?;
-    file.sync_all().map_err(io_error)
+        .map_err(|error| (io_error(error), true))?;
+    let held = file
+        .metadata()
+        .map_err(|error| (io_error(error), true))?
+        .len();
+    #[cfg(test)]
+    if TEAR_NEXT_APPEND.with(|tear| tear.replace(false)) {
+        let _ = file.write_all(&bytes[..bytes.len() / 2]);
+        let _ = file.sync_all();
+        return Err((
+            io_error(std::io::Error::other("the record was torn by a test")),
+            false,
+        ));
+    }
+    let appended = (|| {
+        file.write_all(&bytes)?;
+        file.write_all(b"\n")?;
+        file.sync_all()
+    })();
+    let Err(error) = appended else {
+        return Ok(());
+    };
+    let cut = file.set_len(held).and_then(|()| file.sync_all());
+    Err((io_error(error), cut.is_ok()))
 }
 
 pub(crate) fn load_journal(
@@ -738,13 +820,14 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
     write_bytes_atomic(path, &bytes)
 }
 
-/// Write through a synced temporary file and an atomic rename.
+/// Write through a synced temporary file and an atomic rename. The temporary file is new,
+/// under a name no one could have put there before: never a file or a link a project brought
+/// with it, which would have the bytes written wherever it points.
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), RuntimeError> {
     let temporary_path = atomic_temp_path(path);
     let result = (|| {
         let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .write(true)
             .open(&temporary_path)
             .map_err(io_error)?;
@@ -757,27 +840,27 @@ pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), Runtim
         Ok(())
     })();
     if result.is_err() {
-        // The next write truncates one that stays.
         let _ = fs::remove_file(&temporary_path);
     }
     result
 }
 
+/// The name a file is written under before it is moved to `path`, beside it. It is one of
+/// kerfd's own `.kerf-runtime.*` names, which a project keeps out of Git, and no longer than
+/// the longest of them was: the name of the file with an id after it ran past what Windows
+/// lets a path be, in a project folder deep enough, and kerfd could not start there.
 fn atomic_temp_path(path: &Path) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("state");
-    path.with_file_name(format!("{file_name}.tmp"))
+    let id = crate::author::random_id();
+    path.with_file_name(format!(".kerf-runtime.tmp-{}", &id[..12]))
 }
 
 #[cfg(not(windows))]
-fn replace_file(temporary_path: &Path, destination: &Path) -> Result<(), RuntimeError> {
+pub(crate) fn replace_file(temporary_path: &Path, destination: &Path) -> Result<(), RuntimeError> {
     fs::rename(temporary_path, destination).map_err(io_error)
 }
 
 #[cfg(windows)]
-fn replace_file(temporary_path: &Path, destination: &Path) -> Result<(), RuntimeError> {
+pub(crate) fn replace_file(temporary_path: &Path, destination: &Path) -> Result<(), RuntimeError> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -811,7 +894,7 @@ fn replace_file(temporary_path: &Path, destination: &Path) -> Result<(), Runtime
     Ok(())
 }
 
-fn sync_parent_dir(directory: &Path) {
+pub(crate) fn sync_parent_dir(directory: &Path) {
     // Directory fsync is available on Unix and harmlessly unsupported on a
     // few platforms.  The file itself is always synced before its rename.
     if let Ok(file) = File::open(directory) {

@@ -294,7 +294,14 @@ impl Kept {
 
     pub fn at(root: &Path, stamp: &str, budget: u64) -> Option<Self> {
         let folder = root.join(stamp);
-        std::fs::create_dir_all(folder.join("making")).ok()?;
+        // A folder of its own that is a link would have what is made or kept there land where
+        // it leads: then a render keeps no stretches, and makes nothing through it.
+        for own in [folder.clone(), folder.join("making")] {
+            std::fs::create_dir_all(&own).ok()?;
+            if !kerf_paths::is_own_folder(&own) {
+                return None;
+            }
+        }
         Some(Self {
             root: root.to_owned(),
             folder,
@@ -317,22 +324,33 @@ impl Kept {
         Some(path)
     }
 
-    /// A file for an encoder to write, with `extension`.
+    /// A file for an encoder to write, with `extension`. The encoder opens it by name: one left
+    /// at that name, a link among them, goes first, so nothing is written through it.
     pub fn making(&self, extension: &str) -> PathBuf {
-        self.folder.join("making").join(format!(
+        let path = self.folder.join("making").join(format!(
             "{}-{}.{extension}",
             std::process::id(),
             MAKING.fetch_add(1, Ordering::Relaxed)
-        ))
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
     }
 
     /// Keep what an encoder wrote to `made` as `name`.
     pub fn keep(&self, made: &Path, name: &str, extension: &str) -> std::io::Result<PathBuf> {
         let path = self.path(name, extension);
-        std::fs::create_dir_all(
-            path.parent()
-                .expect("`path` joins a file name onto a folder of the stretches"),
-        )?;
+        let shard = path
+            .parent()
+            .expect("`path` joins a file name onto a folder of the stretches");
+        std::fs::create_dir_all(shard)?;
+        // A folder on its way that is a link would have the stretch land where it leads; a
+        // rename replaces a link at the name itself.
+        if !kerf_paths::is_own_folder(shard) || !kerf_paths::is_own_folder(&self.folder) {
+            return Err(std::io::Error::other(format!(
+                "{} is a link, not a folder of the stretches",
+                shard.display()
+            )));
+        }
         std::fs::rename(made, &path)?;
         Ok(path)
     }
@@ -350,19 +368,45 @@ impl Kept {
 
     /// Put out the least recently joined stretches past the size limit, but
     /// none of `joined`, which a render has just used; and what older Kerfs
-    /// and stopped encoders left behind.
+    /// and stopped encoders left behind. Only what a Kerf writes goes: a folder named by a
+    /// stamp, and in it only a stretch's or an encoder's file
+    /// ([`kerf_compose::remove_stamped`]). The folder may be one a variable moved anywhere, and
+    /// anything else in it stays, whatever its age.
     pub fn tidy(&self, joined: &[PathBuf]) {
         let old = stale;
         for other in listed(&self.root) {
-            if other != self.folder && other.is_dir() && old(&other) {
+            let stamped = other
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(kerf_compose::is_stamp);
+            if other != self.folder && stamped && old(&other) {
                 // Tidying is best effort: what stays is tried again by the next render.
-                let _ = std::fs::remove_dir_all(&other);
+                kerf_compose::remove_stamped(&other);
             }
         }
         let mut files = Vec::new();
         for folder in listed(&self.folder) {
-            let making = folder.ends_with("making");
+            let Some(shard) = folder.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let making = shard == "making";
+            if !kerf_paths::is_own_folder(&folder) {
+                continue;
+            }
             for file in listed(&folder) {
+                let named = file
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        if making {
+                            kerf_compose::is_making_file(name)
+                        } else {
+                            kerf_compose::is_kept_file(shard, name)
+                        }
+                    });
+                if !named {
+                    continue;
+                }
                 if making {
                     if old(&file) {
                         // Tidying is best effort: what stays is tried again by the next render.

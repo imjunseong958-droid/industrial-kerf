@@ -114,9 +114,7 @@ impl CacheEntry {
             artifacts,
         };
         let bytes = serde_json::to_vec_pretty(&manifest)?;
-        let temp_path = self.path(&format!("manifest.json.tmp-{}", std::process::id()));
-        fs::write(&temp_path, bytes)?;
-        fs::rename(temp_path, self.path("manifest.json"))?;
+        kerf_paths::write_replacing(&self.path("manifest.json"), &bytes)?;
         self.remove_stale_versions();
         Ok(())
     }
@@ -158,8 +156,14 @@ impl CacheEntry {
 
     /// Write a JSON artifact before publishing the entry manifest.
     pub fn write_json<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(value)?;
-        fs::write(self.path(name), bytes)?;
+        self.write(name, &serde_json::to_vec_pretty(value)?)
+    }
+
+    /// Write the artifact `name` before publishing the entry manifest: made new beside it and
+    /// moved into place, so a link at its name is replaced, never written through. A cache
+    /// inside a project comes from anywhere, and may hold one.
+    pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        kerf_paths::write_replacing(&self.path(name), bytes)?;
         Ok(())
     }
 }
@@ -310,6 +314,19 @@ impl DerivativeCache {
         let key = cache_key_for_values(kind, &identity, &options);
         let directory = self.root.join(format!("{kind}-{key}"));
         fs::create_dir_all(&directory)?;
+        // An entry that is a link would have what is written in it land where it leads.
+        let inside = kerf_paths::canonicalize(&self.root)
+            .ok()
+            .is_some_and(|root| {
+                kerf_paths::canonicalize(&directory)
+                    .is_ok_and(|real| real.parent() == Some(root.as_path()))
+            });
+        if !kerf_paths::is_own_folder(&directory) || !inside {
+            return Err(EngineError::msg(format!(
+                "the cache entry {} is a link, not a folder of the cache",
+                directory.display()
+            )));
+        }
         Ok(CacheEntry {
             key,
             directory,

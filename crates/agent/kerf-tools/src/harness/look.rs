@@ -687,7 +687,7 @@ impl KerfMcpRouter {
     /// titles and the `.glb` files they name, evaluated at `at` (default `Time::ZERO`) on
     /// `sequence` (default first sequence) of the accepted project or `proposal`.
     /// `{"exists": false}` where the folder holds no world.
-    fn look_world(&self, input: &LookInput) -> Result<Value, McpError> {
+    pub(super) fn look_world(&self, input: &LookInput) -> Result<Value, McpError> {
         let (_, project) = self.project_at(input.proposal.as_deref())?;
         let (seq_id, at) = if input.sequence.is_some() || !input.at.is_empty() {
             let seq = program(&project, input.sequence.as_deref())?;

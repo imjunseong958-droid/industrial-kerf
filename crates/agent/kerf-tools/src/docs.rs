@@ -177,11 +177,11 @@ fn protocol_markdown(metadata: &Value, tools: &[ToolDefinition]) -> Result<Strin
     output.push_str("# Kerf agent protocol\n\n");
     write_metadata_markdown(&mut output, metadata);
     output.push_str(
-        "All project state is owned by `kerfd`. Agents read the annotated `.kerf` document and run visual/3D analyses with `look`, change it with `edit` scripts, render video, timeline handoffs, or lossless `.kpb` G-buffer bundles with `render`, run recipe makings or neural lookdev previews with `make`, and run Python authoring scripts (procedural 3D, 4D worlds) with `run`. Every edit is a proposal until a person accepts it, unless the person's own permissions accept an agent's edits. The resource `kerf://reference` holds the edit language and every property, effect, transition, and generator. Generated files are documentation only.\n\n",
+        "All project state is owned by `kerfd`. Agents read the project and run visual/3D analyses with `observe`, compute fits and tracks with `solve` (which never writes), change the project only with `tx` transactions (one atomic, undoable proposal of typed ops, edit-language lines and attached files), render video, timeline handoffs, lossless `.kpb` G-buffer bundles, recipe makings or neural lookdev previews with `produce`, and run Python authoring scripts (procedural 3D, 4D worlds) with `script`. Every edit is a proposal until a person accepts it, unless the person's own permissions accept an agent's edits. The resource `kerf://reference` holds the edit language and every property, effect, transition, and generator. Generated files are documentation only.\n\n",
     );
     output.push_str("## Proposals\n\n");
     output.push_str(
-        "Proposals carry their author: the MCP client's `clientInfo.name` from `initialize` (Claude Code, Cursor, and Codex by those names, any other client as it named itself), with the role `MCP`. Several proposals can wait for review at once. `edit` with `revise` (or `extend`) and a pending proposal's id makes that proposal's next version, v2, v3, and so on; the earlier versions stay visible and can still be accepted in its place. Its result gives `version` and `supersedes`. A proposal the project has changed under is stale and cannot be accepted; `edit` with its id as `forward`, alone, runs its operations again on the project as it is, each time they name moved with the clips that were at it, as its next version. It is refused, naming the clip, where what a line names was cut, moved or removed since.\n\n\
+        "Proposals carry their author: the MCP client's `clientInfo.name` from `initialize` (Claude Code, Cursor, and Codex by those names, any other client as it named itself), with the role `MCP`. Several proposals can wait for review at once. `tx` with `mode` `revise` (or `extend`) and a pending proposal's id makes that proposal's next version, v2, v3, and so on; the earlier versions stay visible and can still be accepted in its place. Its result gives `version` and `supersedes`. A proposal the project has changed under is stale and cannot be accepted; `tx` with `mode: \"forward\"` and its id runs its operations again on the project as it is, each time they name moved with the clips that were at it, as its next version. It is refused, naming the clip, where what a line names was cut, moved or removed since.\n\n\
 What the person is asked, and what an agent does next, is said in the conversation: the editor shows a proposal as a card under the answer that staged it, and a making `make` asks for as a card with Make.\n\n",
     );
     output.push_str("## Tools\n\n");
@@ -217,7 +217,7 @@ fn skills_markdown(metadata: &Value, skills: &[Skill]) -> String {
     output.push_str("# Kerf skills\n\n");
     write_metadata_markdown(&mut output, metadata);
     output.push_str(
-        "Skills carry editorial guidance. The agent's instructions list each by name and purpose; a skill's whole guidance is read on demand with `look` (`skill`) or the resource `kerf://skill/<name>`. Project skills override user skills, which override bundled skills.\n\n",
+        "Skills carry editorial guidance. The agent's instructions list each by name and purpose; a skill's whole guidance is read on demand with `observe` `catalog` (`skill`) or the resource `kerf://skill/<name>`. Project skills override user skills, which override bundled skills.\n\n",
     );
     output.push_str("## Installed skills\n\n");
     if skills.is_empty() {
@@ -244,7 +244,8 @@ fn project_summary_markdown(metadata: &Value, project: &Project) -> String {
     let _ = writeln!(output, "- Project: **{}**", markdown_text(&project.name));
     let _ = writeln!(output, "- Media: `{}`", project.media.len());
     let _ = writeln!(output, "- Sequences: `{}`", project.sequences.len());
-    output.push_str("- Document: `project.kerf`; agents read it annotated with `look`\n");
+    output
+        .push_str("- Document: `project.kerf`; agents read it annotated with `observe` `state`\n");
     output.push_str("- User-owned guidance: `.kerf/docs/conventions.md` (preserved)\n\n");
 
     output.push_str("## Sequences\n\n");

@@ -8,6 +8,11 @@
 //! is deleted and drawn again, so any number of processes can share a folder. Writing goes on behind
 //! the drawing, and when it falls behind a frame is dropped rather than making drawing wait. Past a
 //! size limit the least recently used go.
+//!
+//! The folder may be one a variable moved anywhere, a person's own among them. What is taken
+//! away is only what has the form of what Kerf writes ([`remove_stamped`]): a folder of another
+//! Kerf's frames by its stamp's name, and in it only files by a key's name in folders of two hex
+//! digits. Anything else there stays, whatever its age.
 
 use crate::Frame;
 use std::collections::HashMap;
@@ -140,16 +145,120 @@ fn decode(bytes: &[u8], format: DiskFormat) -> Option<Frame> {
     })
 }
 
+/// Whether `name` has the form of a stamp of the code that draws ([`crate::DRAW_STAMP`]):
+/// sixteen lowercase hex digits. A folder of a cache's of another name is none a Kerf made.
+pub fn is_stamp(name: &str) -> bool {
+    name.len() == 16 && is_hex(name)
+}
+
+fn is_hex(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether a file named `name`, in the folder `shard` of a stamped folder, is one a Kerf writes
+/// there: in a folder of two hex digits, by a key of 32 hex digits and what a frame or a
+/// stretch adds to it (a format's letter, an extension, or the name it is written under first,
+/// `.<key>….new` or `<key>….partial`).
+pub fn is_kept_file(shard: &str, name: &str) -> bool {
+    let name = name.strip_prefix('.').unwrap_or(name);
+    shard.len() == 2
+        && is_hex(shard)
+        && name.len() >= 32
+        && name.is_char_boundary(32)
+        && is_hex(&name[..32])
+        && name[..2] == *shard
+        && name[32..]
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+}
+
+/// Whether a file named `name` in `making` is one an encoder of a Kerf writes there:
+/// `<process>-<count>.<extension>`.
+pub fn is_making_file(name: &str) -> bool {
+    let Some((stem, extension)) = name.split_once('.') else {
+        return false;
+    };
+    let Some((process, count)) = stem.split_once('-') else {
+        return false;
+    };
+    [process, count]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && !extension.is_empty()
+        && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// Take away a folder a Kerf kept its frames or stretches in, `stamped` (named by a stamp,
+/// [`is_stamp`]): each file in it of a name Kerf gives one there ([`is_kept_file`], and in
+/// `making` an encoder's), then each folder left empty. A file of any other name, a link, a
+/// folder of any other name, and so the folders that hold one, stay: a cache's folder moved onto
+/// a person's own is never emptied of what Kerf did not write. Best effort: what stays is tried
+/// again by the next Kerf.
+pub fn remove_stamped(stamped: &Path) {
+    if !stamped
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_stamp)
+        || !kerf_paths::is_own_folder(stamped)
+    {
+        return;
+    }
+    for shard in std::fs::read_dir(stamped).into_iter().flatten().flatten() {
+        let shard_path = shard.path();
+        let Some(shard_name) = shard.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !kerf_paths::is_own_folder(&shard_path) {
+            continue;
+        }
+        let making = shard_name == "making";
+        for file in std::fs::read_dir(&shard_path)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let ours = file.file_name().to_str().is_some_and(|name| {
+                if making {
+                    is_making_file(name)
+                } else {
+                    is_kept_file(&shard_name, name)
+                }
+            });
+            if ours && file.file_type().is_ok_and(|kind| kind.is_file()) {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
+        let _ = std::fs::remove_dir(&shard_path);
+    }
+    let _ = std::fs::remove_dir(stamped);
+}
+
+/// The files a Kerf keeps in `folder`, a stamped folder: only those by a name it gives one
+/// ([`is_kept_file`]), in folders of their own, not links.
 fn files_under(folder: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     let mut found = Vec::new();
     let Ok(shards) = std::fs::read_dir(folder) else {
         return found;
     };
     for shard in shards.flatten() {
+        let Some(shard_name) = shard.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !kerf_paths::is_own_folder(&shard.path()) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(shard.path()) else {
             continue;
         };
         for entry in entries.flatten() {
+            let ours = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| is_kept_file(&shard_name, name));
+            if !ours {
+                continue;
+            }
             if let Ok(metadata) = entry.metadata()
                 && metadata.is_file()
             {
@@ -356,13 +465,18 @@ impl Writer {
         self.total.fetch_add(here, Ordering::Relaxed);
     }
 
-    /// Let another Kerf's frames go once nothing has read them for a while.
+    /// Let another Kerf's frames go once nothing has read them for a while: only a folder named
+    /// by a stamp, and in it only what a Kerf writes ([`remove_stamped`]).
     fn tidy(&self, root: &Path, stamp: &str) {
         let Ok(entries) = std::fs::read_dir(root) else {
             return;
         };
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy() == stamp {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name == stamp || !is_stamp(name) {
                 continue;
             }
             let newest = files_under(&entry.path())
@@ -372,7 +486,7 @@ impl Writer {
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             if newest.elapsed().is_ok_and(|age| age > STALE) {
                 // Another Kerf may be tidying too; what is left goes when one next starts.
-                let _ = std::fs::remove_dir_all(entry.path());
+                remove_stamped(&entry.path());
             }
         }
     }
@@ -403,13 +517,13 @@ impl Writer {
         if std::fs::create_dir_all(shard).is_err() {
             return;
         }
-        let bytes = encode(frame, format);
-        let partial = path.with_extension(format!("{}.partial", std::process::id()));
-        if std::fs::write(&partial, &bytes).is_err() {
+        // A folder on its way that is a link would have the frame land where it leads.
+        if !kerf_paths::is_own_folder(shard) || !kerf_paths::is_own_folder(&self.folder) {
             return;
         }
-        if std::fs::rename(&partial, &path).is_err() {
-            let _ = std::fs::remove_file(&partial);
+        let bytes = encode(frame, format);
+        // Made new beside and renamed: a link at its name is replaced, never written through.
+        if kerf_paths::write_replacing(&path, &bytes).is_err() {
             return;
         }
         self.writes.fetch_add(1, Ordering::Relaxed);

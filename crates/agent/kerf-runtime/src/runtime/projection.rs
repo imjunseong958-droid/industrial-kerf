@@ -91,6 +91,9 @@ impl Runtime {
             script: None,
             document: Some(kernel::print(&candidate.project, &catalog)),
             digest: digest(&candidate.project, &catalog),
+            files: Vec::new(),
+            files_before: Vec::new(),
+            by: None,
         };
         self.commit_projection_import(
             candidate,
@@ -189,6 +192,9 @@ impl Runtime {
             script: None,
             document: Some(kernel::print(&candidate.project, &catalog)),
             digest: digest(&candidate.project, &catalog),
+            files: Vec::new(),
+            files_before: Vec::new(),
+            by: None,
         };
         self.commit_projection_import(
             candidate,

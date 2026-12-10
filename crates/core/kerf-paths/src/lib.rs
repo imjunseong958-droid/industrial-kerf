@@ -7,11 +7,14 @@
 //! folders are found by their system's own rules, which name `HOME` only off Windows.
 //!
 //! And two things asked of any path: what it is in full ([`canonicalize`]), and where a
-//! program named as a person names one is ([`program_path`]).
+//! program named as a person names one is ([`program_path`]); and a file written into a folder
+//! that is not wholly Kerf's own, replacing what is at its name ([`write_replacing`]).
 
 mod canonical;
+mod kept;
 
 pub use canonical::canonicalize;
+pub use kept::{is_own_folder, write_replacing};
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};

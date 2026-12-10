@@ -157,6 +157,11 @@ pub(super) fn validate_safe_output_path(
             }
         }
     }
+    super::not_over_media(
+        project_dir,
+        &under_root.to_string_lossy().replace('\\', "/"),
+    )
+    .map_err(|why| McpError::new(McpCode::InvalidArguments, format!("`{field}` {why}")))?;
     let ext = resolved
         .extension()
         .and_then(|e| e.to_str())

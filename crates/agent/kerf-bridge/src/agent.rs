@@ -679,7 +679,8 @@ impl TurnEvents<'_> {
                 let targets = self.running.remove(&id).unwrap_or_default();
                 let text = steps::finished(&name, &targets, ok, &summary);
                 // The cut itself was rendered: what Kerf was asked to make is made.
-                let rendered = ok && steps::tool_name(&name) == "render" && summary.deliverable;
+                let rendered =
+                    ok && steps::kind(&name, Some(&summary)) == "render" && summary.deliverable;
                 emit(
                     tx,
                     Event::Agent(AgentUpdate::Tool {
@@ -698,7 +699,7 @@ impl TurnEvents<'_> {
                 }
                 // A script the person is asked to run: a button for it once the turn ends.
                 if ok
-                    && steps::tool_name(&name) == "run"
+                    && steps::kind(&name, Some(&summary)) == "run"
                     && summary.asked()
                     && let Some(script) = summary.script.clone()
                     && !self.scripts_asked.contains(&script)
@@ -792,7 +793,7 @@ fn person_ran(
     events.hear(
         AgentEvent::ToolCallStarted {
             id: id.clone(),
-            name: "run".to_owned(),
+            name: "script".to_owned(),
             targets: Default::default(),
         },
         unit,
@@ -812,7 +813,7 @@ fn person_ran(
     events.hear(
         AgentEvent::ToolCallFinished {
             id,
-            name: "run".to_owned(),
+            name: "script".to_owned(),
             ok,
             summary: Box::new(kerf_providers::summarize_tool_result(&answer)),
         },

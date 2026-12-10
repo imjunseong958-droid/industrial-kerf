@@ -81,6 +81,14 @@ fn collect_times(value: &Value, summary: &mut AgentTargetSummary) {
     let Some(object) = value.as_object() else {
         return;
     };
+    // What a change was found to touch, as a tool's envelope says it.
+    let changed = object
+        .get("targets")
+        .and_then(|targets| targets.get("times"))
+        .and_then(Value::as_array);
+    for time in changed.into_iter().flatten().filter_map(Value::as_str) {
+        add_target(&mut summary.times, Some(time), MAX_AGENT_SUMMARY_ITEMS);
+    }
     if object.contains_key("media") {
         return;
     }
@@ -149,12 +157,29 @@ fn collect_targets(
                     },
                     _ => {}
                 }
-                if !value.is_string() {
+                // A string is a target where its key says of what: `"clip": "c1"`, as an id
+                // under `"clips": ["c1"]` is.
+                if !value.is_string() || target_kind(key).is_some() {
                     collect_targets(value, nested_context, summary, nodes);
                 }
             }
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        Value::String(id) => match context {
+            Some(TargetKind::Source) => {
+                add_target(&mut summary.sources, Some(id), MAX_AGENT_SUMMARY_ITEMS)
+            }
+            Some(TargetKind::Clip) => {
+                add_target(&mut summary.clips, Some(id), MAX_AGENT_SUMMARY_ITEMS)
+            }
+            Some(TargetKind::Track) => {
+                add_target(&mut summary.tracks, Some(id), MAX_AGENT_SUMMARY_ITEMS)
+            }
+            Some(TargetKind::Job) => {
+                add_target(&mut summary.jobs, Some(id), MAX_AGENT_SUMMARY_ITEMS)
+            }
+            None => {}
+        },
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
@@ -184,6 +209,24 @@ pub fn summarize_tool_result(value: &Value) -> ToolResultSummary {
         targets: summarize_targets(value),
         ..ToolResultSummary::default()
     };
+    // What the result says of itself at its top is read first: a long answer would otherwise
+    // be walked past its bound before the walk came to its `proposal` or its `status`.
+    for top in [Some(value), value.get("result")].into_iter().flatten() {
+        let said = |key: &str| {
+            top.get(key)
+                .and_then(Value::as_str)
+                .map(|text| bounded_text(text, MAX_AGENT_SUMMARY_TEXT_BYTES))
+        };
+        if summary.proposal.is_none() {
+            summary.proposal = said("proposal");
+        }
+        if summary.status.is_none() {
+            summary.status = said("status");
+        }
+        if summary.revision.is_none() {
+            summary.revision = top.get("revision").and_then(Value::as_u64);
+        }
+    }
     let mut nodes = 0;
     collect_result_fields(value, &mut summary, &mut nodes);
     summary
