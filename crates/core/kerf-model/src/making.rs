@@ -11,8 +11,9 @@
 //!
 //! - `render <sequence> {name}` has Kerf draw a sequence of the project
 //!   into a file: its picture, a pass of it, or the matte of one clip. Into a
-//!   file named `.kpb2` it writes the frames as Posterior v2 packets instead,
-//!   what a render model is sent, and `policy=` says what each asks of one.
+//!   file named `.kpb2` (in braces, or `{out}` of a media whose path is) it
+//!   writes the frames as Posterior v2 packets instead, what a render model
+//!   is sent, and `policy=` says what each asks of one.
 //! - `generate model=<name> …` asks a model the person has set up for a
 //!   file: what it should show, what guides it, for how long, with which
 //!   seed.
@@ -260,6 +261,67 @@ pub struct Policy {
 pub fn names_packets(name: &str) -> bool {
     name.rsplit_once('.')
         .is_some_and(|(stem, extension)| !stem.is_empty() && extension.eq_ignore_ascii_case("kpb2"))
+}
+
+/// Whether the file `to` names in braces is Posterior v2 packets in the steps of a media kept
+/// at `path`: its own name ends `.kpb2`, or it is the media's file (`{out}`) and that does.
+pub fn packs_packets(to: &str, path: &str) -> bool {
+    names_packets(to) || (to == OUT && names_packets(path))
+}
+
+/// What a `render` step into `{to}` was given that Posterior v2 packets do not take.
+fn not_of_packets(
+    to: &str,
+    pass: Pass,
+    matte: Option<&String>,
+    rate: Option<Rate>,
+) -> Result<(), String> {
+    let given = [
+        ("pass", pass != Pass::Picture),
+        ("matte", matte.is_some()),
+        ("rate", rate.is_some()),
+    ];
+    match given.iter().find(|(_, given)| *given) {
+        Some((name, _)) => Err(format!(
+            "`{name}=` is not of Posterior v2 packets: `{{{to}}}` holds every frame of the sequence as a render model is sent it, at the sequence's own rate, and takes `policy=`, `preserve=`, `size=`, `only=filmed`, `from=` and `seconds=`"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether the step of `steps` that draws the media's own file (`render <sequence> {out}`)
+/// says only what a file kept at `path` takes: one named `.kpb2` is Posterior v2 packets,
+/// which have no pass, matte or rate of their own, and any other is a picture, which no
+/// `policy=` is asked of. [`Step::parse`] holds every other file to the same by its name in
+/// braces; the media's file has its name from the media's line, which a step alone does not
+/// know. What does not hold is said by the step's number, from 1.
+pub fn check_out(steps: &[Step], path: &str) -> Result<(), String> {
+    for (index, step) in steps.iter().enumerate() {
+        let Step::Render {
+            to,
+            rate,
+            pass,
+            matte,
+            policy,
+            ..
+        } = step
+        else {
+            continue;
+        };
+        if to != OUT {
+            continue;
+        }
+        let number = index + 1;
+        if names_packets(path) {
+            not_of_packets(to, *pass, matte.as_ref(), *rate)
+                .map_err(|why| format!("step {number}: {why}"))?;
+        } else if policy.is_some() {
+            return Err(format!(
+                "step {number}: `policy=` is what Posterior v2 packets ask of a render model, and `{{{OUT}}}` is the media's file `{path}`, which is not packets: name the media's file `.kpb2`, such as `path=\"shots/packets.kpb2\"`"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A file a model is handed.
@@ -716,7 +778,7 @@ pub enum Step {
         /// than a model makes at once is drawn a part at a time.
         from: Option<f64>,
         seconds: Option<f64>,
-        /// Where `to` is Posterior v2 packets (a `.kpb2`), what every frame of them asks
+        /// Where `to` is Posterior v2 packets ([`packs_packets`]), what every frame of them asks
         /// of a render model (`policy=`, `preserve=`); to make the frame, held to
         /// nothing, when none.
         policy: Option<Policy>,
@@ -767,18 +829,11 @@ impl Step {
                 })?;
                 let (size, rate, pass, matte, only_filmed, from, seconds, policy) =
                     drawn_at(&words[2..])?;
+                // The media's own file is named on the media's line, so what `{out}` takes
+                // is judged where that is known ([`check_out`]).
                 if names_packets(&to) {
-                    let not_of_packets = [
-                        ("pass", pass != Pass::Picture),
-                        ("matte", matte.is_some()),
-                        ("rate", rate.is_some()),
-                    ];
-                    if let Some((name, _)) = not_of_packets.iter().find(|(_, given)| *given) {
-                        return Err(format!(
-                            "`{name}=` is not of Posterior v2 packets: `{{{to}}}` holds every frame of the sequence as a render model is sent it, at the sequence's own rate, and takes `policy=`, `preserve=`, `size=`, `only=filmed`, `from=` and `seconds=`"
-                        ));
-                    }
-                } else if policy.is_some() {
+                    not_of_packets(&to, pass, matte.as_ref(), rate)?;
+                } else if policy.is_some() && to != OUT {
                     return Err(format!(
                         "`policy=` is what Posterior v2 packets ask of a render model, and `{{{to}}}` is not packets: name the file `.kpb2`, such as `{{packets.kpb2}}`"
                     ));

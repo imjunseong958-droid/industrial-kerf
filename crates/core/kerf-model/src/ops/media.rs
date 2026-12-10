@@ -195,6 +195,8 @@ impl Editor<'_> {
         change(&mut steps)
             .and_then(|()| crate::making::check(&steps))
             .map_err(|why| fail("step.order", format!("media `{media}`: {why}")))?;
+        crate::making::check_out(&steps, &found.path)
+            .map_err(|why| fail("step.out", format!("media `{media}`: {why}")))?;
         found.steps = steps;
         Ok(())
     }

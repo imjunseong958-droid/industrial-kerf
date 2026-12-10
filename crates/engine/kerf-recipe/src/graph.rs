@@ -895,7 +895,12 @@ pub fn graph(
         model_not_set_up: None,
         notes: Vec::new(),
     };
-    let recipe = match Recipe::parse(&graph.text) {
+    let read = Recipe::parse(&graph.text).and_then(|recipe| {
+        kerf_model::making::check_out(&recipe.steps, &media.path)
+            .map_err(crate::EngineError::msg)?;
+        Ok(recipe)
+    });
+    let recipe = match read {
         Ok(recipe) => recipe,
         Err(error) => {
             graph.error = Some(error.to_string());
@@ -959,7 +964,7 @@ pub fn graph(
                         .map(|preserve| preserve.to_string()),
                     made: None,
                 };
-                let packets = kerf_model::making::names_packets(to);
+                let packets = kerf_model::making::packs_packets(to, &media.path);
                 if packets {
                     let policy = policy.unwrap_or_default();
                     at.push(match policy.preserve {

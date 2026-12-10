@@ -599,10 +599,15 @@ pub(crate) struct Read {
     pub recipe: Recipe,
 }
 
-/// Read the steps that make media `id` of `project`.
+/// Read the steps that make media `id` of `project`. What the step that draws the media's
+/// own file says is held to what that file is ([`kerf_model::making::check_out`]).
 pub(crate) fn read(project: &kerf_model::Project, directory: &Path, id: &str) -> Result<Read> {
     let text = written(project, id)?;
-    let recipe = Recipe::parse(&text)?.told(directory)?;
+    let recipe = Recipe::parse(&text)?;
+    if let Some(media) = project.media(id) {
+        kerf_model::making::check_out(&recipe.steps, &media.path).map_err(EngineError::msg)?;
+    }
+    let recipe = recipe.told(directory)?;
     Ok(Read { text, recipe })
 }
 
@@ -739,7 +744,8 @@ pub fn plan_rolled(
                 seconds,
                 policy,
             } => {
-                let packets = kerf_model::making::names_packets(to);
+                let file = place.file_for(take, to);
+                let packets = kerf_model::making::names_packets(to) || is_kpb2_path(&file);
                 let what = match (pass, matte) {
                     (_, Some(clip)) => format!("the matte of `{clip}` in "),
                     (Pass::Picture, None) => String::new(),
@@ -770,7 +776,6 @@ pub fn plan_rolled(
                 } else {
                     format!(" at {}", at.join(", "))
                 };
-                let file = place.file_for(take, to);
                 if packets {
                     let policy = policy.unwrap_or_default();
                     format!(
@@ -1303,7 +1308,7 @@ impl Making<'_> {
                 } => {
                     let catalog = kerf_model::Catalog::builtin_arc();
                     let target_path = self.file_for(to);
-                    if kerf_model::making::names_packets(to) {
+                    if kerf_model::making::names_packets(to) || is_kpb2_path(&target_path) {
                         if self.cancellation.is_cancelled() {
                             return Err(EngineError::Cancelled);
                         }
@@ -1413,7 +1418,10 @@ impl Making<'_> {
                                     unreachable!("only render steps are drawn together");
                                 };
                                 let path = self.file_for(to);
-                                if is_kpb_path(&path) || kerf_model::making::names_packets(to) {
+                                if is_kpb_path(&path)
+                                    || is_kpb2_path(&path)
+                                    || kerf_model::making::names_packets(to)
+                                {
                                     return None;
                                 }
                                 drawn[*at] = true;
@@ -1681,6 +1689,14 @@ fn is_kpb_path(file: &Path) -> bool {
     file.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("kpb"))
+}
+
+/// Whether `file` is named as Posterior v2 packets (`.kpb2`, case-insensitive): what the
+/// media's own file is where its path is, whatever `{out}` says in braces.
+fn is_kpb2_path(file: &Path) -> bool {
+    file.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("kpb2"))
 }
 
 /// Whether `file` is named as a picture in motion is.
@@ -2135,5 +2151,42 @@ mod kpb_tests {
                 .contains("is not sequence `s1`'s 320x192 at one scale from 1/16 to 1"),
             "{refused}"
         );
+
+        // The media's own file named `.kpb2` is packets too, whatever `{out}` says in
+        // braces: the same step into it packs the bytes the step into `{packets.kpb2}` did.
+        let own = |path: &str, more: &str| {
+            let generate = "  generate model=stub prompt=\"test\" guide={packets.kpb2}\n";
+            doc("160x96")
+                .replace("shots/packets.bin", path)
+                .replace("{packets.kpb2} policy=complete", "{out} policy=complete")
+                .replace(" seconds=0.25\n", &format!(" seconds=0.25{more}\n"))
+                .replace(generate, "")
+        };
+        let planned = |text: &str| {
+            let project = kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+                .map_err(|refused| refused[0].message.clone())?
+                .project;
+            let p = plan(&project, directory, "m1", &generator).map_err(|e| e.to_string())?;
+            Ok::<_, String>((project, p))
+        };
+        let (project, p) = planned(&own("shots/own.KPB2", "")).expect("plan succeeds");
+        assert!(
+            p.steps[0].contains("as Posterior v2 packets that ask a render model to complete"),
+            "{:?}",
+            p.steps
+        );
+        let own_made =
+            make(&project, directory, &p, &generator, &token, |_| {}).expect("make succeeds");
+        let own_bytes = std::fs::read(directory.join(&own_made.stored)).expect("read the packets");
+        assert!(own_bytes == bytes, "`{{out}}` packs what `{{packets.kpb2}}` does");
+        // And each is still held to what its file is.
+        for (path, more, why) in [
+            ("shots/own.mp4", "", "which is not packets"),
+            ("shots/own.kpb2", " pass=depth", "`pass=` is not of Posterior v2 packets"),
+            ("shots/own.kpb2", " rate=16", "`rate=` is not of Posterior v2 packets"),
+        ] {
+            let refused = planned(&own(path, more)).map(|_| ()).expect_err(why);
+            assert!(refused.contains(why), "{refused}");
+        }
     }
 }

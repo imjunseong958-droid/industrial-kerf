@@ -256,7 +256,7 @@ and counted against its `previews`. A script sends one transaction with
 `Project.submit()` and reads with `Project.observe()` (`kerf tx`, `kerf observe`).
 
 A document says the same of a media it makes: a `render` step into a file named
-`.kpb2` packs the sequence's frames as `pack` does, and `policy=` (with
+`.kpb2` (in braces, or `{out}` where the media's own `path=` ends `.kpb2`) packs the sequence's frames as `pack` does, and `policy=` (with
 `preserve=`, the least precision a model is held to what is observed from) says
 what each packet asks of a render model. A later `generate` step can hand the
 file on (`guide={packets.kpb2}`):
