@@ -365,7 +365,7 @@ fn box_support_depth<S: SimScalar>(
 
 /// Exact closest point on triangle `(a, b, c)` to point `p` using Ericson's Voronoi region
 /// algorithm (*Real-Time Collision Detection*, Section 5.1.5).
-fn closest_point_on_triangle<S: SimScalar>(
+pub(crate) fn closest_point_on_triangle<S: SimScalar>(
     p: Vec3<S>,
     a: Vec3<S>,
     b: Vec3<S>,
