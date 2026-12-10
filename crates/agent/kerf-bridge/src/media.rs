@@ -74,8 +74,7 @@ pub(crate) struct Makings {
 }
 
 /// Who shows the makings an agent's session runs on its own, where the person lets it: the
-/// events a person's making sends, so the toolbar says what is being made and the bin can
-/// stop it. The session's router places the take itself, so nothing is replaced here.
+/// events a person's making sends, so the toolbar says what is being made. The session's router places the take itself, so nothing is replaced here.
 pub(crate) fn agent_makings(shared: Arc<Shared>, tx: Outbox) -> kerf_mcp::MakingWatcher {
     use kerf_mcp::MakingEvent;
     let ended = |shared: &Shared, media: &str| {

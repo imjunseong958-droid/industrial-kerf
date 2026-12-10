@@ -206,7 +206,7 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<f64>,
     },
-    /// Stop the agent's turn, and every version running. Refused only when the turn's
+    /// Stop the agent's turn. Refused only when the turn's
     /// stop cannot be reached at that moment.
     Abort,
     Play,

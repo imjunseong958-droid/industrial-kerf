@@ -1,5 +1,4 @@
-//! Shared neural lookdev preview preparation (`POST /v1/preview`) used by both the agent MCP
-//! harness (`kerf-tools`) and the desktop editor live neural viewport (`kerf-bridge`).
+//! Neural lookdev preview preparation (`POST /v1/preview`) for the agent MCP harness.
 //!
 //! Centralizes shot-spec discovery (sequence-aware and explicit-media-aware for multi-shot
 //! projects), multi-pass `.kpb` bundle / legacy guide rendering, Frame 0 photographic anchor
