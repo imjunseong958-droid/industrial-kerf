@@ -16,6 +16,7 @@
 
 pub mod avoid;
 pub mod cache;
+mod corot;
 pub mod director;
 pub mod solver;
 pub mod surface;
@@ -28,8 +29,8 @@ pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, 
 pub use solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
 pub use surface::{
     build_surface_variational_problem, smooth_surface_heat, solve_surface_step_pcg,
-    step_surface_variational, SurfaceMeshSpec, SurfacePin, SurfaceState, SurfaceVariationalEnergy,
-    MIN_SURFACE_COMPLIANCE,
+    step_surface_variational, SurfaceElasticModel, SurfaceMeshSpec, SurfacePin, SurfaceState,
+    SurfaceVariationalEnergy, DEFAULT_COROTATIONAL_ITERATIONS, MIN_SURFACE_COMPLIANCE,
 };
 pub use variational::{build_variational_problem, step_world_variational, WorldVariationalEnergy};
 pub use world::{
