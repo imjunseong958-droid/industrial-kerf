@@ -875,20 +875,38 @@ pub struct MeterReading {
 /// rendered preview (`required`, or `unavailable` when none can be made, with why). A
 /// viewer preview's render is `running` with its `progress` (0..1), then `ready` once it
 /// plays with `proposalId` the proposal it shows; or `failed`, `stopped` (answering a
-/// `preview_stop`) or `exited` (answering a `preview_exit`). Fields are left out when
-/// `None`.
+/// `preview_stop`) or `exited` (answering a `preview_exit`). A proposal previewed live
+/// (`preview_live`) plays as the program does, `ready` or `live`, with `proposalId` and
+/// `side`, the one of its two sides the viewer shows; `exited` with its `proposalId` once it
+/// is no longer previewed. Fields are left out when `None`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Preview {
     pub status: PreviewStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proposal_id: Option<String>,
+    /// Of a proposal previewed live: which side the viewer shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub side: Option<PreviewSide>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+/// The two sides of a proposal previewed live: the project as it is, and what accepting the
+/// proposal makes of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewSide {
+    Committed,
+    #[default]
+    Proposed,
+    /// A side this build does not know. Only a reader makes it; it is never sent.
+    #[serde(other)]
+    Other,
 }
 
 /// See [`Preview`].

@@ -110,6 +110,7 @@ mod paperwork;
 mod presets;
 mod preview_turns;
 mod previews;
+mod proposed;
 mod qc;
 mod queue;
 mod recipes;
@@ -182,13 +183,15 @@ use viewer::media_worker;
 use viewer::preview::{cancel_preview, discard_previews, exit_preview, stop_preview};
 use wake::Outbox;
 
-/// What the viewer plays: the project itself, or a rendered preview of it,
-/// the file that preview plays, and the proposal it previews. Both have
-/// their media paths resolved.
+/// What the viewer plays: the project itself; a rendered preview of it, the file that
+/// preview plays, and the proposal it previews; or one side of a proposal previewed live
+/// (`viewer::live`), shared rather than copied, the proposal, and which side it is. Each has
+/// its media paths resolved.
 #[derive(Clone)]
 enum MediaProject {
     Native(Project),
     Rendered(Project, PathBuf, Option<String>),
+    Live(Arc<Project>, String, event::PreviewSide),
 }
 
 struct PendingSeek {
@@ -288,6 +291,17 @@ struct AgentRequest {
 fn emit(tx: &Outbox, event: Event) {
     // Nobody takes events any more only once the editor has closed the bridge.
     let _ = tx.send(event);
+}
+
+/// [`emit`] from where the editor may be sending a command, which never waits on the events
+/// queue the editor itself empties: at once while it has room, else from a thread of its own.
+fn emit_unwaiting(shared: &Shared, tx: &Outbox, event: Event) {
+    if tx.try_send(event.clone()).is_err() {
+        let tx = tx.clone();
+        shared
+            .workers
+            .spawn("bridge:emit", move || emit(&tx, event));
+    }
 }
 
 fn error(tx: &Outbox, value: impl std::fmt::Display) {
@@ -532,6 +546,13 @@ impl Bridge {
         self.offer(command).is_ok()
     }
 
+    /// Leave the proposal previewed live, and keep a `preview_live` sent before now from
+    /// starting: the program shows again, said with `preview {status: exited, proposalId}`.
+    fn leave_live(&self) {
+        self.shared.viewer.asks.leave();
+        viewer::live::end(&self.shared, &self.events_tx);
+    }
+
     /// [`Bridge::send`], saying why a command was not taken ([`Refused`]). Never blocks.
     pub fn offer(&mut self, command: Command) -> Result<(), Refused> {
         match command {
@@ -655,6 +676,7 @@ impl Bridge {
             // A preview is counted as it is sent, and a stop or an exit acts
             // here rather than behind the runtime worker's queue: it stops the
             // previews sent before it, wherever they have got to.
+            // A rendered preview, or a stop, also leaves a proposal previewed live, at once.
             Command::Preview { .. } => {
                 let commands = &self.commands;
                 let mut sent = Ok(());
@@ -662,13 +684,50 @@ impl Bridge {
                     sent = room(commands.try_send(command));
                     sent.is_ok()
                 });
+                if sent.is_ok() {
+                    self.leave_live();
+                }
                 sent
             }
             Command::PreviewStop => {
+                self.leave_live();
                 stop_preview(&self.shared, &self.events_tx);
                 Ok(())
             }
+            // A proposal previewed live takes the viewer from the rendered previews sent
+            // before it, wherever they have got to, which say nothing more of themselves; and
+            // from the neural preview, which goes off. One that names none stops the rendered
+            // previews as a stop does, and leaves the proposal previewed live at once, keeping
+            // those sent before it from starting.
+            Command::PreviewLive { .. } => {
+                let leaves = matches!(command, Command::PreviewLive { proposal_id: None });
+                let commands = &self.commands;
+                let mut sent = Ok(());
+                self.shared.viewer.asks.send(|| {
+                    sent = room(commands.try_send(command));
+                    sent.is_ok()
+                });
+                if sent.is_ok() && leaves {
+                    self.shared.preview.turns.stop();
+                    self.leave_live();
+                } else if sent.is_ok() {
+                    self.shared.preview.turns.supersede();
+                    viewer::neural::deactivate(&self.shared, &self.events_tx);
+                }
+                sent
+            }
+            // A swap of what the viewer plays, here rather than behind the runtime worker's
+            // queue: nothing it does waits on kerfd.
+            Command::PreviewSide { side } => {
+                if side == event::PreviewSide::Other {
+                    return Err(Refused::Invalid);
+                }
+                viewer::live::show(&self.shared, side)
+                    .then_some(())
+                    .ok_or(Refused::Busy)
+            }
             Command::PreviewExit => {
+                self.shared.viewer.asks.leave();
                 exit_preview(&self.shared, &self.events_tx);
                 Ok(())
             }
@@ -683,6 +742,11 @@ impl Bridge {
                 playhead,
                 bg_preserve,
             } => {
+                // The neural preview is of the program as it is: a proposal previewed live
+                // gives the viewer back first, and says so.
+                if enabled {
+                    self.leave_live();
+                }
                 viewer::neural::set(
                     &self.shared,
                     &self.events_tx,

@@ -63,6 +63,9 @@
 {"message":"the disk is full","proposalId":"proposal-18eae86a5c33e398-0","status":"failed","type":"preview"}
 {"proposalId":"proposal-18eae86a5c33e398-0","status":"stopped","type":"preview"}
 {"status":"exited","type":"preview"}
+{"proposalId":"proposal-18eae86a5c33e398-0","side":"proposed","status":"live","type":"preview"}
+{"proposalId":"proposal-18eae86a5c33e398-0","side":"committed","status":"ready","type":"preview"}
+{"proposalId":"proposal-18eae86a5c33e398-0","status":"exited","type":"preview"}
 {"active":true,"bgPreserve":false,"decodeMode":"fast","elapsedMs":950.5,"message":"warm start","model":"shot","prompt":"a rainy street at night","reference":"refs/street.png","status":"ready","still":true,"type":"neural_preview","warmStarted":true}
 {"active":false,"bgPreserve":true,"status":"off","still":false,"type":"neural_preview","warmStarted":false}
 {"active":true,"bgPreserve":true,"decodeMode":"full","model":"shot","prompt":"a rainy street at night","status":"rendering","still":false,"type":"neural_preview","warmStarted":false}

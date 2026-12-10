@@ -7,7 +7,7 @@ use kerf_bridge::event::{
     AgentState, AgentUpdate, CaptionsExport, Check, CheckSummary, ClipReading, CloudAccess,
     CloudAccount, CloudStatus, CollabSync, ConnectionStatus, ConversationSummary, ErrorCode,
     ErrorEvent, Export, ExportStatus, InspectedMade, InspectedSlot, Kept, ListedModel,
-    LoudnessEvent, MeshHandle, MeterReading, PresetInspection, Preview, PreviewStatus,
+    LoudnessEvent, MeshHandle, MeterReading, PresetInspection, Preview, PreviewSide, PreviewStatus,
     QueuedRender, RenderCodec, RenderExport, RenderQuality, RenderStatus, SlotClip, SlotFit,
     Snapshot, SyncCommit, SyncConflict, SyncReport, TakeRead, TimelineView, ToolState,
     TrackCameraEvent, TrackCameraStatus, ViewParamDef,
@@ -735,14 +735,16 @@ fn preview() -> impl Strategy<Value = Event> {
             PreviewStatus::Exited,
         ]),
         some_text(),
+        option::of(select(vec![PreviewSide::Committed, PreviewSide::Proposed])),
         some_text(),
         option::of(number()),
         some_text(),
     )
-        .prop_map(|(status, proposal_id, path, progress, message)| {
+        .prop_map(|(status, proposal_id, side, path, progress, message)| {
             Event::Preview(Preview {
                 status,
                 proposal_id,
+                side,
                 path,
                 progress,
                 message,
@@ -1303,10 +1305,16 @@ const EVENTS: &str = include_str!("../../../../../fixtures/protocol/bridge-v1/ev
 const NOT_COMMANDS: [&str; 3] = ["conversation", "recipe", "cast"];
 
 /// Commands the files have no line for, each with why.
-const NEVER_ON_THE_WIRE: [(&str, &str); 1] = [(
-    "reload",
-    "the bridge's own workers send it, and it is never read from or written as JSON",
-)];
+const NEVER_ON_THE_WIRE: [(&str, &str); 2] = [
+    (
+        "reload",
+        "the bridge's own workers send it, and it is never read from or written as JSON",
+    ),
+    (
+        "changed",
+        "the bridge's own workers send it, and it is never read from or written as JSON",
+    ),
+];
 
 /// The `type` a line of the files names.
 fn kind_of(line: &str) -> String {

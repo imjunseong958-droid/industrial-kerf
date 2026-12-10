@@ -11,7 +11,7 @@ use crate::store::{
 };
 use crate::timeline;
 use crate::{
-    cas, validate_actor, Author, ErrorCode, FileChange, MailboxMessage, PendingProposal,
+    cas, validate_actor, Author, Changes, ErrorCode, FileChange, MailboxMessage, PendingProposal,
     ProjectionStatus, RenderJob, RenderRange, RuntimeError, RuntimeRequest, RuntimeResponse,
     StartRenderOptions, StateSnapshot,
 };
@@ -174,6 +174,7 @@ pub(crate) fn runtime_actor(
     directory: PathBuf,
     receiver: Receiver<MailboxMessage>,
     ready_sender: mpsc::SyncSender<Result<(), RuntimeError>>,
+    changes: &Changes,
 ) {
     let mut runtime = match Runtime::open(&directory) {
         // `RuntimeHandle::open` waits for this; it is gone only when the
@@ -188,7 +189,20 @@ pub(crate) fn runtime_actor(
         }
     };
     for message in receiver {
-        let result = runtime.execute(message.request);
+        // What a client is shown of the state moves with each change committed, and with the
+        // document's own state on disk, which any request looks at again.
+        let seen =
+            |runtime: &Runtime| (runtime.journal_sequence, runtime.projection_status.clone());
+        let before = seen(&runtime);
+        let result = match message.request {
+            // Answered by the handle, which waits for it; one that reaches the runtime is
+            // answered at once.
+            RuntimeRequest::WaitChange { .. } => Ok(RuntimeResponse::Change(changes.now())),
+            request => runtime.execute(request),
+        };
+        if seen(&runtime) != before {
+            changes.moved();
+        }
         // A caller that stopped waiting needs no answer: what it asked for
         // is done all the same.
         let _ = message.reply.send(result);
@@ -802,6 +816,11 @@ impl Runtime {
                     "proposal rejection requires actor, idempotencyKey, and baseRevision together",
                 )),
             },
+            // The actor answers a wait itself (`runtime_actor`), and never waits.
+            RuntimeRequest::WaitChange { .. } => Err(RuntimeError::new(
+                ErrorCode::InvalidRequest,
+                "a wait for a change is answered outside the runtime",
+            )),
         }
     }
 

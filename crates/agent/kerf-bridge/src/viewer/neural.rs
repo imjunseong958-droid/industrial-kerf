@@ -98,7 +98,10 @@ pub(crate) fn deactivate(shared: &Shared, tx: &Outbox) {
     shared.neural.seq.fetch_add(1, Ordering::SeqCst);
     shared.neural.cancel_current();
     let cfg = config_snapshot(shared);
-    emit(
+    // Said without waiting on the events queue: a proposal previewed live turns it off where
+    // the editor sends it.
+    crate::emit_unwaiting(
+        shared,
         tx,
         Event::NeuralPreview(NeuralPreview {
             active: false,

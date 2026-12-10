@@ -132,6 +132,90 @@ fn two_proposals_wait_together_and_accepting_one_stales_the_other() {
     assert_eq!(reopened.proposals, accepted.proposals);
 }
 
+/// What `proposal_applied` makes of the project as it is, which an editor previews live, is
+/// the project accepting the proposal makes, for proposals of each kind: one that adds a
+/// marker, a track, a clip, one that moves, trims, splits, sets and keys a clip, and one that
+/// does several of these; and for an earlier version of a revised proposal.
+#[test]
+fn what_a_proposal_is_previewed_as_is_what_accepting_it_makes() {
+    let project = Project::new("previewed-as-accepted");
+    let mut runtime = project.open();
+    runtime
+        .apply_script_request(
+            "ui",
+            "base",
+            "track add V1 video\ninsert gen=solid at=0f dur=48f on=V1 as=g1\ninsert gen=solid at=48f dur=48f on=V1 as=g2",
+            0,
+        )
+        .unwrap();
+    let catalog = runtime.catalog();
+    let kinds = [
+        "marker add at=12f as=m1",
+        "track add T1 subtitle",
+        "insert gen=solid at=144f dur=24f on=V1 as=g3",
+        "move g2 by=+12f",
+        "trim g1 out -12f",
+        "split g1 at=24f as=g1b",
+        "set g1 opacity=0.25",
+        "set g2 opacity={0f:1 24f:0.25:ease}",
+        "marker add at=0f as=m2\nset g1 opacity=0.5\nmove g2 by=+6f",
+    ];
+    for (at, script) in kinds.iter().enumerate() {
+        let revision = runtime.snapshot().revision;
+        let staged = runtime
+            .stage_script_proposal(&format!("kind-{at}"), revision, script, None)
+            .unwrap_or_else(|error| panic!("{script}: {error:?}"));
+        let id = staged_id(&staged);
+        let previewed =
+            crate::proposal_applied(&runtime.state.project, script, &catalog, &project.0).unwrap();
+        let accepted = runtime
+            .accept_proposal(&id, "ui", &format!("accept-{at}"), revision)
+            .unwrap();
+        assert_eq!(
+            kernel::print(&previewed, &catalog),
+            accepted.document,
+            "{script}"
+        );
+        assert_eq!(previewed, runtime.state.project, "{script}");
+    }
+
+    // An earlier version, made on the revision the project is at, is accepted as it was.
+    let revision = runtime.snapshot().revision;
+    let first = staged_id(
+        &runtime
+            .stage_script_proposal("v1", revision, "marker add at=6f as=early", None)
+            .unwrap(),
+    );
+    runtime
+        .stage_script_proposal_by(
+            "v2",
+            revision,
+            "marker add at=8f as=later",
+            None,
+            &Author::kerf(),
+            Some(&first),
+            &[],
+            None,
+        )
+        .unwrap();
+    let previewed = crate::proposal_applied(
+        &runtime.state.project,
+        &entry(&runtime.snapshot(), &first)
+            .versions
+            .iter()
+            .find(|version| version.proposal_id == first)
+            .unwrap()
+            .script,
+        &catalog,
+        &project.0,
+    )
+    .unwrap();
+    let accepted = runtime
+        .accept_proposal(&first, "ui", "accept-v1", revision)
+        .unwrap();
+    assert_eq!(kernel::print(&previewed, &catalog), accepted.document);
+}
+
 #[test]
 fn state_from_the_one_proposal_slot_still_loads() {
     let project = Project::new("legacy-slot");

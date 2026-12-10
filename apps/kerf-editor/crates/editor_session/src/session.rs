@@ -1446,6 +1446,26 @@ impl Session {
         self.send(command)
     }
 
+    /// Shows what `proposal` (any of its versions' ids) makes in the viewer: previewed live,
+    /// at once and with no render, when it can be accepted on the project as it is
+    /// ([`live_previewable`]); else its preview rendered ([`Self::preview`]). True when it
+    /// was sent.
+    pub fn show_proposal(&mut self, proposal: &str) -> bool {
+        if live_previewable(&self.state.snapshot, proposal) {
+            self.send(Command::PreviewLive {
+                proposal_id: Some(proposal.to_owned()),
+            })
+        } else {
+            self.preview(Some(proposal))
+        }
+    }
+
+    /// Shows `side` of the proposal previewed live: the program as it is, or what the
+    /// proposal makes of it. True when it was sent.
+    pub fn preview_side(&mut self, side: kerf_bridge::event::PreviewSide) -> bool {
+        self.send(Command::PreviewSide { side })
+    }
+
     /// Switches which live compositor G-buffer pass the stage viewer draws
     /// (`picture`, `clay`, `depth`, `normals`, `ids`, `motion`).
     pub fn set_viewer_pass(&mut self, pass: &str) -> bool {
@@ -2942,9 +2962,9 @@ pub fn nearer_frame(shown: Option<f64>, frame: f64, target: f64, fps: f64) -> bo
 /// Whether `command` goes to the bridge while kerfd is connecting or gone:
 /// what the bridge answers by itself (the conversations kept beside the
 /// project, Git, Kerf's account and models, the media's own analyses, the
-/// checks, a making stopped, a preview stopped or left, the volume and the
-/// tracks heard alone), Reconnect and Stop, and a request to Kerf (the
-/// composer says whether it can ask). Edits, renders and the rest of what
+/// checks, a making stopped, a preview stopped or left or its side shown,
+/// the volume and the tracks heard alone), Reconnect and Stop, and a
+/// request to Kerf (the composer says whether it can ask). Edits, renders and the rest of what
 /// kerfd answers, and playback and seeks, wait for it.
 pub fn sent_unconnected(kind: &CommandName) -> bool {
     matches!(
@@ -2975,6 +2995,7 @@ pub fn sent_unconnected(kind: &CommandName) -> bool {
             | CommandName::EffectPreviews
             | CommandName::PresetLibrary
             | CommandName::PreviewStop
+            | CommandName::PreviewSide
             | CommandName::PreviewExit
             | CommandName::Volume
             | CommandName::Solo
@@ -3164,6 +3185,21 @@ pub fn preview_request(
         start: span.map(|(start, _)| start),
         duration: span.map(|(_, duration)| duration),
     }
+}
+
+/// Whether the version `proposal` can be previewed live: it is a version of an open proposal,
+/// made on the revision the project is at, as accepting it needs.
+pub fn live_previewable(snapshot: &editor_state::model::Snapshot, proposal: &str) -> bool {
+    snapshot
+        .proposals
+        .iter()
+        .filter(|entry| entry.is_pending())
+        .any(|entry| {
+            (entry.proposal_id == proposal && entry.base_revision == snapshot.revision)
+                || entry.versions.iter().any(|version| {
+                    version.proposal_id == proposal && version.base_revision == snapshot.revision
+                })
+        })
 }
 
 /// "Cutting · 3 clips": what a first cut's turn says as clips are placed.

@@ -64,7 +64,9 @@ use kerf_model::{Catalog, Project};
 use runtime::runtime_actor;
 use std::path::Path;
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 struct MailboxMessage {
     request: RuntimeRequest,
@@ -77,6 +79,67 @@ struct MailboxMessage {
 #[derive(Clone)]
 pub struct RuntimeHandle {
     sender: Sender<MailboxMessage>,
+    changes: Arc<Changes>,
+}
+
+/// The longest a `wait_change` waits before it answers with the change the state is at: well
+/// within the time a client gives an answer ([`RuntimeClient`] waits 10 s by default).
+pub const MAX_WAIT_CHANGE: Duration = Duration::from_secs(5);
+
+/// The change the project's state is at, and what a `wait_change` waits on. The runtime moves
+/// it on each change it commits; it starts at a number of its own, so that a client that waited
+/// on an earlier kerfd's number is answered by this one at once.
+#[derive(Debug)]
+pub(crate) struct Changes {
+    at: Mutex<u64>,
+    moved: Condvar,
+}
+
+impl Changes {
+    fn new() -> Self {
+        let start = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        Self {
+            at: Mutex::new(start),
+            moved: Condvar::new(),
+        }
+    }
+
+    /// The change the state is at now.
+    pub(crate) fn now(&self) -> u64 {
+        *self.at.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state has changed: the next number, and whoever waits is woken.
+    pub(crate) fn moved(&self) {
+        let mut at = self.at.lock().unwrap_or_else(PoisonError::into_inner);
+        *at = at.wrapping_add(1);
+        self.moved.notify_all();
+    }
+
+    /// The change the state is at once it is other than `after`, or after `timeout` (at most
+    /// [`MAX_WAIT_CHANGE`]); with no `after`, at once.
+    fn wait(&self, after: Option<u64>, timeout: Duration) -> u64 {
+        let deadline = Instant::now() + timeout.min(MAX_WAIT_CHANGE);
+        let mut at = self.at.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(after) = after else {
+            return *at;
+        };
+        while *at == after {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            at = self
+                .moved
+                .wait_timeout(at, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        *at
+    }
 }
 
 impl std::fmt::Debug for RuntimeHandle {
@@ -92,12 +155,14 @@ impl RuntimeHandle {
         let directory = directory.to_path_buf();
         let (sender, receiver) = mpsc::channel::<MailboxMessage>();
         let (ready_sender, ready_receiver) = mpsc::sync_channel(1);
+        let changes = Arc::new(Changes::new());
+        let moved = changes.clone();
         thread::Builder::new()
             .name("kerf-runtime".into())
-            .spawn(move || runtime_actor(directory, receiver, ready_sender))
+            .spawn(move || runtime_actor(directory, receiver, ready_sender, &moved))
             .map_err(io_error)?;
         match ready_receiver.recv() {
-            Ok(Ok(())) => Ok(Self { sender }),
+            Ok(Ok(())) => Ok(Self { sender, changes }),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(RuntimeError::new(
                 ErrorCode::RuntimeUnavailable,
@@ -107,6 +172,12 @@ impl RuntimeHandle {
     }
 
     pub fn request(&self, request: RuntimeRequest) -> Result<RuntimeResponse, RuntimeError> {
+        // A wait is answered here, on the caller's thread: the runtime goes on meanwhile.
+        if let RuntimeRequest::WaitChange { after, timeout_ms } = request {
+            return Ok(RuntimeResponse::Change(
+                self.changes.wait(after, Duration::from_millis(timeout_ms)),
+            ));
+        }
         let (reply, response) = mpsc::channel();
         self.sender
             .send(MailboxMessage { request, reply })
@@ -145,6 +216,24 @@ pub fn parse_document(text: &str) -> Result<Project, RuntimeError> {
 /// [`parse_document`] using an explicit project-scoped `catalog`.
 pub fn parse_document_with_catalog(text: &str, catalog: &Catalog) -> Result<Project, RuntimeError> {
     kernel::parse(text, catalog)
+}
+
+/// The project accepting a proposal makes of `project`, the project as it is, kept in the
+/// folder `directory`: the proposal version's `script` run on it with the facts the project's
+/// caches hold, as kerfd runs it when the proposal is accepted. Nothing is written; the files
+/// a proposal writes besides the document are not read.
+pub fn proposal_applied(
+    project: &Project,
+    script: &str,
+    catalog: &Catalog,
+    directory: &Path,
+) -> Result<Project, RuntimeError> {
+    let edit = kernel::Edit::Script {
+        script: script.to_owned(),
+    };
+    Ok(edit
+        .run(project, catalog, &kernel::CachedFacts::new(directory))?
+        .project)
 }
 
 /// The timeline view of `document` as a proposal's `script` would leave it,
