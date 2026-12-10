@@ -1,11 +1,10 @@
 //! Kerf's text engine (layer L1): from a string and its styles to positioned glyphs and coverage.
 //!
-//! - [`fonts`]: the font database. The bundled OFL fonts (Inter, JetBrains Mono, Noto Serif), the
-//!   optional craft-fonts for Japanese ([`fonts::CRAFT_FONTS`], empty unless built with
-//!   `CRAFT_FONTS_DIR`) and whatever [`fonts::FontSource`]s find (the system font folders on
+//! - [`fonts`]: the font database. The bundled OFL fonts (Inter, JetBrains Mono, Noto Serif) and
+//!   whatever [`fonts::FontSource`]s find (the system font folders on
 //!   native platforms; on the web, only font data the host registers). Families and styles are
 //!   resolved by family, face name or weight, with synthetic bold and italic where a face is
-//!   missing, and each cluster falls back to bundled, craft-fonts and installed faces in turn,
+//!   missing, and each cluster falls back to bundled and installed faces in turn,
 //!   colour emoji faces first for emoji.
 //! - [`mod@layout`]: shaping with harfrust (kerning, ligatures, complex scripts), bidirectional
 //!   text, line breaking, paragraph layout, per-character style runs, carets and hit testing;
