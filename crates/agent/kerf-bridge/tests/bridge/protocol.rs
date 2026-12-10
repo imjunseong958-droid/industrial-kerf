@@ -952,8 +952,8 @@ fn a_proposal_made_reaches_the_editor_as_kerfd_tells_of_it() {
 
 /// Changes kerfd tells of faster than the bridge reads the project are read together: the
 /// bridge has one change at most waiting to be read, and asks kerfd for the next once it is
-/// taken, so a burst of edits is read a few times rather than once for each, and the last of
-/// them is read.
+/// taken, so a burst of edits is asked after and read a few times rather than once for each,
+/// the last of them is read, and nothing is left to read once it has been.
 #[cfg(unix)]
 #[test]
 fn changes_told_faster_than_the_project_is_read_are_read_together() {
@@ -975,7 +975,7 @@ fn changes_told_faster_than_the_project_is_read_are_read_together() {
         .store(400, std::sync::atomic::Ordering::SeqCst);
     let client = kerfd.client();
     let mut revision = client.get_state().unwrap().revision;
-    let before = kerfd.asked("get_state");
+    let (read, waited) = (kerfd.asked("get_state"), kerfd.asked("wait_change"));
     for at in 0..20 {
         revision = client
             .apply_script_request(
@@ -990,11 +990,15 @@ fn changes_told_faster_than_the_project_is_read_are_read_together() {
     editor.state_within(30.0, "the last edit", |snapshot| {
         snapshot["revision"].as_u64() == Some(revision)
     });
-    std::thread::sleep(Duration::from_millis(500));
-    let read = kerfd.asked("get_state") - before;
+    // Time for a dozen reads more, were any left to do.
+    std::thread::sleep(Duration::from_secs(5));
+    let (read, waited) = (
+        kerfd.asked("get_state") - read,
+        kerfd.asked("wait_change") - waited,
+    );
     assert!(
-        read <= 8,
-        "the project was read {read} times for 20 changes"
+        read <= 6 && waited <= 6,
+        "for 20 changes the project was read {read} times, and kerfd asked {waited} times"
     );
 }
 
