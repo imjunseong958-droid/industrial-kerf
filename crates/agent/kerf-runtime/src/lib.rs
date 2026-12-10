@@ -42,9 +42,9 @@ pub use kerf_protocol::{
     ProposalFreshness, ProposalStatus, ProposalVersion, RateSpec, RenderCodec, RenderJob,
     RenderQuality, RenderRange, RenderStatus, RequestEnvelope, RuntimeError, RuntimeRequest,
     RuntimeResponse, SpeedKeySpec, StartRenderOptions, StateSnapshot, TimelineView, TrimSide,
-    ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey,
-    ViewParam, ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack,
-    ViewTrackKind, ViewTransition, MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
+    ViewClip, ViewEffect, ViewKey, ViewMarker, ViewMask, ViewOutline, ViewOutlineKey, ViewParam,
+    ViewParamDef, ViewSequence, ViewSource, ViewSpeedKey, ViewTake, ViewTrack, ViewTrackKind,
+    ViewTransition, MAX_PROPOSALS, MAX_RENDER_RANGE_SECONDS,
 };
 pub use kernel::{
     lower_ops, resolve_media_paths, resolve_media_paths_with_catalog, use_proxies, CachedFacts,
