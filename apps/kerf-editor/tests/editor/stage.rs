@@ -5,7 +5,7 @@ use gpui::{
     div, point, px, size, AppContext, Bounds, Context, Entity, IntoElement, Modifiers, MouseButton,
     ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window,
 };
-use kerf_bridge::event::{Check, Finding, MeshHandle};
+use kerf_bridge::event::{Check, Finding, MeshHandle, PreviewSide};
 use kerf_bridge::Event;
 use kerf_editor::artwork::ffmpeg_bin;
 use kerf_editor::changes::ClipChange;
@@ -28,11 +28,11 @@ use kerf_editor::stage::{
     cage_edit_op_for_clip, cage_for_clip, fit_3d_button_label, fit_3d_shape_label, gizmo_edit_op,
     gizmo_edit_op_for_clip, gizmo_for_clip, gizmo_readout, hit_cage, hit_gizmo, hud, kerf_cutting,
     neural_button_label, neural_button_tip, neural_decode_label, neural_frame_mode_label,
-    neural_lookdev_button_label, placed_clips, poster_source, preview_chip_words,
+    neural_lookdev_button_label, placed_clips, poster_source, preview_chip_words, preview_offer,
     previewed_version, releases_cover, shows_program, snap_bounds, track_camera_button_label,
     transport_reasons, transport_tip, viewer_pass_button_label, viewer_pass_label, wide,
-    zoom_words, zoomed, CageAsk, GizmoHandle, Heard, Kept, StageView, CAGE_REACH, FIT_3D_SHAPES,
-    TRANSPORT, WIDE_FROM, ZOOMS,
+    zoom_words, zoomed, CageAsk, GizmoHandle, Heard, Kept, PreviewOffer, StageView, CAGE_REACH,
+    FIT_3D_SHAPES, TRANSPORT, WIDE_FROM, ZOOMS,
 };
 use kerf_editor::store::{CageState, Change, EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
@@ -2377,6 +2377,60 @@ fn a_preview_to_render_says_why() {
         ..Preview::default()
     };
     assert_eq!(ready.reason(), None);
+}
+
+/// A proposal previewed live whose shown side needs a render keeps Before|After and Exit
+/// preview, and Render preview renders the side shown: the program for Before, the proposal
+/// for After.
+#[test]
+fn a_live_preview_that_needs_a_render_keeps_its_sides_and_renders_the_side_shown() {
+    let mut state = EditorState::default();
+    state.apply(&event(
+        json!({"type": "preview", "status": "live", "proposalId": "p1", "side": "proposed"}),
+    ));
+    state.apply(&event(
+        json!({"type": "preview", "status": "required", "proposalId": "p1",
+        "side": "committed", "message": "Blur needs a render"}),
+    ));
+    let before = preview_offer(&state.preview, false);
+    assert_eq!(before.render.as_deref(), Some("Blur needs a render"));
+    assert_eq!(before.renders, None, "Before renders the program");
+    assert_eq!(before.sides, Some(PreviewSide::Committed));
+    assert!(before.exit);
+
+    state.apply(&event(
+        json!({"type": "preview", "status": "unavailable", "proposalId": "p1",
+        "side": "proposed", "message": "Nothing to show"}),
+    ));
+    let after = preview_offer(&state.preview, false);
+    assert_eq!(after.unavailable.as_deref(), Some("Nothing to show"));
+    assert_eq!(after.sides, Some(PreviewSide::Proposed));
+    assert!(after.exit);
+
+    state.apply(&event(
+        json!({"type": "preview", "status": "required", "proposalId": "p1",
+        "side": "proposed"}),
+    ));
+    let after = preview_offer(&state.preview, false);
+    assert_eq!(
+        after.renders.as_deref(),
+        Some("p1"),
+        "After renders the proposal"
+    );
+    assert_eq!(after.sides, Some(PreviewSide::Proposed));
+
+    // The program needing a render, no proposal previewed: Render preview alone, of the program.
+    state.apply(&event(
+        json!({"type": "preview", "status": "exited", "proposalId": "p1"}),
+    ));
+    state.apply(&event(json!({"type": "preview", "status": "required"})));
+    assert_eq!(
+        preview_offer(&state.preview, false),
+        PreviewOffer {
+            render: Some("Rendered preview required".to_owned()),
+            ..PreviewOffer::default()
+        }
+    );
 }
 
 #[test]

@@ -51,7 +51,7 @@ pub use gizmo::{
 pub use hud::{render_card_shows, render_stop_holds, RenderCard};
 pub use paint::stroke_over;
 pub use picture::{shown_aspect, snap_bounds, wide, zoom_words, zoomed, WIDE_FROM, ZOOMS};
-pub use preview::{preview_chip_words, previewed_version};
+pub use preview::{preview_chip_words, preview_offer, previewed_version, PreviewOffer};
 pub use reel::{base64_decode, compare_at};
 pub use shown::shows_program;
 pub use skim::{skim, Heard, Kept};
