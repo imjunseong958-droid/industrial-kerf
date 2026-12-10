@@ -1,9 +1,13 @@
-//! Blend modes (Premiere's 27), composited on premultiplied linear-light
-//! images. Carried from FilmCraft's renderer (`blend.rs`).
+//! The 27 layer blend modes of a video editor, drawn on premultiplied linear-light pictures.
 //!
-//! Normal is computed in linear light. The other modes are defined on display-encoded values (as
-//! artists expect from every editing app), so their math runs on sRGB-encoded straight colour and
-//! the result is converted back to linear. Formulas follow the W3C Compositing and Blending spec.
+//! Normal and Dissolve mix in linear light. Every other mode is defined on display-encoded
+//! values, which is what people mean by them in any editor, so its arithmetic sees straight
+//! (unpremultiplied) sRGB-encoded colour and its result is decoded back to linear light. The
+//! separable modes and Hue, Saturation, Color and Luminosity are those of W3C *Compositing and
+//! Blending Level 1*; Linear Burn, Linear Dodge (Add), Vivid, Linear and Pin Light, Hard Mix,
+//! Subtract, Divide, and Darker and Lighter Color are the common editor modes outside it.
+//! Results are composited with the spec's general formula,
+//! `co = cs (1 − αb) + cb (1 − αs) + αs αb B(Cb, Cs)`.
 
 use kerf_color::{linear_to_srgb, srgb_to_linear};
 use rayon::prelude::*;
@@ -119,167 +123,229 @@ impl FromStr for Blend {
     }
 }
 
+/// One channel of a separable mode, from the backdrop's value `b` and the source's `s`, both
+/// straight and display-encoded. Normal and Dissolve, and the modes that are not separable,
+/// give the source.
 #[inline]
-fn sep(mode: Blend, b: f32, s: f32) -> f32 {
+fn channel(mode: Blend, b: f32, s: f32) -> f32 {
+    use Blend as B;
     match mode {
-        Blend::Darken => b.min(s),
-        Blend::Multiply => b * s,
-        Blend::ColorBurn => {
-            if b >= 1.0 {
-                1.0
-            } else if s <= 0.0 {
-                0.0
-            } else {
-                1.0 - ((1.0 - b) / s).min(1.0)
-            }
-        }
-        Blend::LinearBurn => (b + s - 1.0).max(0.0),
-        Blend::Lighten => b.max(s),
-        Blend::Screen => b + s - b * s,
-        Blend::ColorDodge => {
-            if b <= 0.0 {
-                0.0
-            } else if s >= 1.0 {
-                1.0
-            } else {
-                (b / (1.0 - s)).min(1.0)
-            }
-        }
-        Blend::LinearDodge => (b + s).min(1.0),
-        Blend::Overlay => sep(Blend::HardLight, s, b),
-        Blend::HardLight => {
-            if s <= 0.5 {
-                b * 2.0 * s
-            } else {
-                sep(Blend::Screen, b, 2.0 * s - 1.0)
-            }
-        }
-        Blend::SoftLight => {
-            if s <= 0.5 {
-                b - (1.0 - 2.0 * s) * b * (1.0 - b)
-            } else {
-                let d = if b <= 0.25 {
-                    ((16.0 * b - 12.0) * b + 4.0) * b
-                } else {
-                    b.sqrt()
-                };
-                b + (2.0 * s - 1.0) * (d - b)
-            }
-        }
-        Blend::VividLight => {
-            if s <= 0.5 {
-                sep(Blend::ColorBurn, b, 2.0 * s)
-            } else {
-                sep(Blend::ColorDodge, b, 2.0 * s - 1.0)
-            }
-        }
-        Blend::LinearLight => (b + 2.0 * s - 1.0).clamp(0.0, 1.0),
-        Blend::PinLight => {
-            if s <= 0.5 {
-                b.min(2.0 * s)
-            } else {
-                b.max(2.0 * s - 1.0)
-            }
-        }
-        Blend::HardMix => {
-            if sep(Blend::VividLight, b, s) >= 0.5 {
+        B::Darken => b.min(s),
+        B::Lighten => b.max(s),
+        B::Multiply => b * s,
+        B::Screen => screen(b, s),
+        B::ColorBurn => burn(b, s),
+        B::ColorDodge => dodge(b, s),
+        B::LinearBurn => (b + s - 1.0).max(0.0),
+        B::LinearDodge => (b + s).min(1.0),
+        B::Overlay => hard_light(s, b),
+        B::HardLight => hard_light(b, s),
+        B::SoftLight => soft_light(b, s),
+        B::VividLight => vivid_light(b, s),
+        B::LinearLight => (b + 2.0 * s - 1.0).clamp(0.0, 1.0),
+        B::PinLight => pin_light(b, s),
+        B::HardMix => {
+            if vivid_light(b, s) >= 0.5 {
                 1.0
             } else {
                 0.0
             }
         }
-        Blend::Difference => (b - s).abs(),
-        Blend::Exclusion => b + s - 2.0 * b * s,
-        Blend::Subtract => (b - s).max(0.0),
-        Blend::Divide => {
-            if s <= 0.0 {
-                1.0
-            } else {
-                (b / s).min(1.0)
-            }
+        B::Difference => f32::abs(b - s),
+        B::Exclusion => {
+            let twice_product = 2.0 * b * s;
+            b + s - twice_product
         }
+        B::Subtract => f32::max(b - s, 0.0),
+        B::Divide => divide(b, s),
         _ => s,
     }
 }
 
+/// `1 − (1 − b)(1 − s)`, as `b + s − b s`.
 #[inline]
-fn lum(c: [f32; 3]) -> f32 {
-    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+fn screen(b: f32, s: f32) -> f32 {
+    b + s - b * s
 }
-fn clip_color(c: [f32; 3]) -> [f32; 3] {
-    let l = lum(c);
-    let n = c[0].min(c[1]).min(c[2]);
-    let x = c[0].max(c[1]).max(c[2]);
-    let mut o = c;
-    if n < 0.0 {
-        for v in &mut o {
-            *v = l + (*v - l) * l / (l - n).max(1e-6);
-        }
+
+/// Darkens `b` by `s`: `1 − (1 − b) / s`, at least 0, with white backdrops kept and black
+/// sources black.
+#[inline]
+fn burn(b: f32, s: f32) -> f32 {
+    if b >= 1.0 {
+        return 1.0;
     }
-    if x > 1.0 {
-        for v in &mut o {
-            *v = l + (*v - l) * (1.0 - l) / (x - l).max(1e-6);
-        }
+    if s <= 0.0 {
+        return 0.0;
     }
-    o
+    1.0 - f32::min((1.0 - b) / s, 1.0)
 }
-fn set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
-    let d = l - lum(c);
-    clip_color([c[0] + d, c[1] + d, c[2] + d])
+
+/// Brightens `b` by `s`: `b / (1 − s)`, at most 1, with black backdrops kept and white
+/// sources white.
+#[inline]
+fn dodge(b: f32, s: f32) -> f32 {
+    if b <= 0.0 {
+        return 0.0;
+    }
+    if s >= 1.0 {
+        return 1.0;
+    }
+    f32::min(b / (1.0 - s), 1.0)
 }
-fn sat(c: [f32; 3]) -> f32 {
-    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+
+/// Multiply by twice a dark source, screen with twice a light one less one. Overlay is this
+/// with backdrop and source swapped.
+#[inline]
+fn hard_light(b: f32, s: f32) -> f32 {
+    let twice = 2.0 * s;
+    if s <= 0.5 {
+        b * 2.0 * s
+    } else {
+        screen(b, twice - 1.0)
+    }
 }
-fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
-    let mx = c[0].max(c[1]).max(c[2]);
-    let mn = c[0].min(c[1]).min(c[2]);
-    if mx - mn <= 1e-6 {
+
+/// The spec's soft light: a dark source pulls `b` toward 0 by `(1 − 2s) b (1 − b)`, a light one
+/// toward `D(b)`, a cubic below a quarter and the square root above it.
+#[inline]
+fn soft_light(b: f32, s: f32) -> f32 {
+    let twice = 2.0 * s;
+    if s <= 0.5 {
+        let pull = (1.0 - twice) * b;
+        return b - pull * (1.0 - b);
+    }
+    let toward = if b <= 0.25 {
+        // 16b³ − 12b² + 4b, by Horner.
+        ((16.0 * b - 12.0) * b + 4.0) * b
+    } else {
+        b.sqrt()
+    };
+    b + (twice - 1.0) * (toward - b)
+}
+
+/// Burn by twice a dark source, dodge by twice a light one less one.
+#[inline]
+fn vivid_light(b: f32, s: f32) -> f32 {
+    let twice = 2.0 * s;
+    if s <= 0.5 {
+        burn(b, twice)
+    } else {
+        dodge(b, twice - 1.0)
+    }
+}
+
+/// Darken with twice a dark source, lighten with twice a light one less one.
+#[inline]
+fn pin_light(b: f32, s: f32) -> f32 {
+    let twice = 2.0 * s;
+    if s <= 0.5 {
+        b.min(twice)
+    } else {
+        b.max(twice - 1.0)
+    }
+}
+
+/// `b / s`, at most 1, and white where the source is black.
+#[inline]
+fn divide(b: f32, s: f32) -> f32 {
+    if s <= 0.0 {
+        1.0
+    } else {
+        (b / s).min(1.0)
+    }
+}
+
+/// The weights of the spec's luminosity (Rec. 601 luma).
+const LUMA: [f32; 3] = [0.3, 0.59, 0.11];
+
+#[inline]
+fn luma([r, g, b]: [f32; 3]) -> f32 {
+    LUMA[0] * r + LUMA[1] * g + LUMA[2] * b
+}
+
+fn lowest([r, g, b]: [f32; 3]) -> f32 {
+    r.min(g).min(b)
+}
+
+fn highest([r, g, b]: [f32; 3]) -> f32 {
+    r.max(g).max(b)
+}
+
+/// How far apart its channels spread: the spec's saturation.
+fn chroma(c: [f32; 3]) -> f32 {
+    highest(c) - lowest(c)
+}
+
+/// Brings a colour whose channels left [0, 1] back in toward its own luma, keeping the luma
+/// (the spec's ClipColor), with the divisions kept off zero.
+fn into_gamut(c: [f32; 3]) -> [f32; 3] {
+    let l = luma(c);
+    let (below, above) = (lowest(c), highest(c));
+    let mut out = c;
+    if below < 0.0 {
+        let reach = (l - below).max(1e-6);
+        out = out.map(|v| l + (v - l) * l / reach);
+    }
+    if above > 1.0 {
+        let reach = (above - l).max(1e-6);
+        out = out.map(|v| l + (v - l) * (1.0 - l) / reach);
+    }
+    out
+}
+
+/// `c` shifted to luma `l`, then brought into gamut (the spec's SetLum).
+fn with_luma(c: [f32; 3], l: f32) -> [f32; 3] {
+    let shift = l - luma(c);
+    into_gamut(c.map(|v| v + shift))
+}
+
+/// `c` with its spread set to `spread`, its lowest channel at 0 and the others in proportion
+/// (the spec's SetSat); grey stays black.
+fn with_chroma(c: [f32; 3], spread: f32) -> [f32; 3] {
+    let (floor, range) = (lowest(c), chroma(c));
+    if range <= 1e-6 {
         return [0.0; 3];
     }
-    let mut o = [0.0; 3];
-    for k in 0..3 {
-        o[k] = (c[k] - mn) * s / (mx - mn);
-    }
-    o
+    c.map(|v| (v - floor) * spread / range)
 }
 
-/// Blend function B(Cb, Cs) on straight, display-encoded colour.
+/// The mode's B(Cb, Cs) on straight, display-encoded colour: `b` the backdrop, `s` the source.
 pub fn blend_rgb(mode: Blend, b: [f32; 3], s: [f32; 3]) -> [f32; 3] {
     match mode {
-        Blend::Hue => set_lum(set_sat(s, sat(b)), lum(b)),
-        Blend::Saturation => set_lum(set_sat(b, sat(s)), lum(b)),
-        Blend::Color => set_lum(s, lum(b)),
-        Blend::Luminosity => set_lum(b, lum(s)),
-        Blend::DarkerColor => {
-            if lum(s) < lum(b) {
-                s
-            } else {
-                b
-            }
-        }
-        Blend::LighterColor => {
-            if lum(s) > lum(b) {
-                s
-            } else {
-                b
-            }
-        }
-        m => [sep(m, b[0], s[0]), sep(m, b[1], s[1]), sep(m, b[2], s[2])],
+        Blend::Hue => with_luma(with_chroma(s, chroma(b)), luma(b)),
+        Blend::Saturation => with_luma(with_chroma(b, chroma(s)), luma(b)),
+        Blend::Color => with_luma(s, luma(b)),
+        Blend::Luminosity => with_luma(b, luma(s)),
+        Blend::DarkerColor if luma(b) > luma(s) => s,
+        Blend::LighterColor if luma(b) < luma(s) => s,
+        Blend::DarkerColor | Blend::LighterColor => b,
+        _ => std::array::from_fn(|k| channel(mode, b[k], s[k])),
     }
 }
 
-fn hash2(x: usize, y: usize) -> f32 {
-    let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-    h ^= h >> 31;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^= h >> 29;
-    (h >> 40) as f32 / (1u64 << 24) as f32
+/// Dissolve's threshold at pixel (`x`, `y`): a fixed hash of the place, in [0, 1) in steps of
+/// 2⁻²⁴. Where a layer's alpha is above it the pixel shows, opaque.
+fn dissolve_threshold(x: usize, y: usize) -> f32 {
+    // Odd 64-bit multipliers: 2⁶⁴ over the golden ratio across, and two of the well-known
+    // 64-bit mixing constants down and to stir.
+    const ACROSS: u64 = 0x9E37_79B9_7F4A_7C15;
+    const DOWN: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const STIR: u64 = 0xBF58_476D_1CE4_E5B9;
+    const STEP: f32 = 1.0 / 16_777_216.0;
+    let seed = (x as u64).wrapping_mul(ACROSS) ^ (y as u64).wrapping_mul(DOWN);
+    let stirred = (seed ^ (seed >> 31)).wrapping_mul(STIR);
+    let mixed = stirred ^ (stirred >> 29);
+    // The top 24 bits, which an f32 holds exactly.
+    (mixed >> 40) as f32 * STEP
 }
 
-/// Composite `src` over `dst` (same size) with `opacity` and `mode`.
+/// Composite `src` over `dst`, the two the same size, with `opacity` and `mode`.
 pub fn composite(dst: &mut Image, src: &Image, opacity: f32, mode: Blend) {
-    debug_assert_eq!((dst.w, dst.h), (src.w, src.h));
+    debug_assert!(
+        dst.w == src.w && dst.h == src.h,
+        "composite takes two pictures of one size"
+    );
     composite_at(dst, src, 0, 0, opacity, mode);
 }
 
@@ -288,32 +354,25 @@ pub fn composite(dst: &mut Image, src: &Image, opacity: f32, mode: Blend) {
 /// the rectangle is visited; its pixels are mixed exactly as [`composite`] mixes them (the dissolve
 /// pattern follows the pixel's place in `dst`). The part of the rectangle outside `dst` is ignored.
 pub fn composite_at(dst: &mut Image, src: &Image, x0: usize, y0: usize, opacity: f32, mode: Blend) {
-    let (cw, ch) = (
-        src.w.min(dst.w.saturating_sub(x0)),
-        src.h.min(dst.h.saturating_sub(y0)),
-    );
-    if cw == 0 || ch == 0 || src.px.len() != src.w * src.h * 4 {
+    let columns = src.w.min(dst.w.saturating_sub(x0));
+    let rows = src.h.min(dst.h.saturating_sub(y0));
+    let src_whole = src.px.len() == src.w * src.h * 4;
+    if columns == 0 || rows == 0 || !src_whole {
         return;
     }
-    let dw = dst.w;
+    let dst_row = dst.w * 4;
+    let src_row = src.w * 4;
     dst.px
-        .par_chunks_mut(dw * 4)
+        .par_chunks_mut(dst_row)
         .skip(y0)
-        .take(ch)
-        .zip(src.px.par_chunks(src.w * 4))
+        .take(rows)
+        .zip(src.px.par_chunks(src_row))
         .enumerate()
-        .for_each(|(ry, (d, s))| {
-            let y = y0 + ry;
-            for rx in 0..cw {
-                let x = x0 + rx;
-                let j = rx * 4;
-                let sp = [
-                    s[j] * opacity,
-                    s[j + 1] * opacity,
-                    s[j + 2] * opacity,
-                    s[j + 3] * opacity,
-                ];
-                mix(&mut d[x * 4..x * 4 + 4], sp, x, y, mode);
+        .for_each(|(dy, (into, from))| {
+            let pixels = into[x0 * 4..].as_chunks_mut::<4>().0;
+            let samples = from.as_chunks::<4>().0;
+            for (dx, (pixel, sample)) in pixels.iter_mut().zip(samples).take(columns).enumerate() {
+                mix(pixel, sample.map(|v| v * opacity), x0 + dx, y0 + dy, mode);
             }
         });
 }
@@ -426,44 +485,47 @@ pub fn composite_smeared(
     composite(dst, &smeared, opacity, mode);
 }
 
-/// Mix the premultiplied color `sp` (its opacity applied) into pixel `d` at (`x`, `y`).
+/// Mix the premultiplied colour `sp`, its opacity already applied, into the pixel `d` at
+/// (`x`, `y`).
+///
+/// Normal, Dissolve (once the pixel is let through, opaque), and any mode over a transparent
+/// backdrop are plain source-over. The other modes unpremultiply both sides, blend them
+/// display-encoded, and composite the decoded result by the general formula.
 #[inline]
 pub fn mix(d: &mut [f32], mut sp: [f32; 4], x: usize, y: usize, mode: Blend) {
-    let sa = sp[3];
-    if sa <= 0.0 {
+    let alpha = sp[3];
+    if alpha <= 0.0 {
         return;
     }
-    if mode == Blend::Dissolve {
-        if hash2(x, y) >= sa {
-            return;
+    let source_over = match mode {
+        Blend::Normal => true,
+        Blend::Dissolve => {
+            if dissolve_threshold(x, y) >= alpha {
+                return;
+            }
+            sp = sp.map(|v| v / alpha);
+            sp[3] = 1.0;
+            true
         }
-        sp = [sp[0] / sa, sp[1] / sa, sp[2] / sa, 1.0];
-    }
-    let da = d[3];
-    if mode == Blend::Normal || mode == Blend::Dissolve || da <= 0.0 {
-        let k = 1.0 - sp[3];
-        for c in 0..4 {
-            d[c] = sp[c] + d[c] * k;
+        _ => false,
+    };
+    let backdrop = d[3];
+    if source_over || backdrop <= 0.0 {
+        let shows_through = 1.0 - sp[3];
+        for (out, add) in d[..4].iter_mut().zip(sp) {
+            *out = add + *out * shows_through;
         }
         return;
     }
-    let sa = sp[3];
-    let cs = [
-        linear_to_srgb(sp[0] / sa),
-        linear_to_srgb(sp[1] / sa),
-        linear_to_srgb(sp[2] / sa),
-    ];
-    let cb = [
-        linear_to_srgb(d[0] / da),
-        linear_to_srgb(d[1] / da),
-        linear_to_srgb(d[2] / da),
-    ];
-    let bl = blend_rgb(mode, cb, cs);
-    for c in 0..3 {
-        let mixed = srgb_to_linear(bl[c].clamp(0.0, 1.0));
-        d[c] = sp[c] * (1.0 - da) + d[c] * (1.0 - sa) + sa * da * mixed;
+    let encoded = |px: &[f32], a: f32| [px[0] / a, px[1] / a, px[2] / a].map(linear_to_srgb);
+    let blended = blend_rgb(mode, encoded(d, backdrop), encoded(&sp, alpha));
+    let (source_alone, backdrop_alone) = (1.0 - backdrop, 1.0 - alpha);
+    let overlap = alpha * backdrop;
+    for k in 0..3 {
+        let decoded = srgb_to_linear(blended[k].clamp(0.0, 1.0));
+        d[k] = sp[k] * source_alone + d[k] * backdrop_alone + overlap * decoded;
     }
-    d[3] = sa + da - sa * da;
+    d[3] = alpha + backdrop - overlap;
 }
 
 #[cfg(test)]

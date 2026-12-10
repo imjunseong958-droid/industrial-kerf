@@ -105,35 +105,36 @@ fn lanes_dot(a: &[f64], b: &[f64]) -> f64 {
 /// `A = L Lᵀ` with `L` left in the lower triangle of `a` and `x` in `b`). False when `A` is not
 /// positive definite or `x` is not finite.
 pub fn solve_spd(a: &mut [f64], n: usize, b: &mut [f64]) -> bool {
+    // Column by column: the diagonal of L from what is left of A's after the columns before,
+    // then the entries below it, each row's dot product with this row taken in lanes.
     for j in 0..n {
-        let mut d = a[j * n + j];
-        for k in 0..j {
-            d -= a[j * n + k] * a[j * n + k];
-        }
-        if d <= 0.0 || !d.is_finite() {
+        let start = j * n;
+        let pivot = a[start..start + j]
+            .iter()
+            .fold(a[start + j], |left, l| left - l * l);
+        if !(pivot > 0.0 && pivot.is_finite()) {
             return false;
         }
-        let d = d.sqrt();
-        a[j * n + j] = d;
-        let (head, tail) = a.split_at_mut((j + 1) * n);
-        let row_j = &head[j * n..j * n + j];
-        for row in tail.chunks_mut(n) {
-            row[j] = (row[j] - lanes_dot(&row[..j], row_j)) / d;
+        let root = pivot.sqrt();
+        a[start + j] = root;
+        let (done, below) = a.split_at_mut(start + n);
+        let factor_row = &done[start..start + j];
+        for row in below.chunks_mut(n) {
+            row[j] = (row[j] - lanes_dot(&row[..j], factor_row)) / root;
         }
     }
+    // `L y = b` from the top, then `Lᵀ x = y` from the bottom, reading `Lᵀ` down L's columns.
     for i in 0..n {
-        let mut sum = b[i];
-        for k in 0..i {
-            sum -= a[i * n + k] * b[k];
-        }
-        b[i] = sum / a[i * n + i];
+        let row = &a[i * n..i * n + i];
+        let left = row
+            .iter()
+            .zip(&b[..i])
+            .fold(b[i], |left, (l, y)| left - l * y);
+        b[i] = left / a[i * n + i];
     }
     for i in (0..n).rev() {
-        let mut sum = b[i];
-        for k in i + 1..n {
-            sum -= a[k * n + i] * b[k];
-        }
-        b[i] = sum / a[i * n + i];
+        let left = (i + 1..n).fold(b[i], |left, k| left - a[k * n + i] * b[k]);
+        b[i] = left / a[i * n + i];
     }
     b.iter().all(|value| value.is_finite())
 }
@@ -147,67 +148,71 @@ pub fn symmetric_eigen(a: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     symmetric_eigen_sweeps(a, n, JACOBI_SWEEPS)
 }
 
+/// The pairs `(p, q)` with `p < q < n`, row by row: the entries above the diagonal.
+fn above_diagonal(n: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..n).flat_map(move |p| (p + 1..n).map(move |q| (p, q)))
+}
+
+/// Turns the pair of entries `i` and `j` of `v` by the plane rotation with cosine `c` and sine
+/// `s`: `(x, y)` → `(c x − s y, s x + c y)`.
+#[inline]
+fn rotate_pair(v: &mut [f64], i: usize, j: usize, c: f64, s: f64) {
+    let (x, y) = (v[i], v[j]);
+    v[i] = c * x - s * y;
+    v[j] = s * x + c * y;
+}
+
 /// [`symmetric_eigen`] with at most `max_sweeps` sweeps. It stops early once the squares of the
 /// entries off the diagonal sum below `1e-30`, an absolute bound that a matrix with large entries
 /// may never reach: there every sweep runs, and the count changes the last bits of the result.
 /// Equal eigenvalues keep the order of their diagonal entries.
 pub fn symmetric_eigen_sweeps(a: &[f64], n: usize, max_sweeps: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut a = a.to_vec();
-    let mut v = vec![0.0; n * n];
-    for i in 0..n {
-        v[i * n + i] = 1.0;
-    }
+    let at = move |r: usize, c: usize| r * n + c;
+    let mut m = a.to_vec();
+    // The rotations so far, accumulated from the identity; its columns become the eigenvectors.
+    let mut basis: Vec<f64> = (0..n * n)
+        .map(|k| if k % (n + 1) == 0 { 1.0 } else { 0.0 })
+        .collect();
     for _ in 0..max_sweeps {
-        let mut off = 0.0;
-        for p in 0..n {
-            for q in p + 1..n {
-                off += a[p * n + q] * a[p * n + q];
-            }
-        }
-        if off < 1e-30 {
+        let off_diagonal = above_diagonal(n).fold(0.0, |sum, (p, q)| {
+            let x = m[at(p, q)];
+            sum + x * x
+        });
+        if off_diagonal < 1e-30 {
             break;
         }
-        for p in 0..n {
-            for q in p + 1..n {
-                let apq = a[p * n + q];
-                if apq.abs() < 1e-300 {
-                    continue;
-                }
-                let theta: f64 = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
-                let t = if theta == 0.0 {
-                    1.0
-                } else {
-                    theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt())
-                };
-                let c = 1.0 / (t * t + 1.0).sqrt();
-                let s = t * c;
-                for k in 0..n {
-                    let (akp, akq) = (a[k * n + p], a[k * n + q]);
-                    a[k * n + p] = c * akp - s * akq;
-                    a[k * n + q] = s * akp + c * akq;
-                }
-                for k in 0..n {
-                    let (apk, aqk) = (a[p * n + k], a[q * n + k]);
-                    a[p * n + k] = c * apk - s * aqk;
-                    a[q * n + k] = s * apk + c * aqk;
-                }
-                for k in 0..n {
-                    let (vkp, vkq) = (v[k * n + p], v[k * n + q]);
-                    v[k * n + p] = c * vkp - s * vkq;
-                    v[k * n + q] = s * vkp + c * vkq;
-                }
+        for (p, q) in above_diagonal(n) {
+            let apq = m[at(p, q)];
+            if apq.abs() < 1e-300 {
+                continue;
+            }
+            // The smaller root `t = tan θ` of `t² + 2 cot(2θ) t − 1 = 0`, the rotation that zeroes
+            // entry (p, q) (Golub & Van Loan 8.5.2).
+            let cot2 = (m[at(q, q)] - m[at(p, p)]) / (2.0 * apq);
+            let t = if cot2 == 0.0 {
+                1.0
+            } else {
+                cot2.signum() / (cot2.abs() + (cot2 * cot2 + 1.0).sqrt())
+            };
+            let c = 1.0 / (t * t + 1.0).sqrt();
+            let s = t * c;
+            // `m ← Jᵀ m J`: the columns p and q, then the rows; the basis takes the columns.
+            for k in 0..n {
+                rotate_pair(&mut m, at(k, p), at(k, q), c, s);
+            }
+            for k in 0..n {
+                rotate_pair(&mut m, at(p, k), at(q, k), c, s);
+            }
+            for k in 0..n {
+                rotate_pair(&mut basis, at(k, p), at(k, q), c, s);
             }
         }
     }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|x, y| a[*x * n + *x].total_cmp(&a[*y * n + *y]));
-    let values = order.iter().map(|j| a[*j * n + *j]).collect();
-    let mut vectors = vec![0.0; n * n];
-    for (k, j) in order.iter().enumerate() {
-        for r in 0..n {
-            vectors[r * n + k] = v[r * n + j];
-        }
-    }
+    let diagonal: Vec<f64> = (0..n).map(|i| m[at(i, i)]).collect();
+    let mut rank: Vec<usize> = (0..n).collect();
+    rank.sort_by(|&x, &y| diagonal[x].total_cmp(&diagonal[y]));
+    let values = rank.iter().map(|&j| diagonal[j]).collect();
+    let vectors = (0..n * n).map(|i| basis[at(i / n, rank[i % n])]).collect();
     (values, vectors)
 }
 

@@ -1,5 +1,4 @@
-//! A clip's masks as coverage, carried from FilmCraft's renderer
-//! (`mask.rs`).
+//! A clip's masks as coverage: how much of each pixel an outline covers.
 //!
 //! Each outline is flattened to a polygon in the pixels it is drawn at. For
 //! a pixel center the signed distance `d` to the polygon (positive inside)

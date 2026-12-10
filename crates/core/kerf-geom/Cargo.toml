@@ -1,6 +1,6 @@
 [package]
 name = "kerf-geom"
-description = "Kerf's geometry: vectors, rectangles, affine transforms on the frame and in depth, and projective matrices (the 2D from FilmCraft and EffectCraft)"
+description = "Kerf's geometry: vectors, rectangles, affine maps of the plane and of space, perspective (homogeneous 3×3) maps with their bounds, and small dense linear solvers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
