@@ -19,14 +19,18 @@
 //! A chunk the server did not take is handed back as dropped, and the session is opened again:
 //! what the server holds of it is not known. Three such chunks in a row end the drive.
 
-use kerf_generate_api::kpb2::FrameRequest;
+use kerf_generate_api::kpb2::{
+    self, Data, FrameRequest, FrameResponse, Kind, Kpb2Manifest, TensorOut,
+};
 use kerf_generate_api::posterior::{Continuity, SessionOpen, StreamC};
 use kerf_generate_api::session::{Delivery, Outcome, Placement, SlabLedger, StreamState};
 use kerf_model::{FrameAsk, Id, Project};
-use kerf_oracle::{stream_clock, OracleContext, OracleError, PosteriorOracle, PosteriorSession};
+use kerf_oracle::{stream_clock, OracleError, PosteriorOracle, PosteriorSession};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+
+pub use kerf_oracle::OracleContext;
 
 /// A frame a playhead asks for: the sequence's frame, the document's revision it is asked of
 /// (any number that changes when the document does), and whether a drag asks for it.
@@ -350,6 +354,86 @@ fn said(error: OracleError) -> String {
         | OracleError::ConvergenceFailed(why) => why,
         OracleError::Cancelled => "the stream was cancelled".to_owned(),
     }
+}
+
+/// A frame the model made, as [`write_made`] writes it: the sequence's frame, the Stream C it
+/// was sent with, and the model's answer.
+#[derive(Clone, Debug)]
+pub struct Made {
+    pub frame: i64,
+    pub stream_c: StreamC,
+    pub response: FrameResponse,
+}
+
+/// The frames `made` as one `.kpb2` file of `size` to `out`, in their order: each tensor the
+/// model answered every frame with, its frames one after another, each frame's Stream C as it
+/// was sent, and `extra`. Refused where the frames do not answer the same tensors alike.
+pub fn write_made<W: std::io::Write>(
+    out: &mut W,
+    size: [u32; 2],
+    made: &[Made],
+    extra: Map<String, Value>,
+) -> Result<u64, String> {
+    let first = made.first().ok_or("no frame was made")?;
+    let frames = u32::try_from(made.len()).map_err(|_| "too many frames for one file")?;
+    let mut stacked = Vec::with_capacity(first.response.tensors.len());
+    for tensor in &first.response.tensors {
+        let [one, height, width, channels] = tensor.shape;
+        if one != 1 {
+            return Err(format!(
+                "the model answered `{}` with {one} frames in one frame",
+                tensor.name
+            ));
+        }
+        let mut bytes = Vec::new();
+        for frame in made {
+            let alike = frame
+                .response
+                .tensor(&tensor.name)
+                .filter(|its| its.dtype == tensor.dtype && its.shape == tensor.shape)
+                .ok_or_else(|| {
+                    format!(
+                        "frame {} has no `{}` as frame {} has it",
+                        frame.frame, tensor.name, first.frame
+                    )
+                })?;
+            bytes.extend_from_slice(alike.bytes().ok_or_else(|| {
+                format!(
+                    "frame {}'s `{}` names a slab, not bytes",
+                    frame.frame, tensor.name
+                )
+            })?);
+        }
+        stacked.push((tensor, [frames, height, width, channels], bytes));
+    }
+    let tensors: Vec<TensorOut<'_>> = stacked
+        .iter()
+        .map(|(tensor, shape, bytes)| TensorOut {
+            name: &tensor.name,
+            dtype: tensor.dtype,
+            shape: *shape,
+            data: Data::Inline(bytes),
+        })
+        .collect();
+    let manifest = Kpb2Manifest {
+        frames,
+        size,
+        tensors: Vec::new(),
+        stream_c: made.iter().map(|frame| frame.stream_c.clone()).collect(),
+        cross_time_holdout: None,
+        extra,
+    };
+    let manifest = kpb2::manifest_object(&manifest).map_err(|error| error.to_string())?;
+    kpb2::write(
+        out,
+        Kind::File,
+        0,
+        Continuity::Continuous,
+        manifest,
+        &tensors,
+        true,
+    )
+    .map_err(|error| format!("the frames cannot be written: {error}"))
 }
 
 fn live_frame(delivery: &Delivery) -> LiveFrame {
