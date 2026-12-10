@@ -329,12 +329,9 @@ fn paired_refs(read: &Container<'_>, manifest: &Kpb2Manifest) -> Result<Vec<Valu
         let view = read.tensor(name)?;
         let bytes = view.data?;
         let count = view.entry.shape[0].max(1) as usize;
-        Some(
-            bytes
-                .chunks(bytes.len() / count)
-                .map(kpb2::sha256)
-                .collect(),
-        )
+        // A tensor with a side of nothing holds no slice, and none can be asked of it.
+        let each = (bytes.len() / count).max(1);
+        Some(bytes.chunks(each).map(kpb2::sha256).collect())
     };
     let held = [
         slices("ref_rgb"),
