@@ -2575,8 +2575,8 @@ fn code_well(input: &Entity<TextInput>, height: f32, window: &Window, cx: &App) 
             theme::line2()
         })
         .cursor_text()
-        .on_mouse_down(MouseButton::Left, move |_, window, _| {
-            window.focus(&handle);
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            window.focus(&handle, cx);
             // Settings' own focus would take it back.
             window.prevent_default();
         })

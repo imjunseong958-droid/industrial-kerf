@@ -245,21 +245,18 @@ pub fn start_update_watcher(cx: &mut App) {
     set_global(state, cx);
 
     cx.spawn(async move |cx| loop {
-        let start_params = cx
-            .update(|cx| {
-                let prefs = Prefs::load();
-                let mut state = current_global(cx);
-                if !prefs.check_updates || is_checking_or_busy(&state.status) {
-                    return None;
-                }
-                state.check_seq = state.check_seq.wrapping_add(1);
-                let seq = state.check_seq;
-                let etag = state.etag.clone();
-                set_global(state, cx);
-                Some((seq, etag))
-            })
-            .ok()
-            .flatten();
+        let start_params = cx.update(|cx| {
+            let prefs = Prefs::load();
+            let mut state = current_global(cx);
+            if !prefs.check_updates || is_checking_or_busy(&state.status) {
+                return None;
+            }
+            state.check_seq = state.check_seq.wrapping_add(1);
+            let seq = state.check_seq;
+            let etag = state.etag.clone();
+            set_global(state, cx);
+            Some((seq, etag))
+        });
 
         if let Some((seq, etag)) = start_params {
             let outcome = cx
@@ -270,12 +267,9 @@ pub fn start_update_watcher(cx: &mut App) {
                         .map(|outcome| (outcome, install))
                 })
                 .await;
-            let applied = cx.update(|cx| {
+            cx.update(|cx| {
                 apply_check_result(seq, outcome, false, cx);
             });
-            if applied.is_err() {
-                return;
-            }
         }
 
         cx.background_executor().timer(POLL_EVERY).await;
@@ -310,7 +304,7 @@ pub fn check_updates_now(cx: &mut App) {
                 kerf_bridge::update_check_with_etag(None).map(|outcome| (outcome, install))
             })
             .await;
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             apply_check_result_with_ready(seq, outcome, true, previous_ready, cx);
         });
     })
@@ -345,7 +339,7 @@ pub fn set_update_notices_enabled(enabled: bool, cx: &mut App) {
                     kerf_bridge::update_check_with_etag(None).map(|outcome| (outcome, install))
                 })
                 .await;
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 apply_check_result(seq, outcome, false, cx);
             });
         })
@@ -500,91 +494,89 @@ fn begin_download(
 
     cx.spawn(async move |cx| {
         while let Ok(msg) = rx.recv().await {
-            let keep_going = cx
-                .update(|cx| match msg {
-                    DownloadMsg::Progress(progress) => {
-                        let mut state = current_global(cx);
-                        if !user_initiated && !from_manual_check && !Prefs::load().check_updates {
-                            return true;
-                        }
-                        state.status = UpdateStatus::Downloading {
+            let keep_going = cx.update(|cx| match msg {
+                DownloadMsg::Progress(progress) => {
+                    let mut state = current_global(cx);
+                    if !user_initiated && !from_manual_check && !Prefs::load().check_updates {
+                        return true;
+                    }
+                    state.status = UpdateStatus::Downloading {
+                        release: release.clone(),
+                        version: version.clone(),
+                        downloaded: progress.downloaded,
+                        total: progress.total,
+                        user_initiated,
+                    };
+                    set_global(state, cx);
+                    true
+                }
+                DownloadMsg::Done(Ok(downloaded)) => {
+                    // If automatic updates were turned off mid-prefetch, stay quiet.
+                    let mut state = current_global(cx);
+                    if !user_initiated
+                        && !from_manual_check
+                        && (!Prefs::load().check_updates || state.check_seq != seq)
+                    {
+                        state.status = UpdateStatus::Idle;
+                        set_global(state, cx);
+                        return false;
+                    }
+                    if let Some(project) = auto_install_project.clone() {
+                        apply_ready_update(
+                            downloaded,
+                            release.clone(),
+                            version.clone(),
+                            project,
+                            cx,
+                        );
+                    } else {
+                        state.status = UpdateStatus::Ready {
+                            downloaded,
                             release: release.clone(),
                             version: version.clone(),
-                            downloaded: progress.downloaded,
-                            total: progress.total,
-                            user_initiated,
+                            dismissed: false,
                         };
                         set_global(state, cx);
-                        true
                     }
-                    DownloadMsg::Done(Ok(downloaded)) => {
-                        // If automatic updates were turned off mid-prefetch, stay quiet.
-                        let mut state = current_global(cx);
-                        if !user_initiated
-                            && !from_manual_check
-                            && (!Prefs::load().check_updates || state.check_seq != seq)
-                        {
-                            state.status = UpdateStatus::Idle;
-                            set_global(state, cx);
-                            return false;
-                        }
-                        if let Some(project) = auto_install_project.clone() {
-                            apply_ready_update(
-                                downloaded,
-                                release.clone(),
-                                version.clone(),
-                                project,
-                                cx,
-                            );
-                        } else {
-                            state.status = UpdateStatus::Ready {
-                                downloaded,
-                                release: release.clone(),
-                                version: version.clone(),
-                                dismissed: false,
-                            };
-                            set_global(state, cx);
-                        }
-                        false
+                    false
+                }
+                DownloadMsg::Done(Err(message)) => {
+                    log::warn!("update download for {version} failed: {message}");
+                    let mut state = current_global(cx);
+                    // Clear ETag so the next background poll can retry the prefetch.
+                    state.etag = None;
+                    if user_initiated {
+                        state.status = UpdateStatus::Failed {
+                            version: Some(version.clone()),
+                            message,
+                            release: Some(release.clone()),
+                            downloaded: None,
+                            can_self_update: true,
+                            from_install: true,
+                        };
+                    } else if from_manual_check {
+                        state.status = UpdateStatus::Failed {
+                            version: Some(version.clone()),
+                            message,
+                            release: Some(release.clone()),
+                            downloaded: None,
+                            can_self_update: true,
+                            from_install: false,
+                        };
+                    } else if !Prefs::load().check_updates || state.check_seq != seq {
+                        state.status = UpdateStatus::Idle;
+                    } else {
+                        state.status = UpdateStatus::Available {
+                            release: release.clone(),
+                            version: version.clone(),
+                            can_self_update: true,
+                            dismissed: false,
+                        };
                     }
-                    DownloadMsg::Done(Err(message)) => {
-                        log::warn!("update download for {version} failed: {message}");
-                        let mut state = current_global(cx);
-                        // Clear ETag so the next background poll can retry the prefetch.
-                        state.etag = None;
-                        if user_initiated {
-                            state.status = UpdateStatus::Failed {
-                                version: Some(version.clone()),
-                                message,
-                                release: Some(release.clone()),
-                                downloaded: None,
-                                can_self_update: true,
-                                from_install: true,
-                            };
-                        } else if from_manual_check {
-                            state.status = UpdateStatus::Failed {
-                                version: Some(version.clone()),
-                                message,
-                                release: Some(release.clone()),
-                                downloaded: None,
-                                can_self_update: true,
-                                from_install: false,
-                            };
-                        } else if !Prefs::load().check_updates || state.check_seq != seq {
-                            state.status = UpdateStatus::Idle;
-                        } else {
-                            state.status = UpdateStatus::Available {
-                                release: release.clone(),
-                                version: version.clone(),
-                                can_self_update: true,
-                                dismissed: false,
-                            };
-                        }
-                        set_global(state, cx);
-                        false
-                    }
-                })
-                .unwrap_or(false);
+                    set_global(state, cx);
+                    false
+                }
+            });
             if !keep_going {
                 break;
             }
@@ -615,7 +607,7 @@ fn apply_ready_update(
 
     cx.spawn(async move |cx| {
         let result = task.await;
-        let _ = cx.update(|cx| match result {
+        cx.update(|cx| match result {
             Ok(()) => {
                 cx.quit();
             }

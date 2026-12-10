@@ -1,25 +1,19 @@
-//! Where the picture sits on the stage and how it is painted: placed in the
-//! frame of its device (a laptop for a wide picture, a phone for the rest),
-//! the frame drawn whole at its own shape or at the viewer's zoom, the side
-//! of a change reel wiping away and the Before still sweeping over it, the
-//! phone's island, the safe zones, and over it all the chosen clip's
-//! overlays, what a mask tool draws and the light round the edge.
+//! Where the picture sits on the stage and how it is painted: framed in a
+//! neutral studio mat (1:1 snapped to device pixels), drawn whole at its own
+//! shape or at the viewer's zoom, with the side of a change reel wiping away,
+//! the Before still sweeping over it, optional safe zones, and the activity
+//! light round its edge.
 
 use super::activity::paint_edge_light;
-use super::editing::listen;
-use super::overlay::Pt;
-use super::paint::{paint_drawn, paint_overlays};
 use super::reel::paint_compare;
-use super::shown::{Drawn, Shown};
 use super::StageView;
 use editor_session::session::Session;
 use editor_state::model::TimelineShow;
-use editor_ui::theme::{self, over_picture};
+use editor_ui::theme::{self, over_picture, radius};
 use gpui::{
-    canvas, fill, point, prelude::*, px, quad, size, App, BorderStyle, Bounds, ContentMask,
-    Context, Corners, CursorStyle, Pixels, Point, RenderImage, Rgba, WeakEntity, Window,
+    canvas, fill, point, prelude::*, px, quad, size, BorderStyle, Bounds, ContentMask, Context,
+    Corners, Pixels, Point, RenderImage, Rgba, Window,
 };
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -32,9 +26,12 @@ const SAFE_TICK: f32 = 16.0;
 /// Points across the cross at the picture's centre.
 const SAFE_CROSS: f32 = 12.0;
 
+/// A point in the stage's coordinate space.
+pub(super) type Pt = (f64, f64);
+
 /// Width over height of what `session`'s picture shows: the sequence's
 /// format; a first cut proposed on an empty program brings its own; with
-/// neither, the frame's, else 16:9. The workspace splits the panel by it.
+/// neither, the frame's, else 16:9.
 pub fn shown_aspect(session: &Session) -> f32 {
     let timeline = session.timeline();
     let proposed = session
@@ -76,20 +73,18 @@ pub(super) fn frame_size(session: &Session) -> (u32, u32) {
 
 // ---------------------------------------------------------------- placement
 
-/// Where the picture and its device sit within the stage.
+/// Where the picture and its studio frame sit within the stage.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Placement {
-    pub(super) device: Bounds<Pixels>,
+    pub(super) frame: Bounds<Pixels>,
     pub(super) picture: Bounds<Pixels>,
-    pub(super) device_radius: Pixels,
+    pub(super) frame_radius: Pixels,
     pub(super) picture_radius: Pixels,
-    pub(super) phone: bool,
 }
 
-/// Whether a picture of `aspect` (width over height) is wide: framed as a
-/// laptop, its caption one line. Below it (vertical, square and near
-/// square) it is framed as a phone and its caption wraps over balanced
-/// lines.
+/// Whether a picture of `aspect` (width over height) is wide: its caption
+/// sits on one line; below it (vertical, square and near-square) the caption
+/// wraps over balanced lines.
 pub fn wide(aspect: f32) -> bool {
     aspect >= WIDE_FROM
 }
@@ -110,15 +105,13 @@ pub fn snap_bounds(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
 }
 
 pub(super) fn place(area: Bounds<Pixels>, aspect: f32, scale: f32) -> Placement {
-    let phone = !wide(aspect);
-    let margin = px(24.0);
-    let bezel = if phone { px(9.0) } else { px(8.0) };
+    let margin = px(20.0);
+    let mat = px(2.0);
     let room = size(
         (area.size.width - margin * 2.0).max(px(40.0)),
         (area.size.height - margin * 2.0).max(px(40.0)),
     );
-    // The picture fits the room less the bezel, at its own aspect.
-    let inner = size(room.width - bezel * 2.0, room.height - bezel * 2.0);
+    let inner = size(room.width - mat * 2.0, room.height - mat * 2.0);
     let (width, height) = if f32::from(inner.width) / f32::from(inner.height) > aspect {
         (inner.height * aspect, inner.height)
     } else {
@@ -134,25 +127,20 @@ pub(super) fn place(area: Bounds<Pixels>, aspect: f32, scale: f32) -> Placement 
         ),
         scale,
     );
-    let device = Bounds::new(
-        point(picture.origin.x - bezel, picture.origin.y - bezel),
+    let frame = Bounds::new(
+        point(picture.origin.x - mat, picture.origin.y - mat),
         size(
-            picture.size.width + bezel * 2.0,
-            picture.size.height + bezel * 2.0,
+            picture.size.width + mat * 2.0,
+            picture.size.height + mat * 2.0,
         ),
     );
-    let (device_radius, picture_radius) = if phone {
-        let radius = (picture.size.width.min(picture.size.height) * 0.14).min(px(46.0));
-        (radius + bezel, radius)
-    } else {
-        (px(14.0), px(6.0))
-    };
+    let picture_radius = px(radius::CARD);
+    let frame_radius = picture_radius + mat;
     Placement {
-        device,
+        frame,
         picture,
-        device_radius,
+        frame_radius,
         picture_radius,
-        phone,
     }
 }
 
@@ -217,10 +205,6 @@ pub(super) fn to_point((x, y): Pt) -> Point<Pixels> {
     point(px(x as f32), px(y as f32))
 }
 
-pub(super) fn apart(a: Pt, b: Pt) -> f64 {
-    (a.0 - b.0).hypot(a.1 - b.1)
-}
-
 // ------------------------------------------------------------------ canvas
 
 /// The frame currently shown on the stage, with its source RGBA bytes and
@@ -259,19 +243,11 @@ pub(super) struct Painting {
     /// The reel's Before still, and where its line is across the picture.
     pub(super) compare: Option<(Arc<RenderImage>, f32)>,
     pub(super) safe_zones: bool,
-    /// The chosen clip's overlays, and what is chosen of them.
-    pub(super) shown: Option<Rc<Shown>>,
-    pub(super) chosen_mask: Option<String>,
-    pub(super) chosen_point: Option<usize>,
-    /// What a mask tool has drawn so far.
-    pub(super) in_hand: Drawn,
     /// How clear the light round the picture is, its hue, and since when
     /// it runs.
     pub(super) edge: f32,
     pub(super) hue_color: Rgba,
     pub(super) since: Instant,
-    /// The cursor while a drag holds the pointer.
-    pub(super) dragging: Option<CursorStyle>,
 }
 
 /// What `picture_canvas`'s prepaint hands to `paint_picture`.
@@ -290,27 +266,22 @@ impl StageView {
     }
 
     /// The canvas the picture is painted on, filling the stage. As it is
-    /// laid out it keeps where the stage, the picture and the frame are,
-    /// and what overlays it shows, for a press and the pointer to hit; the
-    /// pictures let go of since it last drew leave the atlas then, as
-    /// nothing drawn from now on shows them.
+    /// laid out it keeps where the stage and the picture are for skimming
+    /// and export flights; pictures let go of since it last drew leave the
+    /// atlas then, as nothing drawn from now on shows them.
     pub(super) fn picture_canvas(
         &self,
         mut painting: Painting,
-        cx: &Context<Self>,
+        _cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let area_cell = self.area.clone();
         let picture_cell = self.picture.clone();
-        let canvas_cell = self.canvas.clone();
-        let shown_cell = self.shown.clone();
         let scaled_cell = self.scaled.clone();
         let retired = self.retired.clone();
         let session = self.session.clone();
         let (aspect, frame_size, zoom) = (painting.aspect, painting.frame_size, painting.zoom);
         let covering = painting.covering;
         let frame = painting.frame.take();
-        let shown = painting.shown.clone();
-        let this = cx.entity().downgrade();
         canvas(
             move |bounds, window, cx| {
                 for image in retired.take() {
@@ -324,8 +295,6 @@ impl StageView {
                 let placement = place(bounds, aspect, scale);
                 picture_cell.set(Some(placement.picture));
                 let drawn = snap_bounds(zoomed(placement.picture, frame_size, zoom, scale), scale);
-                canvas_cell.set(Some(drawn));
-                *shown_cell.borrow_mut() = shown;
                 let target_rect = if zoom > 0.0 { drawn } else { placement.picture };
                 let target_px = (
                     (f32::from(target_rect.size.width) * scale).round().max(1.0) as u32,
@@ -398,8 +367,8 @@ impl StageView {
                     display,
                 }
             },
-            move |bounds, prepared: Prepared, window, cx| {
-                paint_picture(bounds, prepared, painting, &this, window, cx);
+            move |_bounds, prepared: Prepared, window, _cx| {
+                paint_picture(prepared, painting, window);
             },
         )
         .absolute()
@@ -407,18 +376,10 @@ impl StageView {
     }
 }
 
-/// Paints the device, the frame in it (or nothing under a poster standing
-/// in whole), the reel's wipe and Before still, the phone's island, the
-/// safe zones, the chosen clip's overlays and what a mask tool draws, and
-/// the light round the edge; a drag in hand holds the pointer.
-fn paint_picture(
-    bounds: Bounds<Pixels>,
-    prepared: Prepared,
-    painting: Painting,
-    this: &WeakEntity<StageView>,
-    window: &mut Window,
-    cx: &mut App,
-) {
+/// Paints the neutral studio frame, the video frame in it (or nothing under
+/// a poster standing in whole), the reel's wipe and Before still, optional
+/// safe zones, and the animated light round its edge.
+fn paint_picture(prepared: Prepared, painting: Painting, window: &mut Window) {
     let Prepared {
         placement,
         drawn,
@@ -430,20 +391,15 @@ fn paint_picture(
         wipe,
         compare,
         safe_zones,
-        shown,
-        chosen_mask,
-        chosen_point,
-        in_hand,
         edge,
         hue_color,
         since,
-        dragging,
         ..
     } = painting;
-    // The device: a bezel, a hairline round it.
+    // Neutral studio monitor frame: subtle border, no device mockup clutter.
     window.paint_quad(quad(
-        placement.device,
-        Corners::all(placement.device_radius),
+        placement.frame,
+        Corners::all(placement.frame_radius),
         over_picture::bezel(),
         px(1.0),
         theme::line2(),
@@ -457,8 +413,6 @@ fn paint_picture(
         theme::line(),
         BorderStyle::Solid,
     ));
-    // A poster standing in: under the cut Kerf builds it covers
-    // the frame; with none, it is the picture until one comes.
     if let Some((card, image)) = display {
         // Whole, at its own shape; zoomed, cut to the picture.
         if zoom > 0.0 {
@@ -467,15 +421,21 @@ fn paint_picture(
                     bounds: placement.picture,
                 }),
                 |window| {
-                    if let Err(error) =
-                        window.paint_image(card, Corners::default(), image, 0, false)
-                    {
+                    if let Err(error) = window.paint_image(
+                        placement.picture,
+                        card,
+                        Corners::all(placement.picture_radius),
+                        image,
+                        0,
+                        false,
+                    ) {
                         log::warn!("the viewer's picture did not draw: {error}");
                     }
                 },
             );
         } else {
             if let Err(error) = window.paint_image(
+                card,
                 card,
                 Corners::all(placement.picture_radius),
                 image,
@@ -491,6 +451,7 @@ fn paint_picture(
                 let kept = Bounds::from_corners(point(edge, card.top()), card.bottom_right());
                 window.with_content_mask(Some(ContentMask { bounds: kept }), |window| {
                     if let Err(error) = window.paint_image(
+                        card,
                         card,
                         Corners::all(placement.picture_radius),
                         from.clone(),
@@ -514,25 +475,6 @@ fn paint_picture(
             }
         }
     }
-    if placement.phone {
-        // The phone's island.
-        let island = size(
-            placement.picture.size.width * 0.28,
-            px(18.0).min(placement.picture.size.height * 0.03),
-        );
-        let origin = point(
-            placement.picture.center().x - island.width / 2.0,
-            placement.picture.origin.y + px(8.0),
-        );
-        window.paint_quad(quad(
-            Bounds::new(origin, island),
-            Corners::all(island.height / 2.0),
-            over_picture::island(),
-            px(0.0),
-            theme::line(),
-            BorderStyle::Solid,
-        ));
-    }
     // Over a picture, not over the words standing in for one.
     if safe_zones && framed {
         window.with_content_mask(
@@ -542,25 +484,8 @@ fn paint_picture(
             |window| paint_safe_zones(window, drawn),
         );
     }
-    if let Some(shown) = &shown {
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            paint_overlays(
-                window,
-                cx,
-                drawn,
-                shown,
-                chosen_mask.as_deref(),
-                chosen_point,
-            );
-            paint_drawn(window, drawn, shown, &in_hand);
-        });
-    }
     if edge > 0.001 {
         paint_edge_light(window, placement, hue_color, edge, since);
-    }
-    if let Some(cursor) = dragging {
-        window.set_window_cursor_style(cursor);
-        listen(this, window);
     }
 }
 

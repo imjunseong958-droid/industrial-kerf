@@ -1,17 +1,13 @@
-//! What sits on the frame as it is drawn, kept inside the picture so it
-//! stays in sight zoomed in: the caption at the playhead, its foot on title
-//! safe (one line on a wide picture, balanced lines on a vertical one), and
-//! the last finished check's caption-overlap box with its measure, fading
-//! in and out as the playhead comes onto the finding and leaves it.
+//! The caption at the playhead over the frame, kept inside the picture so it
+//! stays in sight zoomed in: its foot on title safe (one line on a wide
+//! picture, balanced lines on a vertical or square one).
 
-use super::overlay;
 use super::picture::{wide, zoomed, TITLE_SAFE};
 use super::StageView;
-use editor_ui::theme::{self, motion as scene, over_picture, text};
+use editor_ui::theme::{self, over_picture, text};
 use editor_ui::ui;
 use gpui::{
-    div, point, prelude::*, px, size, App, Bounds, Context, Div, Pixels, SharedString, TextRun,
-    Window,
+    div, point, prelude::*, px, size, App, Bounds, Div, Pixels, SharedString, TextRun, Window,
 };
 
 /// Points either side of the caption's words, and over and under them.
@@ -109,36 +105,9 @@ impl StageView {
         )
     }
 
-    /// Follows the last finished check's caption-overlap box at the
-    /// playhead: it fades in as the playhead comes onto a finding with a
-    /// frame shown, and out as it leaves, the last one kept while it goes.
-    pub(super) fn follow_overlap(&mut self, cx: &mut Context<Self>) {
-        let (playhead, fps, framed) = {
-            let session = self.session.read(cx);
-            (
-                session.state.position,
-                session.timeline().rate(),
-                session.picture.is_some(),
-            )
-        };
-        let found = self
-            .check
-            .as_ref()
-            .and_then(|check| overlay::overlap_at(check, playhead, fps))
-            .filter(|_| framed);
-        if found.is_some() != (self.overlap_level.target() > 0.5) {
-            self.overlap_level
-                .go(if found.is_some() { 1.0 } else { 0.0 }, scene::FADE);
-        }
-        if found.is_some() {
-            self.overlap = found;
-        }
-    }
-
-    /// The caption and the check's box over the frame as drawn over `card`
-    /// (the picture, in the stage's own points), kept inside the picture:
-    /// zoomed in, the frame is bigger than the picture, and they go with
-    /// its edges.
+    /// The caption over the frame as drawn over `card` (the picture, in the
+    /// stage's own points), kept inside the picture: zoomed in, the frame is
+    /// bigger than the picture, and it goes with its edges.
     pub(super) fn on_frame(
         &self,
         card: Bounds<Pixels>,
@@ -148,7 +117,6 @@ impl StageView {
         cx: &App,
     ) -> Div {
         let frame_at = zoomed(card, frame_size, self.zoom, window.scale_factor());
-        // In the picture's own points, as the layer kept to it places them.
         let picture = Bounds::new(
             point(
                 frame_at.origin.x - card.origin.x,
@@ -156,7 +124,6 @@ impl StageView {
             ),
             frame_at.size,
         );
-        let (left, top) = (picture.origin.x, picture.origin.y);
         let mut on_frame = div()
             .absolute()
             .left(card.origin.x)
@@ -173,9 +140,8 @@ impl StageView {
             .collect::<Vec<_>>()
             .join(" ")
             .into();
-        let caption_box = (!words.is_empty())
-            .then(|| self.caption_box(window, picture, !wide(aspect), words.clone()));
-        if let Some(shown) = caption_box {
+        if !words.is_empty() {
+            let shown = self.caption_box(window, picture, !wide(aspect), words.clone());
             on_frame = on_frame.child(
                 div()
                     .absolute()
@@ -202,69 +168,6 @@ impl StageView {
                             }),
                     ),
             );
-        }
-        // The last finished check's caption-overlap box at the playhead,
-        // fading in and out.
-        let level = self.overlap_level.sample(window);
-        if let Some(overlap) = self.overlap.clone().filter(|_| level > 0.001) {
-            let [x, y, w, h] = overlap.rect;
-            let (across, down) = (
-                f64::from(f32::from(picture.size.width)),
-                f64::from(f32::from(picture.size.height)),
-            );
-            let found_box = Bounds::new(
-                point(left + px((x * across) as f32), top + px((y * down) as f32)),
-                size(px((w * across) as f32), px((h * down) as f32)),
-            );
-            on_frame = on_frame.child(
-                div()
-                    .absolute()
-                    .left(found_box.origin.x)
-                    .top(found_box.origin.y)
-                    .w(found_box.size.width)
-                    .h(found_box.size.height)
-                    .bg(over_picture::overlap())
-                    .border_1()
-                    .border_color(theme::neg())
-                    .opacity(level),
-            );
-            if let Some(shown) = caption_box {
-                // The caption the note is about, outlined 2 points out.
-                on_frame = on_frame.child(
-                    div()
-                        .absolute()
-                        .left(shown.origin.x - px(3.0))
-                        .top(shown.origin.y - px(3.0))
-                        .w(shown.size.width + px(6.0))
-                        .h(shown.size.height + px(6.0))
-                        .border_1()
-                        .border_color(theme::neg())
-                        .opacity(level),
-                );
-            }
-            if !overlap.tag.is_empty() {
-                // Over the caption's right end, 4 points up; without a
-                // caption, over the box's.
-                let anchor = caption_box.unwrap_or(found_box);
-                on_frame = on_frame.child(
-                    div()
-                        .absolute()
-                        .right(card.size.width - (anchor.origin.x + anchor.size.width))
-                        .top(anchor.origin.y - px(4.0 + 16.0))
-                        .child(
-                            theme::type_style(div(), text::MONO_SMALL)
-                                .h(px(16.0))
-                                .px(px(theme::space::S4))
-                                .flex()
-                                .items_center()
-                                .rounded(px(theme::radius::SMALL))
-                                .bg(theme::chrome())
-                                .text_color(theme::neg())
-                                .child(overlap.tag),
-                        )
-                        .opacity(level),
-                );
-            }
         }
         on_frame
     }

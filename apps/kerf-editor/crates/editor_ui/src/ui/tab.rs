@@ -30,9 +30,9 @@ pub fn tab_to(forward: bool, window: &mut Window, cx: &mut App) {
     let mut first = None;
     for _ in 0..TAB_MOST {
         if forward {
-            window.focus_next();
+            window.focus_next(cx);
         } else {
-            window.focus_prev();
+            window.focus_prev(cx);
         }
         let now = window.focused(cx);
         if now == start {
@@ -53,8 +53,8 @@ pub fn tab_to(forward: bool, window: &mut Window, cx: &mut App) {
         }
     }
     match start {
-        Some(start) => window.focus(&start),
-        None => window.blur(),
+        Some(start) => window.focus(&start, cx),
+        None => window.blur(cx),
     }
 }
 
@@ -154,21 +154,20 @@ pub fn note_shown(focus: &FocusHandle, bounds: Bounds<Pixels>, window: &Window) 
 }
 
 /// Whether a control laid out at `bounds` inside a clip of `mask`, in a
-/// window showing `window`, is folded away to nothing: it has no size; a
-/// box round it was put away to none, which leaves a clip of no room at
-/// all; or nothing but the window clips it and it lies wholly outside it
-/// (a region slid off its edge). Scrolled wholly out of a list it is not:
-/// the clip it is in is then the list's, or less than none (one that ends
-/// before it begins).
+/// window showing `window`, is folded away to nothing: it has no size, or
+/// nothing but the window clips it and it lies wholly outside it (a region
+/// slid off its edge, as the sidebar is). Scrolled wholly out of a list it
+/// is not: in GPUI 0.3 `Bounds::intersect` clamps disjoint clips to a
+/// zero-sized mask whose `mask != window`, so scrolled-off controls remain
+/// Tab stops.
 pub fn is_folded_away(
     bounds: Bounds<Pixels>,
     mask: Bounds<Pixels>,
     window: Bounds<Pixels>,
 ) -> bool {
     let sized = bounds.size.width > Pixels::ZERO && bounds.size.height > Pixels::ZERO;
-    let shut = mask.size.width == Pixels::ZERO || mask.size.height == Pixels::ZERO;
     let off_window = mask == window && !bounds.intersects(&window);
-    !sized || shut || off_window
+    !sized || off_window
 }
 
 /// Whether `focus` was folded away to nothing when last laid out.

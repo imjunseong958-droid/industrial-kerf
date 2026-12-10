@@ -138,7 +138,6 @@ type PlayheadShown = (Vec<String>, Option<String>);
 pub struct ChatView {
     session: Entity<Session>,
     composer: Entity<TextInput>,
-    makings: Entity<editor_making::making::Makings>,
     scroll: ScrollHandle,
     /// Proposals whose script shows, by proposal id.
     scripts: HashSet<String>,
@@ -188,8 +187,6 @@ pub struct ChatView {
     /// read from has them: read as a card first names them, and again once
     /// the keymap has changed.
     keys: std::cell::RefCell<Option<CardKeys>>,
-    /// The Ask popover, while it is open.
-    ask: Option<Entity<crate::ask::AskView>>,
     /// The cut whose picture went to the stage from its card.
     stage_proposal: Option<String>,
     /// Whether the picture showed as last seen.
@@ -263,7 +260,6 @@ impl ChatView {
                 this.follow_session(cx);
                 cx.notify()
             }),
-            // Run QC is offered while the box has the keys and is empty.
             cx.on_focus(&composer_focus, window, |_, _, cx| cx.notify()),
             cx.on_blur(&composer_focus, window, |_, _, cx| cx.notify()),
             cx.subscribe(&session, |this, _, change: &Change, cx| {
@@ -289,21 +285,12 @@ impl ChatView {
                     let _ = this.update(cx, |chat, cx| chat.open_words_menu(run, at, window, cx));
                 }));
         }
-        let makings = cx.new(|cx| editor_making::making::Makings::new(session.clone(), window, cx));
-        // Each turn draws the cards of what it asked to have made; the list's
-        // foot only those heard as Kerf works, no turn holding them yet.
-        makings.update(cx, |makings, cx| {
-            makings.set_cards_in_turns(true, cx);
-            // Their plans' words are chosen and copied with the conversation's.
-            makings.share_selections(selections.clone());
-        });
         // A conversation opens at its latest.
         let scroll = ScrollHandle::new();
         scroll.scroll_to_bottom();
         let mut view = Self {
             session,
             composer,
-            makings,
             scroll,
             scripts: HashSet::new(),
             folds: HashMap::new(),
@@ -325,7 +312,6 @@ impl ChatView {
             clock: None,
             fixes: Vec::new(),
             keys: Default::default(),
-            ask: None,
             stage_proposal: None,
             picture_seen: None,
             scrub: None,
@@ -426,7 +412,7 @@ impl ChatView {
 
     fn near_bottom(&self) -> bool {
         let offset = -f32::from(self.scroll.offset().y);
-        let most = f32::from(self.scroll.max_offset().height);
+        let most = f32::from(self.scroll.max_offset().y);
         most - offset < 48.0
     }
 
@@ -531,7 +517,7 @@ impl ChatView {
                 list = list.child(self.proposal_card(proposal, pinned, window, cx));
             }
         }
-        list.child(self.makings.clone())
+        list
     }
 
     /// The open proposals in pin order (`pins`) that no turn holds the
@@ -598,7 +584,7 @@ fn copy_keys(
         }
         let keystroke = &event.keystroke;
         let copy = keystroke.key == "c"
-            && keystroke.modifiers.secondary()
+            && keystroke.modifiers.secondary(cx)
             && !keystroke.modifiers.shift
             && !keystroke.modifiers.alt;
         if !copy {
@@ -656,7 +642,6 @@ impl Render for ChatView {
         self.tiles.borrow_mut().clear();
         let list = self.list(window, cx);
         let composer = self.composer(window, cx);
-        let ask = self.ask.clone();
         // While what a proposal changed plays, the conversation falls back
         // (`fall_back`, as the reel starts and ends).
         let opacity = self.behind.sample(window);
@@ -666,7 +651,6 @@ impl Render for ChatView {
             .flex()
             .flex_col()
             .opacity(opacity)
-            .children(ask)
             .child(self.scroller(list))
             // Its fades: where an answer is cut at the top, and at the foot
             // while there is more below.

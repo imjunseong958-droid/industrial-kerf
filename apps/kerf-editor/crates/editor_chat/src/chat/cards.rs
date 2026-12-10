@@ -21,7 +21,7 @@ use editor_ui::selectable;
 use editor_ui::theme::{self, motion as scene, text};
 use editor_ui::ui;
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, AnimationExt, AnyElement, App, Context, Corner,
+    anchored, deferred, div, point, prelude::*, px, Anchor, AnimationExt, AnyElement, App, Context,
     Edges, ElementId, SharedString, Window,
 };
 use kerf_bridge::Command;
@@ -221,7 +221,7 @@ impl ChatView {
             .child(Icon::Film.view(12.0, theme::ink3()))
             .child(
                 ui::line(script_summary(script, number), text::CONTROL, theme::ink2())
-                    .flex_shrink()
+                    .flex_shrink(1.0)
                     .min_w_0(),
             )
             .child(ui::label("·", text::CONTROL, theme::ink3()).flex_none())
@@ -325,7 +325,7 @@ impl ChatView {
                     text::CONTROL,
                     theme::ink2(),
                 )
-                .flex_shrink()
+                .flex_shrink(1.0)
                 .min_w_0(),
             )
             .child(ui::label("·", text::CONTROL, theme::ink3()).flex_none())
@@ -679,7 +679,7 @@ impl ChatView {
                 div().absolute().top_full().right_0().child(
                     deferred(
                         anchored()
-                            .anchor(Corner::TopRight)
+                            .anchor(Anchor::TopRight)
                             .offset(point(px(0.0), px(theme::space::S4)))
                             .snap_to_window_with_margin(Edges::all(px(theme::space::S8)))
                             .child(body),

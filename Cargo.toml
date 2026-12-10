@@ -76,10 +76,11 @@ clap = "4"
 embed-resource = "3"
 env_logger = "0.11"
 ffmpeg-next = { version = "9.0", default-features = false }
+gpui = "0.3.0"
 # runtime_shaders: on macOS GPUI otherwise compiles its Metal shaders as it
 # builds, with a `metal` only Xcode has; with it the editor compiles them as it
 # opens, and builds with the Command Line Tools alone. Elsewhere it does nothing.
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 hex = "0.4"
 # kerf:// links: a project named outside ASCII, as a browser's punycode
 # (xn--) or as NFD text, still finds its folder.
@@ -91,9 +92,7 @@ image = { version = "0.25", default-features = false }
 # time zone (its zoneinfo on Unix; on Windows the zone's rules come bundled).
 jiff = { version = "1", default-features = false }
 kurbo = "0.13"
-# gpui 0.2.2 pulls xattr 0.2.3 (via zed-async-tar), which references libc::ENOATTR removed
-# on Linux in libc 0.2.190; hold libc below 0.2.190 until gpui moves past xattr 0.2.3.
-libc = ">=0.2, <0.2.190"
+libc = "0.2"
 linesweeper = "0.5"
 log = "0.4"
 # The allocator of whatever draws frames in its own process: kerf-engine, kerf-mcp, kerf,

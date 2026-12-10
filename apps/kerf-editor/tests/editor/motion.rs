@@ -3,19 +3,15 @@
 use crate::support::rect;
 use gpui::{point, px, size, Bounds};
 use kerf_editor::chat::{in_sight, over_composer, OVER_COMPOSER, OVER_COMPOSER_RISE};
-use kerf_editor::model::{Timeline, TimelineShow};
 use kerf_editor::motion::{ease, shimmer_at, Tween};
 use kerf_editor::stage::{compare_at, pulse_level};
 use kerf_editor::theme::motion as scene;
 use kerf_editor::workspace::{
-    back_flight_at, clip_flight_at, export_flight_at, grow_flight_at, grow_shows, landing_in,
-    lerp_bounds, let_go_flight_at, picture_within, placed_since, FlightKind, PaneGoes,
-    STAND_IN_RELEASE, TIMELINE_LEAD,
+    back_flight_at, export_flight_at, grow_flight_at, grow_shows, landing_in, lerp_bounds,
+    let_go_flight_at, picture_within, FlightKind, STAND_IN_RELEASE,
 };
 use kerf_editor::{motion, sidebar, theme};
 use proptest::prelude::*;
-use serde_json::{json, Value};
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 // ------------------------------------------------------------ Reduce Motion
@@ -67,19 +63,6 @@ fn ms(value: u64) -> Duration {
 // ------------------------------------------------------------ flights
 
 #[test]
-fn a_clip_flies_whole_then_fades_where_it_landed() {
-    assert_eq!(clip_flight_at(Duration::ZERO), Some((0.0, 1.0)));
-    let (along, clear) = clip_flight_at(scene::FLIGHT / 2).unwrap();
-    assert!(along > 0.5 && along < 1.0, "eased past half way: {along}");
-    assert_eq!(clear, 1.0);
-    // Landed, it is where it lands, and fades over what it became.
-    let (along, clear) = clip_flight_at(scene::FLIGHT + scene::FLIGHT_LAND / 2).unwrap();
-    assert_eq!(along, 1.0);
-    assert!((clear - 0.5).abs() < 0.01);
-    assert_eq!(clip_flight_at(scene::FLIGHT + scene::FLIGHT_LAND), None);
-}
-
-#[test]
 fn the_pictures_stand_in_holds_where_it_landed_until_it_is_let_go() {
     // Not let go, it grows over the stage's time and stays.
     assert_eq!(grow_flight_at(scene::STAGE, None), Some((1.0, 1.0)));
@@ -107,47 +90,32 @@ fn the_picture_goes_back_into_its_card_as_the_panel_goes() {
 }
 
 #[test]
-fn the_stage_shows_once_the_picture_has_grown_and_the_timeline_comes_after() {
-    assert_eq!(grow_shows(Duration::ZERO), (0.0, 0.0));
-    // The timeline starts in a little before the picture has grown.
-    let (stage, lanes) = grow_shows(scene::STAGE - TIMELINE_LEAD / 2);
-    assert_eq!(stage, 0.0);
-    assert!(lanes > 0.0 && lanes < 1.0);
-    let (stage, _) = grow_shows(scene::STAGE + scene::FLIGHT_LAND / 2);
-    assert!(stage > 0.0 && stage < 1.0);
+fn the_stage_shows_once_the_picture_has_grown() {
+    assert_eq!(grow_shows(Duration::ZERO), 0.0);
+    assert_eq!(grow_shows(scene::STAGE), 0.0);
+    let mid = grow_shows(scene::STAGE + scene::FLIGHT_LAND / 2);
+    assert!(mid > 0.0 && mid < 1.0);
     let whole = scene::STAGE + scene::FLIGHT_LAND.max(scene::SETTLE);
-    assert_eq!(grow_shows(whole), (1.0, 1.0));
+    assert_eq!(grow_shows(whole), 1.0);
 }
 
 #[test]
-fn what_flies_into_a_pane_is_let_go_as_the_pane_goes() {
-    let clip = FlightKind::Clip {
-        clip: "p1".into(),
-        name: "a".into(),
-    };
+fn what_flies_into_the_panel_is_let_go_as_the_panel_goes() {
     let stand_in = FlightKind::Grow {
         frame: None,
         released: None,
     };
-    // A clip lands in the timeline, the stand-in in the picture.
-    assert!(!clip.flies_on(PaneGoes::Panel));
-    assert!(!clip.flies_on(PaneGoes::Timeline));
-    assert!(clip.flies_on(PaneGoes::Picture));
-    assert!(!stand_in.flies_on(PaneGoes::Panel));
-    assert!(!stand_in.flies_on(PaneGoes::Picture));
-    assert!(stand_in.flies_on(PaneGoes::Timeline));
+    assert!(!stand_in.flies_on());
     // What lands outside the panel, or was let go already, flies on.
     let back = FlightKind::Back {
         proposal: "pr1".into(),
     };
     let let_go = FlightKind::LetGo {
-        was: Box::new(stand_in.clone()),
+        was: Box::new(stand_in),
         clear: 1.0,
     };
     for kind in [FlightKind::Export, back, let_go] {
-        for goes in [PaneGoes::Panel, PaneGoes::Picture, PaneGoes::Timeline] {
-            assert!(kind.flies_on(goes), "{kind:?} as {goes:?} goes");
-        }
+        assert!(kind.flies_on(), "{kind:?}");
     }
 }
 
@@ -185,94 +153,20 @@ proptest! {
     #[test]
     fn flights_only_go_on_and_only_fade(a in 0u64..4000, b in 0u64..4000) {
         let (early, late) = (ms(a.min(b)), ms(a.max(b)));
-        for at in [clip_flight_at, back_flight_at] {
-            match (at(early), at(late)) {
-                (Some((along_early, clear_early)), Some((along_late, clear_late))) => {
-                    prop_assert!((0.0..=1.0).contains(&along_early));
-                    prop_assert!(along_late >= along_early);
-                    prop_assert!(clear_late <= clear_early);
-                }
-                // Once gone, it stays gone.
-                (None, later) => prop_assert!(later.is_none()),
-                (Some(_), None) => {}
+        match (back_flight_at(early), back_flight_at(late)) {
+            (Some((along_early, clear_early)), Some((along_late, clear_late))) => {
+                prop_assert!((0.0..=1.0).contains(&along_early));
+                prop_assert!(along_late >= along_early);
+                prop_assert!(clear_late <= clear_early);
             }
+            // Once gone, it stays gone.
+            (None, later) => prop_assert!(later.is_none()),
+            (Some(_), None) => {}
         }
-        let (stage_early, lanes_early) = grow_shows(early);
-        let (stage_late, lanes_late) = grow_shows(late);
-        prop_assert!(stage_late >= stage_early && lanes_late >= lanes_early);
-        // The timeline has begun to come in before the stage shows.
-        if stage_early > 0.0 {
-            prop_assert!(lanes_early > 0.0);
-        }
+        let stage_early = grow_shows(early);
+        let stage_late = grow_shows(late);
+        prop_assert!(stage_late >= stage_early);
     }
-}
-
-// ------------------------------------------------------------ a cut being built
-
-fn clip(id: &str, source: &str, start: f64, duration: f64) -> Value {
-    json!({"id": id, "name": source, "sourceId": source, "timelineStart": start,
-           "duration": duration, "startFrame": (start * 24.0) as i64,
-           "durationFrames": (duration * 24.0) as i64, "enabled": true})
-}
-
-fn cut(picture: &[Value], sound: &[Value]) -> Timeline {
-    Timeline::from_value(
-        &json!({"name": "Cut", "fps": 24.0, "duration": 30.0, "tracks": [
-            {"id": "V1", "type": "video", "name": "V1", "enabled": true, "clips": picture},
-            {"id": "A1", "type": "audio", "name": "A1", "enabled": true, "clips": sound},
-        ]}),
-    )
-}
-
-#[test]
-fn each_picture_clip_a_cut_places_flies_once_in_the_order_they_play() {
-    let program = cut(&[], &[]);
-    let first = cut(&[clip("p1", "a", 0.0, 3.0)], &[clip("s1", "a", 0.0, 3.0)]);
-    let (placed, seen) = placed_since(&program, &first, &HashSet::new());
-    assert_eq!(
-        placed
-            .iter()
-            .map(|placed| (placed.clip.as_str(), placed.source.as_deref()))
-            .collect::<Vec<_>>(),
-        [("p1", Some("a"))],
-        "its sound comes with it, and does not fly"
-    );
-    // Two more at once: in the order they play, the one already there not again.
-    let more = cut(
-        &[
-            clip("p1", "a", 0.0, 3.0),
-            clip("p3", "a", 5.5, 2.0),
-            clip("p2", "b", 3.0, 2.5),
-        ],
-        &[clip("s1", "a", 0.0, 3.0)],
-    );
-    let (placed, seen) = placed_since(&program, &more, &seen);
-    assert_eq!(
-        placed
-            .iter()
-            .map(|placed| placed.clip.as_str())
-            .collect::<Vec<_>>(),
-        ["p2", "p3"]
-    );
-    assert_eq!(placed[0].name, "b");
-    // Nothing new, nothing flies; one trimmed is placed again where it ends.
-    assert!(placed_since(&program, &more, &seen).0.is_empty());
-    let trimmed = cut(
-        &[
-            clip("p1", "a", 0.0, 2.0),
-            clip("p3", "a", 5.5, 2.0),
-            clip("p2", "b", 3.0, 2.5),
-        ],
-        &[],
-    );
-    let (placed, _) = placed_since(&program, &trimmed, &seen);
-    assert_eq!(
-        placed
-            .iter()
-            .map(|placed| placed.clip.as_str())
-            .collect::<Vec<_>>(),
-        ["p1"]
-    );
 }
 
 // ------------------------------------------------------------ where it leaves from

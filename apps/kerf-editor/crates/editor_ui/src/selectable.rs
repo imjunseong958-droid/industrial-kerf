@@ -14,7 +14,7 @@ use crate::input::{self, Unit};
 use crate::theme;
 use gpui::{
     fill, point, px, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId,
-    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, SharedString, StyledText, TextLayout, TextRun, Window,
 };
 use std::cell::RefCell;
@@ -355,14 +355,6 @@ fn link_at(links: &[Range<usize>], index: usize) -> Option<usize> {
 fn index_at(layout: &TextLayout, position: gpui::Point<Pixels>) -> usize {
     match layout.index_for_position(position) {
         Ok(index) | Err(index) => index,
-    }
-}
-
-impl IntoElement for Selectable {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

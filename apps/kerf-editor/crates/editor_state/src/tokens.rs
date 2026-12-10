@@ -154,9 +154,6 @@ pub fn system_family() -> &'static str {
 
 pub mod layout {
     pub const SIDEBAR: f32 = 280.0;
-    /// A track's height when none is set: one roomy height for every
-    /// track, picture, sound and subtitles alike.
-    pub const TRACK_LANE: f32 = 40.0;
 }
 
 pub mod motion {

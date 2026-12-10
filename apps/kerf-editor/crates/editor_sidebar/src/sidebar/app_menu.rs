@@ -1,16 +1,14 @@
 //! The app's menu, opened from the account at the sidebar's foot (or the
 //! toolbar's ⋯ while the sidebar is away), built as rows of data first:
-//! Settings…, Account…; Media and Import…; View ▸ (the panes, the mask
-//! tools, the zoom, the keyboard, the sync); the registry's menus where
-//! there is no menu bar; Sign Out while signed in. And the actions its rows
-//! dispatch that the window carries out.
+//! Settings…, Account…; Import…; View ▸ (Sidebar, Preview, Safe Zones,
+//! Viewer Zoom ▸, Keyboard ▸); the registry's menus where there is no menu
+//! bar; Sign Out while signed in. And the actions its rows dispatch that
+//! the window carries out.
 
 use editor_session::commands::{OpenRecent, RunCommand};
 use editor_state::prefs::Keymap;
 use editor_ui::icons::Icon;
 use editor_ui::ui;
-use gpui::SharedString;
-use kerf_bridge::event::CollabStatus;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -19,13 +17,6 @@ use std::path::{Path, PathBuf};
 #[action(namespace = kerf, no_json)]
 pub struct ChooseKeymap {
     pub keymap: Keymap,
-}
-
-/// Switch to another branch of the project's repository (View ▸ Sync).
-#[derive(Clone, Debug, PartialEq, gpui::Action)]
-#[action(namespace = kerf, no_json)]
-pub struct SwitchBranch {
-    pub name: SharedString,
 }
 
 // SignOut: out of the Kerf account (the app's menu, while signed in).
@@ -39,12 +30,9 @@ pub enum AppDoes {
     /// The registry's command (or one the window carries out) by its id.
     Command(String),
     SignOut,
-    /// A mask tool on the picture.
-    Mask(editor_stage::stage::MaskTool),
     /// The viewer's zoom, a percent of the frame's own pixels; 0 fits it.
     Zoom(u32),
     Keymap(Keymap),
-    Branch(String),
     /// A recent project, in place of this one.
     Recent(PathBuf),
     ClearRecent,
@@ -59,20 +47,8 @@ impl AppDoes {
                 id: id.clone().into(),
             }),
             AppDoes::SignOut => Box::new(SignOut),
-            AppDoes::Mask(tool) => match tool {
-                editor_stage::stage::MaskTool::Rectangle => {
-                    Box::new(editor_stage::stage::RectangleMask)
-                }
-                editor_stage::stage::MaskTool::Ellipse => {
-                    Box::new(editor_stage::stage::EllipseMask)
-                }
-                editor_stage::stage::MaskTool::Pen => Box::new(editor_stage::stage::PenMask),
-            },
             AppDoes::Zoom(percent) => Box::new(editor_stage::stage::SetZoom { percent: *percent }),
             AppDoes::Keymap(keymap) => Box::new(ChooseKeymap { keymap: *keymap }),
-            AppDoes::Branch(name) => Box::new(SwitchBranch {
-                name: name.clone().into(),
-            }),
             AppDoes::Recent(path) => Box::new(OpenRecent {
                 path: path.to_string_lossy().into_owned().into(),
             }),
@@ -155,12 +131,6 @@ pub struct AppMenuInput<'a> {
     pub checked: &'a std::collections::BTreeSet<String>,
     /// The viewer's zoom (0 fits).
     pub zoom: f32,
-    /// The project's Git standing (the last `collab` event's `status`).
-    pub collab: Option<&'a CollabStatus>,
-    /// Why the last sync failed, until one succeeds: the Sync submenu says
-    /// so ([`sync_problem`]).
-    pub sync_failure: Option<&'a str>,
-    pub revision: u64,
     /// The system draws the registry's menus in a menu bar (macOS):
     /// they are not repeated here.
     pub menu_bar: bool,
@@ -191,34 +161,16 @@ fn command_row(input: &AppMenuInput, id: &str, words: Option<&str>) -> AppRow {
     }
 }
 
-/// The row for the picture's mask tool `tool`, with its key: ticked while
-/// it is out, greyed with why while none can be (no picture clip chosen
-/// that the picture can place), as the states and ticks say by its own id
-/// ([`editor_stage::stage::mask_tool_id`]).
-fn mask_row(input: &AppMenuInput, tool: editor_stage::stage::MaskTool) -> AppRow {
-    let id = editor_stage::stage::mask_tool_id(tool);
-    let reason = editor_session::palette::unavailable(input.states, id).map(str::to_owned);
-    AppRow {
-        key: Some(editor_state::shortcuts::shown_keys(tool.shortcut())),
-        checked: input.checked.contains(id),
-        disabled: reason.is_some(),
-        tip: reason,
-        ..AppRow::new(tool.label(), AppDoes::Mask(tool))
-    }
-}
-
-/// The app's menu: Settings…, Account…; Media and Import…; View ▸ (the
-/// panes, Follow Kerf, the mask tools, Safe Zones, Viewer Zoom ▸,
-/// Keyboard ▸, Sync ▸); where there is no menu bar, the registry's menus
-/// (File ▸ … Help ▸); Sign Out while signed in to Kerf.
+/// The app's menu: Settings…, Account…; Import…; View ▸ (Sidebar,
+/// Preview, Safe Zones, Viewer Zoom ▸, Keyboard ▸); where there is no menu
+/// bar, the registry's menus (File ▸ … Help ▸); Sign Out while signed in.
 pub fn app_rows(input: &AppMenuInput) -> Vec<AppRow> {
     let mut rows = vec![
         command_row(input, "app.preferences", Some("Settings…")).icon(Icon::Gear),
         AppRow::new("Account…", AppDoes::Command("app.account".into())).icon(Icon::Lock),
-        command_row(input, "window.project", Some("Media"))
-            .icon(Icon::Media)
+        command_row(input, "file.import", Some("Import…"))
+            .icon(Icon::Import)
             .separated(),
-        command_row(input, "file.import", Some("Import…")).icon(Icon::Import),
         AppRow::submenu("View", view_rows(input)).icon(Icon::Eye),
     ];
     if !input.menu_bar {
@@ -239,20 +191,12 @@ pub fn app_rows(input: &AppMenuInput) -> Vec<AppRow> {
     rows
 }
 
-/// View ▸: the panes and Follow Kerf, the mask tools, Safe Zones and the
-/// zoom, the keyboard's choice and the sync.
+/// View ▸: Sidebar, Preview, Safe Zones, Viewer Zoom, and Keyboard.
 fn view_rows(input: &AppMenuInput) -> Vec<AppRow> {
     let mut rows = vec![
         command_row(input, "view.sidebar", Some("Sidebar")),
-        command_row(input, "view.picture", Some("Picture")),
-        command_row(input, "view.timeline", Some("Timeline")),
-        command_row(input, "view.followKerf", Some("Follow Kerf")),
+        command_row(input, "view.picture", Some("Preview")),
     ];
-    for (index, tool) in editor_stage::stage::MaskTool::ALL.into_iter().enumerate() {
-        let mut row = mask_row(input, tool).icon(tool.icon());
-        row.separated = index == 0;
-        rows.push(row);
-    }
     rows.push(command_row(input, "view.safeZones", Some("Safe Zones")).separated());
     let zooms = editor_stage::stage::ZOOMS
         .into_iter()
@@ -273,165 +217,22 @@ fn view_rows(input: &AppMenuInput) -> Vec<AppRow> {
         })
         .collect();
     rows.push(AppRow::submenu("Keyboard", keymaps).separated());
-    rows.push(AppRow::submenu("Sync", sync_rows(input)));
-    rows
-}
-
-/// What a sync's standing says over its rows: the revision, then how far
-/// it is from its upstream ("Revision 22 · 1 commit to pull").
-pub fn sync_summary(collab: Option<&CollabStatus>, revision: u64) -> String {
-    let revision = format!("Revision {revision}");
-    let Some(status) = collab.filter(|status| status.git.repository) else {
-        return format!("{revision} · not shared yet");
-    };
-    let (behind, ahead) = (status.git.behind, status.git.ahead);
-    let mut parts = vec![revision];
-    let plural = |n: u32, one: &str, many: &str| {
-        if n == 1 {
-            one.to_owned()
-        } else {
-            many.replace("{}", &n.to_string())
-        }
-    };
-    if behind > 0 {
-        parts.push(plural(behind, "1 commit to pull", "{} commits to pull"));
-    }
-    if ahead > 0 {
-        parts.push(plural(ahead, "1 commit to push", "{} commits to push"));
-    }
-    if behind == 0 && ahead == 0 {
-        parts.push("up to date".into());
-    }
-    parts.join(" · ")
-}
-
-/// What the Sync submenu warns of under its summary: "A merge is
-/// unfinished; finish it with git" while one is, else "Sync failed: <why>"
-/// after a sync that `failure` says failed; none when nothing went wrong,
-/// or before the project's Git standing (`collab`) is known.
-pub fn sync_problem(collab: Option<&CollabStatus>, failure: Option<&str>) -> Option<String> {
-    let status = collab?;
-    if status.git.conflicted {
-        return Some("A merge is unfinished; finish it with git".to_owned());
-    }
-    failure
-        .filter(|failure| !failure.trim().is_empty())
-        .map(|failure| format!("Sync failed: {failure}"))
-}
-
-/// View ▸ Sync: how it stands; the branches (this one ticked; another
-/// switches to it) and New Branch…; Sync Now, Live Sync, Commit… and Pull
-/// Request…. A project that is no repository yet offers Publish only.
-fn sync_rows(input: &AppMenuInput) -> Vec<AppRow> {
-    let mut rows = vec![AppRow::note(sync_summary(input.collab, input.revision))];
-    let status = input.collab.filter(|status| status.git.repository);
-    // What went wrong, when something did: an unfinished merge, else why
-    // the last sync failed.
-    if let Some(problem) = sync_problem(input.collab, input.sync_failure) {
-        rows.push(AppRow {
-            icon: Some(Icon::Dot),
-            // All of it, where the row cuts it to one line.
-            tip: Some(problem.clone()),
-            ..AppRow::note(problem)
-        });
-    }
-    let Some(status) = status else {
-        rows.push(command_row(input, "collab.publish", None).separated());
-        return rows;
-    };
-    let current = status.git.branch.clone().unwrap_or_default();
-    let mut branches: Vec<String> = Vec::new();
-    if !current.is_empty() {
-        branches.push(current.clone());
-    }
-    for branch in &status.git.branches {
-        if !branch.is_empty() && !branches.contains(branch) {
-            branches.push(branch.clone());
-        }
-    }
-    let switch_reason = editor_session::palette::unavailable(input.states, "collab.switchBranch")
-        .map(str::to_owned);
-    for (index, branch) in branches.into_iter().enumerate() {
-        let here = branch == current;
-        rows.push(AppRow {
-            checked: here,
-            disabled: !here && switch_reason.is_some(),
-            tip: (!here).then(|| switch_reason.clone()).flatten(),
-            separated: index == 0,
-            ..AppRow::new(
-                branch.clone(),
-                if here {
-                    AppDoes::Nothing
-                } else {
-                    AppDoes::Branch(branch)
-                },
-            )
-        });
-    }
-    rows.push(command_row(input, "collab.newBranch", None));
-    rows.push(command_row(input, "collab.sync", None).separated());
-    rows.push(command_row(input, "collab.live", None));
-    rows.push(command_row(input, "collab.commit", None));
-    rows.push(command_row(input, "collab.pullRequest", None));
     rows
 }
 
 /// The registry's menu `menu` as rows, a line between its groups; File ▸
-/// Open Recent after Open Project, and the mask tools at View's end, as the
-/// menu bar has them.
+/// Open Recent after Open Project, as the menu bar has it.
 fn registry_rows(input: &AppMenuInput, menu: &str) -> Vec<AppRow> {
     let mut rows = Vec::new();
     let mut group = None;
     for command in input.commands.iter().filter(|command| command.menu == menu) {
         let mut row = command_row(input, &command.id, None);
-        // Switch Branch needs a branch: it opens on the others, greyed
-        // with why while there are none to go to.
-        if command.id == "collab.switchBranch" {
-            row = AppRow {
-                rows: other_branches(input),
-                does: AppDoes::Nothing,
-                ..row
-            };
-        }
         row.separated = group.is_some_and(|group| group != command.group);
         group = Some(command.group);
         rows.push(row);
         if command.id == "file.openProject" {
             rows.push(AppRow::submenu("Open Recent", recent_rows(input)));
         }
-    }
-    if menu == "View" && !rows.is_empty() {
-        for (index, tool) in editor_stage::stage::MaskTool::ALL.into_iter().enumerate() {
-            let mut row = mask_row(input, tool);
-            row.separated = index == 0;
-            rows.push(row);
-        }
-    }
-    rows
-}
-
-/// Collaborate ▸ Switch Branch: the project's branches other than the one
-/// it is on, each switching to it; "No Other Branches" when there are
-/// none.
-fn other_branches(input: &AppMenuInput) -> Vec<AppRow> {
-    let current = input
-        .collab
-        .and_then(|status| status.git.branch.as_deref())
-        .unwrap_or_default();
-    let mut rows: Vec<AppRow> = Vec::new();
-    for branch in input
-        .collab
-        .into_iter()
-        .flat_map(|status| &status.git.branches)
-        .map(String::as_str)
-        .filter(|branch| !branch.is_empty() && *branch != current)
-    {
-        if !rows.iter().any(|row| row.words == branch) {
-            rows.push(AppRow::new(branch, AppDoes::Branch(branch.to_owned())));
-        }
-    }
-    if rows.is_empty() {
-        rows.push(AppRow::note(editor_finish::finish::NO_OTHER_BRANCHES));
     }
     rows
 }

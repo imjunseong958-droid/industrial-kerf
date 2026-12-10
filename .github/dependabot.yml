@@ -40,6 +40,8 @@ updates:
     ignore:
       - dependency-name: gpui
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      - dependency-name: gpui_platform
+        update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: image
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: objc2
@@ -52,13 +54,6 @@ updates:
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
       - dependency-name: x11rb
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
-      # gpui 0.2.2 pulls xattr 0.2.3 through zed-async-tar, and xattr 0.2.3 names
-      # libc::ENOATTR, which libc removed on Linux in 0.2.190 (and mio 1.2.5 requires
-      # libc >= 0.2.190). Hold libc at 0.2.189 and mio at 1.2.4 until gpui moves past xattr 0.2.3.
-      - dependency-name: libc
-        update-types: ["version-update:semver-patch", "version-update:semver-minor", "version-update:semver-major"]
-      - dependency-name: mio
-        update-types: ["version-update:semver-patch", "version-update:semver-minor", "version-update:semver-major"]
 
   # The actions the workflows use, and those the composite actions under
   # .github/actions use: "/" alone reads only .github/workflows (and an

@@ -59,14 +59,12 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
   EDITOR_PKGS: >-
-    -p kerf-editor -p editor_chat -p editor_finish -p editor_inspector
-    -p editor_launcher -p editor_making -p editor_session -p editor_sidebar
-    -p editor_stage -p editor_state -p editor_timeline -p editor_ui
+    -p kerf-editor -p editor_chat -p editor_launcher -p editor_session
+    -p editor_sidebar -p editor_stage -p editor_state -p editor_ui
   EDITOR_EXCLUDES: >-
-    --exclude kerf-editor --exclude editor_chat --exclude editor_finish
-    --exclude editor_inspector --exclude editor_launcher --exclude editor_making
+    --exclude kerf-editor --exclude editor_chat --exclude editor_launcher
     --exclude editor_session --exclude editor_sidebar --exclude editor_stage
-    --exclude editor_state --exclude editor_timeline --exclude editor_ui
+    --exclude editor_state --exclude editor_ui
 
 jobs:
   # Whether a pull request into main touches what the jobs below check.

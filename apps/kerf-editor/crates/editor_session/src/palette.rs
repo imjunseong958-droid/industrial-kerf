@@ -119,7 +119,8 @@ impl CommandPalette {
             commands.push(command);
         }
         let query = cx.new(|cx| TextInput::new(cx, "Find a command…").with_style(text::MENU_ITEM));
-        query.read(cx).focus(window);
+        let query_focus = query.read(cx).focus_handle(cx);
+        window.focus(&query_focus, cx);
         let subscriptions =
             vec![
                 cx.subscribe_in(&query, window, |this, _, event: &InputEvent, window, cx| {

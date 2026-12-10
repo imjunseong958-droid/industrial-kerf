@@ -25,8 +25,7 @@ fn crate_layer(name: &str) -> Option<u8> {
         // The window's session, and the command vocabulary every view runs.
         "editor_session" => 2,
         // Feature views.
-        "editor_launcher" | "editor_finish" | "editor_inspector" | "editor_stage"
-        | "editor_making" | "editor_sidebar" | "editor_chat" | "editor_timeline" => 3,
+        "editor_launcher" | "editor_stage" | "editor_sidebar" | "editor_chat" => 3,
         // Assembly: key bindings and menus, the window, the application.
         "kerf_editor" => 4,
         _ => return None,
@@ -48,15 +47,14 @@ fn layer(module: &str) -> Option<u8> {
         "theme" | "icons" | "motion" => 1,
         // Pure data: none of these names gpui.
         "model" | "names" | "links" | "store" | "prefs" | "chip" | "changes" | "delivery"
-        | "folders" | "preset_file" | "shortcuts" | "book" | "track_heights" => 2,
+        | "folders" | "shortcuts" | "book" => 2,
         // The window's session, and the media pictures it keeps (`session.artwork`).
         "session" | "artwork" => 3,
         // The kit: generic; app-specific contexts, actions and lookups come in as parameters.
         "ui" | "input" | "selectable" | "chrome" => 4,
         // Feature views, and the command vocabulary they share.
-        "ask" | "cast" | "chat" | "commands" | "export" | "finish" | "focus" | "inspector"
-        | "launcher" | "making" | "media" | "palette" | "presets" | "settings" | "sidebar"
-        | "stage" | "timeline" => 5,
+        "chat" | "commands" | "export" | "launcher" | "palette" | "settings" | "sidebar"
+        | "stage" => 5,
         // Assembly: key bindings and menus, the window, the application.
         "keymap" | "workspace" | "app" | "main" => 6,
         _ => return None,

@@ -147,12 +147,12 @@ impl StageView {
                         .items_center()
                         .gap(px(theme::space::S8))
                         .min_w_0()
-                        .flex_shrink()
+                        .flex_shrink(1.0)
                         .child(ui::tip_on(
                             ui::line(reason.clone(), text::CONTROL, theme::ink3())
                                 .id("render-preview-reason")
                                 .min_w_0()
-                                .flex_shrink()
+                                .flex_shrink(1.0)
                                 .max_w(px(layout::PREVIEW_REASON_MOST)),
                             Some(ui::Tip::new(reason.clone())),
                         ))
