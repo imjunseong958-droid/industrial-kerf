@@ -28,8 +28,8 @@ pub use loudness::LEVEL_FLOOR_DB;
 pub use mix::live_mix;
 
 pub use timeline::{
-    preview_plan, preview_plan_for, preview_plan_for_with_catalog, CaptionCue, ClipKind,
-    PlaybackClip, PlaybackSource, PlaybackTimeline, ResolvedClip,
+    preview_plan, preview_plan_for, preview_plan_for_with_catalog, preview_plan_of, CaptionCue,
+    ClipKind, PlaybackClip, PlaybackSource, PlaybackTimeline, ResolvedClip,
 };
 
 use audio::{AudioRuntime, LevelTap};
@@ -420,10 +420,10 @@ impl PlaybackSession {
         project: kerf_model::Project,
         config: PlaybackConfig,
     ) -> Result<Self, PlaybackError> {
-        let catalog = config.resolved_catalog();
-        let timeline = PlaybackTimeline::from_project_sequence_with_catalog(
+        // The program is compiled once, for its sound and for its pictures.
+        let timeline = PlaybackTimeline::compiled(
             &project,
-            &catalog,
+            config.resolved_catalog(),
             config.sequence.as_deref(),
         )?;
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
@@ -437,9 +437,8 @@ impl PlaybackSession {
                 .epoch,
         );
         let drawn = if config.composited || config.pass != kerf_model::Pass::Picture {
-            Some(Drawn::open_with_catalog(
-                &project,
-                &catalog,
+            Some(Drawn::open_for(
+                &timeline,
                 config.sequence.as_deref(),
                 config.frame_size(),
                 config.pass,
@@ -858,10 +857,9 @@ impl Worker {
                 if let Some(catalog) = catalog {
                     self.config.catalog = Some(catalog);
                 }
-                let active_catalog = self.config.resolved_catalog();
-                match PlaybackTimeline::from_project_sequence_with_catalog(
+                match PlaybackTimeline::compiled(
                     &project,
-                    &active_catalog,
+                    self.config.resolved_catalog(),
                     self.config.sequence.as_deref(),
                 ) {
                     Ok(timeline) => {
@@ -873,9 +871,8 @@ impl Worker {
                             let drawers = &self.config.drawers;
                             let pass = self.config.pass;
                             let seq = self.config.sequence.as_deref();
-                            match Drawn::open_with_catalog(
-                                &project,
-                                &active_catalog,
+                            match Drawn::open_for(
+                                &timeline,
                                 seq,
                                 size,
                                 pass,
@@ -1815,6 +1812,61 @@ mod tests {
         // A clone still holds the queue open, so only the flag stops it.
         let _kept = handle.clone();
         assert!(worker_exits(worker));
+    }
+
+    /// A program's frame shows from its first flick to its last, as the compositor counts the
+    /// frame it draws: at its start in seconds, at every sample of the sound in it, a flick
+    /// before the next frame starts, and not a flick earlier; and the frame after a time is the
+    /// next frame's start.
+    #[test]
+    fn a_frame_shows_from_its_first_flick_to_its_last() {
+        use kerf_model::time::FLICKS_PER_SECOND;
+        for rate in [
+            "16",
+            "24",
+            "25",
+            "24000/1001",
+            "30000/1001",
+            "60",
+            "60000/1001",
+        ] {
+            let project = kerf_lang::parse_document(
+                &format!(
+                    "kerf 1\nproject name=\"t\"\nsequence s1 rate={rate} size=64x36 audio=48000\n"
+                ),
+                kerf_model::Catalog::builtin(),
+            )
+            .expect("valid project")
+            .project;
+            let timeline = PlaybackTimeline::from_project(&project).expect("timeline");
+            let rate = timeline.rate();
+            let per_sample = FLICKS_PER_SECOND / 48_000;
+            for frame in (0..200_000).step_by(997) {
+                let (start, next) = (rate.time_of(frame), rate.time_of(frame + 1));
+                let seconds = |flicks: i64| kerf_model::Time::from_flicks(flicks).seconds();
+                assert_eq!(
+                    timeline.frame_at(start.seconds()),
+                    frame,
+                    "{rate:?} {frame}"
+                );
+                assert_eq!(
+                    timeline.frame_at(seconds(next.flicks() - 1)),
+                    frame,
+                    "{rate:?} {frame}"
+                );
+                assert_eq!(
+                    timeline.frame_at(seconds(start.flicks() - 1)),
+                    (frame - 1).max(0),
+                    "{rate:?} {frame}"
+                );
+                assert_eq!(timeline.next_frame_start(start.seconds()), next.seconds());
+                let first = -(-start.flicks()).div_euclid(per_sample);
+                for sample in (first..).take_while(|sample| sample * per_sample < next.flicks()) {
+                    let at = sample as f64 / 48_000.0;
+                    assert_eq!(timeline.frame_at(at), frame, "{rate:?} {sample}");
+                }
+            }
+        }
     }
 
     #[test]

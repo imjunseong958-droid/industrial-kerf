@@ -8,8 +8,9 @@ use ffmpeg_next::format::context::Input;
 use ffmpeg_next::util::format::Sample;
 use ffmpeg_next::{decoder, filter, media, ChannelLayout, Rescale};
 use kerf_audio::Program;
+use kerf_compose::CompiledWorldsheet;
 use kerf_core::program::SAMPLE_RATE;
-use kerf_model::{Catalog, Id, Project, Time, TrackKind};
+use kerf_model::{Id, Time, TrackKind};
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock};
 
@@ -59,39 +60,19 @@ impl Mixer {
     }
 }
 
-/// The sound of `project`'s program, as the mixer plans it: `None` for a program it cannot mix,
-/// which plays silence, as a render of it fails.
-pub(crate) fn program_sound(
-    project: &Project,
-    catalog: &Catalog,
-    sequence_id: Option<&str>,
-) -> Option<Program> {
-    Program::new(project, catalog, sequence_id)
-        .inspect_err(|error| log::warn!("the program plays no sound: {error}"))
-        .ok()
-}
-
-/// The sound of `project`'s program with only the audio tracks `solo` of
+/// The sound of the program `plan` is of with only the audio tracks `solo` of
 /// its program sequence heard, for monitoring: the others are muted in a
 /// copy, so a solo mixes exactly as a render of those tracks would, nested
 /// sequences and all, and the project itself never changes. A track muted
 /// in the project stays muted. `None` when no id in `solo` names an audio
 /// track of the program sequence, and the whole mix plays.
-pub(crate) fn soloed_sounds(
-    project: &Project,
-    sequence_id: Option<&str>,
-    solo: &[Id],
-) -> Option<Option<Program>> {
-    let seq_idx = match sequence_id {
-        Some(id) => project.sequences.iter().position(|s| s.id == id)?,
-        None => {
-            if project.sequences.is_empty() {
-                return None;
-            }
-            0
-        }
-    };
-    let sequence = &project.sequences[seq_idx];
+pub(crate) fn soloed_sounds(plan: &CompiledWorldsheet, solo: &[Id]) -> Option<Option<Program>> {
+    let project = plan.project();
+    let sequence = plan.sequence();
+    let seq_idx = project
+        .sequences
+        .iter()
+        .position(|other| other.id == sequence.id)?;
     let heard = |kind: TrackKind, id: &Id| kind == TrackKind::Audio && solo.contains(id);
     if !sequence
         .tracks
@@ -100,13 +81,17 @@ pub(crate) fn soloed_sounds(
     {
         return None;
     }
-    let mut soloed = project.clone();
+    let mut soloed = kerf_model::Project::clone(project);
     for track in &mut soloed.sequences[seq_idx].tracks {
         if track.kind == TrackKind::Audio && !heard(track.kind, &track.id) {
             track.muted = true;
         }
     }
-    Some(program_sound(&soloed, Catalog::builtin(), sequence_id))
+    Some(
+        Program::new(&soloed, plan.catalog(), Some(sequence.id.as_str()))
+            .inspect_err(|error| log::warn!("the solo plays no sound: {error}"))
+            .ok(),
+    )
 }
 
 /// Media files' sound, as the mixer reads it while it plays: each read as it is needed.
@@ -515,7 +500,11 @@ fn audio_error(error: PlaybackError) -> PlaybackError {
 /// The sound playback plays of `project`'s first sequence from `at` seconds on: `frames` stereo
 /// frames at 48 kHz, interleaved, mixed and read from the media as the live mix is, but at once,
 /// with no device. What holds playback to a render's sound, which is the same mixer.
-pub fn live_mix(project: &Project, at: f64, frames: usize) -> Result<Vec<f32>, PlaybackError> {
+pub fn live_mix(
+    project: &kerf_model::Project,
+    at: f64,
+    frames: usize,
+) -> Result<Vec<f32>, PlaybackError> {
     let timeline = crate::timeline::PlaybackTimeline::from_project(project)?;
     let mut mixer = Mixer::new(timeline.sounds().as_ref(), at);
     let mut mixed = Vec::with_capacity(frames * CHANNELS);
