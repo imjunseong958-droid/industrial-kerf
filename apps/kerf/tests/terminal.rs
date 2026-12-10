@@ -2119,7 +2119,7 @@ fn keyframed_handles_set_from_a_terminal_bend_a_mesh_frame_by_frame() {
 fn direct_export_and_missing_glyph_check_work_without_kerfd() {
     let dir = tempfile::tempdir().unwrap();
 
-    // 1. Legacy `kerf synth` subcommand has been removed (3D assets are authored via `sdk/python/kerf`).
+    // 1. Legacy `kerf synth` subcommand has been removed (3D assets are authored via `sdk/python/kpy`).
     let (_, _, synth_ok) = kerf_direct(&["help", "synth"]);
     assert!(!synth_ok, "removed `kerf synth` subcommand must fail");
 

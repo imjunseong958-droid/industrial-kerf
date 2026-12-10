@@ -799,3 +799,217 @@ fn what_a_preset_cannot_make_is_refused() {
         .replace("    clip mover media=slot1 src=00:00:00:00 at=00:00:00:00 dur=00:00:02:08\n      set x=0.25 scale=1.5\n      fx kernel.fx@1 stdlib=\"matte.luma\"\n", "");
     preset::parse(&plate_only, Catalog::builtin()).unwrap();
 }
+
+#[test]
+fn preset_v2_params_kernels_assets_and_validation() {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    let catalog = Catalog::builtin();
+    let payload = b"glTF\x02\x00\x00\x00fake-glb-bytes".to_vec();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&payload);
+    let sha: String = Sha256::digest(&payload)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let v2_doc = format!(
+        r#"kerf preset 2
+param headline: text default="Launch Day"
+param accent: color default=#ff3366
+param strength: number default=0.75 min=0 max=2
+param align: enum default=center options={{left,center,right}}
+kernel warm_lift kind=fx op=map code="fn shade(p: vec4<f32>) -> vec4<f32> {{ return p; }}"
+asset hero_mesh path="assets/hero.glb" sha256="{sha}" encoding=base64
+  "{b64}"
+
+project name="Parameterized Pack"
+sequence s1 name="Hero Template" rate=24 size=1920x1080
+  track v1 video
+    clip bg gen=solid@1 at=00:00:00:00 dur=00:00:02:00
+      set color=$accent
+      fx kernel.fx@1 stdlib="preset:warm_lift" p0=$strength
+  track v2 video
+    clip title1 gen=title@1 at=00:00:00:00 dur=00:00:02:00
+      set text="${{headline}} $$100" align=$align
+  track v3 video
+    clip mesh1 gen=mesh@1 at=00:00:00:00 dur=00:00:02:00
+      set file="asset:hero_mesh"
+"#
+    );
+
+    let parsed = preset::parse(&v2_doc, catalog).expect("valid v2 preset parses");
+    assert_eq!(parsed.version, 2);
+    assert_eq!(parsed.params.len(), 4);
+    assert_eq!(parsed.kernels.len(), 1);
+    assert_eq!(parsed.assets.len(), 1);
+    assert_eq!(parsed.assets[0].bytes, payload);
+
+    // Instantiate into a blank destination project with custom parameter overrides.
+    let target_doc = "kerf 1\nproject name=\"Dest\"\nsequence main name=\"Main\" rate=24 size=1920x1080\n  track v1 video\n";
+    let target = parse_document(target_doc, catalog).unwrap().project;
+    let mut params = BTreeMap::new();
+    params.insert("headline".into(), "Summer Drop".into());
+    params.insert("accent".into(), "#112233".into());
+    params.insert("strength".into(), "1.5".into());
+    params.insert("align".into(), "left".into());
+
+    let inst = preset::instantiate_v2(
+        &target,
+        catalog,
+        &v2_doc,
+        &Id::new("main").unwrap(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &params,
+    )
+    .expect("v2 instantiate succeeds");
+
+    assert_eq!(inst.assets.len(), 1);
+    assert_eq!(inst.assets[0].path, "assets/hero.glb");
+    assert_eq!(inst.assets[0].sha256, sha);
+    assert_eq!(inst.assets[0].bytes, payload);
+
+    let applied = apply_script(&target, catalog, &inst.script).expect("script applies");
+    let printed = print_document(&applied.project, catalog, PrintOptions::default());
+    assert!(
+        printed.contains("color=#112233"),
+        "accent substituted:\n{printed}"
+    );
+    assert!(
+        printed.contains("Summer Drop $100"),
+        "text + $$ escape:\n{printed}"
+    );
+    assert!(
+        printed.contains("align=left"),
+        "enum substituted:\n{printed}"
+    );
+    assert!(printed.contains("p0=1.5"), "number substituted:\n{printed}");
+    assert!(printed.contains("fn shade("), "kernel inlined:\n{printed}");
+    assert!(
+        printed.contains("file=assets/hero.glb") || printed.contains("file=\"assets/hero.glb\""),
+        "asset rewritten:\n{printed}"
+    );
+
+    // Out-of-range number, invalid enum, bad color, unknown param, sha mismatch, path traversal must fail.
+    let mut bad_num = BTreeMap::new();
+    bad_num.insert("strength".into(), "9.5".into());
+    assert!(preset::instantiate_v2(
+        &target,
+        catalog,
+        &v2_doc,
+        &Id::new("main").unwrap(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &bad_num
+    )
+    .is_err());
+
+    let mut bad_enum = BTreeMap::new();
+    bad_enum.insert("align".into(), "justified".into());
+    assert!(preset::instantiate_v2(
+        &target,
+        catalog,
+        &v2_doc,
+        &Id::new("main").unwrap(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &bad_enum
+    )
+    .is_err());
+
+    let mut bad_color = BTreeMap::new();
+    bad_color.insert("accent".into(), "not-a-color".into());
+    assert!(preset::instantiate_v2(
+        &target,
+        catalog,
+        &v2_doc,
+        &Id::new("main").unwrap(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &bad_color
+    )
+    .is_err());
+
+    let mut bad_param = BTreeMap::new();
+    bad_param.insert("nonexistent".into(), "x".into());
+    assert!(preset::instantiate_v2(
+        &target,
+        catalog,
+        &v2_doc,
+        &Id::new("main").unwrap(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &bad_param
+    )
+    .is_err());
+
+    let bad_sha = v2_doc.replace(&sha, &"0".repeat(64));
+    assert!(preset::parse(&bad_sha, catalog)
+        .unwrap_err()
+        .contains("sha256 mismatch"));
+
+    let bad_path = v2_doc.replace("assets/hero.glb", "assets/../evil.glb");
+    assert!(preset::parse(&bad_path, catalog).is_err());
+}
+
+#[test]
+fn preset_v2_export_bundles_files_and_roundtrips() {
+    let catalog = Catalog::builtin();
+    let dir = std::env::temp_dir().join(format!("kerf_preset_v2_export_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    let glb_bytes = b"glTF\x02\x00\x00\x00exported-box-glb";
+    std::fs::write(dir.join("assets/box.glb"), glb_bytes).unwrap();
+
+    let src_doc = r#"kerf 1
+project name="Author"
+sequence s1 name="3D Card" rate=24 size=1920x1080
+  track v1 video
+    clip mesh1 gen=mesh@1 at=00:00:00:00 dur=00:00:02:00
+      set file="assets/box.glb"
+"#;
+    let project = parse_document(src_doc, catalog).unwrap().project;
+    let exported = preset::export_v2(
+        &project,
+        catalog,
+        &Id::new("s1").unwrap(),
+        "3D Card",
+        &preset::ExportV2Options {
+            params: &[],
+            kernels: &[],
+            project_dir: Some(&dir),
+        },
+    )
+    .expect("export_v2 bundles assets");
+
+    assert!(exported.starts_with("kerf preset 2\n"), "{exported}");
+    assert!(
+        exported.contains("asset asset1 path=\"assets/box.glb\""),
+        "{exported}"
+    );
+    assert!(exported.contains("asset:asset1"), "{exported}");
+
+    let reparsed = preset::parse(&exported, catalog).expect("exported v2 parses cleanly");
+    assert_eq!(reparsed.version, 2);
+    assert_eq!(reparsed.assets.len(), 1);
+    assert_eq!(reparsed.assets[0].bytes, glb_bytes);
+
+    let dest_doc = "kerf 1\nproject name=\"Dest\"\nsequence main name=\"Main\" rate=24 size=1920x1080\n  track v1 video\n";
+    let dest = parse_document(dest_doc, catalog).unwrap().project;
+    let inst = preset::instantiate_v2(
+        &dest,
+        catalog,
+        &exported,
+        &Id::new("main").unwrap(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .expect("exported v2 instantiates");
+    assert_eq!(inst.assets.len(), 1);
+    assert_eq!(inst.assets[0].path, "assets/box.glb");
+    assert_eq!(inst.assets[0].bytes, glb_bytes);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
