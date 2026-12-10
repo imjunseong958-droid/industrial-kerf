@@ -1359,38 +1359,16 @@ impl Drawing {
         } else {
             None
         };
-        let mut next = 0;
-        while next < tracks.len() {
-            let crossing = match &depth {
-                Some(depth) => {
-                    let moment = Moment {
-                        at,
-                        scale,
-                        scene: Some(&depth.scene),
-                        clears: false,
-                        radiance: false,
-                    };
-                    self.crossing_run(plan, &tracks, next, &moment)
-                }
-                None => Crossing::default(),
-            };
-            if let (false, Some(depth)) = (crossing.run.is_empty(), &mut depth) {
-                next += crossing.run.len();
-                canvas = self.gpu_crossing(frame, canvas, plan, &crossing, depth, (at, scale))?;
-                continue;
-            }
-            let track = tracks[next];
-            next += 1;
-            canvas = self.gpu_render_track(
-                frame,
-                canvas,
-                plan,
-                track,
-                depth.as_mut(),
-                (at, scale),
-                (w, h),
-            )?;
-        }
+        canvas = self.gpu_lay_tracks(
+            frame,
+            canvas,
+            plan,
+            &tracks,
+            0,
+            depth.as_mut(),
+            (at, scale),
+            (w, h),
+        )?;
         if let Some(camera) = active_cam {
             drop(depth);
             let depth_aov = if cam_mask.contains(kerf_kernel::program::InputMask::DEPTH) {
@@ -2386,6 +2364,107 @@ impl Drawing {
         Some(Some((drawn, opacity)))
     }
 
+    /// `tracks` from `tracks[from]` up over `canvas`, which has those under it, as
+    /// [`Drawing::lay_tracks`] lays them. A run of clips in depth with clips that hide them is
+    /// always given the canvas without those, which here costs less than reading their pictures
+    /// back to learn whether any of the run shows through one: where none does it changes
+    /// nothing (`by_depth.wgsl`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "laying tracks threads frame, canvas, sequence, tracks, where to start, depth scene, timing, and size"
+    )]
+    fn gpu_lay_tracks(
+        &self,
+        frame: &mut GpuFrame<'static>,
+        mut canvas: GpuPicture,
+        plan: &SequencePlan,
+        tracks: &[&TrackPlan],
+        from: usize,
+        mut depth: Option<&mut Depth>,
+        (at, scale): (Time, f64),
+        size: (usize, usize),
+    ) -> Option<GpuPicture> {
+        let steps = {
+            let moment = Moment {
+                at,
+                scale,
+                scene: depth.as_deref().map(|depth| &depth.scene),
+                clears: false,
+                radiance: false,
+            };
+            self.steps(plan, tracks, from, &moment)
+        };
+        // Whether a step after `after` wants the canvas as it was before step `kept`.
+        let wanted = |kept: usize, after: usize| {
+            steps[after + 1..]
+                .iter()
+                .any(|step| step.kept_from == Some(kept))
+        };
+        let mut kept: Vec<Option<GpuPicture>> = steps.iter().map(|_| None).collect();
+        for (index, step) in steps.iter().enumerate() {
+            if wanted(index, index) {
+                kept[index] = Some(frame.copy(&canvas));
+            }
+            let Some(depth) = depth
+                .as_deref_mut()
+                .filter(|_| !step.crossing.run.is_empty())
+            else {
+                canvas = self.gpu_render_track(
+                    frame,
+                    canvas,
+                    plan,
+                    tracks[step.first],
+                    depth.as_deref_mut(),
+                    (at, scale),
+                    size,
+                )?;
+                continue;
+            };
+            let without = match step.hidden.is_empty() {
+                true => None,
+                false => {
+                    let (under, from) = match step.kept_from {
+                        Some(from) => {
+                            // The last to want it has it, and any before that one a copy of it.
+                            let under = match wanted(from, index) {
+                                true => kept[from].as_ref().map(|kept| frame.copy(kept)),
+                                false => kept[from].take(),
+                            };
+                            (under?, steps[from].first)
+                        }
+                        None => (frame.clear(canvas.w, canvas.h), 0),
+                    };
+                    Some(self.gpu_lay_tracks(
+                        frame,
+                        under,
+                        plan,
+                        &step.under(tracks),
+                        from,
+                        Some(&mut *depth),
+                        (at, scale),
+                        size,
+                    )?)
+                }
+            };
+            canvas = self.gpu_crossing(
+                frame,
+                canvas,
+                plan,
+                &step.crossing,
+                depth,
+                (at, scale),
+                without.as_ref(),
+            )?;
+            if let Some(without) = without {
+                frame.release(without);
+            }
+        }
+        for kept in kept.into_iter().flatten() {
+            frame.release(kept);
+        }
+        Some(canvas)
+    }
+
     /// True when a `Source::Mesh` clip can be merged into a single unified GPU 3D raster pass (or
     /// occlusion-exact G-buffer bin) alongside other opaque normal-blended meshes in a crossing run.
     fn gpu_mesh_batchable(&self, sequence: &SequencePlan, shown: &Shown, at: Time) -> bool {
@@ -2423,7 +2502,13 @@ impl Drawing {
     ///   merged in bounded-VRAM chunks using carried nearest-depth output.
     /// - The clips that hide those of the run ([`Drawing::crossing_run`]) are laid with them and
     ///   drawn by none, so a run with any goes down in one batch, each mesh a layer of it or the
-    ///   meshes drawn together one. One too long for a batch goes to the CPU.
+    ///   meshes drawn together one. One too long for a batch goes to the CPU. `without` is the
+    ///   canvas without them, over which what shows through one of them is seen
+    ///   ([`three_d::composite_by_depth`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a crossing threads frame, canvas, sequence, the run, depth scene, timing, and the canvas without what hides"
+    )]
     fn gpu_crossing(
         &self,
         frame: &mut GpuFrame<'static>,
@@ -2432,6 +2517,7 @@ impl Drawing {
         crossing: &Crossing,
         depth: &mut Depth,
         (at, scale): (Time, f64),
+        without: Option<&GpuPicture>,
     ) -> Option<GpuPicture> {
         let (run, hides) = (crossing.run.as_slice(), crossing.hides.as_slice());
         let size = (canvas.w, canvas.h);
@@ -2615,7 +2701,7 @@ impl Drawing {
                 frame.lay(&mut layers, &drawn, 1.0, Blend::Normal);
                 frame.release(drawn);
             }
-            return frame.by_depth(canvas, layers, self.is_hard());
+            return frame.by_depth(canvas, layers, self.is_hard(), without);
         }
 
         // Chunked bounded-VRAM depth compositing across `active_run`, GPU-rasterized meshes, and `mesh_bins`.
@@ -2697,11 +2783,12 @@ impl Drawing {
                 }
             }
             if is_last {
-                return frame.by_depth(canvas, layers, self.is_hard());
+                return frame.by_depth(canvas, layers, self.is_hard(), None);
             }
             let empty = frame.clear(size.0, size.1);
             let next_depth = frame.depths(size);
-            let merged = frame.by_depth_into(empty, layers, self.is_hard(), Some(&next_depth))?;
+            let merged =
+                frame.by_depth_into(empty, layers, self.is_hard(), Some(&next_depth), None)?;
             accum = Some((merged, next_depth));
             start = end;
         }

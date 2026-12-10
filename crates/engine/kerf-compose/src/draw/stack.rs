@@ -41,6 +41,32 @@ pub(super) struct Crossing<'p> {
     pub(super) hides: Vec<&'p Shown>,
 }
 
+/// A step of laying a sequence's tracks down ([`Drawing::steps`]).
+pub(super) struct Step<'p> {
+    /// The track it starts at, among those laid.
+    pub(super) first: usize,
+    /// The clips in depth it draws by the pixel: none, and it is the one track.
+    pub(super) crossing: Crossing<'p>,
+    /// The tracks of the clips that hide those, where a picture is drawn, whose pixels may be
+    /// partly one thing: the canvas without them is the canvas with these tracks left out.
+    pub(super) hidden: Vec<usize>,
+    /// The step the lowest of those tracks goes down at, which the canvas without them is
+    /// drawn from, kept as it was before it. None where that track is under the first laid:
+    /// then it is drawn from nothing.
+    pub(super) kept_from: Option<usize>,
+}
+
+impl<'p> Step<'p> {
+    /// The tracks under it, those of the clips that hide its own left out.
+    pub(super) fn under(&self, tracks: &[&'p TrackPlan]) -> Vec<&'p TrackPlan> {
+        let under = tracks[..self.first].iter().enumerate();
+        under
+            .filter(|(index, _)| !self.hidden.contains(index))
+            .map(|(_, track)| *track)
+            .collect()
+    }
+}
+
 /// Where a clip in depth stands, to tell whether it may be before another.
 struct Stands {
     plane: three_d::Plane,
@@ -203,20 +229,10 @@ impl Drawing {
                 })
                 .filter_map(|shown| self.mesh(plan, shown, &moment, (w, h)))
                 .collect();
-            three_d::composite_by_depth(&mut canvas, &meshes, false);
+            three_d::composite_by_depth(&mut canvas, &meshes, false, None);
             return canvas;
         }
-        let mut next = 0;
-        while next < tracks.len() {
-            let crossing = self.crossing_run(plan, &tracks, next, &moment);
-            if crossing.run.is_empty() {
-                self.track(&mut canvas, plan, tracks[next], &moment);
-                next += 1;
-            } else {
-                next += crossing.run.len();
-                self.crossing(&mut canvas, plan, &crossing, &moment);
-            }
-        }
+        self.lay_tracks(&mut canvas, plan, &tracks, 0, &moment);
         let pass = self.current_pass();
         if pass == Pass::Picture
             && let Some(camera) = plan.active_camera(at)
@@ -262,6 +278,109 @@ impl Drawing {
             }
         }
         canvas
+    }
+
+    /// `tracks` from `tracks[from]` up over `canvas`, which has those under it: one by one, but
+    /// for the clips in depth that are drawn by the pixel together ([`Self::crossing_run`]).
+    ///
+    /// Clips that hide those of such a run have gone down under a flat layer already, and where
+    /// one of them lets any of the run show through it ([`three_d::seen_through`]) the run needs
+    /// the canvas as it would be without them ([`three_d::composite_by_depth`]): the canvas as
+    /// it was under the lowest of them, kept from then, with the tracks from there up to the
+    /// run laid again without theirs. They are left out of nothing else: the scene's light
+    /// still has their shadows. A run whose clips are seen through none is drawn with no such
+    /// canvas, as it always was.
+    fn lay_tracks(
+        &self,
+        canvas: &mut Image,
+        plan: &SequencePlan,
+        tracks: &[&TrackPlan],
+        from: usize,
+        moment: &Moment,
+    ) {
+        let steps = self.steps(plan, tracks, from, moment);
+        // Whether a step after `after` wants the canvas as it was before step `kept`.
+        let wanted = |kept: usize, after: usize| {
+            steps[after + 1..]
+                .iter()
+                .any(|step| step.kept_from == Some(kept))
+        };
+        let mut kept: Vec<Option<Image>> = steps.iter().map(|_| None).collect();
+        let size = (canvas.w, canvas.h);
+        for (index, step) in steps.iter().enumerate() {
+            if wanted(index, index) {
+                kept[index] = Some(canvas.clone());
+            }
+            if step.crossing.run.is_empty() {
+                self.track(canvas, plan, tracks[step.first], moment);
+                continue;
+            }
+            let mut without = || {
+                let under = step.under(tracks);
+                let (mut canvas, from) = match step.kept_from {
+                    Some(from) => {
+                        // The last to want it has it, and any before that one a copy of it.
+                        let canvas = match wanted(from, index) {
+                            true => kept[from].clone(),
+                            false => kept[from].take(),
+                        };
+                        (canvas?, steps[from].first)
+                    }
+                    None => (spare::clear(size.0, size.1), 0),
+                };
+                self.lay_tracks(&mut canvas, plan, &under, from, moment);
+                Some(canvas)
+            };
+            let without: Option<&mut dyn FnMut() -> Option<Image>> = match step.hidden.is_empty() {
+                true => None,
+                false => Some(&mut without),
+            };
+            self.crossing(canvas, plan, &step.crossing, moment, without);
+        }
+        kept.into_iter().flatten().for_each(spare::keep);
+    }
+
+    /// What goes down at each step of laying `tracks` from `tracks[from]` up: a track, or the
+    /// clips in depth of a run of them that are drawn by the pixel ([`Self::crossing_run`]).
+    pub(super) fn steps<'p>(
+        &self,
+        plan: &'p SequencePlan,
+        tracks: &[&'p TrackPlan],
+        from: usize,
+        moment: &Moment,
+    ) -> Vec<Step<'p>> {
+        // Only a picture has pixels that are partly one thing: a pass says one thing of each.
+        let held_out = self.current_pass() == Pass::Picture && !self.is_hard();
+        let mut firsts: Vec<usize> = Vec::new();
+        let mut steps = Vec::new();
+        let mut next = from;
+        while next < tracks.len() {
+            let crossing = self.crossing_run(plan, tracks, next, moment);
+            let hides = crossing.hides.iter().filter(|_| held_out);
+            let hidden: Vec<usize> = hides
+                .filter_map(|hides| {
+                    tracks.iter().position(|track| {
+                        track
+                            .lone_in_depth(moment.at)
+                            .is_some_and(|shown| std::ptr::eq(shown, *hides))
+                    })
+                })
+                .collect();
+            let kept_from = hidden
+                .iter()
+                .min()
+                .and_then(|lowest| firsts.iter().rposition(|first| first <= lowest));
+            firsts.push(next);
+            let first = next;
+            next += crossing.run.len().max(1);
+            steps.push(Step {
+                first,
+                crossing,
+                hidden,
+                kept_from,
+            });
+        }
+        steps
     }
 
     /// The tracks to draw, with adjacent ones showing clips in depth put far to near. Adjacent
@@ -593,13 +712,16 @@ impl Drawing {
         (three_d::Plane::of(scene, clip, (w, h), &placement), crop)
     }
 
-    /// Clips in depth that cross, each cut where it meets another, over `canvas`.
+    /// Clips in depth that cross, each cut where it meets another, over `canvas`. `without`
+    /// draws the canvas as it would be without the clips that hide them, and is asked for it
+    /// only where one of those lets any of them show through it ([`three_d::seen_through`]).
     pub(super) fn crossing(
         &self,
         canvas: &mut Image,
         sequence: &SequencePlan,
         crossing: &Crossing,
         moment: &Moment,
+        without: Option<&mut dyn FnMut() -> Option<Image>>,
     ) {
         if moment.scene.is_none() {
             return;
@@ -626,7 +748,13 @@ impl Drawing {
                 Some(layer)
             })
             .collect();
-        three_d::composite_by_depth(canvas, &layers, self.is_hard());
+        let without = without
+            .filter(|_| three_d::seen_through(&layers, size))
+            .and_then(|without| without());
+        three_d::composite_by_depth(canvas, &layers, self.is_hard(), without.as_ref());
+        if let Some(without) = without {
+            spare::keep(without);
+        }
         // A picture written all over is worth keeping. A mesh's is written only where the mesh
         // is, and the rest of it has never been paid for: kept, it would be handed out in place
         // of one that has.
