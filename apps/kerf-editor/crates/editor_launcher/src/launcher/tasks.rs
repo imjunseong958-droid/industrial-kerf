@@ -1,74 +1,39 @@
-//! Making and cloning: Create and Clone run as the bridge's project tasks,
-//! on a thread of their own, followed until they end; and what the
-//! launcher says under the form, what a task is doing or why the last
-//! thing asked could not be done.
+//! Project creation task: runs Create on a background bridge task, polls
+//! until it completes, and shows status or errors cleanly below the form.
 
-use super::plan::{folder_name, repository_name, Plan};
-use super::{LauncherView, Mode};
+use super::plan::{folder_name, Plan};
+use super::LauncherView;
 use editor_ui::theme::{self, text};
 use editor_ui::ui;
 use gpui::{div, prelude::*, px, App, Context};
 use kerf_bridge::{TaskDone, TaskStatus};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::time::Duration;
 
-/// How often a running project task is asked how it is getting on.
 pub(super) const TASK_POLL: Duration = theme::motion::TASK_POLL;
 
 impl LauncherView {
-    /// What Create asks for, as the form says it.
     fn plan(&self, cx: &App) -> Plan {
         Plan {
             name: self.name.read(cx).text().trim().to_owned(),
             location: self.location(cx),
             template: self.format.wire().to_owned(),
             rate: self.rate.to_owned(),
-            git: self.git,
-            github: self.github,
-            remote: if self.github {
-                String::new()
-            } else {
-                self.remote.read(cx).text().trim().to_owned()
-            },
             kerfd: self.kerfd.clone(),
-            preset: (self.mode == Some(Mode::Preset))
-                .then(|| self.preset.request(cx))
-                .flatten(),
         }
     }
 
-    /// Create Project: the new project made, from the preset chosen on From
-    /// Preset, once the form can.
     pub(super) fn create(&mut self, cx: &mut Context<Self>) {
         if self.busy.is_some() || self.form_problem(cx).is_some() {
             return;
         }
         let plan = self.plan(cx);
         let folder = folder_name(&plan.name);
-        let message = if plan.preset.is_some() {
-            format!("Making {folder} from the preset…")
-        } else {
-            format!("Making {folder}…")
-        };
+        let message = format!("Making {folder}…");
         self.remember(self.mode);
         self.run(plan.request(), message, true, cx);
     }
 
-    /// Clone: the repository cloned, once the form can.
-    pub(super) fn clone_repository(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.form_problem(cx).is_some() {
-            return;
-        }
-        let url = self.url.read(cx).text().trim().to_owned();
-        let folder = repository_name(&url).unwrap_or_default();
-        let request =
-            json!({"type": "clone", "url": url, "location": self.location(cx).to_string_lossy()});
-        self.remember(Some(Mode::Clone));
-        self.run(request, format!("Cloning {folder}…"), false, cx);
-    }
-
-    /// Starts a project task and follows it until it ends; `made` when it
-    /// makes a project from nothing.
     fn run(&mut self, request: Value, message: String, made: bool, cx: &mut Context<Self>) {
         self.busy = Some(message.into());
         self.problem = None;
@@ -85,8 +50,6 @@ impl LauncherView {
         cx.notify();
     }
 
-    /// How a running task stands: its words while it runs; done, its
-    /// project opens; failed, why.
     fn task_status(&mut self, status: &TaskStatus, made: bool, cx: &mut Context<Self>) {
         match status {
             TaskStatus::Running { message } => {
@@ -98,7 +61,6 @@ impl LauncherView {
                 self.busy = None;
                 match done {
                     TaskDone::Project(created) if !created.path.as_os_str().is_empty() => {
-                        // Said once the project is open: this window closes at once.
                         let warnings = created.warnings.clone();
                         self.open(created.path.clone(), made.then_some(true), warnings, cx)
                     }
@@ -113,8 +75,6 @@ impl LauncherView {
         cx.notify();
     }
 
-    /// Under the form: what a running task is doing, else why the last
-    /// thing asked could not be done.
     pub(super) fn status(&self) -> Option<impl IntoElement + use<>> {
         if let Some(busy) = &self.busy {
             let dot = ui::dot(theme::activity::gpu(), 6.0);

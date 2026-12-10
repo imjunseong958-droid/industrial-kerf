@@ -92,7 +92,7 @@ fn line_width(window: &Window, words: &str, style: theme::TypeStyle) -> f32 {
 /// `words` cut short with an ellipsis to fit `room` points, set in `style`.
 fn cut_to(cx: &App, words: &str, room: f32, style: theme::TypeStyle) -> SharedString {
     let font = theme::ui_font(style.weight);
-    let mut runs = vec![TextRun {
+    let runs = [TextRun {
         len: words.len(),
         font: font.clone(),
         color: theme::ink().into(),
@@ -100,9 +100,17 @@ fn cut_to(cx: &App, words: &str, room: f32, style: theme::TypeStyle) -> SharedSt
         underline: None,
         strikethrough: None,
     }];
-    cx.text_system()
+    let (cut, _) = cx
+        .text_system()
         .line_wrapper(font, px(style.px))
-        .truncate_line(words.to_owned().into(), px(room.max(0.0)), "…", &mut runs)
+        .truncate_line(
+            words.to_owned().into(),
+            px(room.max(0.0)),
+            "…",
+            &runs,
+            gpui::TruncateFrom::End,
+        );
+    cut
 }
 
 impl StageView {
@@ -116,7 +124,6 @@ impl StageView {
                 .makings
                 .iter()
                 .map(|(media, making)| {
-                    // As the band names it: no content hash, a shot by its name.
                     let name = Some(session.media_name(media))
                         .filter(|name| !name.is_empty())
                         .unwrap_or_else(|| media.clone());
@@ -129,18 +136,6 @@ impl StageView {
                 tip: Some(following.tip),
             });
             return (Some(Hue::Computer), said);
-        }
-        if state.neural.rendering() {
-            let kind = if state.neural.still {
-                "Neural still"
-            } else {
-                "Neural preview"
-            };
-            let mode = if state.neural.fast() { "Fast" } else { "Crisp" };
-            return (
-                Some(Hue::Computer),
-                Some(Said::words(format!("{kind} ({mode})…"))),
-            );
         }
         // A change reel's previews and a first cut's are the reel's and the
         // cut card's to say, not the chip's too; an export still is.
@@ -290,7 +285,7 @@ impl StageView {
             div()
                 .absolute()
                 .left(left + px(layout::CHIP_IN))
-                .top(top + px(if placed.phone { 36.0 } else { layout::CHIP_IN }))
+                .top(top + px(layout::CHIP_IN))
                 .child(ui::tip_on(body, chip.tip.map(ui::Tip::new)))
                 .opacity(edge.max(0.0)),
         )

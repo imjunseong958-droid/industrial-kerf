@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The editor's project launcher, presets, settings and cast"
+description = "The editor's project launcher, settings and export"
 
 [lib]
 path = "src/editor_launcher.rs"

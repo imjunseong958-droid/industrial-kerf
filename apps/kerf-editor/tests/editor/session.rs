@@ -2,7 +2,7 @@
 
 use crate::support::{
     apply, clip, command, event, preview, snapshot, snapshot_timeline, source, texts,
-    timeline_value, EXISTS,
+    timeline_value,
 };
 use kerf_bridge::event::PresetInspection;
 use kerf_bridge::CommandName;
@@ -1172,53 +1172,6 @@ fn the_store_routes_preset_answers() {
 }
 
 #[test]
-fn saving_over_a_preset_is_asked_about_not_refused() {
-    let refusal = json!({"type": "error",
-        "message": format!("presets/Intro.kerfpreset{EXISTS}")});
-    let mut saving = EditorState::default();
-    saving.saving_preset = Some("Intro".into());
-    assert_eq!(saving.apply(&event(refusal.clone())), Change::Other);
-    assert!(
-        saving.notices.is_empty(),
-        "the question says it, not a notice"
-    );
-    assert_eq!(
-        saving.preset_exists.as_deref(),
-        Some("presets/Intro.kerfpreset")
-    );
-    // Not saving, the same words are an error like any other.
-    let mut idle = EditorState::default();
-    assert_eq!(idle.apply(&event(refusal.clone())), Change::Notice);
-    assert_eq!(notices(&idle).len(), 1);
-    assert_eq!(idle.preset_exists, None);
-}
-
-#[test]
-fn an_exported_preset_is_written_where_the_bridge_says() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("editing.kerfpreset");
-    let mut state = EditorState::default();
-    let change = state.apply(&event(json!({"type": "preset_export", "path": path,
-        "document": "kerf 1\nproject name=\"Harbour\"\n"})));
-    assert_eq!(change, Change::Notice);
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        "kerf 1\nproject name=\"Harbour\"\n"
-    );
-    assert_eq!(
-        notices(&state),
-        [("Preset exported: editing.kerfpreset".to_owned(), false)]
-    );
-    let nowhere = root.path().join("missing/editing.kerfpreset");
-    state.apply(&event(
-        json!({"type": "preset_export", "path": nowhere, "document": "x"}),
-    ));
-    let (text, error) = notices(&state).pop().unwrap();
-    assert!(text.starts_with("Could not export preset: "), "{text}");
-    assert!(error);
-}
-
-#[test]
 fn project_warnings_wait_for_the_project_not_the_connecting() {
     let mut state = EditorState::default();
     assert!(!state.opened_or_failed());
@@ -1484,7 +1437,7 @@ fn each_take_of_a_making_starts_its_clock_afresh_with_no_line_yet() {
 // ------------------------------------------------------------ Activity
 
 #[test]
-fn a_preset_exported_or_saved_is_kept_in_activity_by_its_path() {
+fn a_preset_saved_is_kept_in_activity_by_its_path() {
     let mut state = EditorState::default();
     assert!(state.take_logged().is_empty());
     state.apply(&event(
@@ -1496,25 +1449,6 @@ fn a_preset_exported_or_saved_is_kept_in_activity_by_its_path() {
     );
     assert!(state.take_logged().is_empty(), "taken, it is gone");
     assert_eq!(texts(&state), ["Saved preset presets/Intro.kerfpreset"]);
-
-    // Exported: written by the editor, then kept by its path.
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("Intro.kerfpreset");
-    let path = path.to_string_lossy().into_owned();
-    state.apply(&event(
-        json!({"type": "preset_export", "path": path, "document": "kerf-preset 1\n"}),
-    ));
-    assert_eq!(state.take_logged(), vec![("preset", path.clone())]);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "kerf-preset 1\n");
-
-    // One that could not be written is said, and not kept as done.
-    let nowhere = folder.path().join("missing/Intro.kerfpreset");
-    state.apply(&event(
-        json!({"type": "preset_export", "path": nowhere.to_string_lossy(), "document": "x"}),
-    ));
-    assert!(state.take_logged().is_empty());
-    let last = state.notices.last().unwrap();
-    assert!(last.error && last.text.starts_with("Could not export preset"));
 }
 
 #[test]

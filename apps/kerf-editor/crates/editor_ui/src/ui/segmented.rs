@@ -4,9 +4,7 @@
 use super::{control, hovered, keyed, SegmentNext, SegmentPrevious, Tip, CONTROL_SEGMENTED};
 use crate::motion::Tween;
 use crate::theme::{self, motion as scene, radius, text};
-use gpui::{
-    div, prelude::*, px, App, Component, Div, ElementId, Entity, SharedString, Stateful, Window,
-};
+use gpui::{div, prelude::*, px, App, Div, ElementId, Entity, SharedString, Stateful, Window};
 use std::rc::Rc;
 
 /// A segmented control: one of a few, the chosen one filled. Choosing
@@ -72,10 +70,10 @@ impl<T: Copy + PartialEq + 'static> Segmented<T> {
 }
 
 impl<T: Copy + PartialEq + 'static> IntoElement for Segmented<T> {
-    type Element = Component<Self>;
+    type Element = gpui::ViewElement<Self>;
 
     fn into_element(self) -> Self::Element {
-        Component::new(self)
+        gpui::ViewElement::new(self)
     }
 }
 

@@ -340,13 +340,6 @@ pub struct Prefs {
     /// Where Export Master renders each project ([`MasterOutput`]), by the
     /// project's absolute folder ([`project_key`]).
     pub master_outputs: BTreeMap<String, MasterOutput>,
-    /// How tall each project's tracks are drawn, as the person left them
-    /// (a head's edge dragged, View ▸ Fit Tracks to Panel), by the
-    /// project's absolute folder ([`project_key`]).
-    pub track_heights: BTreeMap<String, TrackHeights>,
-    /// Where a shot's graph's cards were dragged, each card's place by its
-    /// id, under its project and shot (`making::placement_key`).
-    pub graph_places: BTreeMap<String, BTreeMap<String, (f32, f32)>>,
     /// What this copy last read from or wrote to the file: bookkeeping,
     /// public only so prefs can be built field by field elsewhere
     /// (`..Prefs::default()`).
@@ -392,8 +385,6 @@ impl Default for Prefs {
             launcher_details: false,
             links_inbox: String::new(),
             master_outputs: BTreeMap::new(),
-            track_heights: BTreeMap::new(),
-            graph_places: BTreeMap::new(),
             known: Known::default(),
         }
     }
@@ -706,56 +697,6 @@ impl Prefs {
         self.master_outputs.get(&project_key(project))
     }
 
-    /// The track heights kept for `project`, or each kind's own.
-    pub fn track_heights_of(&self, project: &Path) -> TrackHeights {
-        self.track_heights
-            .get(&project_key(project))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Keeps `heights` for `project`; each kind's own heights keep nothing.
-    pub fn keep_track_heights(&mut self, project: &Path, heights: TrackHeights) {
-        let key = project_key(project);
-        if heights == TrackHeights::default() {
-            self.track_heights.remove(&key);
-        } else {
-            self.track_heights.insert(key, heights);
-        }
-    }
-
-    /// Where the cards kept under `key` were put, by card.
-    pub fn graph_places_of(&self, key: &str) -> std::collections::HashMap<String, (f32, f32)> {
-        self.graph_places
-            .get(key)
-            .map(|places| {
-                places
-                    .iter()
-                    .filter(|(_, (x, y))| x.is_finite() && y.is_finite())
-                    .map(|(id, at)| (id.clone(), *at))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// Keeps `places` under `key`; none lets the key go.
-    pub fn keep_graph_places(
-        &mut self,
-        key: &str,
-        places: &std::collections::HashMap<String, (f32, f32)>,
-    ) {
-        if places.is_empty() {
-            self.graph_places.remove(key);
-        } else {
-            let places = places
-                .iter()
-                .filter(|(_, (x, y))| x.is_finite() && y.is_finite())
-                .map(|(id, at)| (id.clone(), *at))
-                .collect();
-            self.graph_places.insert(key.to_owned(), places);
-        }
-    }
-
     /// Whether `folder`'s conversations were left folded (true) or unfolded
     /// (false) by hand in the sidebar; None: never by hand, so as the
     /// sidebar starts it.
@@ -937,18 +878,6 @@ pub fn random_id() -> String {
         hasher.finish()
     };
     format!("{:016x}{:016x}", half(1), half(2))
-}
-
-// ---------------------------------------------------------------- track heights
-
-/// How tall each track is drawn: one height for every track when set,
-/// a track's own over that, else each kind's own. The timeline works a
-/// track's height out ([`TrackHeights::height`], in track_heights.rs).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TrackHeights {
-    pub all: Option<f32>,
-    pub tracks: BTreeMap<String, f32>,
 }
 
 // ---------------------------------------------------------------- the master

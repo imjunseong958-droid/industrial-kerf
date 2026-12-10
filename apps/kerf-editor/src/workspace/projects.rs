@@ -13,7 +13,7 @@ impl Workspace {
     /// File ▸ Import Media…: the files chosen come into the project's media.
     /// No chooser to ask (no portal), or a name kerfd cannot be sent, says so.
     pub(super) fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = editor_launcher::presets::choose_paths(
+        let chosen = editor_launcher::launcher::choose_paths(
             cx,
             PathPromptOptions {
                 files: true,
@@ -40,7 +40,7 @@ impl Workspace {
     /// Opens a folder in place of this project. One that is not a project
     /// yet is asked about first; this project is open already.
     pub(super) fn open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = editor_launcher::presets::choose_paths(
+        let chosen = editor_launcher::launcher::choose_paths(
             cx,
             PathPromptOptions {
                 files: false,
@@ -123,8 +123,8 @@ impl Workspace {
         let prefs = editor_state::prefs::Prefs::load();
         // Over this window, where it is; what it opens takes this window's place.
         let options = crate::app::launcher_options(Some(window.window_bounds()), cx);
+        crate::app::begin_window_open(cx);
         let opened = cx.open_window(options, move |launcher_window, cx| {
-            // What it makes from a preset brings its media in with this kerfd too.
             let launcher = cx.new(|cx| {
                 editor_launcher::launcher::LauncherView::new(prefs, launcher_window, cx)
                     .with_kerfd(kerfd.clone())
@@ -171,9 +171,13 @@ impl Workspace {
             .detach();
             launcher
         });
-        if let Err(error) = opened {
-            log::error!("could not open the launcher: {error}");
-        }
+        cx.spawn(async move |_, cx| {
+            if let Err(error) = opened.await {
+                log::error!("could not open the launcher: {error}");
+            }
+            cx.update(crate::app::finish_window_open);
+        })
+        .detach();
     }
 
     /// "“X” is not a project yet. Start one here, with its media?"
@@ -208,10 +212,10 @@ impl Workspace {
 /// saying why where there is something to say (no chooser could open, a
 /// name kerfd cannot be sent), when there are none to use.
 fn chosen_paths(
-    answer: editor_launcher::presets::Picked,
+    answer: editor_launcher::launcher::Picked,
     session: &mut Session,
 ) -> Option<Vec<PathBuf>> {
-    use editor_launcher::presets::Picked;
+    use editor_launcher::launcher::Picked;
     match answer {
         Picked::Paths(paths) => Some(paths),
         Picked::Failed(error) => {
@@ -294,27 +298,7 @@ pub fn open_folder_in(
     place: Option<WindowBounds>,
     cx: &mut App,
 ) {
-    crate::app::open_in_place(project.clone(), kerfd, place, cx);
-    if !starts {
-        return;
-    }
-    for handle in cx.windows() {
-        let Some(workspace) = handle.downcast::<Workspace>() else {
-            continue;
-        };
-        // The window being updated (this one) answers Err, and is left be.
-        let _ = workspace.update(cx, |workspace, _, cx| {
-            let session = workspace.session.read(cx);
-            let fresh = !session.state.has_snapshot;
-            let here = session
-                .project
-                .as_deref()
-                .is_some_and(|open| editor_state::folders::same_folder(open, &project));
-            if fresh && here && workspace.start_media.is_none() {
-                workspace.start_media = Some(project.clone());
-            }
-        });
-    }
+    crate::app::open_in_place_starting(project, starts, kerfd, place, cx);
 }
 
 /// Opens conversation `id` (None: a new one) in the window whose project
@@ -322,24 +306,29 @@ pub fn open_folder_in(
 /// opens the folder's project in place of this window, or brings its own
 /// window to the front).
 pub fn open_conversation_in(folder: PathBuf, id: Option<String>, cx: &mut App) {
-    cx.defer(move |cx| {
-        for handle in cx.windows() {
-            let Some(workspace) = handle.downcast::<Workspace>() else {
-                continue;
-            };
-            let _ = workspace.update(cx, |workspace, _, cx| {
-                let session = workspace.session().clone();
-                session.update(cx, |session, cx| {
-                    let here = session
-                        .project
-                        .as_deref()
-                        .is_some_and(|open| editor_state::folders::same_folder(open, &folder));
-                    if here {
-                        session.open_conversation(id.clone());
-                        cx.notify();
-                    }
-                });
+    for handle in cx.windows() {
+        let Some(workspace) = handle.downcast::<Workspace>() else {
+            continue;
+        };
+        let mut matched = false;
+        let _ = workspace.update(cx, |workspace, _, cx| {
+            let session = workspace.session().clone();
+            session.update(cx, |session, cx| {
+                let here = session
+                    .project
+                    .as_deref()
+                    .is_some_and(|open| editor_state::folders::same_folder(open, &folder));
+                if here {
+                    matched = true;
+                    session.open_conversation(id.clone());
+                    cx.notify();
+                }
             });
+        });
+        if matched {
+            return;
         }
-    });
+    }
+    // Not open yet: queue for `app::open_at`'s async `open_window` builder.
+    crate::app::open_conversation_on_open(folder, id, cx);
 }

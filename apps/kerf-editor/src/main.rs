@@ -11,14 +11,13 @@
 //! own, and keys out of the system's keychain; `--window-size WxH` opens
 //! the first window at that size rather than edge to edge (the windows
 //! after it open as they would); `--render-preview` renders the project's
-//! preview once it is open; `--graph <media>` opens that shot's graph once
-//! the project has it, on `--graph-node <id>` if given. A smoke run (one
-//! that quits on its own, or asks for `--screenshot`) opens no project it
-//! was not given; neither it nor a preview says anything on its own at
-//! launch. `--screenshot <file>` writes a PNG of the first window as the
-//! run quits (after `--quit-after-ms`, else half a second, once the window
-//! has drawn): read back from the X server on X11, by `screencapture` on
-//! macOS; on Wayland and Windows it says on stderr that it cannot.
+//! preview once it is open. A smoke run (one that quits on its own, or
+//! asks for `--screenshot`) opens no project it was not given; neither it
+//! nor a preview says anything on its own at launch. `--screenshot <file>`
+//! writes a PNG of the first window as the run quits (after
+//! `--quit-after-ms`, else half a second, once the window has drawn): read
+//! back from the X server on X11, by `screencapture` on macOS; on Wayland
+//! and Windows it says on stderr that it cannot.
 //!
 //! A kerf:// link may come anywhere among the arguments. Off macOS, an
 //! editor started for links alone hands them to the editor already open
@@ -48,14 +47,6 @@ struct Arguments {
     window_size: Option<(f32, f32)>,
     screenshot: Option<PathBuf>,
     render_preview: bool,
-    neural_preview: bool,
-    neural_decode: Option<String>,
-    neural_still: bool,
-    neural_prompt: Option<String>,
-    neural_ref: Option<String>,
-    viewer_pass: Option<String>,
-    /// `--graph` and `--graph-node`: the shot's graph to open.
-    graph: Option<kerf_editor::making::GraphStart>,
 }
 
 impl Arguments {
@@ -69,15 +60,13 @@ impl Arguments {
     /// question to GitHub) and neither hands links over nor takes them: a
     /// smoke run, or one that renders a preview.
     fn quiet(&self) -> bool {
-        self.smoke() || self.render_preview || self.neural_preview
+        self.smoke() || self.render_preview
     }
 }
 
-const USAGE: &str = "usage: kerf-editor [project | kerf://link…] [kerfd] [--quit-after-ms MS] [--settings-dir DIR] [--window-size WxH] [--pass picture|clay|depth|normals|ids|motion] [--render-preview] [--neural-preview [--neural-decode fast|crisp] [--neural-still] [--neural-prompt TEXT] [--neural-ref PATH]] [--screenshot FILE] [--graph MEDIA [--graph-node ID]]\n       kerf-editor --serve-mcp --dir PROJECT";
+const USAGE: &str = "usage: kerf-editor [project | kerf://link…] [kerfd] [--quit-after-ms MS] [--settings-dir DIR] [--window-size WxH] [--render-preview] [--screenshot FILE]\n       kerf-editor --serve-mcp --dir PROJECT";
 
 fn arguments(raw: &[String]) -> Result<Arguments, String> {
-    let mut raw = raw.to_vec();
-    let graph = kerf_editor::making::graph_start(&mut raw)?;
     let mut positional = Vec::new();
     let mut links = Vec::new();
     let mut quit_after = None;
@@ -85,12 +74,6 @@ fn arguments(raw: &[String]) -> Result<Arguments, String> {
     let mut window_size = None;
     let mut screenshot = None;
     let mut render_preview = false;
-    let mut neural_preview = false;
-    let mut neural_decode = None;
-    let mut neural_still = false;
-    let mut neural_prompt = None;
-    let mut neural_ref = None;
-    let mut viewer_pass = None;
     let mut iter = raw.iter();
     while let Some(argument) = iter.next() {
         // `--option=value` as well as `--option value`.
@@ -124,14 +107,6 @@ fn arguments(raw: &[String]) -> Result<Arguments, String> {
             }
             "--screenshot" => screenshot = Some(PathBuf::from(value("a file")?)),
             "--render-preview" => render_preview = true,
-            "--neural-preview" => neural_preview = true,
-            "--neural-decode" => neural_decode = Some(value("a decode mode (fast|crisp)")?),
-            "--neural-still" => neural_still = true,
-            "--neural-prompt" => neural_prompt = Some(value("a lookdev prompt")?),
-            "--neural-ref" => neural_ref = Some(value("a reference image path")?),
-            "--pass" => {
-                viewer_pass = Some(value("a pass (picture|clay|depth|normals|ids|motion)")?)
-            }
             "--help" | "-h" => return Err(USAGE.into()),
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),
             other if links::is_link(other) => links.push(other.to_owned()),
@@ -160,13 +135,6 @@ fn arguments(raw: &[String]) -> Result<Arguments, String> {
         window_size,
         screenshot,
         render_preview,
-        neural_preview,
-        neural_decode,
-        neural_still,
-        neural_prompt,
-        neural_ref,
-        viewer_pass,
-        graph,
     })
 }
 
@@ -271,15 +239,6 @@ fn main() {
             .flatten()
     });
     let render_preview = arguments.render_preview && project.is_some();
-    let neural_preview = arguments.neural_preview && project.is_some();
-    let neural_decode = arguments.neural_decode;
-    let neural_still = arguments.neural_still;
-    let neural_prompt = arguments.neural_prompt;
-    let neural_ref = arguments.neural_ref;
-    let viewer_pass = arguments.viewer_pass.filter(|_| project.is_some());
-    let graph = arguments
-        .graph
-        .filter(|_| project.is_some() || link.is_some());
 
     // Links the system hands the running editor (macOS), and those handed
     // to the inbox (elsewhere), taken up below.
@@ -289,7 +248,7 @@ fn main() {
             opened.extend(links.into_iter().filter(|link| links::is_link(link)));
         }
     };
-    let application = gpui::Application::new().with_assets(icons::Assets);
+    let application = gpui_platform::application().with_assets(icons::Assets);
     application.on_open_urls(take);
     // Kept while the editor runs; dropped, the next editor listens there.
     let _inbox = inbox
@@ -302,6 +261,10 @@ fn main() {
     let quit_after = arguments.quit_after;
     let screenshot = arguments.screenshot;
     application.run(move |cx| {
+        // Window replacement closes the old window before GPUI 0.3's async
+        // `open_window` finishes, so handle quitting explicitly via
+        // `on_window_closed` and `app::finish_window_open`.
+        cx.set_quit_mode(gpui::QuitMode::Explicit);
         if let Err(error) = cx.text_system().add_fonts(theme::bundled_fonts()) {
             log::warn!("bundled fonts did not load: {error}");
         }
@@ -311,11 +274,14 @@ fn main() {
         // next turn, not here: GPUI's X11 client holds its own state while it
         // closes a window for the title bar's button, and a quit from inside
         // that panicked ("RefCell already borrowed") in place of quitting.
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() && !app::opening_window(cx) {
                 cx.spawn(async move |cx| {
-                    // Refused only once the editor has ended already.
-                    let _ = cx.update(|cx| cx.quit());
+                    cx.update(|cx| {
+                        if cx.windows().is_empty() && !app::opening_window(cx) {
+                            cx.quit();
+                        }
+                    });
                 })
                 .detach();
             }
@@ -341,15 +307,6 @@ fn main() {
         if render_preview {
             app::render_preview_when_up(cx);
         }
-        if let Some(pass) = viewer_pass {
-            app::viewer_pass_when_up(pass, cx);
-        }
-        if neural_preview {
-            app::neural_preview_when_up(neural_decode, neural_still, neural_prompt, neural_ref, cx);
-        }
-        if let Some(start) = graph {
-            app::open_graph_when_up(start, cx);
-        }
         // A smoke run or a preview says nothing on its own: a notice
         // would cover what it renders, and nobody is there to answer it.
         if !quiet {
@@ -364,12 +321,7 @@ fn main() {
                 .map(|mut opened| std::mem::take(&mut *opened))
                 .unwrap_or_default();
             for link in opened {
-                if cx
-                    .update(|cx| app::follow(&link, kerfd.clone(), cx))
-                    .is_err()
-                {
-                    return;
-                }
+                cx.update(|cx| app::follow(&link, kerfd.clone(), cx));
             }
         })
         .detach();
@@ -381,8 +333,7 @@ fn main() {
                 None => cx
                     .spawn(async move |cx| {
                         cx.background_executor().timer(after).await;
-                        // Refused only once the editor has ended already.
-                        let _ = cx.update(|cx| cx.quit());
+                        cx.update(|cx| cx.quit());
                     })
                     .detach(),
             }

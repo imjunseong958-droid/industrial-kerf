@@ -10,7 +10,6 @@ use super::menus::{
     fade_in, menu_frame, next_permissions, permission_look, permission_words, Menu,
 };
 use super::{ChatView, CyclePermissions, COMPOSER_CONTEXT};
-use editor_session::commands::RunCommand;
 use editor_state::model;
 use editor_state::prefs::{model_label, Provider};
 use editor_state::store::{ContextLevel, ContextUse};
@@ -20,7 +19,7 @@ use editor_ui::motion;
 use editor_ui::theme::{self, layout, motion as scene, text};
 use editor_ui::ui;
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, AnimationExt, AnyElement, App, Context, Corner,
+    anchored, deferred, div, point, prelude::*, px, Anchor, AnimationExt, AnyElement, App, Context,
     Edges, ElementId, Focusable, Rgba, Window,
 };
 use kerf_bridge::event::CheckSummary;
@@ -85,8 +84,6 @@ struct ComposerFacts {
     /// What to ask next: Kerf's next steps, then what the last check found
     /// failing; the words shown, and the request each fills the box with.
     next: Vec<(String, String)>,
-    /// Run QC, offered while the box waits empty for words.
-    offer_qc: bool,
     /// The live time, struck through, while the stamp is taken off.
     unstamped: Option<String>,
     /// The folder chip's words and tip, the model chip's, and the mode
@@ -107,12 +104,13 @@ struct ComposerFacts {
 
 impl ChatView {
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer.read(cx).focus(window);
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
     }
 
     /// A suggestion fills the composer, to be changed before it is sent.
     /// Puts `words` in the composer and gives it the keys, to be sent or
-    /// changed first (a suggestion, Finish's and Export's Ask Kerf).
+    /// changed first.
     pub fn fill(&mut self, words: String, window: &mut Window, cx: &mut Context<Self>) {
         self.composer
             .update(cx, |composer, cx| composer.set_text(words, cx));
@@ -131,8 +129,8 @@ impl ChatView {
         match event {
             InputEvent::Submit => self.send(window, cx),
             // Esc stops Kerf while it works; else leaves the box and
-            // puts away what the window has open (the Media band, a
-            // preview rendering), as it would outside the box.
+            // puts away what the window has open (a preview rendering),
+            // as it would outside the box.
             InputEvent::Cancel => {
                 if self.session.read(cx).state.work.busy() {
                     self.stop(cx);
@@ -140,7 +138,7 @@ impl ChatView {
                     // From the box, so it reaches the window, before
                     // the box lets the keys go.
                     window.dispatch_action(Box::new(editor_session::commands::Escape), cx);
-                    window.blur();
+                    window.blur(cx);
                 }
             }
             InputEvent::Changed => cx.notify(),
@@ -153,13 +151,12 @@ impl ChatView {
         let mut facts = self.composer_facts(window, cx);
         let next = std::mem::take(&mut facts.next);
         let queued = facts.queued.take();
-        let offer_qc = facts.offer_qc;
         div()
             .flex()
             .flex_col()
             .gap(px(theme::space::S8))
-            .when((!next.is_empty() || offer_qc) && !facts.busy, |column| {
-                column.child(suggestions(next, offer_qc, cx))
+            .when(!next.is_empty() && !facts.busy, |column| {
+                column.child(suggestions(next, cx))
             })
             // What waits for Kerf to finish: "Next: …" and Cancel, over the box.
             .when_some(queued, |column, queued| {
@@ -191,8 +188,6 @@ impl ChatView {
             .map(|step| (step.label.clone(), step.request.clone()))
             .collect();
         next.extend(self.fixes.iter().cloned());
-        // Run QC is offered while the box waits empty for words.
-        let offer_qc = typing_in && empty && refused.is_none();
         // With the stamp taken off (and a picture to stamp), its chip says so
         // with the live time, struck through; pressed, the time goes again.
         let unstamped = (!session.prefs.send_playhead && session.picture_open != Some(false))
@@ -231,7 +226,6 @@ impl ChatView {
             focused: typing_in,
             refused,
             next,
-            offer_qc,
             unstamped,
             folder_words,
             folder_tip,
@@ -430,7 +424,7 @@ impl ChatView {
                 div().absolute().bottom_full().left_0().child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomLeft)
+                            .anchor(Anchor::BottomLeft)
                             .offset(point(px(0.0), px(-theme::space::S4)))
                             .snap_to_window_with_margin(Edges::all(px(theme::space::S8)))
                             .child(body),
@@ -505,7 +499,7 @@ impl ChatView {
                 div().absolute().bottom_full().right_0().child(
                     deferred(
                         anchored()
-                            .anchor(Corner::BottomRight)
+                            .anchor(Anchor::BottomRight)
                             .offset(point(px(0.0), px(-theme::space::S4)))
                             .snap_to_window_with_margin(Edges::all(px(theme::space::S8)))
                             .child(fade_in(card, "context-card".to_owned())),
@@ -561,17 +555,12 @@ impl ChatView {
 }
 
 /// What to ask next, over the box (`next`: the words shown, and the
-/// request each fills it with), and Run QC while the box has the keys and
-/// is empty (`offer_qc`).
-fn suggestions(next: Vec<(String, String)>, offer_qc: bool, cx: &Context<ChatView>) -> gpui::Div {
+/// request each fills it with).
+fn suggestions(next: Vec<(String, String)>, cx: &Context<ChatView>) -> gpui::Div {
     div()
         .flex()
         .flex_wrap()
         .gap(px(theme::space::S6))
-        // A press here leaves the keys in the box: Run QC,
-        // offered only while the box has them, stays under
-        // the pointer to be let go on, and the row does not
-        // shift as it goes.
         .on_any_mouse_down(|_, window, _| window.prevent_default())
         .children(
             next.into_iter()
@@ -585,16 +574,6 @@ fn suggestions(next: Vec<(String, String)>, offer_qc: bool, cx: &Context<ChatVie
                         }))
                 }),
         )
-        .when(offer_qc, |row| {
-            row.child(
-                ui::button("run-qc", "Run QC on the whole sequence")
-                    .small()
-                    .icon(Icon::Check)
-                    .on_click(cx.listener(|_, _, window, cx| {
-                        window.dispatch_action(Box::new(RunCommand::new("qc.run")), cx)
-                    })),
-            )
-        })
 }
 
 /// What waits for Kerf to finish (`queued`), over the box: "Next: …" and

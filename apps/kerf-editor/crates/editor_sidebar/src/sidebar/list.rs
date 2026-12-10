@@ -167,7 +167,7 @@ impl SidebarView {
 
     fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.searching = true;
-        self.search.read(cx).focus(window);
+        self.search.update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
     }
 

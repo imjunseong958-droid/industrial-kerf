@@ -281,7 +281,7 @@ impl StageView {
 
     /// The change reel's strip over the top of `picture`, at its corner.
     pub(super) fn reel_strip_over(&self, picture: Bounds<Pixels>, cx: &App) -> Option<Div> {
-        let strip = super::strip::reel_strip(&self.session, cx)?;
+        let strip = reel_strip(&self.session, cx)?;
         let left = picture.origin.x;
         let top = picture.origin.y;
         let room = self
@@ -310,6 +310,110 @@ impl StageView {
     }
 }
 
+/// The change reel's strip, floating over the picture while what a proposal
+/// changed plays: "2 / 5", segment label, previous/next, Before|After, Exit.
+fn reel_strip(
+    session: &gpui::Entity<editor_session::session::Session>,
+    cx: &App,
+) -> Option<gpui::AnyElement> {
+    use editor_ui::icons::Icon;
+    use editor_ui::ui::{self, icon_button};
+    use gpui::AnimationExt;
+
+    let reel = session.read(cx).reel()?;
+    let playhead = session.read(cx).state.position;
+    let count = reel.segments.len();
+    let index = reel.index;
+    let side = reel.side;
+    let words = reel.words(playhead);
+    let step = |forward: bool| {
+        let session = session.clone();
+        move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+            session.update(cx, |session, cx| {
+                session.reel_step(forward);
+                cx.notify();
+            })
+        }
+    };
+    let sides = {
+        let session = session.clone();
+        ui::segmented(
+            "reel-sides",
+            &[
+                (editor_session::session::ReelSide::Before, "Before"),
+                (editor_session::session::ReelSide::After, "After"),
+            ],
+            side,
+            move |side, _, cx| {
+                session.update(cx, |session, cx| {
+                    session.reel_side(side);
+                    cx.notify();
+                })
+            },
+        )
+        .tips(&["The program as it is", "What the proposal makes"])
+    };
+    let exit = {
+        let session = session.clone();
+        move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+            session.update(cx, |session, cx| {
+                session.reel_stop();
+                cx.notify();
+            })
+        }
+    };
+    Some(
+        div()
+            .id("change-reel")
+            .h(px(40.0))
+            .pl(px(theme::space::S12))
+            .pr(px(theme::space::S8))
+            .flex()
+            .items_center()
+            .gap(px(theme::space::S8))
+            .rounded(px(theme::radius::PANEL))
+            .bg(theme::with_alpha(theme::chrome(), 0.94))
+            .border_1()
+            .border_color(theme::line2())
+            .occlude()
+            .child(ui::label(
+                format!("{} / {count}", index + 1),
+                text::TIMECODE,
+                theme::accent_ink(),
+            ))
+            .child(
+                ui::line(words, text::CONTROL, theme::ink2())
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .child(
+                icon_button("reel-previous", Icon::ChevronLeft)
+                    .tooltip("Previous change")
+                    .disabled(index == 0)
+                    .on_click(step(false)),
+            )
+            .child(
+                icon_button("reel-next", Icon::ChevronRight)
+                    .tooltip("Next change")
+                    .disabled(index + 1 >= count)
+                    .on_click(step(true)),
+            )
+            .child(sides)
+            .child(
+                ui::button("reel-exit", "Exit")
+                    .small()
+                    .ghost()
+                    .on_click(exit),
+            )
+            .with_animation(
+                "change-reel-in",
+                motion::animation(scene::FADE),
+                |strip, t| strip.opacity(t),
+            )
+            .into_any_element(),
+    )
+}
+
 /// The change reel's Before still over the picture `card`, left of the
 /// line `at` of its width, with a soft glow either side of the line and
 /// the line itself in white.
@@ -325,7 +429,8 @@ pub(super) fn paint_compare(
     let placed =
         editor_session::artwork::fitted(card, editor_session::artwork::image_size(&still), false);
     window.with_content_mask(Some(ContentMask { bounds: before }), |window| {
-        if let Err(error) = window.paint_image(placed, Corners::all(radius), still, 0, false) {
+        if let Err(error) = window.paint_image(card, placed, Corners::all(radius), still, 0, false)
+        {
             log::warn!("the change reel's Before still did not draw: {error}");
         }
     });

@@ -27,8 +27,6 @@ pub(super) struct Recent {
     exists: bool,
     branch: Option<String>,
     edited: Option<SystemTime>,
-    /// How many presets its library holds.
-    presets: usize,
 }
 
 impl Recent {
@@ -41,12 +39,10 @@ impl Recent {
             exists: path.is_dir(),
             branch: None,
             edited: edited(path),
-            presets: 0,
         }
     }
 
-    /// Its document's name, its branch and its presets too, which read
-    /// files and ask Git.
+    /// Its document's name and its branch too, which read files.
     pub(super) fn inspected(path: &Path) -> Self {
         let mut recent = Self::quick(path);
         let info = kerf_bridge::project_inspect(path);
@@ -54,23 +50,17 @@ impl Recent {
             recent.name = info.name;
         }
         recent.branch = info.branch;
-        recent.presets = info.presets;
         recent
     }
 
-    /// What its row says on its right: "Edited 2 hours ago · 3 presets".
+    /// What its row says on its right: "Edited 2 hours ago".
     fn meta(&self) -> String {
         if !self.exists {
             return "Not found".into();
         }
-        let edited = match self.edited {
+        match self.edited {
             Some(edited) => format!("Edited {}", ago(edited)),
             None => "No project yet".into(),
-        };
-        match self.presets {
-            0 => edited,
-            1 => format!("{edited} · 1 preset"),
-            count => format!("{edited} · {count} presets"),
         }
     }
 }
@@ -121,7 +111,7 @@ impl LauncherView {
         let path = recent.path.clone();
         self.remember(None);
         self.open(path, Some(false), Vec::new(), cx);
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
     }
 
     /// Takes a project that is no longer there out of the recent ones.
@@ -146,7 +136,7 @@ impl LauncherView {
             .get(&Stop::ClearRecent)
             .is_some_and(|handle| handle.is_focused(window))
         {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
         }
         cx.notify();
     }

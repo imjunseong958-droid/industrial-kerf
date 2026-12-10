@@ -178,7 +178,7 @@ impl SidebarView {
         } else if self.menu_return.is_none() {
             self.menu_return = earlier;
         }
-        window.focus(&self.menu_focus);
+        window.focus(&self.menu_focus, cx);
         cx.emit(SidebarEvent::MenuOpened);
         cx.notify();
     }
@@ -301,8 +301,8 @@ impl SidebarView {
         };
         if self.menu_focus.is_focused(window) {
             match back {
-                Some(back) => window.focus(&back),
-                None => window.blur(),
+                Some(back) => window.focus(&back, cx),
+                None => window.blur(cx),
             }
         }
         cx.notify();
@@ -314,7 +314,7 @@ impl SidebarView {
         self.close_menus(cx);
         self.refocus = None;
         if let Some(back) = back {
-            window.focus(&back);
+            window.focus(&back, cx);
         }
     }
 
@@ -377,7 +377,7 @@ impl SidebarView {
             if from_keys {
                 self.give_back_on_key_up = Some(back);
             } else if let Some(back) = back {
-                window.focus(&back);
+                window.focus(&back, cx);
             }
         }
         cx.notify();

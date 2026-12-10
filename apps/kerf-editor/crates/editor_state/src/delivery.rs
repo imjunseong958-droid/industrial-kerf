@@ -152,7 +152,7 @@ pub fn export_of(command: &Command) -> Option<&ExportRequest> {
 /// The `export` request the toolbar's Export, ⌘E (`export.master`) and
 /// Finish send for `quality` in `project`: a master as [`master_request`]
 /// makes it, with what `prefs` keep for the project; anything else as
-/// [`export_request`] makes it. `editor_finish::export::render_master` sends
+/// [`export_request`] makes it. `editor_launcher::export::render_master` sends
 /// it, and `Session::export` is to.
 pub fn request(project: Option<&Path>, prefs: &Prefs, quality: RenderQuality) -> Command {
     if quality == RenderQuality::Master {

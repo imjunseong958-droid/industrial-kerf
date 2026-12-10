@@ -647,7 +647,9 @@ pub fn paint_fitted(
 ) {
     let placed = fitted(bounds, image_size(&image), cover);
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        if let Err(error) = window.paint_image(placed, Corners::all(radius), image, 0, false) {
+        if let Err(error) =
+            window.paint_image(bounds, placed, Corners::all(radius), image, 0, false)
+        {
             log::warn!("a picture did not draw: {error}");
         }
     });

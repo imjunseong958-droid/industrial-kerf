@@ -1,11 +1,11 @@
 //! The toolbar over the main column: Sidebar and ⋯ at the window's leading
-//! edge while the sidebar is away, the title, the format bank, the sync chip,
-//! what renders, Undo, Redo, Finish, Export (a split button, with its menu
-//! under its chevron), Follow Kerf, Media and the panel's button. Its own Tab
+//! edge while the sidebar is away, the conversation title, active render
+//! progress when running, Undo, Redo, Export (a split button, with its
+//! popover under its chevron), and the Preview panel switch. Its own Tab
 //! stops ([`toolbar_stop`]) and its tips, with the keys or why not.
 
 use super::Workspace;
-use editor_finish::export::{ExportEvent, ExportView};
+use editor_launcher::export::{ExportChosen, ExportEvent, ExportView};
 use editor_session::commands::RunCommand;
 use editor_state::delivery::Quality;
 use editor_state::model::{RenderJobShow, RenderQuality, RenderStatus};
@@ -40,9 +40,8 @@ impl Workspace {
     }
 
     /// The toolbar over the main column: at the window's leading edge
-    /// (`leading`, the sidebar away) Sidebar and ⋯ first; the title; the
-    /// format bank and the sync chip; what renders; Undo, Redo, Finish and
-    /// Export; Follow Kerf, Media and the panel's button.
+    /// (`leading`, the sidebar away) Sidebar and ⋯ first; the title; what
+    /// renders; Undo, Redo, Export, and Preview.
     pub(super) fn toolbar(
         &self,
         leading: bool,
@@ -50,7 +49,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let session = self.session.read(cx);
-        let follow = session.prefs.follow_kerf;
         // What renders, queued exports too ("Draft export · 42%").
         let rendering = running_words(&session.state.renders, &session.state.preview);
         let quality = session.export_quality;
@@ -74,13 +72,12 @@ impl Workspace {
         let redo_tip = tip("Redo", "edit.redo", redo_reason.as_ref());
         // The master's key goes with it; a draft has none of its own.
         let export_tip = (
-            editor_finish::export::export_tip(quality, export_reason.as_deref()),
+            editor_launcher::export::export_tip(quality, export_reason.as_deref()),
             (quality == Quality::Master && export_reason.is_none())
                 .then(|| self.shown_key("export.master"))
                 .flatten(),
         );
-        let follow_key = self.shown_key("view.followKerf");
-        let media_key = self.shown_key("window.project");
+        let preview_key = self.shown_key("view.picture");
         let export_open = self.export.is_some();
         // At the window's leading edge on macOS, the window buttons' room.
         let lead = toolbar_places(leading, editor_ui::chrome::window_buttons_room(window)).lead;
@@ -99,8 +96,6 @@ impl Workspace {
             .child(editor_ui::chrome::title_bar_stretch(
                 div().flex_1().h_full(),
             ))
-            .child(self.formats.clone())
-            .child(self.collab.clone())
             .when_some(rendering, |bar, rendering| {
                 bar.child(
                     ui::chip(rendering, theme::activity::gpu())
@@ -127,18 +122,6 @@ impl Workspace {
                     window.dispatch_action(Box::new(RunCommand::new("edit.redo")), cx)
                 }),
             )
-            .child(
-                ui::button("finish", "Finish")
-                    .small()
-                    .ghost()
-                    .icon(Icon::Check)
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(
-                            Box::new(editor_finish::finish::OpenFinish { run_check: false }),
-                            cx,
-                        )
-                    }),
-            )
             .child(self.export_button(
                 quality,
                 export_tip,
@@ -148,29 +131,12 @@ impl Workspace {
                 cx,
             ))
             .child(
-                // While Kerf works, the playhead goes where it looks.
                 with_key(
-                    icon_button("follow-kerf", Icon::Eye).tooltip("Follow Kerf"),
-                    follow_key,
+                    icon_button("panel", Icon::Panel).tooltip("Preview"),
+                    preview_key,
                 )
-                .on(follow)
-                .on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(RunCommand::new("view.followKerf")), cx)
-                }),
-            )
-            .child(
-                with_key(
-                    icon_button("media", Icon::Media).tooltip("Media"),
-                    media_key,
-                )
-                .on(self.media_open)
-                .on_click(cx.listener(|this, _, _, cx| this.set_media(!this.media_open, cx))),
-            )
-            .child(
-                icon_button("panel", Icon::Panel)
-                    .tooltip("Picture and timeline")
-                    .on(self.panel_open)
-                    .on_click(cx.listener(|this, _, _, cx| this.set_panel(!this.panel_open, cx))),
+                .on(self.panel_open)
+                .on_click(cx.listener(|this, _, _, cx| this.set_panel(!this.panel_open, cx))),
             )
     }
 
@@ -247,9 +213,7 @@ impl Workspace {
         .when(able, |main| {
             main.cursor_pointer()
                 .hover(|main| main.bg(theme::hover2()))
-                .on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(editor_finish::export::ExportChosen), cx)
-                })
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ExportChosen), cx))
         });
         let chevron = toolbar_stop(
             div().id("export-options"),
@@ -342,8 +306,8 @@ pub fn running_words(
 const EXPORT_CHEVRON: f32 = 24.0;
 const EXPORT_INNER: f32 = theme::height::H28 - 2.0;
 /// How far Export's right edge is from the window's: the toolbar's end,
-/// past Follow Kerf, Media and the panel's button. Its menu opens there.
-const EXPORT_RIGHT: f32 = 8.0 + 3.0 * (theme::height::H28 + 4.0);
+/// past the Preview toggle button. Its menu opens there.
+const EXPORT_RIGHT: f32 = 8.0 + (theme::height::H28 + 4.0);
 
 /// Where the toolbar's controls start, and the popups they open, from
 /// the main column's left edge.

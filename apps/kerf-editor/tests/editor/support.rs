@@ -105,11 +105,19 @@ pub(crate) fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<gpui::Pixe
 
 // ------------------------------------------------------------ the kit's menus
 
-pub(crate) fn key(text: &str) -> MenuKey {
-    menu_key(&Keystroke::parse(text).unwrap())
+pub(crate) const TEST_OS: gpui::OperatingSystem = if cfg!(target_os = "macos") {
+    gpui::OperatingSystem::Mac
+} else {
+    gpui::OperatingSystem::Linux
+};
+
+pub(crate) fn parse_key(text: &str) -> Result<Keystroke, gpui::InvalidKeystrokeError> {
+    Keystroke::parse_with_os(text, TEST_OS)
 }
 
-pub(crate) const EXISTS: &str = " already exists; choose another name or replace it";
+pub(crate) fn key(text: &str) -> MenuKey {
+    menu_key(&parse_key(text).unwrap())
+}
 
 pub(crate) fn bounds(left: f32, top: f32, width: f32, height: f32) -> Bounds<Pixels> {
     Bounds::new(point(px(left), px(top)), size(px(width), px(height)))

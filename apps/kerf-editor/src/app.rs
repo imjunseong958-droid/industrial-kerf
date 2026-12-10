@@ -223,25 +223,35 @@ pub fn path_with_tool_folders(path: &str, home: &Path) -> String {
 /// `CAPTURE_REWAKE` while no frame comes), and given `CAPTURE_SETTLE` for
 /// what comes in to be in place.
 pub fn screenshot_then_quit(file: PathBuf, after: Duration, cx: &mut App) {
-    let window = cx.windows().first().copied();
     // Whether the first window has begun a frame since it opened.
     let began = Rc::new(Cell::new(false));
-    if let Some(window) = window {
-        let began = began.clone();
-        // A window that cannot be reached now counts as one that has drawn
-        // nothing: it is woken below.
-        let _ = window.update(cx, move |_, window, _| {
-            window.on_next_frame(move |_, _| began.set(true));
-        });
-    }
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(after).await;
-        let target = cx
-            .update(|cx| match window {
-                Some(window) => capture_target(window, cx),
-                None => Err("no window is open".to_owned()),
-            })
-            .unwrap_or_else(|_| Err("the editor ended first".to_owned()));
+        let started = Instant::now();
+        // In GPUI 0.3 `open_window` finishes on a foreground task; wait briefly
+        // for the first window to appear so we can observe whether it draws.
+        let mut window = cx.update(|cx| cx.windows().first().copied());
+        while window.is_none() && started.elapsed() < after {
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+            window = cx.update(|cx| cx.windows().first().copied());
+        }
+        if let Some(window) = window {
+            let began = began.clone();
+            let _ = cx.update(|cx| {
+                window.update(cx, move |_, window, _| {
+                    window.on_next_frame(move |_, _| began.set(true));
+                })
+            });
+        }
+        let rest = after.saturating_sub(started.elapsed());
+        if !rest.is_zero() {
+            cx.background_executor().timer(rest).await;
+        }
+        let target = cx.update(|cx| match window {
+            Some(window) => capture_target(window, cx),
+            None => Err("no window is open".to_owned()),
+        });
         // A window that has begun no frame waits for an event to draw: it
         // is woken, as each frame is asked of it.
         let woken = !began.get();
@@ -271,8 +281,7 @@ pub fn screenshot_then_quit(file: PathBuf, after: Duration, cx: &mut App) {
             Ok(()) => log::info!("--screenshot: wrote {}", file.display()),
             Err(message) => eprintln!("--screenshot {}: {message}", file.display()),
         }
-        // Refused only once the editor has ended already.
-        let _ = cx.update(|cx| cx.quit());
+        cx.update(|cx| cx.quit());
     })
     .detach();
 }
@@ -297,7 +306,6 @@ async fn frame_drawn(
                 });
             })
         })
-        .ok()?
         .ok()
     });
     if asked.is_none() {
@@ -740,11 +748,93 @@ fn raise(open: &OpenProject, link: Option<editor_state::links::Link>, cx: &mut A
     }
 }
 
+/// How many `open_window` tasks are in flight: prevents `on_window_closed`
+/// from quitting the app when a window closes to be replaced by one opening.
+#[derive(Default)]
+struct OpeningWindows(usize);
+
+impl Global for OpeningWindows {}
+
+/// Whether a window is currently being opened asynchronously.
+pub fn opening_window(cx: &App) -> bool {
+    cx.try_global::<OpeningWindows>()
+        .is_some_and(|opening| opening.0 > 0)
+}
+
+/// Marks an asynchronous `open_window` call as in flight so closing an old
+/// window to replace it does not quit the app.
+pub fn begin_window_open(cx: &mut App) {
+    cx.default_global::<OpeningWindows>().0 += 1;
+}
+
+/// Marks an asynchronous `open_window` call complete and quits if no windows
+/// remain and no other window open is in flight.
+pub fn finish_window_open(cx: &mut App) {
+    let opening = cx.default_global::<OpeningWindows>();
+    opening.0 = opening.0.saturating_sub(1);
+    if cx.windows().is_empty() && !opening_window(cx) {
+        cx.quit();
+    }
+}
+
+/// Projects whose `open_window` task is still in flight, along with any
+/// `kerf://` links that arrived while opening so concurrent requests coalesce
+/// onto the single window being created.
+#[derive(Default)]
+struct OpeningProjects(Vec<(PathBuf, Vec<editor_state::links::Link>)>);
+
+impl Global for OpeningProjects {}
+
+fn take_opening_links(project: &Path, cx: &mut App) -> Vec<editor_state::links::Link> {
+    let opening = cx.default_global::<OpeningProjects>();
+    let mut links = Vec::new();
+    opening.0.retain_mut(|(path, pending)| {
+        if same_folder(path, project) {
+            links.append(pending);
+            false
+        } else {
+            true
+        }
+    });
+    links
+}
+
+/// Conversation ids queued for a project window that is opening asynchronously
+/// (e.g. clicking a conversation under another folder in the sidebar).
+#[derive(Default)]
+struct PendingConversations(Vec<(PathBuf, Option<String>)>);
+
+impl Global for PendingConversations {}
+
+/// Queues conversation `id` (None: a new conversation) to open as soon as
+/// `folder`'s window is built.
+pub fn open_conversation_on_open(folder: PathBuf, id: Option<String>, cx: &mut App) {
+    let pending = cx.default_global::<PendingConversations>();
+    pending.0.retain(|(path, _)| !same_folder(path, &folder));
+    pending.0.push((folder, id));
+}
+
+fn take_pending_conversation(folder: &Path, cx: &mut App) -> Option<Option<String>> {
+    let pending = cx.default_global::<PendingConversations>();
+    let at = pending
+        .0
+        .iter()
+        .position(|(path, _)| same_folder(path, folder))?;
+    Some(pending.0.remove(at).1)
+}
+
+/// Whether `--render-preview` was requested before the first project window
+/// finished opening.
+#[derive(Default)]
+struct RenderPreviewOnOpen(bool);
+
+impl Global for RenderPreviewOnOpen {}
+
 /// Opens `project` in a window, or the launcher with none. A project open
 /// already has its window raised. With no `kerfd`, the one the editor was
 /// started with ([`editor_session::session::set_kerfd`]) is kept.
 pub fn open(project: Option<PathBuf>, kerfd: Option<PathBuf>, cx: &mut App) {
-    open_at(project, kerfd, None, None, cx);
+    open_at(project, kerfd, None, None, false, cx);
 }
 
 /// [`open`], in the place of a window `place` gives (its bounds, as
@@ -758,7 +848,19 @@ pub fn open_in_place(
     place: Option<WindowBounds>,
     cx: &mut App,
 ) {
-    open_at(Some(project), kerfd, None, place, cx);
+    open_at(Some(project), kerfd, None, place, false, cx);
+}
+
+/// [`open_in_place`], importing the folder's media on first snapshot when
+/// `starts` is true (a folder that was no project yet).
+pub fn open_in_place_starting(
+    project: PathBuf,
+    starts: bool,
+    kerfd: Option<PathBuf>,
+    place: Option<WindowBounds>,
+    cx: &mut App,
+) {
+    open_at(Some(project), kerfd, None, place, starts, cx);
 }
 
 /// Follows a kerf:// link: the recent project it names, at its moment, in
@@ -771,7 +873,7 @@ pub fn follow(text: &str, kerfd: Option<PathBuf>, cx: &mut App) {
         Ok((project, link))
     });
     match found {
-        Ok((project, link)) => open_at(Some(project), kerfd, Some(link), None, cx),
+        Ok((project, link)) => open_at(Some(project), kerfd, Some(link), None, false, cx),
         Err(message) => {
             log::warn!("{text}: {message}");
             explain_link(text, &message, cx);
@@ -807,6 +909,7 @@ fn open_at(
     kerfd: Option<PathBuf>,
     link: Option<editor_state::links::Link>,
     place: Option<WindowBounds>,
+    starts: bool,
     cx: &mut App,
 ) {
     let kerfd = kerfd.or_else(|| started_kerfd(cx));
@@ -818,6 +921,24 @@ fn open_at(
         raise(&open, link, cx);
         return;
     }
+    // Coalesce concurrent requests (e.g. multiple kerf:// links arriving in
+    // one tick) while the window for this project is still opening.
+    {
+        let opening = cx.default_global::<OpeningProjects>();
+        if let Some((_, pending)) = opening
+            .0
+            .iter_mut()
+            .find(|(path, _)| same_folder(path, &project))
+        {
+            if let Some(link) = link {
+                pending.push(link);
+            }
+            return;
+        }
+        opening
+            .0
+            .push((project.clone(), link.into_iter().collect()));
+    }
     let warnings = take_warnings(&project, cx);
     let mut prefs = Prefs::load();
     prefs.opened(&project);
@@ -827,8 +948,11 @@ fn open_at(
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Industrial Kerf".into());
     let options = options_at(&title, place, cx);
-    let mut made = None;
-    let window = cx.open_window(options, |window, cx| {
+    begin_window_open(cx);
+    let made: Rc<Cell<Option<WeakEntity<Session>>>> = Rc::new(Cell::new(None));
+    let made_in = made.clone();
+    let project_for_open = project.clone();
+    let window = cx.open_window(options, move |window, cx| {
         represent_project(window, &project);
         let session = Session::open(Some(project.clone()), kerfd, prefs, window, cx);
         // The account is the person's, whichever window heard of it.
@@ -838,22 +962,55 @@ fn open_at(
             }
         })
         .detach();
-        if let Some(link) = link {
-            session.update(cx, |session, _| session.follow(link));
+        let links = take_opening_links(&project, cx);
+        let pending_conversation = take_pending_conversation(&project, cx);
+        if !links.is_empty() || pending_conversation.is_some() {
+            session.update(cx, |session, _| {
+                for link in links {
+                    session.follow(link);
+                }
+                if let Some(id) = pending_conversation {
+                    session.open_conversation(id);
+                }
+            });
         }
         say_when_up(&session, warnings, cx);
-        made = Some(session.downgrade());
-        cx.new(|cx| Workspace::new(session, window, cx))
+        if cx
+            .try_global::<RenderPreviewOnOpen>()
+            .is_some_and(|pending| pending.0)
+        {
+            cx.set_global(RenderPreviewOnOpen(false));
+            render_preview_for(&session, cx);
+        }
+        made_in.set(Some(session.downgrade()));
+        cx.new(|cx| {
+            let mut workspace = Workspace::new(session, window, cx);
+            if starts {
+                workspace.set_start_media(project);
+            }
+            workspace
+        })
     });
-    match (window, made) {
-        (Ok(window), Some(session)) => cx.default_global::<Opened>().0.push(OpenProject {
-            project,
-            window,
-            session,
-        }),
-        (Err(error), _) => log::error!("could not open the editor: {error}"),
-        (Ok(_), None) => {}
-    }
+    cx.spawn(async move |cx| {
+        let result = window.await;
+        cx.update(|cx| {
+            let _ = take_opening_links(&project_for_open, cx);
+            match (result, made.take()) {
+                (Ok(window), Some(session)) => cx.default_global::<Opened>().0.push(OpenProject {
+                    project: project_for_open,
+                    window,
+                    session,
+                }),
+                (Err(error), _) => {
+                    let _ = take_pending_conversation(&project_for_open, cx);
+                    log::error!("could not open the editor: {error}");
+                }
+                (Ok(_), None) => {}
+            }
+            finish_window_open(cx);
+        });
+    })
+    .detach();
 }
 
 /// The file a project's window represents: its project.kerf, the file
@@ -875,12 +1032,12 @@ pub fn represent_project(window: &Window, project: &Path) {
 
 /// Opens the launcher, saying `problem` when there is one (a link that
 /// could not be followed). `kerfd` is the one the editor was started with:
-/// a project made from a preset imports its media with it, and the window
-/// the launcher opens keeps it.
+/// the window the launcher opens keeps it.
 fn open_launcher(problem: Option<String>, kerfd: Option<PathBuf>, cx: &mut App) {
     let prefs = Prefs::load();
     let options = launcher_options(None, cx);
-    let window = cx.open_window(options, |window, cx| {
+    begin_window_open(cx);
+    let window = cx.open_window(options, move |window, cx| {
         let launcher = cx.new(|cx| LauncherView::new(prefs, window, cx).with_kerfd(kerfd.clone()));
         if let Some(problem) = problem {
             launcher.update(cx, |launcher, cx| launcher.say(problem, cx));
@@ -913,22 +1070,34 @@ fn open_launcher(problem: Option<String>, kerfd: Option<PathBuf>, cx: &mut App) 
         .detach();
         launcher
     });
-    if let Err(error) = window {
-        log::error!("could not open the launcher: {error}");
-    }
+    cx.spawn(async move |cx| {
+        let result = window.await;
+        cx.update(|cx| {
+            if let Err(error) = result {
+                log::error!("could not open the launcher: {error}");
+            }
+            finish_window_open(cx);
+        });
+    })
+    .detach();
 }
 
 /// Renders the preview of the first project open once kerfd has it
 /// (`--render-preview`): the registry's `sequence.renderPreview`, as View ▸
 /// Render Preview runs it.
 pub fn render_preview_when_up(cx: &mut App) {
-    let Some(session) = cx
+    if let Some(session) = cx
         .try_global::<Opened>()
         .and_then(|opened| opened.0.first())
         .and_then(|open| open.session.upgrade())
-    else {
-        return;
-    };
+    {
+        render_preview_for(&session, cx);
+    } else {
+        cx.set_global(RenderPreviewOnOpen(true));
+    }
+}
+
+fn render_preview_for(session: &Entity<Session>, cx: &mut App) {
     fn render(session: &Entity<Session>, cx: &mut App) {
         session.update(cx, |session, cx| {
             session.run_command("sequence.renderPreview", serde_json::json!({}));
@@ -936,11 +1105,11 @@ pub fn render_preview_when_up(cx: &mut App) {
         });
     }
     if session.read(cx).state.opened_or_failed() {
-        render(&session, cx);
+        render(session, cx);
         return;
     }
     let mut waiting = true;
-    cx.subscribe(&session, move |session, _: &Change, cx| {
+    cx.subscribe(session, move |session, _: &Change, cx| {
         if waiting && session.read(cx).state.opened_or_failed() {
             waiting = false;
             render(&session, cx);
@@ -949,122 +1118,7 @@ pub fn render_preview_when_up(cx: &mut App) {
     .detach();
 }
 
-/// Selects a live compositor G-buffer pass on the first project open once kerfd has it
-/// (`--pass picture|clay|depth|normals|ids|motion`).
-pub fn viewer_pass_when_up(pass: String, cx: &mut App) {
-    let Some(session) = cx
-        .try_global::<Opened>()
-        .and_then(|opened| opened.0.first())
-        .and_then(|open| open.session.upgrade())
-    else {
-        return;
-    };
-    fn apply(session: &Entity<Session>, pass: &str, cx: &mut App) {
-        session.update(cx, |session, cx| {
-            session.set_viewer_pass(pass);
-            cx.notify();
-        });
-    }
-    if session.read(cx).state.opened_or_failed() {
-        apply(&session, &pass, cx);
-        return;
-    }
-    let mut waiting = true;
-    cx.subscribe(&session, move |session, _: &Change, cx| {
-        if waiting && session.read(cx).state.opened_or_failed() {
-            waiting = false;
-            apply(&session, &pass, cx);
-        }
-    })
-    .detach();
-}
-
-/// Enables Live Neural Viewport preview on the first project open once kerfd
-/// has it (`--neural-preview`, with optional `--neural-decode`, `--neural-still`,
-/// `--neural-prompt`, and `--neural-ref`).
-pub fn neural_preview_when_up(
-    decode: Option<String>,
-    still: bool,
-    prompt: Option<String>,
-    reference: Option<String>,
-    cx: &mut App,
-) {
-    let Some(session) = cx
-        .try_global::<Opened>()
-        .and_then(|opened| opened.0.first())
-        .and_then(|open| open.session.upgrade())
-    else {
-        return;
-    };
-    fn start(
-        session: &Entity<Session>,
-        decode: Option<&str>,
-        still: bool,
-        prompt: Option<&str>,
-        reference: Option<&str>,
-        cx: &mut App,
-    ) {
-        session.update(cx, |session, cx| {
-            session.set_neural_options(true, decode, Some(still), None, prompt, reference);
-            cx.notify();
-        });
-    }
-    if session.read(cx).state.opened_or_failed() {
-        start(
-            &session,
-            decode.as_deref(),
-            still,
-            prompt.as_deref(),
-            reference.as_deref(),
-            cx,
-        );
-        return;
-    }
-    let mut waiting = true;
-    cx.subscribe(&session, move |session, _: &Change, cx| {
-        if waiting && session.read(cx).state.opened_or_failed() {
-            waiting = false;
-            start(
-                &session,
-                decode.as_deref(),
-                still,
-                prompt.as_deref(),
-                reference.as_deref(),
-                cx,
-            );
-        }
-    })
-    .detach();
-}
-
-/// Opens the shot's graph `start` names (`--graph`, `--graph-node`) in the
-/// first project's window, once its project has said that media
-/// ([`editor_making::making::open_when_ready`]).
-pub fn open_graph_when_up(start: editor_making::making::GraphStart, cx: &mut App) {
-    let Some(open) = cx
-        .try_global::<Opened>()
-        .and_then(|opened| opened.0.first())
-        .cloned()
-    else {
-        return;
-    };
-    let Some(session) = open.session.upgrade() else {
-        return;
-    };
-    let window = open.window;
-    editor_making::making::open_when_ready(
-        start,
-        &session,
-        move |media, cx| {
-            let _ = window.update(cx, |workspace, window, cx| {
-                workspace.open_shot_graph(media, window, cx)
-            });
-        },
-        cx,
-    );
-}
-
-/// What making or cloning a project warned of, until its window is open.
+/// What making a project warned of, until its window is open.
 #[derive(Default)]
 struct Warnings(Vec<(PathBuf, Vec<String>)>);
 
@@ -1186,10 +1240,10 @@ fn front_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
 pub fn launch_notices(cx: &mut App) {
     start_update_watcher(cx);
     cx.spawn(async move |cx| {
-        if let Ok(Some((answer, folder))) = cx.update(crash_notice)
+        if let Some((answer, folder)) = cx.update(crash_notice)
             && matches!(answer.await, Ok(1))
         {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 if let Err(error) = std::fs::create_dir_all(&folder) {
                     log::warn!(
                         "{}: the crash folder could not be made: {error}",

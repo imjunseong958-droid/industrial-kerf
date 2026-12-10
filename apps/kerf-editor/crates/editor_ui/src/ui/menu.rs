@@ -113,7 +113,7 @@ impl Menu {
     pub fn new(items: Vec<MenuItem>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let back = window.focused(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         let letters = {
             let this = cx.weak_entity();
             let focus = focus.clone();
@@ -326,8 +326,8 @@ impl Menu {
         self.closed = true;
         if self.focus.contains_focused(window, cx) {
             match self.back.take() {
-                Some(back) => window.focus(&back),
-                None => window.blur(),
+                Some(back) => window.focus(&back, cx),
+                None => window.blur(cx),
             }
         }
         cx.emit(DismissEvent);
@@ -489,10 +489,10 @@ impl Menu {
         let sub_panel = self.panel(level + 1, window, cx);
         let beside = self.width - layout::MENU_PAD - 2.0;
         let corner = match (place.left, place.up) {
-            (false, false) => gpui::Corner::TopLeft,
-            (true, false) => gpui::Corner::TopRight,
-            (false, true) => gpui::Corner::BottomLeft,
-            (true, true) => gpui::Corner::BottomRight,
+            (false, false) => gpui::Anchor::TopLeft,
+            (true, false) => gpui::Anchor::TopRight,
+            (false, true) => gpui::Anchor::BottomLeft,
+            (true, true) => gpui::Anchor::BottomRight,
         };
         div()
             .absolute()
