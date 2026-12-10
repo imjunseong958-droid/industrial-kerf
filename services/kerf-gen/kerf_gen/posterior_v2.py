@@ -381,7 +381,9 @@ class Service:
             mode = (stream_c.get("policy") or {}).get("mode", "forward")
             if mode not in model.CAPABILITIES["modes"]:
                 raise Refused(f"`{model.NAME}` does not do `{mode}`")
-            for reference in stream_c.get("paired_refs") or []:
+            # A file with no reference of its own may name ones sent as slabs, so only a file
+            # that holds references is held to them, as `kerf posterior inspect` holds it.
+            for reference in (stream_c.get("paired_refs") or []) if held else []:
                 for key in ("ref_rgb", "ref_canonical_xyz", "ref_mask"):
                     sha256 = reference.get(key)
                     if sha256 is None and key == "ref_mask":
