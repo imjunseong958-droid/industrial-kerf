@@ -108,7 +108,8 @@ pub fn signed_distance(m: &Mask) -> Vec<f32> {
     let n = m.w * m.h;
     let ink = |i: usize| m.a[i] >= 0.5;
     let to_ink = distance_field(m.w, m.h, ink);
-    let to_paper = distance_field(m.w, m.h, |i| !ink(i));
+    // Not `!ink`: a NaN coverage is neither ink nor paper.
+    let to_paper = distance_field(m.w, m.h, |i| m.a[i] < 0.5);
     m.a[..n]
         .iter()
         .enumerate()
