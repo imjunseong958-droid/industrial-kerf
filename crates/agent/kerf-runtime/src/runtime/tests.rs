@@ -1475,6 +1475,97 @@ fn a_job_update_kerfd_cannot_take_is_refused_by_its_own_code() {
     let _ = fs::remove_dir_all(root);
 }
 
+/// Sound takes keyframes wherever the mixer moves a number without a click: pan on a clip and
+/// on a bus, and every number of every sound effect but the few refused with the reason.
+#[test]
+fn sound_takes_keyframes_except_where_they_would_click() {
+    let (mut runtime, directory) = kernel_runtime("sound-keys");
+    let keys = |from: f64, to: f64| {
+        json!({"keys": [{"at": 0, "value": from, "interp": "linear"},
+                        {"at": 48, "value": to, "interp": "ease"}]})
+    };
+    let apply = |runtime: &mut Runtime, ops: Value| {
+        let ops: Vec<EditOp> = serde_json::from_value(ops).unwrap();
+        let revision = runtime.snapshot().revision;
+        runtime.apply_ops_request("ui", &unique_id(), ops, revision)
+    };
+    apply(
+        &mut runtime,
+        json!([
+            {"op": "bus-add", "id": "music", "sequence": "s1"},
+            {"op": "bus-set", "bus": "music", "sequence": "s1", "params": {"pan": keys(-1.0, 1.0)}},
+            {"op": "set", "clip": "a1", "props": {"pan": keys(1.0, -1.0), "gain": keys(-12.0, 0.0)}}
+        ]),
+    )
+    .expect("pan and gain take keyframes");
+    let document = runtime.document(false);
+    assert!(document.contains("pan={0f:-1 48f:1:ease}"), "{document}");
+    assert!(document.contains("pan={0f:1 48f:-1:ease}"), "{document}");
+
+    let refused = [
+        ("audio.delay", "time_ms"),
+        ("audio.delay", "feedback"),
+        ("audio.delay", "mix"),
+        ("audio.reverb", "size"),
+        ("audio.limiter", "limit_db"),
+    ];
+    let catalog = kerf_model::Catalog::builtin();
+    let numbers = catalog
+        .all()
+        .filter(|def| {
+            def.domain == kerf_model::Domain::Audio && def.kind == kerf_model::FxKind::Effect
+        })
+        .flat_map(|def| def.params.iter().map(move |param| (def.id.as_str(), param)))
+        .filter(|(_, param)| param.ty == kerf_model::ParamType::Number);
+    let mut seen = 0;
+    for (fx, param) in numbers {
+        // From the most it may be to the least, but a low cut, which is off at its least.
+        let (most, least) = (param.max.unwrap(), param.min.unwrap());
+        let least = if param.name == "lowcut_hz" {
+            20.0
+        } else {
+            least
+        };
+        let on_clip = json!([{"op": "fx-add", "clip": "a1", "fx": fx,
+            "params": {param.name.as_str(): keys(most, least)}}]);
+        let on_bus = json!([{"op": "bus-fx-add", "bus": "music", "sequence": "s1", "fx": fx,
+            "params": {param.name.as_str(): keys(most, least)}}]);
+        for ops in [on_clip, on_bus] {
+            let before = runtime.snapshot().revision;
+            let made = apply(&mut runtime, ops);
+            if refused.contains(&(fx, param.name.as_str())) {
+                let error = made.unwrap_err();
+                assert_eq!(error.code.as_str(), "INVALID_EDIT", "{error:?}");
+                let said = format!("`{fx}` {} cannot be animated: ", param.name);
+                assert!(error.message.contains(&said), "{error:?}");
+                assert_eq!(runtime.snapshot().revision, before);
+            } else {
+                made.unwrap_or_else(|error| panic!("{fx} {}: {error:?}", param.name));
+            }
+        }
+        seen += 1;
+    }
+    assert!(seen > refused.len(), "the catalog has sound effects");
+
+    // A low cut is off at 0 and starts afresh above it, so its keys stay above 0.
+    for low in [
+        keys(120.0, 0.0),
+        json!({"keys": [{"at": 0, "value": 40, "interp": "0.3,-2,0.7,1"}, {"at": 48, "value": 200}]}),
+    ] {
+        let error = apply(
+            &mut runtime,
+            json!([{"op": "fx-add", "clip": "a1", "fx": "audio.eq", "params": {"lowcut_hz": low}}]),
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("lowcut_hz keyframes stay above 0"),
+            "{error:?}"
+        );
+    }
+    drop(runtime);
+    let _ = fs::remove_dir_all(directory);
+}
+
 #[test]
 fn extended_typed_ops_execute_and_get_state_selects_each_sequence() {
     let (mut runtime, directory) = kernel_runtime("extended-ops-multiseq");
