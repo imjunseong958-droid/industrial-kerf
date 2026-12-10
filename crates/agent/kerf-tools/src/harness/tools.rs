@@ -915,6 +915,9 @@ pub(crate) struct Kpb2Input {
     pub(crate) holdout: Option<String>,
     /// Metres in a frame height (default: the sequence's `metres=`, else 1).
     pub(crate) metres_per_frame_height: Option<f64>,
+    /// Paired references every frame names, each `<frame>:<clip>`: that frame as the `gen=mesh` clip shows in it, bound to its places at rest.
+    #[serde(default)]
+    pub(crate) refs: Vec<String>,
     /// Instead of packing: the frames streamed through the person's Posterior v2 render model, those it made written; only in `auto`, as a `preview`.
     pub(crate) live: Option<LiveInput>,
 }

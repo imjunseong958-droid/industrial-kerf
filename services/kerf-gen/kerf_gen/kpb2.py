@@ -316,6 +316,23 @@ class Container:
             return None
         return unpack(entry["dtype"], data)
 
+    def references(self):
+        """The paired references a file holds, in its order: each a dict, by tensor name
+        (`ref_rgb`, `ref_canonical_xyz`, `ref_mask`), of its `[1, H, W, C]` bytes. A reference
+        tensor of a file has one such slice a reference, not one a frame; a slice is the bytes a
+        frame's `stream_c.paired_refs` names by their SHA-256 and a session is sent as a slab."""
+        names = [row["name"] for row in CATALOG
+                 if row["stream"] == "reference" and self.data(row["name"]) is not None]
+        held = []
+        for which in range(self.entry(names[0])["shape"][0] if names else 0):
+            one = {}
+            for name in names:
+                entry = self.entry(name)
+                size = entry["length"] // max(entry["shape"][0], 1)
+                one[name] = self.data(name)[which * size:(which + 1) * size]
+            held.append(one)
+        return held
+
     def verify_hashes(self):
         for entry in self.entries:
             data = self.data(entry["name"])
@@ -564,6 +581,9 @@ class Kpb2Dataset:
         container = self._files[which]
         frame = {"stream_c": container.manifest["stream_c"][t]}
         for entry in container.entries:
+            if SPEC.get(entry["name"], {}).get("stream") == "reference":
+                # One slice a reference, not one a frame: `Container.references` has them.
+                continue
             _, height, width, channels = entry["shape"]
             size = height * width * channels * DTYPES[entry["dtype"]]
             if numpy is not None:

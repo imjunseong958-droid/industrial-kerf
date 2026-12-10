@@ -292,6 +292,170 @@ fn frames_past_the_sequence_are_refused() {
     assert!(!out.exists());
 }
 
+/// A paired reference is its frame: where its mask keeps a pixel, the place at rest it says is
+/// that frame's `canonical_xyz` to the bit, of the reference's entity, and the one similarity
+/// that takes those places to the frame's `world_xyz` takes each of them there; its light is
+/// the frame's. Every frame names it by the bytes the file holds.
+#[test]
+fn a_reference_says_the_places_at_rest_its_frame_says() {
+    let project = scene("");
+    for (frame, clip, metres) in [(1, "orb", None), (4, "crate", Some(1.7)), (2, "room", None)] {
+        let mut asked = options(None);
+        asked.packets.metres_per_frame_height = metres;
+        asked.packets.refs = vec![
+            RefAsk {
+                frame: 0,
+                clip: "crate".to_owned(),
+            },
+            RefAsk {
+                frame,
+                clip: clip.to_owned(),
+            },
+        ];
+        let (bytes, report) = packed(&project, &asked);
+        let file = Container::parse(&bytes, Kind::File).expect("a .kpb2 file");
+        file.verify_hashes().expect("the bytes its hashes name");
+        let manifest: Kpb2Manifest = file.manifest_as().expect("a manifest");
+        // The second of the file's two references.
+        let about = &manifest.extra["kerf"]["refs"]["held"][1];
+        assert_eq!(report.refs[1], *about);
+        assert_eq!(
+            (&about["frame"], &about["clip"]),
+            (&json!(frame), &json!(clip))
+        );
+        let inst = manifest.extra["kerf"]["entities"]
+            .as_array()
+            .expect("entities")
+            .iter()
+            .find(|entity| entity["clip"] == clip)
+            .and_then(|entity| entity["inst_id"].as_u64())
+            .expect("an entity");
+        let (k, pixels) = (frame as usize, 64 * 36);
+        let named = &manifest.stream_c[0].paired_refs[1];
+        assert_eq!(named.entity_id.map(u64::from), Some(inst));
+        assert_eq!(named.size, [64, 36]);
+        for stream_c in &manifest.stream_c {
+            assert_eq!(stream_c.paired_refs.len(), 2);
+            assert_eq!(&stream_c.paired_refs[1], named);
+        }
+        for (name, said) in [
+            ("ref_rgb", Some(&named.ref_rgb)),
+            ("ref_canonical_xyz", Some(&named.ref_canonical_xyz)),
+            ("ref_mask", named.ref_mask.as_ref()),
+        ] {
+            let entry = file.tensor(name).expect("held").entry;
+            assert_eq!(entry.shape[..3], [2, 36, 64], "`{name}`");
+            assert_eq!(Some(&sha256(slice(&file, name, 1))), said, "`{name}`");
+        }
+        assert_eq!(
+            slice(&file, "ref_rgb", 1),
+            slice(&file, "direct_radiance", k)
+        );
+        let mask = slice(&file, "ref_mask", 1);
+        let said = words(slice(&file, "ref_canonical_xyz", 1));
+        let rest = words(slice(&file, "canonical_xyz", k));
+        let world = words(slice(&file, "world_xyz", k));
+        let ids = words(slice(&file, "entity_id", k));
+        let place = |words: &[u32], at: usize| {
+            [0, 1, 2].map(|axis| f64::from(f32::from_bits(words[at * 3 + axis])))
+        };
+        let kept: Vec<usize> = (0..pixels).filter(|at| mask[*at] == 255).collect();
+        assert_eq!(kept.len() as u64, about["pixels"].as_u64().expect("pixels"));
+        assert!(kept.len() > 30, "{clip} at {frame}: {}", kept.len());
+        for at in 0..pixels {
+            if mask[at] == 255 {
+                assert_eq!(said[at * 3..at * 3 + 3], rest[at * 3..at * 3 + 3]);
+                assert_eq!(u64::from(ids[at]), inst);
+            } else {
+                assert_eq!(mask[at], 0);
+                assert!(place(&said, at).iter().all(|value| value.is_nan()));
+            }
+        }
+        let from: Vec<[f64; 3]> = kept.iter().map(|at| place(&said, *at)).collect();
+        let to: Vec<[f64; 3]> = kept.iter().map(|at| place(&world, *at)).collect();
+        let fit = Sim3::align_points(&from, &to).expect("a mesh placed by a similarity");
+        let off = from
+            .iter()
+            .zip(&to)
+            .map(|(rest, world)| distance(fit.apply_point(*rest), *world))
+            .fold(0.0, f64::max);
+        // As near as the `f32`s the places are held in say: a hundred-thousandth of their size.
+        let size = to
+            .iter()
+            .flatten()
+            .fold(0.0f64, |most, v| most.max(v.abs()));
+        assert!(
+            off <= 1e-5 * size,
+            "{clip} at {frame}: {off} off, of {size}"
+        );
+        // The gauge: the mesh's box at rest holds every place said, in the file's metres.
+        let gauge = &about["gauge"];
+        let metres = metres.unwrap_or(1.0);
+        assert_eq!(gauge["metres_per_frame_height"], json!(metres));
+        for axis in 0..3 {
+            let low = gauge["rest_box_m"][0][axis].as_f64().expect("a box");
+            let high = gauge["rest_box_m"][1][axis].as_f64().expect("a box");
+            assert!(from
+                .iter()
+                .all(|at| at[axis] >= low - 1e-5 && at[axis] <= high + 1e-5));
+        }
+    }
+}
+
+#[test]
+fn a_reference_of_no_mesh_no_frame_or_a_held_out_frame_is_refused() {
+    let project = scene(concat!(
+        "  track V6 video\n    clip late gen=mesh@1 at=3f dur=3f\n",
+        "      set kind=box width=0.2 length=0.2 height=0.2 x=0.3 color=#ffffff\n",
+    ));
+    let folder = tempfile::tempdir().expect("a folder");
+    let out = folder.path().join("shot.kpb2");
+    let near = HoldoutOptions {
+        anchors: Anchors::Frames(vec![0, 5]),
+        ..HoldoutOptions::default()
+    };
+    for (frame, clip, holdout, why) in [
+        (0, "cam1", None, "is no mesh of sequence `s1`"),
+        (0, "nobody", None, "is no mesh of sequence `s1`"),
+        (6, "orb", None, "frame 6 is not of sequence `s1`"),
+        (-1, "orb", None, "frame -1 is not of sequence `s1`"),
+        (0, "late", None, "fills no pixel of frame 0"),
+        (
+            2,
+            "orb",
+            Some(near.clone()),
+            "frame 2 is held out of this file",
+        ),
+    ] {
+        let mut asked = options(holdout);
+        asked.packets.refs = vec![RefAsk {
+            frame,
+            clip: clip.to_owned(),
+        }];
+        let refused = pack(&project, Catalog::builtin(), &asked, &out).expect_err("refused");
+        assert!(refused.contains(why), "{frame}:{clip}: {refused}");
+        assert!(!out.exists());
+    }
+    // An anchor frame is shown as it is, and so may be a reference.
+    let mut asked = options(Some(near));
+    asked.packets.refs = vec![RefAsk {
+        frame: 5,
+        clip: "orb".to_owned(),
+    }];
+    pack(&project, Catalog::builtin(), &asked, &out).expect("packs");
+    assert_eq!(
+        parse_ref(" 12 : hero ", "--ref"),
+        Ok(RefAsk {
+            frame: 12,
+            clip: "hero".to_owned()
+        })
+    );
+    for said in ["hero", "x:hero", "3:"] {
+        let refused = parse_ref(said, "--ref").expect_err("refused");
+        assert!(refused.contains("`--ref` is `<frame>:<clip>`"), "{refused}");
+    }
+}
+
 #[test]
 fn a_manifest_longer_than_its_room_moves_the_data_after_it() {
     let project = scene("");
@@ -355,7 +519,7 @@ fn a_pack_that_fails_leaves_what_was_there() {
 fn light_a_half_cannot_hold_is_counted() {
     let folder = tempfile::tempdir().expect("a folder");
     let path = folder.path().join("shot.kpb2");
-    let mut file = Writing::create(&path, &["direct_radiance"], 1, [2, 1], LIMITS).expect("it");
+    let mut file = Writing::create(&path, &["direct_radiance"], 1, 0, [2, 1], LIMITS).expect("it");
     let light = [70000.0, 1.0, 2.0, 3.0, 65504.0, -1e6];
     file.frame(&[floats("direct_radiance", &light, [2, 1])])
         .expect("a frame");
