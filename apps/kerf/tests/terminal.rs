@@ -962,6 +962,52 @@ fn a_document_is_streamed_live_through_a_render_model() {
     assert_eq!(inspected["hashes"], "verified");
 }
 
+/// A media whose own file is named `.kpb2` is made by a `render` step into `{out}` as
+/// Posterior v2 packets, and the take, which is no picture to probe, is taken as its file.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the program it checks, and waits on it"
+)]
+fn a_media_kept_as_packets_is_made_into_its_own_file() {
+    let Some(kerfd) = kerfd() else {
+        return;
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let directory = folder.path();
+    std::fs::write(
+        directory.join("project.kerf"),
+        concat!(
+            "kerf 1\nproject name=\"t\"\n",
+            "media m1 path=\"shots/own.kpb2\" rate=24 dur=4f video=32x18\n",
+            "  render s1 {out} policy=complete\n",
+            "sequence s1 rate=24 size=32x18 audio=48000\n",
+            "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
+            "      set kind=room width=4 length=4 height=2.5 z=1.0\n",
+        ),
+    )
+    .unwrap();
+    let runtime = RuntimeClient::connect_or_spawn(directory, Some(&kerfd)).unwrap();
+    let _held = runtime.hold();
+    let (shown, said, ok) = kerf(directory, &kerfd, &["make", "m1", "--yes"]);
+    assert!(ok, "{shown}\n{said}");
+    assert!(shown.contains("as Posterior v2 packets"), "{shown}");
+    let document = runtime.get_state().unwrap().document;
+    assert!(
+        document.contains("media m1 path=\"shots/own.takes/001.kpb2\""),
+        "{document}"
+    );
+    let take = directory.join("shots/own.takes/001.kpb2");
+    let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .args(["posterior", "inspect", "--verify", take.to_str().unwrap()])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("kerf runs");
+    assert!(output.status.success(), "{output:?}");
+    let inspected: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(inspected["frames"], 4);
+}
+
 /// `kerf posterior pack` packs a document's frames with no key and no server, refuses frames
 /// past its sequence's end and a policy of a mode it does not know, and never writes over the
 /// document; `inspect --verify` reads what it packed.

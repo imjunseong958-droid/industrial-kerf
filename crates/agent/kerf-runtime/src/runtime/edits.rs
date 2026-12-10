@@ -493,11 +493,12 @@ impl Runtime {
             RuntimeError::new(ErrorCode::UnknownMedia, format!("no media `{media}`"))
         })?;
         let MediaFile { file, stored } = media_file(self.directory(), path)?;
-        let mesh = is_mesh_file(&file);
+        let unprobed = is_mesh_file(&file) || kerf_model::making::names_packets(&stored);
         let file = file.to_string_lossy().into_owned();
-        let mut replacement = if mesh {
+        let mut replacement = if unprobed {
             // A mesh, a set a model made, is no picture to probe: a gen=mesh clip
-            // draws it. The media keeps what its line says and takes the new file.
+            // draws it. Nor are Posterior v2 packets (`.kpb2`), which a render model
+            // reads. The media keeps what its line says and takes the new file.
             let mut same = existing.clone();
             same.path.clone_from(&stored);
             same
@@ -533,7 +534,7 @@ impl Runtime {
                 proposals,
             },
         )?;
-        if !mesh {
+        if !unprobed {
             kernel::prepare_media(file, self.directory().to_path_buf());
         }
         Ok(snapshot)
