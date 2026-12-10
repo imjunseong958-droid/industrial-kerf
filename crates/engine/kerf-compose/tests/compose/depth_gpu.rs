@@ -252,6 +252,32 @@ fn clips_in_depth_a_flat_layer_is_between_hold_to_the_cpu() {
             "parted, the farther blended",
             parted("z=-0.2", flat, &format!("{wall} blend=screen opacity=0.7")),
         ),
+        // The wall shows through the square where the square is partly clear: all over it, and
+        // along its edge where that lies across the pixels.
+        (
+            "parted, the nearer partly clear over a ground",
+            format!(
+                "  track V0 video\n    clip ground gen=solid@1 at=0f dur=24f\n      set color=#808080\n{}",
+                parted("z=-0.2 opacity=0.5", flat, &format!("{wall} opacity=0.7"))
+            ),
+        ),
+        ("parted, the nearer turned", parted("z=-0.2 rotation=17", flat, wall)),
+        (
+            "parted, the nearer turned and half there, the farther blended",
+            parted(
+                "z=-0.2 rotation=17 opacity=0.5",
+                greys,
+                &format!("{wall} blend=multiply opacity=0.7"),
+            ),
+        ),
+        // Two that hide, half there, and the wall between them.
+        (
+            "parted, between two that hide",
+            format!(
+                "  track V0 video\n    clip back gen=solid@1 at=0f dur=24f\n      set color=#ffff00 scale=0.7 three_d=true z=0.9 opacity=0.5 rotation=8\n{}",
+                parted("z=-0.2 opacity=0.5", flat, wall)
+            ),
+        ),
         // The square turned through the wall, which it is before on one side only.
         ("parted and crossing", parted("z=0.5 rotate_y=50", flat, wall)),
         (

@@ -35,6 +35,13 @@
 //! JᵀJ`, where `J` is how many pixels of the anchor a pixel of `t` covers there, along `x` and
 //! along `y`. An anchor frame is one sight of itself, through its own camera: `J` is the
 //! identity there.
+//!
+//! A paired reference ([`Packets::paired_ref`]) is a frame of the sequence as one mesh shows in
+//! it: the frame's light, and where each pixel of that mesh is on it at rest. Every frame's
+//! Stream C names the references asked for ([`PacketOptions::refs`]) by the SHA-256 of their
+//! tensors' bytes, which a session is sent as slabs before it opens and a file holds as its
+//! `ref_rgb`, `ref_canonical_xyz` and `ref_mask`: one `[1, H, W, C]` after another, as many as
+//! there are references and not as many as there are frames.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
@@ -46,12 +53,12 @@ use kerf_compose::{
     Accel, ComposeOptions, Compositor, SceneAt, SceneLight, SurfaceAovs, SurfacePixel,
 };
 use kerf_generate_api::kpb2::{
-    CrossTimeHoldout, FrameRequest, HoldoutTarget, Kind, Kpb2Manifest, PacketTensor,
+    sha256, CrossTimeHoldout, FrameRequest, HoldoutTarget, Kind, Kpb2Manifest, PacketTensor,
     PartialExposure, TensorEntry, ALIGN, FORMAT_VERSION, HEADER_LEN,
 };
 use kerf_generate_api::posterior::{
-    tensor_spec, Camera, Clock, Continuity, Dtype, Intrinsics, Light, LightKind, Lighting, Pose,
-    PosteriorPolicy, StreamC, VisibleEntity, CATALOG,
+    tensor_spec, Camera, Clock, Continuity, Dtype, Intrinsics, Light, LightKind, Lighting,
+    PairedRef, Pose, PosteriorPolicy, StreamC, VisibleEntity, CATALOG,
 };
 use kerf_geom::epistemic::{
     accumulate_metric, border_weight, camera_pullback_jacobian, clamp_metric_f32, footprint_weight,
@@ -77,7 +84,76 @@ pub struct PacketOptions {
     /// Where the surfaces are measured: on the GPU where there is one ([`Accel::Settled`]), or
     /// on the CPU ([`Accel::Never`]). The picture is the CPU's either way.
     pub accel: Accel,
+    /// The paired references every frame names ([`Packets::paired_ref`]), in this order.
+    pub refs: Vec<RefAsk>,
 }
+
+/// A paired reference asked for: a frame of the sequence, and the mesh clip it is of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefAsk {
+    pub frame: i64,
+    pub clip: String,
+}
+
+/// The reference `said`: `<frame>:<clip>`, a frame of the sequence and a `gen=mesh` clip's id,
+/// as `12:hero`. A refusal names what was asked as `named` (`--ref`, `kpb2.refs`).
+pub fn parse_ref(said: &str, named: &str) -> Result<RefAsk, String> {
+    let wrong = || format!("`{named}` is `<frame>:<clip>`, as 12:hero, and `{said}` is not");
+    let (frame, clip) = said.split_once(':').ok_or_else(wrong)?;
+    let frame = frame.trim().parse().map_err(|_| wrong())?;
+    let clip = clip.trim();
+    if clip.is_empty() {
+        return Err(wrong());
+    }
+    Ok(RefAsk {
+        frame,
+        clip: clip.to_owned(),
+    })
+}
+
+/// A paired reference ([`Packets::paired_ref`]): what a frame's Stream C says of it, and the
+/// tensors that names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reference {
+    pub ask: RefAsk,
+    /// Its tensors by the SHA-256 of their bytes, its entity and its size.
+    pub said: PairedRef,
+    /// `ref_rgb`, `ref_canonical_xyz` and `ref_mask`, each `[1, H, W, C]`.
+    pub tensors: [PacketTensor; 3],
+    /// How many pixels its mask keeps.
+    pub pixels: u64,
+    /// The gauge its places at rest are in ([`Reference::about`]'s `gauge`).
+    gauge: Value,
+}
+
+impl Reference {
+    /// What a file's manifest and a report say of it: the frame and clip it is of, its entity,
+    /// its tensors' SHA-256, how many pixels its mask keeps, and the gauge of its places at
+    /// rest: the box its mesh fills at rest and the clip's height, in metres, and how many
+    /// metres a frame height is. A reference of another gauge (the clip sized otherwise, another
+    /// mesh, other metres) is told apart by it.
+    pub fn about(&self) -> Value {
+        json!({
+            "frame": self.ask.frame,
+            "clip": self.ask.clip,
+            "inst_id": self.said.entity_id,
+            "size": self.said.size,
+            "pixels": self.pixels,
+            "ref_rgb": self.said.ref_rgb,
+            "ref_canonical_xyz": self.said.ref_canonical_xyz,
+            "ref_mask": self.said.ref_mask,
+            "gauge": self.gauge,
+        })
+    }
+
+    /// Each of its tensors' bytes, as a session is sent them as slabs.
+    pub fn slabs(&self) -> impl Iterator<Item = &[u8]> {
+        self.tensors.iter().filter_map(PacketTensor::bytes)
+    }
+}
+
+/// The tensors of a paired reference, in a file's order.
+const REFERENCE: [&str; 3] = ["ref_rgb", "ref_canonical_xyz", "ref_mask"];
 
 impl Default for PacketOptions {
     fn default() -> Self {
@@ -87,6 +163,7 @@ impl Default for PacketOptions {
             policy: PosteriorPolicy::default(),
             metres_per_frame_height: None,
             accel: Accel::Settled,
+            refs: Vec::new(),
         }
     }
 }
@@ -103,6 +180,8 @@ pub struct Packets {
     metres: f64,
     /// The frame sent last, and its shot.
     last: Option<(i64, String)>,
+    /// The references asked for ([`PacketOptions::refs`]), which every frame names.
+    refs: Vec<Reference>,
 }
 
 /// A frame as the engine drew it: the scene's light ([`Compositor::scene_radiance`]), and what
@@ -188,13 +267,126 @@ impl Packets {
                 .filter(|clip| generator(clip) == Some("mesh"))
                 .map(|clip| clip.id.as_str()),
         );
-        Ok(Self {
+        let mut packets = Self {
             compositor,
             sequence,
             inst,
             options: options.clone(),
             metres,
             last: None,
+            refs: Vec::new(),
+        };
+        packets.refs = options
+            .refs
+            .iter()
+            .map(|ask| packets.paired_ref(ask.frame, &ask.clip))
+            .collect::<Result<_, _>>()?;
+        Ok(packets)
+    }
+
+    /// The references asked for ([`PacketOptions::refs`]), which every frame's Stream C names:
+    /// a session is sent their tensors as slabs before it opens, and a file holds them.
+    pub fn refs(&self) -> &[Reference] {
+        &self.refs
+    }
+
+    /// The paired reference that sequence frame `frame` is of the mesh clip `clip`.
+    ///
+    /// `ref_rgb` is the frame's light as the packet of that frame has it (`direct_radiance`,
+    /// which is also what an anchor frame of a held-out file observes of itself), the whole
+    /// picture. `ref_canonical_xyz` is that frame's `canonical_xyz`, bit for bit, where the
+    /// mask keeps a pixel and NaN elsewhere, so that another mesh's places, which are in its own
+    /// rest frame, are not read as this one's. `ref_mask` keeps a pixel whose surface is the
+    /// clip's and has a place at rest, and which is the light of that surface alone: the scene's
+    /// light covers it whole (alpha 1, as a pixel is observed) and each of its subsamples sees
+    /// a mesh, so what is behind a silhouette does not bleed into it.
+    ///
+    /// Refused for a clip that is no mesh of the sequence, a frame the sequence has not, a
+    /// mesh that has no place at rest then, and a frame the mesh fills no pixel of.
+    pub fn paired_ref(&self, frame: i64, clip: &str) -> Result<Reference, String> {
+        let sequence = self.sequence.id.as_str();
+        let inst = self.inst.get(clip).ok_or_else(|| {
+            format!(
+                "clip `{clip}` is no mesh of sequence `{sequence}`: a reference is of a \
+                 `gen=mesh` clip"
+            )
+        })?;
+        let whole = self.frames();
+        if !whole.contains(&frame) {
+            return Err(format!(
+                "frame {frame} is not of sequence `{sequence}`: its frames are {}..{}, from the \
+                 first up to, not with, the last",
+                whole.start, whole.end
+            ));
+        }
+        let drawn = self.draw(frame);
+        let seen = &drawn.seen;
+        let pixels = seen.pixels();
+        let metres = self.metres as f32;
+        let mut canonical = vec![f32::NAN; pixels * 3];
+        let mut mask = vec![0i64; pixels];
+        let (mut filled, mut at_rest, mut kept) = (0u64, 0u64, 0u64);
+        for at in 0..pixels {
+            let pixel = seen.pixel(at);
+            if pixel.triangle.is_none() || seen.clip_of(&pixel) != Some(clip) {
+                continue;
+            }
+            filled += 1;
+            let Some(rest) = pixel.canonical else {
+                continue;
+            };
+            at_rest += 1;
+            if drawn.alpha[at] != 1.0 || pixel.covered != 15 {
+                continue;
+            }
+            canonical[at * 3..at * 3 + 3].copy_from_slice(&rest.map(|value| value * metres));
+            mask[at] = 255;
+            kept += 1;
+        }
+        let nothing =
+            |fills: &str| format!("clip `{clip}` {fills} frame {frame}: it is no reference there");
+        if filled == 0 {
+            return Err(nothing("fills no pixel of"));
+        }
+        if at_rest == 0 {
+            return Err(format!(
+                "clip `{clip}` has no place at rest at frame {frame}: its mesh has other corners \
+                 then than it has at rest, so no pixel of it says where on it it is"
+            ));
+        }
+        if kept == 0 {
+            return Err(nothing("fills no pixel whole, only silhouettes, of"));
+        }
+        let size = self.size();
+        let tensors = [
+            floats("ref_rgb", &drawn.rgb, size),
+            floats("ref_canonical_xyz", &canonical, size),
+            PacketTensor::integers("ref_mask", Dtype::U8, shape(size, 1), &mask),
+        ];
+        let [rgb, xyz, keeps] = tensors
+            .each_ref()
+            .map(|tensor| sha256(tensor.bytes().expect("a tensor made here holds its bytes")));
+        let rest = self.compositor.mesh_rest(clip);
+        let lengths = |lengths: [f64; 3]| lengths.map(|length| length * self.metres);
+        Ok(Reference {
+            ask: RefAsk {
+                frame,
+                clip: clip.to_owned(),
+            },
+            said: PairedRef {
+                ref_rgb: rgb,
+                ref_canonical_xyz: xyz,
+                ref_mask: Some(keeps),
+                entity_id: Some(inst.id),
+                size,
+            },
+            tensors,
+            pixels: kept,
+            gauge: json!({
+                "rest_box_m": rest.map(|rest| [lengths(rest.low), lengths(rest.high)]),
+                "clip_height_m": rest.map(|rest| rest.height * self.metres),
+                "metres_per_frame_height": self.metres,
+            }),
         })
     }
 
@@ -438,7 +630,7 @@ impl Packets {
                 })
                 .collect(),
             audio_window: None,
-            paired_refs: Vec::new(),
+            paired_refs: self.refs.iter().map(|held| held.said.clone()).collect(),
             policy: self.options.policy.clone(),
             extra,
         }
@@ -681,6 +873,10 @@ pub struct PackReport {
     pub size: [u32; 2],
     pub bytes: u64,
     pub tensors: Vec<String>,
+    /// Each paired reference the file holds ([`Reference::about`]), in the order its `ref_rgb`,
+    /// `ref_canonical_xyz` and `ref_mask` hold them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<Value>,
     /// The catalog's tensors of Streams A and B a frame does not carry, which the engine has
     /// nothing to fill from.
     pub absent: Vec<String>,
@@ -852,7 +1048,27 @@ fn write_pack(
         .as_ref()
         .map(|holdout| Holdout::new(holdout, count))
         .transpose()?;
-    let mut file = Writing::create(path, &names, count, size, limits)?;
+    // A reference of a frame the file holds out would show a model the frame it is to make.
+    if let Some(held) = &held {
+        let shown = packets.refs.iter().find(|held_ref| {
+            u32::try_from(held_ref.ask.frame - range.start)
+                .is_ok_and(|index| index < count && held.is_target(index))
+        });
+        if let Some(shown) = shown {
+            return Err(format!(
+                "frame {} is held out of this file, and a reference of it would show what a \
+                 model is to make of it: take the reference of an anchor frame, or of a frame \
+                 the file does not hold",
+                shown.ask.frame
+            ));
+        }
+    }
+    let mut file = Writing::create(path, &names, count, packets.refs.len(), size, limits)?;
+    file.references(&packets.refs)?;
+    let names: Vec<&str> = match packets.refs.is_empty() {
+        true => names,
+        false => names.into_iter().chain(REFERENCE).collect(),
+    };
     let mut stream_c: Vec<StreamC> = Vec::with_capacity(count as usize);
     // Refused before the rest are drawn where the frames so far say the manifest will be well
     // past what a reader takes: their Stream C's mean, times the frames, over twice that. Where
@@ -956,6 +1172,8 @@ fn write_pack(
         })
         .map(|spec| spec.name.to_owned())
         .collect();
+    // Each reference, in the order `ref_rgb`, `ref_canonical_xyz` and `ref_mask` hold them.
+    let refs: Vec<Value> = packets.refs.iter().map(Reference::about).collect();
     let mut extra = Map::new();
     extra.insert(
         "kerf".to_owned(),
@@ -976,6 +1194,16 @@ fn write_pack(
             },
         }),
     );
+    if !refs.is_empty() {
+        extra["kerf"]["refs"] = json!({
+            "held": refs,
+            "tensors": "ref_rgb, ref_canonical_xyz and ref_mask hold one [1, H, W, C] a reference, in the order of `held`, not one a frame: each frame's stream_c.paired_refs names every reference by the SHA-256 of those bytes, which a session is sent as slabs",
+            "ref_rgb": "the light of the reference's frame, as direct_radiance of that frame: the whole picture",
+            "ref_canonical_xyz": "canonical_xyz of the reference's frame where ref_mask keeps a pixel, NaN elsewhere: metres on the reference's clip at rest, in the gauge said with it",
+            "ref_mask": "255 where the pixel's surface is the reference's clip, has a place at rest, the scene's light covers the pixel whole and every subsample of it is covered; 0 elsewhere",
+            "gauge": "rest_box_m is the least and greatest corner of the clip's mesh at rest, in the axes of canonical_xyz; clip_height_m the clip's height at its first frame, which sizes the mesh; both in metres of metres_per_frame_height. Places at rest of two references are one space only where all three agree",
+        });
+    }
     if let Some(held) = &held {
         extra.insert(
             "holdout".to_owned(),
@@ -1010,6 +1238,7 @@ fn write_pack(
         size,
         bytes,
         tensors: names.iter().map(|name| (*name).to_owned()).collect(),
+        refs,
         absent,
         seconds: started.elapsed().as_secs_f64(),
         observed: held.as_ref().map(|_| observed),
@@ -1038,6 +1267,8 @@ struct Writing {
     data_at: u64,
     data_len: u64,
     frames: u32,
+    /// How many of `tensors`, the first, hold a slice a frame: the rest are the references'.
+    per_frame: usize,
     written: u32,
     limits: Limits,
     /// Of each `f16` tensor, by its place in the file, how many of its numbers are infinite.
@@ -1048,14 +1279,34 @@ fn round_up(value: u64) -> u64 {
     value.div_ceil(ALIGN) * ALIGN
 }
 
+/// How many of the halves `bytes` are, are infinite.
+fn infinite_halves(bytes: &[u8]) -> u64 {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter(|half| u16::from_le_bytes(**half) & 0x7fff == 0x7c00)
+        .count() as u64
+}
+
 impl Writing {
     fn create(
         out: &Path,
         names: &[&str],
         frames: u32,
+        refs: usize,
         [width, height]: [u32; 2],
         limits: Limits,
     ) -> Result<Self, String> {
+        let refs = u32::try_from(refs).map_err(|_| "too many references".to_owned())?;
+        // A frame's tensors, each of as many slices as there are frames, then the references',
+        // each of as many as there are references.
+        let held = names.iter().map(|name| (name, frames)).chain(
+            REFERENCE
+                .iter()
+                .filter(|_| refs > 0)
+                .map(|name| (name, refs)),
+        );
         // Read too: a manifest longer than the room left moves the data, reading it back.
         let file = OpenOptions::new()
             .read(true)
@@ -1066,9 +1317,9 @@ impl Writing {
             .map_err(|error| format!("cannot write {}: {error}", out.display()))?;
         let mut tensors = Vec::with_capacity(names.len());
         let mut data_len = 0;
-        for name in names {
+        for (name, slices) in held {
             let spec = tensor_spec(name).expect("a tensor of the catalog");
-            let shape = [frames, height, width, spec.channels];
+            let shape = [slices, height, width, spec.channels];
             let length = kerf_generate_api::kpb2::byte_length(spec.dtype, shape)
                 .ok_or_else(|| format!("tensor `{name}` is too large"))?;
             tensors.push((
@@ -1092,9 +1343,45 @@ impl Writing {
             data_at,
             data_len,
             frames,
+            per_frame: names.len(),
             written: 0,
             limits,
         })
+    }
+
+    /// The references' tensors, each reference's `[1, H, W, C]` after the one before it.
+    fn references(&mut self, refs: &[Reference]) -> Result<(), String> {
+        let infinite = &mut self.infinite[self.per_frame..];
+        for (slot, ((name, dtype, shape, offset, hash), infinite)) in self.tensors[self.per_frame..]
+            .iter_mut()
+            .zip(infinite)
+            .enumerate()
+        {
+            let length =
+                kerf_generate_api::kpb2::byte_length(*dtype, [1, shape[1], shape[2], shape[3]])
+                    .unwrap_or_default();
+            self.file
+                .seek(SeekFrom::Start(self.data_at + *offset))
+                .map_err(|error| error.to_string())?;
+            for held in refs {
+                let tensor = &held.tensors[slot];
+                let bytes = tensor.bytes().unwrap_or_default();
+                if tensor.name != *name || bytes.len() as u64 != length {
+                    return Err(format!(
+                        "the reference of frame {} is not `{name}` of the file",
+                        held.ask.frame
+                    ));
+                }
+                self.file
+                    .write_all(bytes)
+                    .map_err(|error| error.to_string())?;
+                hash.update(bytes);
+                if *dtype == Dtype::F16 {
+                    *infinite += infinite_halves(bytes);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Of each `f16` tensor with any, how many of its numbers written are infinite.
@@ -1110,12 +1397,12 @@ impl Writing {
     /// The next frame's tensors, `[1, H, W, C]` each, in the file's order.
     fn frame(&mut self, tensors: &[PacketTensor]) -> Result<(), String> {
         let wrong = |why: String| format!("frame {}: {why}", self.written);
-        if tensors.len() != self.tensors.len() || self.written >= self.frames {
+        if tensors.len() != self.per_frame || self.written >= self.frames {
             return Err(wrong("not the tensors of the file".to_owned()));
         }
         for ((tensor, (name, dtype, shape, offset, hash)), infinite) in tensors
             .iter()
-            .zip(&mut self.tensors)
+            .zip(&mut self.tensors[..self.per_frame])
             .zip(&mut self.infinite)
         {
             let bytes = tensor
@@ -1138,12 +1425,7 @@ impl Writing {
                 .map_err(|error| wrong(error.to_string()))?;
             hash.update(bytes);
             if *dtype == Dtype::F16 {
-                *infinite += bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .filter(|half| u16::from_le_bytes(**half) & 0x7fff == 0x7c00)
-                    .count() as u64;
+                *infinite += infinite_halves(bytes);
             }
         }
         self.written += 1;

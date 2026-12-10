@@ -314,6 +314,13 @@ impl Validator<'_> {
                     format!("media `{}`: {why}", media.id),
                 );
             }
+            if let Err(why) = crate::making::check_out(&media.steps, &media.path) {
+                self.error(
+                    "step.out",
+                    &media.id,
+                    format!("media `{}`: {why}", media.id),
+                );
+            }
             if let (Some(recipe), false) = (&media.recipe, media.steps.is_empty()) {
                 self.error(
                     "step.recipe",

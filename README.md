@@ -242,11 +242,16 @@ kerf posterior probe               # end-to-end round-trip check on a small scen
 kerf posterior inspect shot.kpb2   # validate a .kpb2 container (--verify checks observed pixels)
 kerf posterior pack shot.kerf --frames 0..48 --scale 0.5 -o shot.kpb2
 kerf posterior pack shot.kerf --holdout anchors=near2,seed=7,exposure=0.75 -o held.kpb2
+kerf posterior pack shot.kerf --ref 12:hero -o shot.kpb2   # a paired reference: frame 12 of mesh clip `hero`
 kerf posterior stream shot.kerf --frames 0..48,12..24 --chunk 4 -o made.kpb2
 ```
 
 `kerf posterior pack` runs offline with no provider or network (`--holdout`
-generates cross-time reprojection training targets). Pass `--provider <name>`
+generates cross-time reprojection training targets). `--ref <frame>:<clip>`
+(on `pack` and `stream`, repeatable) names a paired reference in every frame:
+that frame as the `gen=mesh` clip shows in it, with where each of its pixels is
+on the mesh at rest; a file holds it and says the gauge of those places, and a
+session is sent it as slabs. Pass `--provider <name>`
 when multiple Posterior v2 providers are configured.
 
 An agent asks the same of `produce`: `export_kpb` with `kpb2` writes what `pack`
@@ -256,7 +261,7 @@ and counted against its `previews`. A script sends one transaction with
 `Project.submit()` and reads with `Project.observe()` (`kerf tx`, `kerf observe`).
 
 A document says the same of a media it makes: a `render` step into a file named
-`.kpb2` packs the sequence's frames as `pack` does, and `policy=` (with
+`.kpb2` (in braces, or `{out}` where the media's own `path=` ends `.kpb2`) packs the sequence's frames as `pack` does, and `policy=` (with
 `preserve=`, the least precision a model is held to what is observed from) says
 what each packet asks of a render model. A later `generate` step can hand the
 file on (`guide={packets.kpb2}`):
@@ -269,6 +274,22 @@ media take path="shots/take.mp4" rate=24 dur=48f video=1920x1080
 
 The steps do not stream through a Posterior v2 provider themselves; that is
 `kerf posterior stream` and `produce` `kpb2.live`.
+
+What a render model answered is footage as it is, with nothing converted or
+baked: a media whose file is such a `.kpb2` (`made.kpb2` above) plays its
+`hdr_linear_rgb`, frame by frame, as the linear Rec.709 light it holds, light
+above white and below black included, so a pixel the model was held to is in
+the working picture bit for bit what it was sent. `confidence` is not
+transparency: the picture is opaque. The file's own manifest says its frames,
+size and rate, which an import or a `media replace` reads:
+
+```
+media m1 path="made.kpb2" rate=24 dur=48f video=960x540 bits=16 color=linear709
+```
+
+The file is checked against its SHA-256s when it is first read. A `.kpb2` of
+packets no model has answered has no picture: its clip draws nothing, and the
+media's problem says so.
 
 ### Reference server (`services/kerf-gen`)
 

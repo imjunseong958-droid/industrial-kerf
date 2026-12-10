@@ -316,6 +316,23 @@ class Container:
             return None
         return unpack(entry["dtype"], data)
 
+    def references(self):
+        """The paired references a file holds, in its order: each a dict, by tensor name
+        (`ref_rgb`, `ref_canonical_xyz`, `ref_mask`), of its `[1, H, W, C]` bytes. A reference
+        tensor of a file has one such slice a reference, not one a frame; a slice is the bytes a
+        frame's `stream_c.paired_refs` names by their SHA-256 and a session is sent as a slab."""
+        names = [row["name"] for row in CATALOG
+                 if row["stream"] == "reference" and self.data(row["name"]) is not None]
+        held = []
+        for which in range(self.entry(names[0])["shape"][0] if names else 0):
+            one = {}
+            for name in names:
+                entry = self.entry(name)
+                size = entry["length"] // max(entry["shape"][0], 1)
+                one[name] = self.data(name)[which * size:(which + 1) * size]
+            held.append(one)
+        return held
+
     def verify_hashes(self):
         for entry in self.entries:
             data = self.data(entry["name"])
@@ -419,7 +436,8 @@ def verify_cross_time_holdout(container):
     anchors, none of them `t`, every pixel of `t` with an observation took it from an anchor and
     never from `t`, and a pixel the exposure mask hides carries none: where a pixel of `t` has no
     observation its `direct_radiance`, `footage_rgb`, `footage_alpha`, `precision` and `anisotropy`
-    are each 0, and where it has one its `precision` is finite and above 0. A file whose
+    are each 0, and where it has one its `precision` is finite and above 0 and its `anisotropy`
+    finite. A file whose
     observations are of another version than `HOLDOUT_OBSERVATION_VERSION` is refused first.
     Gives back what it counted; raises `Kpb2Error` at the first pixel that is wrong."""
     manifest = container.manifest
@@ -513,12 +531,20 @@ def verify_cross_time_holdout(container):
                 )
             if hidden:
                 raise Kpb2Error(f"pixel ({column}, {row}) of target frame {t} is hidden and still carries an observation")
-            for name, _, values in carriers:
+            for name, channels, values in carriers:
                 if name == "precision" and not (math.isfinite(values[at]) and values[at] > 0):
                     raise Kpb2Error(
                         f"pixel ({column}, {row}) of target frame {t} is observed, and its `precision` "
                         f"is {values[at]}, not a finite number above 0"
                     )
+                if name == "anisotropy":
+                    for channel in range(channels):
+                        metric = values[at * channels + channel]
+                        if not math.isfinite(metric):
+                            raise Kpb2Error(
+                                f"pixel ({column}, {row}) of target frame {t} is observed, and its "
+                                f"`anisotropy` is {metric}, not a finite number"
+                            )
             report["observed"] += 1
         report["targets"] += 1
     return report
@@ -564,6 +590,9 @@ class Kpb2Dataset:
         container = self._files[which]
         frame = {"stream_c": container.manifest["stream_c"][t]}
         for entry in container.entries:
+            if SPEC.get(entry["name"], {}).get("stream") == "reference":
+                # One slice a reference, not one a frame: `Container.references` has them.
+                continue
             _, height, width, channels = entry["shape"]
             size = height * width * channels * DTYPES[entry["dtype"]]
             if numpy is not None:

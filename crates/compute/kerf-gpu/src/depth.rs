@@ -463,6 +463,7 @@ impl Kernels {
                 texture_entry(4),
                 buffer_entry(5, true),
                 storage_entry(6, wgpu::TextureFormat::R32Float),
+                texture_entry(7),
             ],
         });
         let by_depth = pipelines("kerf-by-depth", by_depth_source(), &by_depth_layout);
@@ -2808,8 +2809,19 @@ impl Frame<'_> {
 
     /// `layers` over `canvas`, at each pixel in the order of their depth there, the nearest last.
     /// When `hard`, a pixel along the crossing line belongs wholly to whichever covers more of it.
-    pub fn by_depth(&mut self, canvas: Picture, layers: Layers, hard: bool) -> Option<Picture> {
-        self.by_depth_into(canvas, layers, hard, None)
+    ///
+    /// `without` is the canvas as it would be with none of the layers that hide
+    /// ([`Layers::hide`]) ever laid: what is behind one of them and shows through it, where it
+    /// covers part of a pixel, is seen over that and not over the layer that hides it
+    /// (`by_depth.wgsl`). With none, what is behind one is drawn by as much less as it covers.
+    pub fn by_depth(
+        &mut self,
+        canvas: Picture,
+        layers: Layers,
+        hard: bool,
+        without: Option<&Picture>,
+    ) -> Option<Picture> {
+        self.by_depth_into(canvas, layers, hard, None, without)
     }
 
     /// [`Self::by_depth`], optionally writing each pixel's nearest contributing depth into
@@ -2820,6 +2832,7 @@ impl Frame<'_> {
         layers: Layers,
         hard: bool,
         depth_out: Option<&Depths>,
+        without: Option<&Picture>,
     ) -> Option<Picture> {
         let gpu = self.gpu;
         let kernels = gpu.depth_kernels()?;
@@ -2851,7 +2864,12 @@ impl Frame<'_> {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("kerf-uniforms"),
                 contents: &Uniforms {
-                    a: [u32::from(hard), u32::from(depth_out.is_some()), cols, 0],
+                    a: [
+                        u32::from(hard),
+                        u32::from(depth_out.is_some()),
+                        cols,
+                        u32::from(without.is_some()),
+                    ],
                     ..Uniforms::default()
                 }
                 .bytes(),
@@ -2890,6 +2908,13 @@ impl Frame<'_> {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(depth_target),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    // Not read where there is none: the canvas, for something to bind.
+                    resource: wgpu::BindingResource::TextureView(
+                        without.map_or(&canvas.view, |without| &without.view),
+                    ),
                 },
             ],
         });

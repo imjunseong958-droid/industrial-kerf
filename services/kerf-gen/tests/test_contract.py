@@ -387,6 +387,92 @@ class PackedByKerfTest(unittest.TestCase):
             file.write(changed)
         self.kerf("posterior", "inspect", "--verify", path, fails=True)
 
+    def test_a_file_with_paired_references_is_one_the_server_takes(self):
+        report, container, written = self.packed("refs.kpb2", "--frames", "0..6",
+                                                 "--ref", "2:orb", "--ref", "0:crate")
+        path = os.path.join(self.dir, "refs.kpb2")
+        frames, (width, height) = report["frames"], report["size"]
+        held = container.references()
+        said = container.manifest["extra"]["kerf"]["refs"]["held"]
+        self.assertEqual([(about["frame"], about["clip"]) for about in said], [(2, "orb"), (0, "crate")])
+        self.assertEqual(report["refs"], said)
+        named = container.manifest["stream_c"][0]["paired_refs"]
+        self.assertEqual(len(held), 2)
+        entities = {entity["clip"]: entity["inst_id"] for entity in container.manifest["extra"]["kerf"]["entities"]}
+        catalog = {row["name"]: row for row in CONTRACT_V2["catalog"]}
+        for reference, one, about in zip(named, held, said):
+            self.assertEqual(reference["size"], [width, height])
+            self.assertEqual(reference["entity_id"], entities[about["clip"]])
+            for key in ("ref_rgb", "ref_canonical_xyz", "ref_mask"):
+                row, entry = catalog[key], container.entry(key)
+                self.assertEqual((entry["dtype"], entry["shape"]), (row["dtype"], [2, height, width, row["channels"]]))
+                self.assertEqual(len(one[key]), kpb2.byte_length(row["dtype"], [1, height, width, row["channels"]]))
+                self.assertEqual(kpb2.sha256(one[key]), reference[key])
+            # Where its mask keeps a pixel, its place at rest is its frame's, byte for byte.
+            keeps = bytes(one["ref_mask"])
+            self.assertEqual(keeps.count(255), about["pixels"])
+            self.assertEqual(keeps.count(255) + keeps.count(0), width * height)
+            self.assertGreater(about["pixels"], 0)
+            rest = bytes(one["ref_canonical_xyz"])
+            start = about["frame"] * len(rest)
+            frame = bytes(container.data("canonical_xyz")[start:start + len(rest)])
+            for pixel, kept in enumerate(keeps):
+                if kept:
+                    self.assertEqual(rest[pixel * 12:pixel * 12 + 12], frame[pixel * 12:pixel * 12 + 12])
+            self.assertEqual(set(about["gauge"]), {"rest_box_m", "clip_height_m", "metres_per_frame_height"})
+        # Every frame names them, and every other tensor is still one slice a frame.
+        for stream_c in container.manifest["stream_c"]:
+            self.assertEqual(stream_c["paired_refs"], named)
+        for entry in container.entries:
+            if catalog[entry["name"]]["stream"] != "reference":
+                self.assertEqual(entry["shape"][0], frames, entry["name"])
+        # A session is opened with them once their slabs are sent, as Kerf sends them.
+        service = posterior_v2.Service(tempfile.mkdtemp())
+        chunk = posterior_v2.MODELS["kerf-reference"].CAPABILITIES["supported_chunk_frames"][0]
+        asked = {"model": "kerf-reference", "size": [width, height], "chunk_frames": chunk, "paired_refs": named}
+        with self.assertRaisesRegex(posterior_v2.Refused, "PUT /v2/slabs"):
+            service.open(asked)
+        for one in held:
+            for data in one.values():
+                with open(service.slab(kpb2.sha256(data)), "wb") as file:
+                    file.write(data)
+        self.assertEqual(service.close(service.open(asked)["session_id"])["frames"], 0)
+        # The file whole is one the server makes frames of, keeping its references.
+        made = kpb2.parse(service.posterior(written, None), "file")
+        made.verify_hashes()
+        self.assertEqual(made.manifest["frames"], frames)
+        self.assertEqual(made.entry("hdr_linear_rgb")["shape"], [frames, height, width, 3])
+        kept = [frame["extra"]["reference"]["long_term_entries"] for frame in made.manifest["extra"]["frames"]]
+        seen = {entity["inst_id"] for c in container.manifest["stream_c"][:1] for entity in c["entities"]}
+        self.assertEqual(kept[0], len(seen) + 2)
+        # A frame that names a reference the file does not hold is refused.
+        other = dict(container.manifest)
+        other["stream_c"] = [dict(c, paired_refs=[dict(named[0], ref_rgb="0" * 64)]) for c in other["stream_c"]]
+        rewritten = kpb2.encode("file", other, [
+            {"name": e["name"], "dtype": e["dtype"], "shape": e["shape"], "data": bytes(container.data(e["name"]))}
+            for e in container.entries
+        ])
+        with self.assertRaisesRegex(posterior_v2.Refused, "the file holds none"):
+            service.posterior(rewritten, None)
+        # A dataset's frame has its Stream C's references by name, and no slice of them.
+        dataset = kpb2.Kpb2Dataset([path], targets_only=False)
+        try:
+            last = dataset[frames - 1]
+            self.assertEqual(last["stream_c"]["paired_refs"], named)
+            self.assertNotIn("ref_rgb", last)
+            self.assertIn("canonical_xyz", last)
+        finally:
+            dataset.close()
+        inspected = self.kerf("posterior", "inspect", "--verify", path)
+        self.assertEqual([(found["clip"], found["held"], found["frames_naming"]) for found in inspected["paired_refs"]],
+                         [("orb", True, frames), ("crate", True, frames)])
+        self.assertEqual([found["gauge"] for found in inspected["paired_refs"]], [about["gauge"] for about in said])
+        # Nor is a reference of what is no mesh, or of no frame, packed.
+        for wrong in ("0:cam1", "9:orb", "orb"):
+            self.kerf("posterior", "pack", self.document, "--cpu", "--ref", wrong, "-o",
+                      os.path.join(self.dir, "wrong.kpb2"), fails=True)
+            self.assertFalse(os.path.exists(os.path.join(self.dir, "wrong.kpb2")))
+
     def test_a_held_out_frame_is_judged_here_as_kerf_judged_it(self):
         report, container, _ = self.packed("held.kpb2", "--holdout", "anchors=near2,seed=7,exposure=0.75,patch=8")
         here = kpb2.verify_cross_time_holdout(container)

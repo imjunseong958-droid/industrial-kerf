@@ -960,6 +960,80 @@ fn a_document_is_streamed_live_through_a_render_model() {
     let inspected: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
     assert_eq!(inspected["frames"], 12);
     assert_eq!(inspected["hashes"], "verified");
+
+    // What the model made is footage: a media of the file plays its frames, each the one
+    // the model answered in that place, with nothing to say against the file.
+    let cut = directory.join("cut.kerf");
+    let text = concat!(
+        "kerf 1\nproject name=\"t\"\n",
+        "media m path=\"made.kpb2\" rate=24 dur=12f video=320x180 bits=16 color=linear709\n",
+        "sequence s1 rate=24 size=320x180 audio=48000\n",
+        "  track V1 video\n    clip c1 media=m src=0f at=0f dur=12f\n",
+    );
+    std::fs::write(&cut, text).unwrap();
+    let drawn = |at: &str| {
+        let picture = directory.join(format!("{at}.png"));
+        let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+            .env("KERF_GPU", "0")
+            .args(["frame", cut.to_str().unwrap(), "--at", at, "--out"])
+            .arg(&picture)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("kerf runs");
+        assert!(output.status.success(), "{output:?}");
+        let said: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(said["problems"], serde_json::json!([]), "{said}");
+        std::fs::read(picture).unwrap()
+    };
+    // Frames 2 and 3 are one shot, which nothing moves in; frame 4 is the camera after it.
+    assert!(drawn("2f") == drawn("3f"), "one shot's frames differ");
+    assert!(drawn("3f") != drawn("4f"), "the cut does not show");
+}
+
+/// A media whose own file is named `.kpb2` is made by a `render` step into `{out}` as
+/// Posterior v2 packets, and the take, which is no picture to probe, is taken as its file.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a test runs the program it checks, and waits on it"
+)]
+fn a_media_kept_as_packets_is_made_into_its_own_file() {
+    let Some(kerfd) = kerfd() else {
+        return;
+    };
+    let folder = tempfile::tempdir().unwrap();
+    let directory = folder.path();
+    std::fs::write(
+        directory.join("project.kerf"),
+        concat!(
+            "kerf 1\nproject name=\"t\"\n",
+            "media m1 path=\"shots/own.kpb2\" rate=24 dur=4f video=32x18\n",
+            "  render s1 {out} policy=complete\n",
+            "sequence s1 rate=24 size=32x18 audio=48000\n",
+            "  track V1 video\n    clip room gen=mesh@1 at=0f dur=4f role=shell\n",
+            "      set kind=room width=4 length=4 height=2.5 z=1.0\n",
+        ),
+    )
+    .unwrap();
+    let runtime = RuntimeClient::connect_or_spawn(directory, Some(&kerfd)).unwrap();
+    let _held = runtime.hold();
+    let (shown, said, ok) = kerf(directory, &kerfd, &["make", "m1", "--yes"]);
+    assert!(ok, "{shown}\n{said}");
+    assert!(shown.contains("as Posterior v2 packets"), "{shown}");
+    let document = runtime.get_state().unwrap().document;
+    assert!(
+        document.contains("media m1 path=\"shots/own.takes/001.kpb2\""),
+        "{document}"
+    );
+    let take = directory.join("shots/own.takes/001.kpb2");
+    let output = Command::new(env!("CARGO_BIN_EXE_kerf"))
+        .args(["posterior", "inspect", "--verify", take.to_str().unwrap()])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("kerf runs");
+    assert!(output.status.success(), "{output:?}");
+    let inspected: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(inspected["frames"], 4);
 }
 
 /// `kerf posterior pack` packs a document's frames with no key and no server, refuses frames
@@ -2645,7 +2719,9 @@ fn world_sheet() -> serde_json::Value {
         "camera": {
             "keys": 2,
             "delta_applied": true,
-            "t0": {"x": 0.056, "y": 0.0, "z": 0.0, "pan": 3.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
+            // Its lens's numbers, and where they put its eye in the places below: 0.05625 of a
+            // 16:9 frame's width across, and where a camera rests in front of the frame.
+            "t0": {"x": 0.056, "y": 0.0, "z": 0.0, "pan": 3.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0, "eye": [0.1, 0.0, -1.374]},
         },
         "lights": [
             {"id": "sh_light", "kind": "sh", "pos": [0.0, 0.0, 0.0], "color": "#ffffff", "intensity": 1.0, "shadow": 0.0, "sh_order": 2},

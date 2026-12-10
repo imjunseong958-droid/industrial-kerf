@@ -535,8 +535,28 @@ impl Building<'_> {
                     .unwrap_or_else(|| format!("made:{name}")),
                 Gives::Image,
             ),
-            Source::File(file) => (self.file(file), Gives::of_file(file)),
+            Source::File(file) => (self.file(file), self.kept(file)),
             Source::FileFrame { file, .. } => (self.file(file), Gives::Image),
+        }
+    }
+
+    /// What a file of the project holds: by its extension, and for Posterior v2 packets
+    /// (`.kpb2`) by the file itself, which is a picture in motion once a render model has
+    /// answered it and until then only what one is sent.
+    fn kept(&self, file: &str) -> Gives {
+        let answered = || {
+            let inside = within(self.folder, file, "file a step names").ok()?;
+            let mut read = std::fs::File::open(self.directory.join(inside)).ok()?;
+            let have = read.metadata().ok()?.len();
+            kerf_generate_api::kpb2::FileIndex::read(&mut read, have)
+                .ok()?
+                .footage()
+                .ok()
+        };
+        if kerf_model::making::names_packets(file) && answered().is_some() {
+            Gives::Video
+        } else {
+            Gives::of_file(file)
         }
     }
 
@@ -568,7 +588,7 @@ impl Building<'_> {
                 } else {
                     "not there".to_owned()
                 },
-                gives: Gives::of_file(file),
+                gives: building.kept(file),
                 line: None,
                 what,
             }
@@ -895,7 +915,12 @@ pub fn graph(
         model_not_set_up: None,
         notes: Vec::new(),
     };
-    let recipe = match Recipe::parse(&graph.text) {
+    let read = Recipe::parse(&graph.text).and_then(|recipe| {
+        kerf_model::making::check_out(&recipe.steps, &media.path)
+            .map_err(crate::EngineError::msg)?;
+        Ok(recipe)
+    });
+    let recipe = match read {
         Ok(recipe) => recipe,
         Err(error) => {
             graph.error = Some(error.to_string());
@@ -959,7 +984,7 @@ pub fn graph(
                         .map(|preserve| preserve.to_string()),
                     made: None,
                 };
-                let packets = kerf_model::making::names_packets(to);
+                let packets = kerf_model::making::packs_packets(to, &media.path);
                 if packets {
                     let policy = policy.unwrap_or_default();
                     at.push(match policy.preserve {

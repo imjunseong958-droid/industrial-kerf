@@ -6,7 +6,7 @@
 //! boxes/cylinders/capsules and suffer from rim flow bleed), we rasterize frame `k - 1` into a
 //! software triangle+depth buffer and extract strictly interior visible material points
 //! $\xi = (t_i, b_0, b_1, b_2)$ on a stride-2 pixel grid with perspective-correct barycentric
-//! weights. Each anchor carries its exact observed dense optical flow (3-level pyramidal
+//! weights. Each anchor carries its exact observed dense optical flow (pyramidal
 //! Charbonnier-IRLS variational Horn-Schunck with Sherman-Morrison updates + forward-backward
 //! occlusion consistency × texture confidence) and locally normalized photometric value, and
 //! backpropagates residuals through `d(pi(X_xi)) / d(theta)` to the triangle's 3 vertices.
@@ -394,8 +394,46 @@ fn blur_3x3(src: &[f32], w: usize, h: usize) -> Vec<f32> {
     out
 }
 
-fn downsample_2x(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
-    let smoothed = blur_3x3(src, w, h);
+/// The pyramid a dense flow is solved down: how an image is blurred before it is halved, how
+/// many levels there are at most, and the shortest side a level may have and still be halved.
+///
+/// The linearised data term holds for about a pixel of motion, so a motion of `d` pixels needs
+/// `1 + log2(d)` levels to be about a pixel at the coarsest (Brox et al., ECCV 2004). A level
+/// halved after one `[1 2 1]` pass keeps texture between a quarter and half its sampling rate
+/// strong enough to alias, and then shows the solver a pattern that moves another way than the
+/// image does: about a pixel of blur per octave is what Sun, Roth and Black (CVPR 2010) use.
+/// That blur also runs a small thing's motion into what is behind it, so which pyramid is right
+/// is for the reader of the flow to say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowPyramid {
+    /// `[1 2 1]` passes each way before an image is halved: three are a sigma of about 1.2 px.
+    pub blurs: usize,
+    pub levels: usize,
+    pub least_side: usize,
+}
+
+impl FlowPyramid {
+    /// For motion of a few pixels with its fine structure kept, as a surface's own flow inside
+    /// its outline is read ([`InteriorMotionPair`]): a 160x120 frame gets three levels, to 40x30.
+    pub const STOCK: Self = Self {
+        blurs: 1,
+        levels: 3,
+        least_side: 20,
+    };
+    /// For the motion of a whole frame, up to about a tenth of its width, where what is read of
+    /// the flow is a few numbers fitted to all of it: a 160x120 frame gets five levels, to 10x7.
+    pub const WIDE: Self = Self {
+        blurs: 3,
+        levels: 6,
+        least_side: 8,
+    };
+}
+
+fn downsample_2x(src: &[f32], w: usize, h: usize, blurs: usize) -> (Vec<f32>, usize, usize) {
+    let mut smoothed = blur_3x3(src, w, h);
+    for _ in 1..blurs {
+        smoothed = blur_3x3(&smoothed, w, h);
+    }
     let nw = (w / 2).max(1);
     let nh = (h / 2).max(1);
     let mut out = vec![0.0f32; nw * nh];
@@ -434,19 +472,25 @@ fn sample_clamped_f32(img: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
     top + (bot - top) * fy
 }
 
-/// One-directional 3-level pyramidal Charbonnier-IRLS variational Horn-Schunck dense optical flow
+/// One-directional pyramidal Charbonnier-IRLS variational Horn-Schunck dense optical flow
 /// using exact closed-form Sherman-Morrison per-pixel updates.
-fn solve_flow_one_way(luma_a: &[f32], luma_b: &[f32], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
+fn solve_flow_one_way(
+    luma_a: &[f32],
+    luma_b: &[f32],
+    w: usize,
+    h: usize,
+    pyramid: FlowPyramid,
+) -> (Vec<f32>, Vec<f32>) {
     let mut pyr_a = vec![(blur_3x3(luma_a, w, h), w, h)];
     let mut pyr_b = vec![(blur_3x3(luma_b, w, h), w, h)];
-    for _ in 1..3 {
+    for _ in 1..pyramid.levels {
         let (ref pa, pw, ph) = pyr_a[pyr_a.len() - 1];
         let (ref pb, _, _) = pyr_b[pyr_b.len() - 1];
-        if pw < 20 || ph < 20 {
+        if pw < pyramid.least_side || ph < pyramid.least_side {
             break;
         }
-        pyr_a.push(downsample_2x(pa, pw, ph));
-        pyr_b.push(downsample_2x(pb, pw, ph));
+        pyr_a.push(downsample_2x(pa, pw, ph, pyramid.blurs));
+        pyr_b.push(downsample_2x(pb, pw, ph, pyramid.blurs));
     }
 
     let n_lvl = pyr_a.len();
@@ -588,15 +632,27 @@ fn solve_flow_one_way(luma_a: &[f32], luma_b: &[f32], w: usize, h: usize) -> (Ve
 }
 
 /// Compute bidirectional dense pyramidal optical flow and epistemic confidence
-/// (`forward-backward occlusion consistency × texture gradient energy`).
+/// (`forward-backward occlusion consistency × texture gradient energy`), down the pyramid a
+/// surface's own flow is read through ([`FlowPyramid::STOCK`]).
 pub fn compute_dense_flow_pyr(
     luma_a: &[f32],
     luma_b: &[f32],
     w: usize,
     h: usize,
 ) -> DenseFlowField {
-    let (uf, vf) = solve_flow_one_way(luma_a, luma_b, w, h);
-    let (ub, vb) = solve_flow_one_way(luma_b, luma_a, w, h);
+    compute_dense_flow_with(luma_a, luma_b, w, h, FlowPyramid::STOCK)
+}
+
+/// [`compute_dense_flow_pyr`] down the `pyramid` its reader asks for.
+pub fn compute_dense_flow_with(
+    luma_a: &[f32],
+    luma_b: &[f32],
+    w: usize,
+    h: usize,
+    pyramid: FlowPyramid,
+) -> DenseFlowField {
+    let (uf, vf) = solve_flow_one_way(luma_a, luma_b, w, h, pyramid);
+    let (ub, vb) = solve_flow_one_way(luma_b, luma_a, w, h, pyramid);
     let smooth_a = blur_3x3(luma_a, w, h);
 
     let mut conf = vec![0.0f32; w * h];
@@ -884,5 +940,80 @@ mod tests {
             conf: vec![1.0; 4],
         };
         assert!(poisoned_flow.sample(0.5, 0.5).is_none());
+    }
+
+    fn hash01(x: i64, y: i64, s: u64) -> f32 {
+        let mut h = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ s;
+        h ^= h >> 29;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 32;
+        (h & 0xFF_FFFF) as f32 / 16_777_215.0
+    }
+
+    fn value_noise(x: f32, y: f32, cell: f32, s: u64) -> f32 {
+        let (gx, gy) = (x / cell, y / cell);
+        let (x0, y0) = (gx.floor(), gy.floor());
+        let (fx, fy) = (gx - x0, gy - y0);
+        let (sx, sy) = (fx * fx * (3.0 - 2.0 * fx), fy * fy * (3.0 - 2.0 * fy));
+        let (i, j) = (x0 as i64, y0 as i64);
+        let top = hash01(i, j, s) + (hash01(i + 1, j, s) - hash01(i, j, s)) * sx;
+        let bot = hash01(i, j + 1, s) + (hash01(i + 1, j + 1, s) - hash01(i, j + 1, s)) * sx;
+        top + (bot - top) * sy
+    }
+
+    fn texture(kind: usize, x: f32, y: f32) -> f32 {
+        match kind {
+            0 => value_noise(x, y, 6.0, 2),
+            1 => value_noise(x, y, 3.0, 3),
+            2 => {
+                0.5 * value_noise(x, y, 24.0, 4)
+                    + 0.3 * value_noise(x, y, 6.0, 5)
+                    + 0.2 * value_noise(x, y, 2.0, 6)
+            }
+            _ => value_noise(x, y, 1.0, 7),
+        }
+    }
+
+    /// Down the wide pyramid a translation of up to about 9% of the frame's width is recovered
+    /// to within a pixel, and passes the confidence gate `camera_track` reads the flow through,
+    /// on three fifths of the interior or more: whatever the texture's scale, from white noise
+    /// to a few pixels a blob to a mix of scales.
+    #[test]
+    fn a_translation_of_up_to_a_tenth_of_the_frame_is_recovered_within_a_pixel() {
+        let (w, h) = (160usize, 120usize);
+        let margin = 16usize;
+        for kind in 0..4 {
+            for (dx, dy) in [(1.5f32, 1.0f32), (7.0, 4.0), (-9.0, 5.0), (14.0, -8.0)] {
+                let image = |dx: f32, dy: f32| -> Vec<f32> {
+                    (0..w * h)
+                        .map(|i| texture(kind, (i % w) as f32 - dx, (i / w) as f32 - dy))
+                        .collect()
+                };
+                let flow = compute_dense_flow_with(
+                    &image(0.0, 0.0),
+                    &image(dx, dy),
+                    w,
+                    h,
+                    FlowPyramid::WIDE,
+                );
+                let mut found = 0usize;
+                let mut total = 0usize;
+                for y in margin..h - margin {
+                    for x in margin..w - margin {
+                        let i = y * w + x;
+                        total += 1;
+                        if flow.conf[i] >= 0.12 && (flow.u[i] - dx).hypot(flow.v[i] - dy) < 1.0 {
+                            found += 1;
+                        }
+                    }
+                }
+                assert!(
+                    found * 5 >= total * 3,
+                    "texture {kind}, shift ({dx}, {dy}): {found} of {total} interior pixels within a pixel and confident"
+                );
+            }
+        }
     }
 }

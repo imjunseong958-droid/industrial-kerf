@@ -493,21 +493,35 @@ impl Runtime {
             RuntimeError::new(ErrorCode::UnknownMedia, format!("no media `{media}`"))
         })?;
         let MediaFile { file, stored } = media_file(self.directory(), path)?;
+        let packets = kerf_model::making::names_packets(&stored);
         let mesh = is_mesh_file(&file);
         let file = file.to_string_lossy().into_owned();
-        let mut replacement = if mesh {
+        // Posterior v2 packets (`.kpb2`) a render model answered are footage, which their
+        // own manifest says the frames, size and rate of. Those a model is still to read
+        // hold no picture, and are not probed.
+        let answered = if packets {
+            kerf_engine::media::probe::info(&file).ok()
+        } else {
+            None
+        };
+        let unprobed = mesh || (packets && answered.is_none());
+        let mut replacement = if unprobed {
             // A mesh, a set a model made, is no picture to probe: a gen=mesh clip
-            // draws it. The media keeps what its line says and takes the new file.
+            // draws it. Nor are packets a render model reads. The media keeps what its
+            // line says and takes the new file.
             let mut same = existing.clone();
             same.path.clone_from(&stored);
             same
         } else {
-            let probe = kerf_engine::media::probe::info(&file).map_err(|error| {
-                RuntimeError::new(
-                    ErrorCode::MediaUnreadable,
-                    format!("{path} cannot be read as media: {error}"),
-                )
-            })?;
+            let probe = match answered {
+                Some(probe) => probe,
+                None => kerf_engine::media::probe::info(&file).map_err(|error| {
+                    RuntimeError::new(
+                        ErrorCode::MediaUnreadable,
+                        format!("{path} cannot be read as media: {error}"),
+                    )
+                })?,
+            };
             // A file without picture keeps the timecode rate the media had.
             kernel::media_from_probe(existing.id.clone(), &stored, &probe, existing.rate)?
         };
@@ -533,7 +547,7 @@ impl Runtime {
                 proposals,
             },
         )?;
-        if !mesh {
+        if !unprobed {
             kernel::prepare_media(file, self.directory().to_path_buf());
         }
         Ok(snapshot)

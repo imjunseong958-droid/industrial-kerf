@@ -8,6 +8,7 @@ mod disk;
 mod domains;
 mod draw;
 pub(crate) use kerf_decode::footage;
+pub(crate) use kerf_decode::packets;
 mod frames;
 mod worldsheet;
 pub(crate) use kerf_decode::sound;
@@ -264,6 +265,16 @@ pub struct MeshAovs {
 
 pub use kerf_raster::zbuf::{SurfaceAovs, SurfacePixel};
 
+/// A mesh at rest ([`Compositor::mesh_rest`]), in frame heights.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshRest {
+    /// The least and the greatest its corners are along each axis.
+    pub low: [f64; 3],
+    pub high: [f64; 3],
+    /// The clip's `height` at its first frame.
+    pub height: f64,
+}
+
 /// A picture of a moment as light, before any display is fitted to it
 /// ([`Compositor::scene_radiance`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -478,6 +489,15 @@ impl Compositor {
     /// corners then are not the ones it has has none.
     pub fn mesh_aovs(&self, at: Time, scale: f64) -> MeshAovs {
         self.drawing.mesh_aovs(at, scale)
+    }
+
+    /// The box the mesh of the program's `gen=mesh` clip `clip` fills at rest, in the space
+    /// [`Self::mesh_aovs`] says a place at rest in, and the `height` the clip has at its first
+    /// frame, which sizes it: what tells one clip's places at rest from those of another, or of
+    /// the same clip sized otherwise. None for a clip that is no mesh of the sequence, and for
+    /// a mesh with no corner.
+    pub fn mesh_rest(&self, clip: &str) -> Option<MeshRest> {
+        self.drawing.mesh_rest(clip)
     }
 
     /// Where the program's clip `clip` has its media's picture on the frame at sequence time

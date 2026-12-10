@@ -90,7 +90,7 @@ pub(crate) fn start(
             preview: true,
             proposal: proposal_id,
             range,
-            sequence: shared.active_sequence(),
+            sequence: None,
         },
         turn,
         client,

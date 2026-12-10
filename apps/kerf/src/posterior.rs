@@ -7,7 +7,8 @@ use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use kerf_engine::compose::Accel;
 use kerf_engine::render::kpb2::{
-    pack, parse_frames, parse_holdout, parse_policy, HoldoutOptions, PackOptions, PacketOptions,
+    pack, parse_frames, parse_holdout, parse_policy, parse_ref, HoldoutOptions, PackOptions,
+    PacketOptions, RefAsk,
 };
 use kerf_generate::api::kpb2::{self, Container, Kind, Kpb2Manifest, TensorView};
 use kerf_generate::api::posterior::{tensor_spec, PosteriorPolicy};
@@ -81,6 +82,12 @@ pub enum PosteriorAction {
         /// its surface (the file's manifest says each exactly).
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         holdout: Option<String>,
+        /// A paired reference every frame names, `<frame>:<clip>`: that frame of the sequence
+        /// as the `gen=mesh` clip shows in it, its light with where each of the clip's pixels
+        /// is on the mesh at rest. May be given more than once. The file holds each as
+        /// `ref_rgb`, `ref_canonical_xyz` and `ref_mask`, and says the gauge of its places.
+        #[arg(long = "ref", value_name = "FRAME:CLIP")]
+        refs: Vec<String>,
         /// How many metres a frame height is: the catalog's lengths are metres, and a
         /// document's world is in frame heights. What the sequence says (`metres=` on its
         /// line) when absent, and 1 where it says nothing.
@@ -124,6 +131,11 @@ pub enum PosteriorAction {
         /// What every frame asks of the model: a mode, or a whole policy as JSON.
         #[arg(long)]
         policy: Option<String>,
+        /// A paired reference the session keeps and every frame names, `<frame>:<clip>`, as
+        /// `pack --ref` takes it: sent as slabs before the session opens. May be given more
+        /// than once.
+        #[arg(long = "ref", value_name = "FRAME:CLIP")]
+        refs: Vec<String>,
         /// How many metres a frame height is; what the sequence says (`metres=` on its line)
         /// when absent, and 1 where it says nothing.
         #[arg(long)]
@@ -135,8 +147,9 @@ pub enum PosteriorAction {
         #[arg(short = 'o', long = "out")]
         out: PathBuf,
     },
-    /// Read a `.kpb2` file: its frames, its tensors, each checked against its SHA-256, and,
-    /// where it is training data, that no target frame is its own observation.
+    /// Read a `.kpb2` file: its frames, its tensors, each checked against its SHA-256, the
+    /// paired references its frames name, each found among those it holds, and, where it is
+    /// training data, that no target frame is its own observation.
     Inspect {
         /// The `.kpb2` file.
         file: PathBuf,
@@ -231,6 +244,13 @@ fn policy(said: &str) -> Result<PosteriorPolicy> {
     parse_policy(said, "--policy").map_err(anyhow::Error::msg)
 }
 
+/// Each `--ref`, as [`parse_ref`] reads it.
+fn refs(said: &[String]) -> Result<Vec<RefAsk>> {
+    said.iter()
+        .map(|said| parse_ref(said, "--ref").map_err(anyhow::Error::msg))
+        .collect()
+}
+
 /// `--holdout`, as [`parse_holdout`] reads it.
 fn holdout(said: &str) -> Result<HoldoutOptions> {
     parse_holdout(said, "--holdout").map_err(anyhow::Error::msg)
@@ -296,6 +316,77 @@ fn consistency(read: &Container<'_>, manifest: &Kpb2Manifest) -> Result<Value> {
         "held_out_frames_not_checked": held_out.len(),
         "observed_pixels_kept": observed,
     }))
+}
+
+/// The paired references the frames of a file name, each once, in the order first named: its
+/// entity and size, how many frames name it, whether the file holds its tensors (a slice of
+/// `ref_rgb`, `ref_canonical_xyz` and `ref_mask` whose SHA-256 is the one named), and what the
+/// file's manifest says of it, its gauge with it. Refused where the file holds reference
+/// tensors and a frame names one that is none of their slices.
+fn paired_refs(read: &Container<'_>, manifest: &Kpb2Manifest) -> Result<Vec<Value>> {
+    // Each slice `[1, H, W, C]` of a reference tensor, by its SHA-256.
+    let slices = |name: &str| -> Option<Vec<kerf_generate::api::Sha256>> {
+        let view = read.tensor(name)?;
+        let bytes = view.data?;
+        let count = view.entry.shape[0].max(1) as usize;
+        // A tensor with a side of nothing holds no slice, and none can be asked of it.
+        let each = (bytes.len() / count).max(1);
+        Some(bytes.chunks(each).map(kpb2::sha256).collect())
+    };
+    let held = [
+        slices("ref_rgb"),
+        slices("ref_canonical_xyz"),
+        slices("ref_mask"),
+    ];
+    let said = manifest.extra.get("kerf").and_then(|kerf| kerf.get("refs"));
+    let mut named: Vec<(&kerf_generate::api::posterior::PairedRef, u32)> = Vec::new();
+    for reference in manifest.stream_c.iter().flat_map(|c| &c.paired_refs) {
+        match named.iter_mut().find(|(known, _)| *known == reference) {
+            Some((_, frames)) => *frames += 1,
+            None => named.push((reference, 1)),
+        }
+    }
+    named
+        .into_iter()
+        .map(|(reference, frames)| {
+            let wanted = [
+                Some(&reference.ref_rgb),
+                Some(&reference.ref_canonical_xyz),
+                reference.ref_mask.as_ref(),
+            ];
+            let found = held
+                .iter()
+                .zip(wanted)
+                .all(|(slices, wanted)| match (slices, wanted) {
+                    (Some(slices), Some(wanted)) => slices.contains(wanted),
+                    (_, None) => true,
+                    (None, Some(_)) => false,
+                });
+            if !found && held[0].is_some() {
+                bail!(
+                    "a frame names the reference {}, and none of the file's is it",
+                    reference.ref_rgb
+                );
+            }
+            let about = said
+                .and_then(|said| said["held"].as_array())
+                .and_then(|held| {
+                    held.iter()
+                        .find(|about| about["ref_rgb"] == json!(reference.ref_rgb))
+                });
+            Ok(json!({
+                "entity_id": reference.entity_id,
+                "size": reference.size,
+                "ref_rgb": reference.ref_rgb,
+                "frames_naming": frames,
+                "held": found,
+                "frame": about.map(|about| &about["frame"]),
+                "clip": about.map(|about| &about["clip"]),
+                "pixels": about.map(|about| &about["pixels"]),
+                "gauge": about.map(|about| &about["gauge"]),
+            }))
+        })
+        .collect()
 }
 
 /// `kerf posterior stream`: the frames `said_frames` of the document `project`, streamed
@@ -402,6 +493,7 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
             scale,
             policy: said_policy,
             holdout: said_holdout,
+            refs: said_refs,
             metres_per_frame_height,
             cpu,
             out,
@@ -422,6 +514,7 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
                         .unwrap_or_default(),
                     metres_per_frame_height: *metres_per_frame_height,
                     accel: if *cpu { Accel::Never } else { Accel::Settled },
+                    refs: refs(said_refs)?,
                 },
                 frames: said_frames.as_deref().map(frames).transpose()?,
                 holdout: said_holdout.as_deref().map(holdout).transpose()?,
@@ -440,6 +533,7 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
             model,
             scale,
             policy: said_policy,
+            refs: said_refs,
             metres_per_frame_height,
             cpu,
             out,
@@ -455,6 +549,7 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
                     .unwrap_or_default(),
                 metres_per_frame_height: *metres_per_frame_height,
                 accel: if *cpu { Accel::Never } else { Accel::Settled },
+                refs: refs(said_refs)?,
             },
             said_frames.as_deref(),
             provider.as_deref(),
@@ -489,6 +584,8 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
                 })?),
                 false => None,
             };
+            let refs = paired_refs(&read, &manifest)
+                .with_context(|| format!("{} does not hold its references", file.display()))?;
             let tensors: Vec<serde_json::Value> = read
                 .entries
                 .iter()
@@ -509,6 +606,7 @@ pub fn run(action: &PosteriorAction) -> Result<()> {
                     "bytes": bytes.len(),
                     "tensors": tensors,
                     "hashes": "verified",
+                    "paired_refs": refs,
                     "cross_time_holdout": holdout,
                     "posterior_consistency": consistency,
                 }))?

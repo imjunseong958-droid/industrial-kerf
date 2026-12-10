@@ -187,8 +187,6 @@ struct Shared {
     directory: PathBuf,
     /// The project as edited, its media paths resolved.
     model: Mutex<Option<Project>>,
-    /// The sequence selected in the editor (`None` means the project's first sequence).
-    selected_sequence: Mutex<Option<String>>,
     /// Kerf's agent: whether a turn runs, and what stops it.
     agent: agent::Turns,
     /// What the viewer plays, shows and was asked to seek to.
@@ -215,13 +213,6 @@ struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn active_sequence(&self) -> Option<String> {
-        self.selected_sequence
-            .lock()
-            .ok()
-            .and_then(|seq| seq.clone())
-    }
-
     pub(crate) fn catalog(&self) -> Arc<kerf_model::Catalog> {
         kerf_model::Catalog::builtin_arc()
     }
@@ -422,7 +413,6 @@ impl Bridge {
             revision: AtomicU64::new(0),
             directory: directory.clone(),
             model: Mutex::new(None),
-            selected_sequence: Mutex::new(None),
             agent: Default::default(),
             viewer: Default::default(),
             preview: Default::default(),

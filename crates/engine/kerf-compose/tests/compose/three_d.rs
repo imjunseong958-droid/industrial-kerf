@@ -2107,6 +2107,57 @@ fn the_passes_say_what_the_picture_shows_of_clips_in_depth_a_flat_layer_is_betwe
     }
 }
 
+/// A grey ground out of depth, over it a red square near the camera as `near` has it, then
+/// `between`, and over that a blue wall far off, half there: the square is before the wall
+/// all over, so what `between` parts is drawn in one piece when it is gone.
+fn held_out(near: &str, between: &str) -> String {
+    format!(
+        "  track V0 video\n    clip ground gen=solid@1 at=0f dur=24f\n      set color=#808080\n  track V1 video\n    clip near gen=solid@1 at=0f dur=24f\n      set color=#ff0000 scale=0.5 x=-0.1 three_d=true z=-0.2 {near}\n{between}  track V3 video\n    clip far gen=solid@1 at=0f dur=24f\n      set color=#0000ff three_d=true z=0.5 scale=0.8 opacity=0.7\n"
+    )
+}
+
+/// The most and the mean that the bytes of two frames differ by.
+fn apart(a: &Frame, b: &Frame) -> (u8, f64) {
+    let (mut most, mut sum) = (0u8, 0u64);
+    for (a, b) in a.rgba.iter().zip(&b.rgba) {
+        let off = a.abs_diff(*b);
+        most = most.max(off);
+        sum += u64::from(off);
+    }
+    (most, sum as f64 / a.rgba.len().max(1) as f64)
+}
+
+#[test]
+fn a_layer_that_changes_nothing_between_clips_in_depth_leaves_the_picture_as_it_was() {
+    let at = Rate::FPS_24.time_of(3);
+    // A flat layer that draws nothing, and an adjustment that adjusts nothing.
+    let nothing = "  track V2 video\n    clip flat gen=solid@1 at=0f dur=24f\n      set color=#00ff00 opacity=0\n";
+    let same = "  track V2 video\n    clip same gen=adjustment@1 at=0f dur=24f\n";
+    // The square whole, half there, and turned so that its edge, which covers part of each
+    // pixel it goes through, lies across the wall.
+    let squares = [
+        ("whole", ""),
+        ("half there", "opacity=0.5"),
+        ("turned", "rotation=17"),
+        ("turned and half there", "rotation=17 opacity=0.5"),
+    ];
+    for accel in BOTH {
+        for (name, near) in squares {
+            let frame = |between: &str| {
+                drawn(&held_out(near, between), Pass::Picture, accel).frame(at, 1.0)
+            };
+            let whole = frame("");
+            for (layer, between) in [("a flat layer", nothing), ("an adjustment", same)] {
+                let (most, mean) = apart(&whole, &frame(between));
+                assert!(
+                    most <= 1,
+                    "{accel:?}, {name}, parted by {layer}: off by {most} at most, {mean:.4} in the mean"
+                );
+            }
+        }
+    }
+}
+
 /// Numbers that look random and are the same each time.
 struct Numbers(u64);
 
@@ -2258,6 +2309,8 @@ fn cloth_lies_on_the_rigid_bodies_under_it_and_a_thrown_ball_pushes_it() {
     let scene = project_of(&format!("{floor}{}{sheet}", ball(0.0)));
     let draped = read(&scene, 48);
     assert_eq!(draped.obstacles, 2);
+    // Before its first tick the sheet says what is in its way all the same.
+    assert_eq!(read(&scene, 0).obstacles, 2);
     assert!(draped.touching > 0, "{draped:?}");
     assert!(
         draped.min[1] < 0.05 - 0.12 && draped.min[1] > -0.15,
@@ -2290,6 +2343,7 @@ fn cloth_lies_on_the_rigid_bodies_under_it_and_a_thrown_ball_pushes_it() {
          \x20\x20\x20\x20clip sheet gen=mesh@1 at=0f dur=48f\n\
          \x20\x20\x20\x20\x20\x20set kind=sheet width=0.6 height=0.5 color=#e05533 z=0.3 physics=cloth cloth_pin=top stretch=10 bending=0.002 world_gravity=0.5 linear_drag=0.4\n",
     );
+    assert_eq!(read(&thrown, 0).obstacles, 1);
     let hanging = read(&thrown, 6);
     let pushed = read(&thrown, 20);
     assert!(

@@ -370,6 +370,9 @@ class Service:
             raise Refused("the file has not one Stream C for each frame")
         state = model.new_state()
         width, height = size
+        # The references the file holds, each slice by its SHA-256: what a frame may name.
+        held = {kpb2.sha256(data): name
+                for reference in container.references() for name, data in reference.items()}
         rgb = []
         confidence = []
         said = []
@@ -378,10 +381,23 @@ class Service:
             mode = (stream_c.get("policy") or {}).get("mode", "forward")
             if mode not in model.CAPABILITIES["modes"]:
                 raise Refused(f"`{model.NAME}` does not do `{mode}`")
+            # A file with no reference of its own may name ones sent as slabs, so only a file
+            # that holds references is held to them, as `kerf posterior inspect` holds it.
+            for reference in (stream_c.get("paired_refs") or []) if held else []:
+                for key in ("ref_rgb", "ref_canonical_xyz", "ref_mask"):
+                    sha256 = reference.get(key)
+                    if sha256 is None and key == "ref_mask":
+                        continue
+                    if held.get(sha256) != key or reference.get("size") != size:
+                        raise Refused(f"frame {t} names the `{key}` {sha256}, and the file holds none: "
+                                      f"a file holds the references its frames name, each {width}×{height}")
             tensors = {}
             for entry in container.entries:
                 if entry["shape"][1:3] != [height, width]:
                     raise Refused(f"`{entry['name']}` is not of {width}×{height}")
+                if kpb2.SPEC.get(entry["name"], {}).get("stream") == "reference":
+                    # One slice a reference, not one a frame: named by the frame's Stream C.
+                    continue
                 one = dict(entry, shape=[1] + entry["shape"][1:])
                 size_one = kpb2.byte_length(entry["dtype"], one["shape"])
                 tensors[entry["name"]] = (one, container.data(entry["name"])[t * size_one:(t + 1) * size_one])

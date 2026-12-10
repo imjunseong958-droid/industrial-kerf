@@ -599,10 +599,15 @@ pub(crate) struct Read {
     pub recipe: Recipe,
 }
 
-/// Read the steps that make media `id` of `project`.
+/// Read the steps that make media `id` of `project`. What the step that draws the media's
+/// own file says is held to what that file is ([`kerf_model::making::check_out`]).
 pub(crate) fn read(project: &kerf_model::Project, directory: &Path, id: &str) -> Result<Read> {
     let text = written(project, id)?;
-    let recipe = Recipe::parse(&text)?.told(directory)?;
+    let recipe = Recipe::parse(&text)?;
+    if let Some(media) = project.media(id) {
+        kerf_model::making::check_out(&recipe.steps, &media.path).map_err(EngineError::msg)?;
+    }
+    let recipe = recipe.told(directory)?;
     Ok(Read { text, recipe })
 }
 
@@ -739,7 +744,8 @@ pub fn plan_rolled(
                 seconds,
                 policy,
             } => {
-                let packets = kerf_model::making::names_packets(to);
+                let file = place.file_for(take, to);
+                let packets = kerf_model::making::names_packets(to) || is_kpb2_path(&file);
                 let what = match (pass, matte) {
                     (_, Some(clip)) => format!("the matte of `{clip}` in "),
                     (Pass::Picture, None) => String::new(),
@@ -770,7 +776,6 @@ pub fn plan_rolled(
                 } else {
                     format!(" at {}", at.join(", "))
                 };
-                let file = place.file_for(take, to);
                 if packets {
                     let policy = policy.unwrap_or_default();
                     format!(
@@ -1303,7 +1308,7 @@ impl Making<'_> {
                 } => {
                     let catalog = kerf_model::Catalog::builtin_arc();
                     let target_path = self.file_for(to);
-                    if kerf_model::making::names_packets(to) {
+                    if kerf_model::making::names_packets(to) || is_kpb2_path(&target_path) {
                         if self.cancellation.is_cancelled() {
                             return Err(EngineError::Cancelled);
                         }
@@ -1413,7 +1418,10 @@ impl Making<'_> {
                                     unreachable!("only render steps are drawn together");
                                 };
                                 let path = self.file_for(to);
-                                if is_kpb_path(&path) || kerf_model::making::names_packets(to) {
+                                if is_kpb_path(&path)
+                                    || is_kpb2_path(&path)
+                                    || kerf_model::making::names_packets(to)
+                                {
                                     return None;
                                 }
                                 drawn[*at] = true;
@@ -1681,6 +1689,14 @@ fn is_kpb_path(file: &Path) -> bool {
     file.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("kpb"))
+}
+
+/// Whether `file` is named as Posterior v2 packets (`.kpb2`, case-insensitive): what the
+/// media's own file is where its path is, whatever `{out}` says in braces.
+fn is_kpb2_path(file: &Path) -> bool {
+    file.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("kpb2"))
 }
 
 /// Whether `file` is named as a picture in motion is.
@@ -2135,5 +2151,105 @@ mod kpb_tests {
                 .contains("is not sequence `s1`'s 320x192 at one scale from 1/16 to 1"),
             "{refused}"
         );
+
+        // The media's own file named `.kpb2` is packets too, whatever `{out}` says in
+        // braces: the same step into it packs the bytes the step into `{packets.kpb2}` did.
+        let own = |path: &str, more: &str| {
+            let generate = "  generate model=stub prompt=\"test\" guide={packets.kpb2}\n";
+            doc("160x96")
+                .replace("shots/packets.bin", path)
+                .replace("{packets.kpb2} policy=complete", "{out} policy=complete")
+                .replace(" seconds=0.25\n", &format!(" seconds=0.25{more}\n"))
+                .replace(generate, "")
+        };
+        let planned = |text: &str| {
+            let project = kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+                .map_err(|refused| refused[0].message.clone())?
+                .project;
+            let p = plan(&project, directory, "m1", &generator).map_err(|e| e.to_string())?;
+            Ok::<_, String>((project, p))
+        };
+        let (project, p) = planned(&own("shots/own.KPB2", "")).expect("plan succeeds");
+        assert!(
+            p.steps[0].contains("as Posterior v2 packets that ask a render model to complete"),
+            "{:?}",
+            p.steps
+        );
+        let own_made =
+            make(&project, directory, &p, &generator, &token, |_| {}).expect("make succeeds");
+        let own_bytes = std::fs::read(directory.join(&own_made.stored)).expect("read the packets");
+        assert!(
+            own_bytes == bytes,
+            "`{{out}}` packs what `{{packets.kpb2}}` does"
+        );
+        // And each is still held to what its file is.
+        for (path, more, why) in [
+            ("shots/own.mp4", "", "which is not packets"),
+            (
+                "shots/own.kpb2",
+                " pass=depth",
+                "`pass=` is not of Posterior v2 packets",
+            ),
+            (
+                "shots/own.kpb2",
+                " rate=16",
+                "`rate=` is not of Posterior v2 packets",
+            ),
+        ] {
+            let refused = planned(&own(path, more)).map(|_| ()).expect_err(why);
+            assert!(refused.contains(why), "{refused}");
+        }
+    }
+
+    /// A `.kpb2` file a step reads is a picture in motion once a render model has answered
+    /// it, and until then a file of what a model is sent.
+    #[test]
+    fn a_kpb2_file_a_step_reads_is_a_picture_once_a_model_answered_it() {
+        use kerf_generate_api::kpb2::{encode, Data, Kind, TensorOut};
+        use kerf_generate_api::posterior::{Continuity, Dtype};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let directory = dir.path();
+        for (name, tensor) in [
+            ("made.kpb2", "hdr_linear_rgb"),
+            ("sent.kpb2", "direct_radiance"),
+        ] {
+            let said = serde_json::json!({
+                "frames": 1,
+                "size": [2, 1],
+                "stream_c": [{"clock": {"dt_flicks": 29_400_000}}],
+            });
+            let serde_json::Value::Object(said) = said else {
+                panic!("an object");
+            };
+            let tensors = [TensorOut {
+                name: tensor,
+                dtype: Dtype::F16,
+                shape: [1, 1, 2, 3],
+                data: Data::Inline(&[0; 12]),
+            }];
+            let file = encode(Kind::File, 0, Continuity::Continuous, said, &tensors, true);
+            std::fs::write(directory.join(name), file.expect("a file")).expect("written");
+        }
+        let text = concat!(
+            "kerf 1\nproject name=\"t\"\n",
+            "media m1 path=\"shots/take.mp4\" rate=16 dur=8f video=160x96\n",
+            "  generate model=stub prompt=\"test\" guide=made.kpb2 ref=sent.kpb2\n",
+            "sequence s1 rate=16 size=320x192 audio=48000\n",
+        );
+        let project = kerf_lang::parse_document(text, kerf_model::Catalog::builtin())
+            .expect("a document")
+            .project;
+        let drawn = graph(&project, directory, "m1", &CopyGuideGenerator::new()).expect("a graph");
+        assert_eq!(drawn.error, None);
+        for (file, gives) in [
+            ("file:made.kpb2", graph::Gives::Video),
+            ("file:sent.kpb2", graph::Gives::File),
+        ] {
+            let node = drawn.nodes.iter().find(|node| node.id == file);
+            assert_eq!(node.map(|node| node.gives), Some(gives), "{file}");
+            let edge = drawn.edges.iter().find(|edge| edge.from == file);
+            assert_eq!(edge.map(|edge| edge.gives), Some(gives), "{file}");
+        }
     }
 }

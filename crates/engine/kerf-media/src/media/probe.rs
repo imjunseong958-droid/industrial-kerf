@@ -319,6 +319,35 @@ fn cache_key(src: &str) -> String {
     std::path::absolute(src).map_or_else(|_| src.to_owned(), |p| p.to_string_lossy().into_owned())
 }
 
+/// What a Posterior v2 file (`.kpb2`) a render model answered is as footage, by its own
+/// manifest and no decoder: as many frames as its `hdr_linear_rgb` holds, at their size, the
+/// time between its first two frames apart, 16-bit floats of linear Rec.709 light and no
+/// sound. Only its header and manifest are read. A file of what a model is sent, with no
+/// answer in it, is refused with that said.
+fn packets_info(src: &str) -> Result<ProbeInfo> {
+    use kerf_generate_api::kpb2::FileIndex;
+    let mut file = fs::File::open(src)?;
+    let have = file.metadata()?.len();
+    let footage = FileIndex::read(&mut file, have)
+        .map_err(|error| EngineError::msg(format!("{src}: {error}")))?
+        .footage()
+        .map_err(|error| EngineError::msg(format!("{src}: {error}")))?;
+    let per_second = kerf_model::time::FLICKS_PER_SECOND as f64;
+    let frame = footage.dt_flicks as f64 / per_second;
+    Ok(ProbeInfo {
+        duration: Some(f64::from(footage.frames) * frame),
+        width: Some(footage.size[0]),
+        height: Some(footage.size[1]),
+        fps: Some(1.0 / frame),
+        has_audio: Some(false),
+        alpha: Some(false),
+        bits: Some(16),
+        color: Some(kerf_model::ColorSpace::Linear709.id().to_owned()),
+        video_codec: Some("kpb2".to_owned()),
+        audio_codec: None,
+    })
+}
+
 pub fn info(src: &str) -> Result<ProbeInfo> {
     let identity = probe_identity(src);
     if let Some((len, modified)) = identity {
@@ -332,19 +361,23 @@ pub fn info(src: &str) -> Result<ProbeInfo> {
             return Ok(entry.info.clone());
         }
     }
-    let output = run(
-        resolve_ffprobe_bin(),
-        &[
-            "-v".into(),
-            "quiet".into(),
-            "-print_format".into(),
-            "json".into(),
-            "-show_format".into(),
-            "-show_streams".into(),
-            src.into(),
-        ],
-    )?;
-    let info = parse_ffprobe_json(&output.stdout)?;
+    let info = if kerf_model::making::names_packets(src) {
+        packets_info(src)?
+    } else {
+        let output = run(
+            resolve_ffprobe_bin(),
+            &[
+                "-v".into(),
+                "quiet".into(),
+                "-print_format".into(),
+                "json".into(),
+                "-show_format".into(),
+                "-show_streams".into(),
+                src.into(),
+            ],
+        )?;
+        parse_ffprobe_json(&output.stdout)?
+    };
     if let Some((len, modified)) = identity.or_else(|| probe_identity(src)) {
         let mut cache = probe_cache()
             .lock()
@@ -1136,5 +1169,52 @@ mod tests {
         if draws_text() {
             assert!(plain != fs::read(bare).unwrap(), "no label was drawn");
         }
+    }
+
+    /// A `.kpb2` file a render model answered is footage by its own manifest: as many frames
+    /// as it holds at the rate their clocks say, of 16-bit linear Rec.709 light; and one of
+    /// what a model is sent, with no answer in it, is refused with that said.
+    #[test]
+    fn packets_a_render_model_answered_are_footage_by_their_manifest() {
+        use kerf_generate_api::kpb2::{encode, Data, Kind, TensorOut};
+        use kerf_generate_api::posterior::{Continuity, Dtype};
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, tensor: &str| {
+            // 24000/1001 frames a second.
+            let said = json!({
+                "frames": 5,
+                "size": [4, 2],
+                "stream_c": [{"clock": {"dt_flicks": 29_429_400}}],
+            });
+            let serde_json::Value::Object(said) = said else {
+                panic!("an object");
+            };
+            let tensors = [TensorOut {
+                name: tensor,
+                dtype: Dtype::F16,
+                shape: [5, 2, 4, 3],
+                data: Data::Inline(&[0; 5 * 2 * 4 * 6]),
+            }];
+            let file = encode(Kind::File, 0, Continuity::Continuous, said, &tensors, true);
+            let path = dir.path().join(name);
+            fs::write(&path, file.unwrap()).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let made = info(&write("made.kpb2", "hdr_linear_rgb")).unwrap();
+        assert_eq!((made.width, made.height), (Some(4), Some(2)));
+        assert_eq!((made.bits, made.has_audio), (Some(16), Some(false)));
+        assert_eq!(made.color.as_deref(), Some("linear709"));
+        let rate = kerf_model::Rate::from_fps(made.fps.unwrap()).unwrap();
+        assert_eq!(rate, kerf_model::Rate::FPS_23_976);
+        let length = kerf_model::Time::from_seconds(made.duration.unwrap()).unwrap();
+        assert_eq!(rate.frames_round(length), 5);
+
+        let refused = info(&write("sent.kpb2", "direct_radiance")).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("it holds what a render model is sent, not the frames one made"),
+            "{refused}"
+        );
     }
 }

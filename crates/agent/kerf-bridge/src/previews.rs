@@ -511,10 +511,8 @@ pub(crate) fn run(
         let replace = entry.params().is_some();
         let drawn = match plan {
             Plan::Generator => {
-                let active = shared.active_sequence();
                 let like = found
                     .map(|(sequence, _)| sequence)
-                    .or_else(|| active.as_deref().and_then(|id| project.sequence(id)))
                     .or(project.sequences.first());
                 compose_generator(&shared.drawers, &catalog, def, entry.params(), like, width)
             }

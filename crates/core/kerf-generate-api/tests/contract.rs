@@ -590,6 +590,16 @@ mod posterior_v2 {
                 None,
             ),
             (
+                "observed_with_infinite_anisotropy",
+                held_out().changed(|it| it.anisotropy[(PIXELS + 3) * 3 + 1] = f32::INFINITY),
+                None,
+            ),
+            (
+                "observed_with_anisotropy_that_is_no_number",
+                held_out().changed(|it| it.anisotropy[(PIXELS + 3) * 3] = f32::NAN),
+                None,
+            ),
+            (
                 "hidden_with_alpha",
                 held_out().changed(|it| it.alpha[PIXELS + 6] = 1.0),
                 None,

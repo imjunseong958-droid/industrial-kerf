@@ -89,7 +89,7 @@ bus fx <id> add <effect> [<param>=<value> …]  ·  bus fx <id> set|remove <n|ef
 track set <id> [bus=<id>] [name=…] [enabled=…] [locked=…] [muted=…]  ·  track remove <id>
 media add <id> path="…" rate=<fps> dur=<dur> [tc=<tc>] [video=WxH [alpha=true]] [audio=<n>ch@<hz>] [reel="…"]
 media replace <id> <same as media add>
-    swap the file behind an id; clips keep their timing and must fit
+    swap an id's file; clips keep timing and must fit; an answered .kpb2 is footage
 media relink <id> path="…"  ·  media remove <id>
 media sync m2 with=m1@1.5s  m2 recorded what m1 did, 1.5s into it
 sequence add <id> rate=<fps> size=WxH [name="…"] [start=<tc>] [color=rec2100-pq|rec2100-hlg] [metres=<metres per frame height>]  ·  sequence set|remove <id> … (metres=none unsays it)
