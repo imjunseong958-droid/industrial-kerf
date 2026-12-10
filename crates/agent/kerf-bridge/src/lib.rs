@@ -293,6 +293,17 @@ fn emit(tx: &Outbox, event: Event) {
     let _ = tx.send(event);
 }
 
+/// [`emit`] from where the editor may be sending a command, which never waits on the events
+/// queue the editor itself empties: at once while it has room, else from a thread of its own.
+fn emit_unwaiting(shared: &Shared, tx: &Outbox, event: Event) {
+    if tx.try_send(event.clone()).is_err() {
+        let tx = tx.clone();
+        shared
+            .workers
+            .spawn("bridge:emit", move || emit(&tx, event));
+    }
+}
+
 fn error(tx: &Outbox, value: impl std::fmt::Display) {
     emit(
         tx,

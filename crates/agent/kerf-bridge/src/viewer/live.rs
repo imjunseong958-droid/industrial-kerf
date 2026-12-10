@@ -21,7 +21,7 @@
 use super::preview::install_project;
 use crate::event::{Preview, PreviewSide, PreviewStatus};
 use crate::wake::Outbox;
-use crate::{emit, Event, MediaProject, Shared};
+use crate::{emit_unwaiting, Event, MediaProject, Shared};
 use kerf_model::Project;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -144,14 +144,16 @@ pub(crate) fn select(
         })
     };
     if let Some(replaced) = replaced {
-        exited(tx, replaced.proposal);
+        exited(shared, tx, replaced.proposal);
     }
     true
 }
 
-/// `preview {status: exited, proposalId}`: `proposal` is no longer previewed live.
-fn exited(tx: &Outbox, proposal: String) {
-    emit(
+/// `preview {status: exited, proposalId}`: `proposal` is no longer previewed live. Said
+/// without waiting on the events queue, as a leave the editor sends ends it where it is sent.
+fn exited(shared: &Shared, tx: &Outbox, proposal: String) {
+    emit_unwaiting(
+        shared,
         tx,
         Event::Preview(Preview {
             status: PreviewStatus::Exited,
@@ -199,7 +201,7 @@ pub(crate) fn end(shared: &Shared, tx: &Outbox) {
         );
         ended
     };
-    exited(tx, ended.proposal);
+    exited(shared, tx, ended.proposal);
 }
 
 /// The project is now `committed` (at `revision`, its media paths resolved): the viewer shows
@@ -258,6 +260,6 @@ pub(crate) fn program(
         }
     };
     if let Some(ended) = ended {
-        exited(tx, ended.proposal);
+        exited(shared, tx, ended.proposal);
     }
 }
