@@ -204,7 +204,12 @@ fn media_that_is_nowhere_clear_is_drawn_by_its_id_without_its_file_being_read() 
     let decoded = format!("{clip}      fx kernel.fx@1 stdlib=\"grade.basic\" p2=0\n");
     let at = Rate::FPS_24.time_of(5);
     let read = compositor_of(dir.path(), &decoded, Pass::Ids).frame(at, 1.0);
-    assert!(read.rgba.as_chunks::<4>().0.iter().any(|px| px[..3] != [0; 3]));
+    assert!(read
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[..3] != [0; 3]));
 
     let unread = compositor_of(dir.path(), clip, Pass::Ids);
     std::fs::remove_file(dir.path().join("bars.mp4")).unwrap();
