@@ -259,7 +259,7 @@ pub(super) struct LookInput {
     pub(super) graph: Option<String>,
     /// Score all kept takes of a generated media against its guide (`overlap`, `best`). See `help: "takes"`.
     pub(super) takes: Option<String>,
-    /// Physics/camera/avoidance solver (`clip`+`target`+`at`, `follow`, `cameraPath`, or `separate`). See `help: "direct"`.
+    /// Physics/camera/avoidance solver (`clip`+`target`+`at`, cloth `clip`, `follow`, `cameraPath`, `separate`). See `help: "direct"`.
     pub(super) direct: Option<DirectInput>,
     /// Fit an authored 3D proxy to the reference and check it (`compare`, `fitScene`, `autoBlock`, `horizon`, `matte`, `coverage`, `lift`, `fit`/`fitTrack`, `refs`, `trustOut`, `project`, `vdtm`). See `help: "proxy"`.
     pub(super) proxy: Option<ProxyInput>,
@@ -508,11 +508,11 @@ pub(crate) struct FlickerWith {
 #[serde(deny_unknown_fields)]
 #[schemars(transform = fields_unsaid)]
 pub(crate) struct DirectInput {
-    /// Moving 3D clip id for ballistic/physics trajectory solving.
+    /// Moving 3D clip id to solve a launch for, or a cloth's to read.
     pub(crate) clip: Option<String>,
     /// World-space `[x, y, z]` target position at `at`.
     pub(crate) target: Option<[f64; 3]>,
-    /// Sequence position at which `clip` should reach `target`.
+    /// Sequence position `clip` reaches `target` at, or a cloth is read to.
     pub(crate) at: Option<String>,
     /// Target 3D clip id for a tracking camera to follow.
     pub(crate) follow: Option<String>,

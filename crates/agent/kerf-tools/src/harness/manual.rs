@@ -166,15 +166,16 @@ Fit an authored 3D proxy to measurements of the reference video, and check it. A
     },
     Topic {
         name: "direct",
-        summary: "Inverse XPBD launch physics, SE(3) follow cameras, cameraPath, and CBF actor avoidance.",
+        summary: "Inverse XPBD launch physics, cloth drape readings, SE(3) follow cameras, cameraPath, and CBF actor avoidance.",
         body: "\
 # `solve(direct={...})`
 
-Physics & cinematography solvers returning ready-to-run `tx` scripts:
+Physics & cinematography solvers returning ready-to-run `tx` scripts (a cloth reading measures and returns none):
 - **Inverse physics launch**: `clip` + `target: [x, y, z]` (`x` in frame widths, `y`/`z` in frame heights) + `at` → exact XPBD launch velocity.
 - **SE(3) tracking camera**: `follow: \"<clip>\"` (+ optional `camera`, `offset: [x,y,z]`, `smoothing`, `fov`, `every`).
 - **Frame-0-anchored camera move**: `cameraPath: \"orbit\"|\"crane\"|\"whip\"` (+ optional `degrees`, `rise`, `focusDepth`, `camera`, `fov`, `every`).
-- **Multi-actor CBF avoidance**: `separate: [\"c1\", \"c2\", ...]` (+ optional `radius`, `margin`, `gamma`) → Control Barrier Function collision-free trajectories.",
+- **Multi-actor CBF avoidance**: `separate: [\"c1\", \"c2\", ...]` (+ optional `radius`, `margin`, `gamma`) → Control Barrier Function collision-free trajectories.
+- **Cloth drape reading**: `clip: \"<physics=cloth clip>\"` alone (+ optional `at`, `every`) runs the clip's simulation as it is drawn, from the clip's start to `at` (its end when unsaid), and returns up to 16 `samples` (`at`, `box` and `center` as `target` is given, `drop` below rest, RMS `speed` in frame heights/s, worst edge `stretch` as a ratio, `touching` vertex count), with `vertices`, `pinned`, `obstacles`, and `settled`/`settledAt` (speed under 0.01). The sequence's `physics=static|dynamic` bodies are in the cloth's way (spheres, boxes, floors, static meshes, with their `friction`); the cloth moves none of them, and `touching` counts contact with spheres, boxes and floors only. Change `stretch`/`bending`/`cloth_pin`/`mass`/wind with the `tx` op `set-soft-surface` and read again.",
     },
     Topic {
         name: "edit",

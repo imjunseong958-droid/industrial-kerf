@@ -3,6 +3,7 @@
 //! - Causal edit invalidation preserving pre-edit checkpoints.
 //! - Rigid-body non-penetration, elastic momentum/energy conservation, and XPBD constraints.
 //! - Particle bounce/drag/turbulence invariants.
+//! - One-way contact of a cloth with rigid shapes: no free vertex ends a tick inside one.
 //! - Inverse Director shooting solver and $SE(3)$ tracking camera bridge to `kerf_geom::Camera`.
 
 use kerf_geom::lie::{Quat, Se3};
@@ -11,7 +12,8 @@ use kerf_model::time::FLICKS_PER_SECOND;
 use kerf_model::Time;
 use kerf_sim::{
     interpolate_state, plan_tracking_camera, solve_cbf_avoidance, solve_launch_velocity,
-    step_world, ActorTrack, CbfConfig, Constraint, ParticleFieldSpec, RigidBody, TrajectoryGoal,
+    step_world, ActorTrack, CbfConfig, Collider, Constraint, ParticleFieldSpec, RigidBody,
+    SurfaceElasticModel, SurfaceMeshSpec, SurfaceObstacle, SurfaceTimeline, TrajectoryGoal,
     TriangleMeshCollider, WorldSpec, WorldTimeline, DEFAULT_STEP_FLICKS,
 };
 use proptest::prelude::*;
@@ -915,4 +917,233 @@ fn elastic_bounce_under_gravity_preserves_height_with_predicted_restitution_velo
             "bounce {idx} drifted too far from initial height -1.0: peak_y={peak_y:.5} (peaks={peaks:?})"
         );
     }
+}
+
+/// How far inside an obstacle's contact gap a free cloth vertex may end a tick.
+const CLOTH_CONTACT_TOLERANCE: f64 = 1e-9;
+const CLOTH_CONTACT_MARGIN: f64 = 0.004;
+
+/// A square sheet in the `xy` plane at `z = 0` that falls toward `+z`.
+fn falling_sheet(side: usize, pinned_corners: bool) -> SurfaceMeshSpec {
+    let mut points = Vec::new();
+    for j in 0..side {
+        for i in 0..side {
+            let at = |k: usize| (k as f64 / (side - 1) as f64 - 0.5) * 0.5;
+            points.push([at(i), at(j), 0.0]);
+        }
+    }
+    let mut triangles = Vec::new();
+    for j in 0..side - 1 {
+        for i in 0..side - 1 {
+            let v = |di: usize, dj: usize| ((j + dj) * side + i + di) as u32;
+            triangles.push([v(0, 0), v(1, 0), v(1, 1)]);
+            triangles.push([v(0, 0), v(1, 1), v(0, 1)]);
+        }
+    }
+    let mut spec = SurfaceMeshSpec::try_new(points, triangles, DEFAULT_STEP_FLICKS).unwrap();
+    spec.gravity = [0.0, 0.0, 2.5];
+    spec.stretch_stiffness = 12.0;
+    spec.bending_stiffness = 0.004;
+    spec.linear_damping = 0.3;
+    spec.elastic = SurfaceElasticModel::COROTATIONAL;
+    if pinned_corners {
+        spec.pinned[0] = true;
+        spec.pinned[side - 1] = true;
+    }
+    spec
+}
+
+/// One of four shapes under the sheet, none of which it touches at rest: `(obstacle, the
+/// floor's height for the mesh, which has no inside to measure)`.
+fn shape_under_sheet(kind: u8, size: f64, tilt: f64, friction: f64) -> (SurfaceObstacle, f64) {
+    let (sin, cos) = tilt.sin_cos();
+    let turned = [[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]];
+    let level = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let (collider, rot, trans) = match kind {
+        0 => (
+            Collider::Sphere { radius: size },
+            level,
+            [0.03, -0.02, size + 0.05],
+        ),
+        1 => (
+            Collider::Box {
+                half_extents: [size, 0.6 * size, 0.8 * size],
+            },
+            turned,
+            [0.02, 0.01, 2.0 * size + 0.05],
+        ),
+        2 => (
+            Collider::Plane {
+                normal: [0.0, sin, -cos],
+                offset: -0.12,
+            },
+            level,
+            [0.0; 3],
+        ),
+        _ => {
+            let (a, b, c, d) = (
+                [-2.0, -2.0, 0.12],
+                [2.0, -2.0, 0.12],
+                [2.0, 2.0, 0.12],
+                [-2.0, 2.0, 0.12],
+            );
+            // The winding, and with it the face normal, is either way round.
+            let triangles = if tilt > 0.0 {
+                vec![[a, b, c], [a, c, d]]
+            } else {
+                vec![[a, c, b], [a, d, c]]
+            };
+            (
+                Collider::TriangleMesh(std::sync::Arc::new(TriangleMeshCollider::new(triangles))),
+                level,
+                [0.0; 3],
+            )
+        }
+    };
+    (
+        SurfaceObstacle {
+            collider,
+            rot,
+            trans,
+            friction,
+            margin: CLOTH_CONTACT_MARGIN,
+            active: true,
+        },
+        0.12,
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 24, .. ProptestConfig::default() })]
+
+    /// A cloth that falls on a sphere, box, half-space or triangle mesh, standing or rising to
+    /// meet it, ends no tick with a free vertex inside the shape's contact gap by more than
+    /// `CLOTH_CONTACT_TOLERANCE`, and a seek gives the bits of stepping tick by tick.
+    #[test]
+    fn cloth_vertices_never_end_a_tick_inside_an_obstacle(
+        kind in 0u8..4,
+        size in 0.06f64..0.16,
+        tilt in prop_oneof![-0.3f64..-0.02, 0.02f64..0.3],
+        sticky in proptest::bool::ANY,
+        pinned in proptest::bool::ANY,
+        rise in 0.0f64..0.6,
+        seek in 1u64..48,
+    ) {
+        let ticks = 48usize;
+        let spec = falling_sheet(7, pinned);
+        let (base, floor) = shape_under_sheet(kind, size, tilt, if sticky { 0.6 } else { 0.0 });
+        // The shape rises toward the sheet (`-z`) at `rise` a second.
+        let lift = |tick: usize| rise * spec.dt_seconds() * (tick as f64 + 1.0);
+        let table: Vec<Vec<SurfaceObstacle>> = (0..ticks)
+            .map(|tick| {
+                let mut placed = base.clone();
+                placed.trans[2] -= lift(tick);
+                vec![placed]
+            })
+            .collect();
+        let build = || {
+            SurfaceTimeline::try_new(spec.clone(), spec.initial_state(), 0, 5, 8)
+                .unwrap()
+                .with_obstacles(table.clone())
+                .unwrap()
+        };
+        let mut stepped = build();
+        let mass = spec.operator().mass();
+        for (tick, obstacles) in table.iter().enumerate() {
+            let state = stepped.state_at_step(tick as u64 + 1);
+            prop_assert_eq!(state.step, tick as u64 + 1);
+            for (i, p) in state.positions.iter().enumerate() {
+                if spec.pinned[i] || mass[i] <= 0.0 {
+                    continue;
+                }
+                let gap = match obstacles[0].clearance(*p) {
+                    Some(gap) => gap,
+                    // The mesh is a floor the sheet stays above (`-z`).
+                    None => floor - lift(tick) - p[2],
+                };
+                prop_assert!(
+                    gap >= CLOTH_CONTACT_MARGIN - CLOTH_CONTACT_TOLERANCE,
+                    "tick {}, vertex {}: {} inside the gap", tick, i, CLOTH_CONTACT_MARGIN - gap
+                );
+            }
+        }
+        let mut sought = build();
+        prop_assert_eq!(sought.state_at_step(seek), stepped.state_at_step(seek));
+    }
+
+    /// An obstacle the cloth never reaches changes no bit of it, and neither does one that is
+    /// not active.
+    #[test]
+    fn an_obstacle_out_of_reach_leaves_the_cloth_bit_identical(
+        kind in 0u8..3,
+        size in 0.06f64..0.16,
+        pinned in proptest::bool::ANY,
+        probe in 1u64..40,
+        part in 0i64..DEFAULT_STEP_FLICKS,
+    ) {
+        let spec = falling_sheet(6, pinned);
+        let (mut far, _) = shape_under_sheet(kind, size, 0.1, 0.5);
+        // Behind the sheet, which falls the other way.
+        match &mut far.collider {
+            Collider::Plane { offset, .. } => *offset = -50.0,
+            _ => far.trans[2] = -50.0,
+        }
+        let (mut idle, _) = shape_under_sheet(kind, size, 0.1, 0.5);
+        idle.active = false;
+        let at = Time::from_flicks(probe as i64 * DEFAULT_STEP_FLICKS + part);
+        let mut plain = SurfaceTimeline::try_new(spec.clone(), spec.initial_state(), 0, 4, 8).unwrap();
+        let expected = plain.state_at(at);
+        for obstacle in [far, idle] {
+            let mut met = SurfaceTimeline::try_new(spec.clone(), spec.initial_state(), 0, 4, 8)
+                .unwrap()
+                .with_obstacles(vec![vec![obstacle]])
+                .unwrap();
+            prop_assert_eq!(&met.state_at(at), &expected);
+        }
+    }
+}
+
+#[test]
+fn cloth_comes_to_rest_on_a_sphere_it_would_fall_through_and_waits_for_streamed_obstacles() {
+    let spec = falling_sheet(9, false);
+    let (ball, _) = shape_under_sheet(0, 0.15, 0.1, 0.8);
+    let ticks = 240u64;
+    let mut free = SurfaceTimeline::try_new(spec.clone(), spec.initial_state(), 0, 6, 8).unwrap();
+    let fell = free.state_at_step(ticks);
+    assert!(
+        fell.positions.iter().all(|p| p[2] > 1.0),
+        "with nothing in its way the sheet falls past the ball"
+    );
+
+    // Given tick by tick, the ball stops a tick it has not been given for.
+    let mut met = SurfaceTimeline::try_new(spec.clone(), spec.initial_state(), 0, 6, 8)
+        .unwrap()
+        .with_streamed_obstacles();
+    assert_eq!(met.state_at_step(5).step, 0);
+    for _ in 0..ticks {
+        met.push_obstacles(vec![ball.clone()]).unwrap();
+    }
+    let rests = met.state_at_step(ticks);
+    assert_eq!(rests.step, ticks);
+    let gaps: Vec<f64> = rests
+        .positions
+        .iter()
+        .map(|p| ball.clearance(*p).unwrap())
+        .collect();
+    let nearest = gaps.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        (nearest - CLOTH_CONTACT_MARGIN).abs() <= 1e-6,
+        "the sheet lies on the ball: nearest {nearest}"
+    );
+    let centre = rests.positions[40];
+    assert!(
+        centre[2] < 0.06 && centre[0].abs() < 0.02 && centre[1].abs() < 0.02,
+        "friction holds the sheet's middle on top of the ball: {centre:?}"
+    );
+    // The same table whole gives the same bits as the stream.
+    let mut whole = SurfaceTimeline::try_new(spec.clone(), spec.initial_state(), 0, 6, 8)
+        .unwrap()
+        .with_obstacles(vec![vec![ball]])
+        .unwrap();
+    assert_eq!(whole.state_at_step(ticks), rests);
 }

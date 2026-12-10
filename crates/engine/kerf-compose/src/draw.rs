@@ -74,7 +74,7 @@ use titles::*;
 
 pub use ids::ID_COLORS;
 pub(crate) use share::{Shared, MOST_SHARING};
-pub use three_d::physics::SequenceWorldSpec;
+pub use three_d::physics::{ClothReading, SequenceWorldSpec};
 pub use three_d::world::{Form, InDepth, World};
 
 /// Extract the deterministic `kerf-sim` world specification for a sequence's `physics=dynamic|static`
@@ -87,6 +87,21 @@ pub fn sequence_world_spec(
     let plan = crate::CompiledWorldsheet::compile(project, catalog, sequence)
         .map_err(|error| ComposeError::Invalid(error.to_string()))?;
     Ok(plan.pictures()?.world_spec())
+}
+
+/// What the compositor's own simulation of the `physics=cloth` clip `clip` says of it at each
+/// of `times` (sequence time), with the sequence's rigid bodies in its way as they are when it
+/// is drawn. `None` when the sequence simulates no cloth of that id.
+pub fn sequence_cloth_readings(
+    project: &Project,
+    catalog: &Catalog,
+    sequence: Option<&str>,
+    clip: &str,
+    times: &[Time],
+) -> Result<Option<Vec<ClothReading>>> {
+    let plan = crate::CompiledWorldsheet::compile(project, catalog, sequence)
+        .map_err(|error| ComposeError::Invalid(error.to_string()))?;
+    Ok(plan.pictures()?.cloth_readings(clip, times))
 }
 
 /// A program's pictures as they are planned once ([`Builder`]), for every drawing of it: its
@@ -168,6 +183,15 @@ impl Planned {
             (plan.width, plan.height),
             plan.rate,
         )
+    }
+
+    /// The simulated cloth `clip` of the program's sequence at each of `times`.
+    pub(crate) fn cloth_readings(&self, clip: &str, times: &[Time]) -> Option<Vec<ClothReading>> {
+        let mut world = self.sequences[0].physics.as_ref()?.lock().ok()?;
+        times
+            .iter()
+            .map(|at| world.cloth_reading(clip, *at))
+            .collect()
     }
 
     /// The sequences as they are drawn, with their sound bound in for the effects that hear it.

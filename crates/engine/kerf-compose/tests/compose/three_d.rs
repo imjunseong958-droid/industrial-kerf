@@ -2211,3 +2211,102 @@ fn a_flat_layer_that_draws_nothing_leaves_clips_in_depth_as_they_were() {
         }
     }
 }
+
+#[test]
+fn cloth_lies_on_the_rigid_bodies_under_it_and_a_thrown_ball_pushes_it() {
+    let project_of = |body: &str| {
+        parse_document(
+            &format!(
+                "kerf 1\nproject name=\"drape\"\nsequence s1 rate=24 size=320x180 audio=48000\n{body}"
+            ),
+            Catalog::builtin(),
+        )
+        .unwrap_or_else(|errors| panic!("{errors:?}"))
+        .project
+    };
+    let sheet = "\x20\x20track V3 video\n\
+         \x20\x20\x20\x20clip sheet gen=mesh@1 at=0f dur=48f\n\
+         \x20\x20\x20\x20\x20\x20set kind=sheet width=0.5 height=0.5 color=#e05533 y=-0.15 z=0.3 rotate_x=90 physics=cloth cloth_pin=none stretch=10 bending=0.002 linear_drag=0.4\n";
+    let floor = "\x20\x20track V1 video\n\
+         \x20\x20\x20\x20clip floor gen=solid@1 at=0f dur=48f\n\
+         \x20\x20\x20\x20\x20\x20set color=#445566 three_d=true y=0.3 rotate_x=90 physics=static\n";
+    let ball = |x: f64| {
+        format!(
+            "\x20\x20track V2 video\n\
+             \x20\x20\x20\x20clip ball gen=mesh@1 at=0f dur=48f\n\
+             \x20\x20\x20\x20\x20\x20set kind=ball width=0.24 height=0.24 length=0.24 color=#ff8822 x={x} y=0.05 z=0.3 physics=static friction=0.8\n"
+        )
+    };
+    let read = |project: &kerf_model::Project, frame: i64| {
+        kerf_compose::sequence_cloth_readings(
+            project,
+            Catalog::builtin(),
+            None,
+            "sheet",
+            &[Rate::FPS_24.time_of(frame)],
+        )
+        .unwrap()
+        .expect("the sheet is simulated")
+        .remove(0)
+    };
+
+    // 1. Alone, the sheet falls out of the picture; over a ball on a floor it comes to lie on
+    //    them: on top of the ball, and nowhere under the floor.
+    let alone = read(&project_of(sheet), 48);
+    assert_eq!(alone.obstacles, 0);
+    assert!(alone.min[1] > 1.0, "nothing holds the sheet: {alone:?}");
+    let scene = project_of(&format!("{floor}{}{sheet}", ball(0.0)));
+    let draped = read(&scene, 48);
+    assert_eq!(draped.obstacles, 2);
+    assert!(draped.touching > 0, "{draped:?}");
+    assert!(
+        draped.min[1] < 0.05 - 0.12 && draped.min[1] > -0.15,
+        "the sheet's top lies on the ball's (y = -0.07): {draped:?}"
+    );
+    assert!(
+        draped.max[1] <= 0.3 - 0.005 + 1e-9,
+        "no vertex is under the floor (y = 0.3): {draped:?}"
+    );
+
+    // 2. What the cloth meets is in the key of its frames, and in the frames.
+    let at = Rate::FPS_24.time_of(40);
+    let compose = |project: &kerf_model::Project| {
+        Compositor::new(project, Catalog::builtin(), &ComposeOptions::default()).unwrap()
+    };
+    let shifted = project_of(&format!("{floor}{}{sheet}", ball(0.08)));
+    assert_ne!(
+        compose(&scene).frame_key(at, 1.0),
+        compose(&shifted).frame_key(at, 1.0)
+    );
+    assert_ne!(read(&scene, 40), read(&shifted, 40));
+
+    // 3. A ball thrown at a hanging sheet pushes it, and a seek gives the frame that playing
+    //    through gives.
+    let thrown = project_of(
+        "\x20\x20track V2 video\n\
+         \x20\x20\x20\x20clip ball gen=mesh@1 at=0f dur=48f\n\
+         \x20\x20\x20\x20\x20\x20set kind=ball width=0.2 height=0.2 length=0.2 color=#ff8822 z=-0.3 physics=dynamic world_gravity=0 vel_z=1.2\n\
+         \x20\x20track V3 video\n\
+         \x20\x20\x20\x20clip sheet gen=mesh@1 at=0f dur=48f\n\
+         \x20\x20\x20\x20\x20\x20set kind=sheet width=0.6 height=0.5 color=#e05533 z=0.3 physics=cloth cloth_pin=top stretch=10 bending=0.002 world_gravity=0.5 linear_drag=0.4\n",
+    );
+    let hanging = read(&thrown, 6);
+    let pushed = read(&thrown, 20);
+    assert!(
+        hanging.max[2] < 0.31,
+        "the ball has not arrived: {hanging:?}"
+    );
+    assert!(
+        pushed.touching > 0 && pushed.max[2] > 0.5,
+        "the ball carries the sheet's middle away from the camera: {pushed:?}"
+    );
+    let played = compose(&thrown);
+    let frames: Vec<Frame> = [8, 14, 20]
+        .iter()
+        .map(|&f| played.frame(Rate::FPS_24.time_of(f), 1.0))
+        .collect();
+    let sought = compose(&thrown);
+    assert_eq!(sought.frame(Rate::FPS_24.time_of(20), 1.0), frames[2]);
+    assert_eq!(sought.frame(Rate::FPS_24.time_of(8), 1.0), frames[0]);
+    assert_ne!(frames[0], frames[2]);
+}

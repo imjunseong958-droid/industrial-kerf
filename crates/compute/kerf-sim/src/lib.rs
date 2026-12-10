@@ -13,11 +13,14 @@
 //!   [`kerf_oracle::PhysicsOptimizer`] solvers (including NeDO-compatible guarded minimizers).
 //! - [`surface`]: Discrete Exterior Calculus (DEC) variational soft-surface stretch/bi-Laplacian
 //!   bending and implicit heat-flow smoothing built on [`kerf_geom::dec::CotangentOperator`].
+//! - `obstacle`: one-way contact of a soft surface with rigid shapes ([`SurfaceObstacle`]), a
+//!   position projection after each surface tick.
 
 pub mod avoid;
 pub mod cache;
 mod corot;
 pub mod director;
+mod obstacle;
 pub mod solver;
 pub mod surface;
 pub mod variational;
@@ -26,6 +29,7 @@ pub mod world;
 pub use avoid::{solve_cbf_avoidance, ActorTrack, AvoidanceResult, CbfConfig};
 pub use cache::{SurfaceStepDrive, SurfaceTimeline, WorldTimeline};
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
+pub use obstacle::SurfaceObstacle;
 pub use solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
 pub use surface::{
     build_surface_variational_problem, smooth_surface_heat, solve_surface_step_pcg,
