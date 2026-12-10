@@ -47,7 +47,7 @@ pub(super) type GpuAovs<'a> = (
     Option<&'a GpuPicture>,
 );
 
-/// The 7 operators of `kernel.fx@1`.
+/// The 8 operators of `kernel.fx@1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum KernelOp {
     Map,
@@ -57,6 +57,7 @@ pub(super) enum KernelOp {
     Bokeh,
     SdfOutline,
     Surface,
+    Lut,
 }
 
 /// Read the `op` parameter of `kernel.fx@1`, defaulting to [`KernelOp::Map`].
@@ -69,6 +70,7 @@ pub(super) fn kernel_op(params: &Params) -> KernelOp {
             "bokeh" => KernelOp::Bokeh,
             "sdf_outline" => KernelOp::SdfOutline,
             "surface" => KernelOp::Surface,
+            "lut" => KernelOp::Lut,
             _ => KernelOp::Map,
         },
         _ => KernelOp::Map,
@@ -85,8 +87,8 @@ pub(super) fn has_non_surface_effects(effects: &[Effect]) -> bool {
 
 /// Whether `effect` leaves its picture untouched at clip time `at`.
 ///
-/// A `kernel.fx` effect is untouched only when `mix <= 0.0` or when it is a default no-op
-/// `op=map` / `op=surface` with empty `code` and empty `stdlib`.
+/// A `kernel.fx` effect is untouched only when `mix <= 0.0`, when it is a default no-op
+/// `op=map` / `op=surface` with empty `code` and empty `stdlib`, or when `op=lut` has no `file`.
 pub(crate) fn leaves_alone(effect: &Effect, at: Time) -> bool {
     if effect.fx.as_str() != KERNEL_FX {
         return false;
@@ -94,12 +96,18 @@ pub(crate) fn leaves_alone(effect: &Effect, at: Time) -> bool {
     if eval_mix(&effect.params, at) <= 0.0 {
         return true;
     }
-    if matches!(kernel_op(&effect.params), KernelOp::Map | KernelOp::Surface) {
-        let code = static_text(&effect.params, "code").unwrap_or("").trim();
-        let stdlib = static_text(&effect.params, "stdlib").unwrap_or("").trim();
-        return code.is_empty() && stdlib.is_empty();
+    match kernel_op(&effect.params) {
+        KernelOp::Map | KernelOp::Surface => {
+            let code = static_text(&effect.params, "code").unwrap_or("").trim();
+            let stdlib = static_text(&effect.params, "stdlib").unwrap_or("").trim();
+            code.is_empty() && stdlib.is_empty()
+        }
+        KernelOp::Lut => static_text(&effect.params, "file")
+            .unwrap_or("")
+            .trim()
+            .is_empty(),
+        _ => false,
     }
-    false
 }
 
 /// Static `PictureEffect` implementation registered in [`crate::domains::effect`].
@@ -121,6 +129,12 @@ impl PictureEffect for KernelEffect {
             KernelOp::Surface => {
                 let (src, _) = three_d::surface::resolve_surface_source(&effect.params)?;
                 three_d::surface::compile_surface_cached(&[src])?;
+            }
+            KernelOp::Lut => {
+                let file = static_text(&effect.params, "file").unwrap_or("").trim();
+                if !file.is_empty() {
+                    load_lut_cached(file)?;
+                }
             }
             _ => {}
         }
@@ -715,10 +729,39 @@ pub(super) fn run_non_map_op_cpu(
                     }
                 });
         }
+        KernelOp::Lut => {
+            let file = static_text(params, "file").unwrap_or("").trim();
+            if file.is_empty() {
+                return;
+            }
+            let Ok(loaded) = load_lut_cached(file) else {
+                return;
+            };
+            let linear_input = eval_number(params, "p0", 0.0, at) >= 0.5;
+            picture.px.par_chunks_mut(4).for_each(|px| {
+                let a = px[3];
+                if a <= 1e-6 {
+                    return;
+                }
+                let inv_a = 1.0 / a;
+                let mut rgb = [px[0] * inv_a, px[1] * inv_a, px[2] * inv_a];
+                if !linear_input {
+                    rgb = rgb.map(|v| kerf_color::linear_to_srgb(v.max(0.0)));
+                }
+                let mut mapped = loaded.lut.apply(rgb);
+                if !linear_input {
+                    mapped = mapped.map(|v| kerf_color::srgb_to_linear(v.max(0.0)));
+                }
+                let wet = [mapped[0] * a, mapped[1] * a, mapped[2] * a];
+                for k in 0..3 {
+                    px[k] += (wet[k] - px[k]) * mix;
+                }
+            });
+        }
     }
 }
 
-/// Execute a non-`map` `kernel.fx` operator (`blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`) on GPU.
+/// Execute a non-`map` `kernel.fx` operator (`blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, `lut`) on GPU.
 pub(super) fn run_non_map_op_gpu(
     frame: &mut GpuFrame<'static>,
     picture: GpuPicture,
@@ -824,6 +867,15 @@ pub(super) fn run_non_map_op_gpu(
                 return Some(picture);
             }
             run_sdf_outline_gpu(frame, picture, width_px, color, mix)
+        }
+        KernelOp::Lut => {
+            let file = static_text(params, "file").unwrap_or("").trim();
+            if file.is_empty() {
+                return Some(picture);
+            }
+            let loaded = load_lut_cached(file).ok()?;
+            let linear_input = eval_number(params, "p0", 0.0, at) >= 0.5;
+            run_lut_gpu(frame, picture, &loaded, mix, linear_input)
         }
     }
 }
@@ -1077,6 +1129,270 @@ fn run_sdf_outline_gpu(
         groups,
     );
     frame.release(cur);
+    frame.release(picture);
+    Some(dst)
+}
+
+// ------------------------------------------------------------------------- 3D LUT (.cube / .3dl)
+
+struct LoadedLut {
+    cache_key: String,
+    lut: kerf_color::lut::Lut,
+    gpu_size: u32,
+    domain_min: [f32; 3],
+    domain_max: [f32; 3],
+    packed_2d: Image,
+}
+
+fn load_lut_cached(path: &str) -> std::result::Result<Arc<LoadedLut>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("could not read LUT `{path}`: {e}"))?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+    let len = meta.len();
+    type Key = (String, u128, u64);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Arc<LoadedLut>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (path.to_owned(), mtime_ns, len);
+    {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = guard.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+    }
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("could not read LUT `{path}`: {e}"))?;
+    let format = kerf_color::lut::LutFormat::from_path(path);
+    let lut = kerf_color::lut::Lut::parse(&text, format)
+        .map_err(|e| format!("invalid LUT `{path}`: {e}"))?;
+    // Pack into a 2D rgba32float atlas of (N*N, N) so it fits within wgpu's 8192 max 2D size
+    // and binds directly on kerf_gpu::kernel_layout's `aux` binding (binding 3).
+    const MAX_GPU_LUT_SIZE: usize = 65;
+    let (domain_min, domain_max) = lut.input_domain();
+    let target_size = lut
+        .cube
+        .as_ref()
+        .map_or(33, |c| c.size.clamp(2, MAX_GPU_LUT_SIZE));
+    let cube = lut.baked_cube_in_domain(target_size, domain_min, domain_max)?;
+    let n = cube.size;
+    let mut packed_2d = Image::new(n * n, n);
+    for b in 0..n {
+        for g in 0..n {
+            for r in 0..n {
+                let rgb = cube.at(r, g, b);
+                let x = b * n + r;
+                let idx = (g * (n * n) + x) * 4;
+                packed_2d.px[idx] = rgb[0];
+                packed_2d.px[idx + 1] = rgb[1];
+                packed_2d.px[idx + 2] = rgb[2];
+                packed_2d.px[idx + 3] = 1.0;
+            }
+        }
+    }
+    let loaded = Arc::new(LoadedLut {
+        cache_key: format!("lut3d|{path}|{mtime_ns}|{len}|{n}"),
+        lut,
+        gpu_size: n as u32,
+        domain_min,
+        domain_max,
+        packed_2d,
+    });
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    guard.insert(key, Arc::clone(&loaded));
+    Ok(loaded)
+}
+
+const LUT_3D_WGSL: &str = r#"
+struct LutUniforms {
+    params: vec4<f32>,     // (size, mix, linear_flag, 0)
+    domain_min: vec4<f32>, // (r_min, g_min, b_min, 0)
+    domain_max: vec4<f32>, // (r_max, g_max, b_max, 0)
+};
+
+@group(0) @binding(0) var<uniform> u: LutUniforms;
+@group(0) @binding(1) var src: texture_2d<f32>;
+@group(0) @binding(2) var dst: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(3) var lut_tex: texture_2d<f32>;
+
+fn lin_to_srgb_c(c: f32) -> f32 {
+    if (c <= 0.0031308) {
+        return c * 12.92;
+    }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_to_lin_c(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn lut_at(r: i32, g: i32, b: i32, n: i32) -> vec3<f32> {
+    return textureLoad(lut_tex, vec2<i32>(b * n + r, g), 0).xyz;
+}
+
+fn eval_tetrahedral(rgb: vec3<f32>, n: i32) -> vec3<f32> {
+    let span = max(u.domain_max.xyz - u.domain_min.xyz, vec3<f32>(1e-12));
+    let t = clamp((rgb - u.domain_min.xyz) / span, vec3<f32>(0.0), vec3<f32>(1.0));
+    let scale = f32(n - 1);
+    let pos = t * scale;
+    let hi_lim = n - 1;
+    let r0 = min(i32(floor(pos.x)), hi_lim);
+    let g0 = min(i32(floor(pos.y)), hi_lim);
+    let b0 = min(i32(floor(pos.z)), hi_lim);
+    let r1 = min(r0 + 1, hi_lim);
+    let g1 = min(g0 + 1, hi_lim);
+    let b1 = min(b0 + 1, hi_lim);
+    let fr = pos.x - f32(r0);
+    let fg = pos.y - f32(g0);
+    let fb = pos.z - f32(b0);
+
+    let c000 = lut_at(r0, g0, b0, n);
+    let c111 = lut_at(r1, g1, b1, n);
+    if (fr >= fg) {
+        if (fg >= fb) {
+            return (1.0 - fr) * c000 + (fr - fg) * lut_at(r1, g0, b0, n)
+                + (fg - fb) * lut_at(r1, g1, b0, n) + fb * c111;
+        } else if (fr >= fb) {
+            return (1.0 - fr) * c000 + (fr - fb) * lut_at(r1, g0, b0, n)
+                + (fb - fg) * lut_at(r1, g0, b1, n) + fg * c111;
+        } else {
+            return (1.0 - fb) * c000 + (fb - fr) * lut_at(r0, g0, b1, n)
+                + (fr - fg) * lut_at(r1, g0, b1, n) + fg * c111;
+        }
+    } else {
+        if (fb >= fg) {
+            return (1.0 - fb) * c000 + (fb - fg) * lut_at(r0, g0, b1, n)
+                + (fg - fr) * lut_at(r0, g1, b1, n) + fr * c111;
+        } else if (fb >= fr) {
+            return (1.0 - fg) * c000 + (fg - fb) * lut_at(r0, g1, b0, n)
+                + (fb - fr) * lut_at(r0, g1, b1, n) + fr * c111;
+        } else {
+            return (1.0 - fg) * c000 + (fg - fr) * lut_at(r0, g1, b0, n)
+                + (fr - fb) * lut_at(r1, g1, b0, n) + fb * c111;
+        }
+    }
+}
+
+@compute @workgroup_size(16, 16)
+fn lut_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = textureDimensions(dst);
+    if (gid.x >= dims.x || gid.y >= dims.y) {
+        return;
+    }
+    let p = vec2<i32>(i32(gid.x), i32(gid.y));
+    let px = textureLoad(src, p, 0);
+    let a = px.w;
+    if (a <= 1e-6) {
+        textureStore(dst, p, px);
+        return;
+    }
+    let inv_a = 1.0 / a;
+    var rgb = px.xyz * inv_a;
+    let linear_flag = u.params.z >= 0.5;
+    if (!linear_flag) {
+        let c = max(rgb, vec3<f32>(0.0));
+        rgb = vec3<f32>(lin_to_srgb_c(c.x), lin_to_srgb_c(c.y), lin_to_srgb_c(c.z));
+    }
+    var mapped = eval_tetrahedral(rgb, i32(u.params.x));
+    if (!linear_flag) {
+        let m = max(mapped, vec3<f32>(0.0));
+        mapped = vec3<f32>(srgb_to_lin_c(m.x), srgb_to_lin_c(m.y), srgb_to_lin_c(m.z));
+    }
+    let wet = vec4<f32>(mapped * a, a);
+    textureStore(dst, p, mix(px, wet, u.params.y));
+}
+"#;
+
+struct LutPipeline {
+    layout: Arc<wgpu::BindGroupLayout>,
+    pipe: Arc<wgpu::ComputePipeline>,
+}
+
+fn lut_pipeline(gpu: &Gpu) -> Option<Arc<LutPipeline>> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, Arc<LutPipeline>>>> = OnceLock::new();
+    let device_key = std::ptr::from_ref(gpu) as usize;
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = guard.get(&device_key) {
+            return Some(Arc::clone(hit));
+        }
+    }
+    let built = gpu
+        .build(|device| {
+            let layout = kerf_gpu::kernel_layout(device);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("kerf-lut3d"),
+                source: wgpu::ShaderSource::Wgsl(LUT_3D_WGSL.into()),
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("kerf-lut3d"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("lut_main"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("lut_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            (layout, pipe)
+        })
+        .ok()?;
+    let entry = Arc::new(LutPipeline {
+        layout: Arc::new(built.0),
+        pipe: Arc::new(built.1),
+    });
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.insert(device_key, Arc::clone(&entry));
+    Some(entry)
+}
+
+fn run_lut_gpu(
+    frame: &mut GpuFrame<'static>,
+    picture: GpuPicture,
+    loaded: &LoadedLut,
+    mix: f32,
+    linear_input: bool,
+) -> Option<GpuPicture> {
+    let pipe = lut_pipeline(frame.gpu())?;
+    let lut_pic = frame.image_kept(&loaded.cache_key, || loaded.packed_2d.clone());
+    let (w, h) = (picture.w, picture.h);
+    let dst = frame.take(w, h);
+    let mut uniforms = [0u8; 48];
+    let vals = [
+        loaded.gpu_size as f32,
+        mix,
+        if linear_input { 1.0 } else { 0.0 },
+        0.0,
+        loaded.domain_min[0],
+        loaded.domain_min[1],
+        loaded.domain_min[2],
+        0.0,
+        loaded.domain_max[0],
+        loaded.domain_max[1],
+        loaded.domain_max[2],
+        0.0,
+    ];
+    for (i, v) in vals.iter().enumerate() {
+        uniforms[i * 4..(i + 1) * 4].copy_from_slice(&v.to_ne_bytes());
+    }
+    frame.dispatch(
+        &pipe.pipe,
+        &pipe.layout,
+        &uniforms,
+        (&picture.view, &dst.view, Some(&lut_pic.view)),
+        (w.div_ceil(16), h.div_ceil(16)),
+    );
     frame.release(picture);
     Some(dst)
 }

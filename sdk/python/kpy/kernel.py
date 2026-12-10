@@ -265,6 +265,24 @@ class Kernel:
         )
 
     @classmethod
+    def lut(
+        cls,
+        file: str | Path,
+        *,
+        mix: Any = 1.0,
+        linear: bool = False,
+    ) -> Kernel:
+        """Apply a `.cube` or `.3dl` 3D LUT (`kernel.fx@1 op=lut file=...`).
+
+        By default evaluates in display/sRGB encoding (`p0=0`); set `linear=True` (`p0=1`) for
+        scene-linear LUTs.
+        """
+        path = str(file).strip()
+        if not path:
+            raise ValueError("Kernel.lut() requires a non-empty `.cube` or `.3dl` file path")
+        return cls.op("lut", file=path, p0=1.0 if linear else 0.0, mix=mix)
+
+    @classmethod
     def dsl(cls, code: str, **params: Any) -> Kernel:
         """Compile an inline Kerf Kernel DSL expression (`vec4` or `vec3` result) executed on CPU/GPU."""
         src = str(code).strip()

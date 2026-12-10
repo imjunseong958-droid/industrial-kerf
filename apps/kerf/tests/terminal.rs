@@ -1451,7 +1451,7 @@ fn kerf_says_what_it_speaks_and_the_python_package_is_written_against_it() {
         .iter()
         .map(|schema| schema.as_str().expect("a name"))
         .collect();
-    assert_eq!(schemas, ["kerf.world.v2", "kerf.world.sheet.v1"]);
+    assert_eq!(schemas, ["kpy.world.v2", "kpy.world.sheet.v1"]);
 
     let package = include_str!("../../../sdk/python/kpy/contract.py");
     let says = |line: String| assert!(package.contains(&line), "contract.py lacks `{line}`");
@@ -2518,7 +2518,7 @@ fn kerf_run_executes_python_sdk_pbr_scene() {
     std::fs::write(
         &script,
         r##"import json, os, sys
-import kerf
+import kpy
 
 out_png = sys.argv[1]
 proj_dir = sys.argv[2]
@@ -2542,7 +2542,7 @@ scene.beveled_box(size=(1.6, 0.08, 0.08), bevel=0.015, pos=(0.0, 0.55, -0.4), ma
 glb_path = scene.save(os.path.join(proj_dir, "scene.glb"))
 
 # 2. Compile canonical .kerf project (including transition & light rig), check, and render.
-proj = kerf.Project("PySdkTest", dir=proj_dir, rate=24, size=(320, 180))
+proj = kpy.Project("PySdkTest", dir=proj_dir, rate=24, size=(320, 180))
 seq = proj.sequence("main")
 bg1 = seq.shape("bg1", width=2.2, height=1.1, fill="#161b2a", track="V1", at="0f", dur="12f")
 bg2 = seq.shape("bg2", width=2.2, height=1.1, fill="#1e2438", track="V1", at="12f", dur="12f")
@@ -2644,7 +2644,7 @@ fn write_world(dir: &Path) {
         &assets.join("world_0123456789ab.glb"),
         &serde_json::json!({
             "asset": {"version": "2.0", "extras": {"kerf": {
-                "schema": "kerf.world.v2",
+                "schema": "kpy.world.v2",
                 "camera_base_keys": [
                     {"t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
                     {"t": 1.0, "x": 0.05, "y": 0.0, "z": 0.0, "pan": 5.0, "tilt": 0.0, "roll": 0.0, "fov": 40.0},
@@ -2712,7 +2712,7 @@ fn write_world(dir: &Path) {
 /// The sheet of [`write_world`]'s world: the numbers `World.matrix_sheet()` gives for it.
 fn world_sheet() -> serde_json::Value {
     serde_json::json!({
-        "schema": "kerf.world.sheet.v1",
+        "schema": "kpy.world.sheet.v1",
         "size": [1280, 720],
         "fps": 30.0,
         "duration_s": 2.0,
@@ -2790,7 +2790,7 @@ fn kerf_world_sheet_is_computed_from_project_kerf_and_its_anchor() {
     // A manifest left from before the document held the world is not read beside one that does.
     std::fs::write(
         dir.path().join("world.json"),
-        r#"{"schema":"kerf.world.v1","matrix_sheet":{"schema":"kerf.world.sheet.v1","objects":[{"id":"stale"}]}}"#,
+        r#"{"schema":"kpy.world.v1","matrix_sheet":{"schema":"kpy.world.sheet.v1","objects":[{"id":"stale"}]}}"#,
     )
     .unwrap();
 
@@ -2841,7 +2841,7 @@ fn kerf_world_sheet_marks_a_missing_glb_and_refuses_a_malformed_one() {
         &stage,
         &serde_json::json!({
             "asset": {"version": "2.0", "extras": {"kerf": {
-                "schema": "kerf.world.object.v1", "kind": "video_shell",
+                "schema": "kpy.world.object.v1", "kind": "video_shell",
             }}},
             "nodes": [{"name": "stage", "mesh": 0}],
         }),
@@ -2878,7 +2878,7 @@ fn kerf_world_sheet_marks_a_missing_glb_and_refuses_a_malformed_one() {
 /// read: a folder whose world is one has no world, and is told what to do with it.
 #[test]
 fn kerf_world_sheet_reads_no_world_json_and_says_what_to_do_with_one() {
-    let manifest = r#"{"schema":"kerf.world.v1","size":[640,360],"objects":[{"id":"bg_shell","mid_world":[0.1,0.2,0.3]}]}"#;
+    let manifest = r#"{"schema":"kpy.world.v1","size":[640,360],"objects":[{"id":"bg_shell","mid_world":[0.1,0.2,0.3]}]}"#;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("project.kerf"), DOCUMENT).unwrap();
     let manifest_path = dir.path().join("world.json");
@@ -2937,7 +2937,7 @@ fn kerf_world_sheet_and_mcp_look_world_give_the_same_sheet() {
     std::fs::write(before.path().join("project.kerf"), DOCUMENT).unwrap();
     std::fs::write(
         before.path().join("world.json"),
-        r#"{"schema":"kerf.world.v1","size":[640,360],"objects":[{"id":"bg","mid_world":[0.1,0.2,0.3]}]}"#,
+        r#"{"schema":"kpy.world.v1","size":[640,360],"objects":[{"id":"bg","mid_world":[0.1,0.2,0.3]}]}"#,
     )
     .unwrap();
     let router = kerf_mcp::KerfMcpRouter::new(before.path(), Some(&kerfd)).unwrap();
@@ -2955,7 +2955,7 @@ fn kerf_run_authored_world_poses_saves_and_reloads() {
         &script,
         r##"import json, math, os, sys
 from pathlib import Path
-import kerf
+import kpy
 
 out_dir = Path(sys.argv[1])
 
@@ -3102,7 +3102,7 @@ fn python_sdk_stages_non_destructive_proposals_and_reconciles_live_clips_in_plac
         r##"
 import json, os, sys
 from pathlib import Path
-import kerf
+import kpy
 
 proj_dir = Path(sys.argv[1])
 assert os.environ.get("KERFD_BIN"), "kerf run --kerfd must forward KERFD_BIN"
@@ -3112,7 +3112,7 @@ scene.box(size=(0.6, 0.6, 0.6), mat=kerf.Material(color="#e05030"))
 glb_path = proj_dir / "assets" / "cube.glb"
 scene.save(glb_path)
 
-proj = kerf.Project("UserEdit", dir=proj_dir, rate=24, size=(320, 180))
+proj = kpy.Project("UserEdit", dir=proj_dir, rate=24, size=(320, 180))
 seq = proj.sequence("s1", rate=24, size=(320, 180))
 cube = seq.mesh("cube1", file="assets/cube.glb", track="V_3d", at="0f", dur="48f", y=0.1, z=2.0)
 cube.fx("kernel.fx@1", mix=0.8)

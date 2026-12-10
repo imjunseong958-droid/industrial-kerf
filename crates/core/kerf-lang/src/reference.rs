@@ -172,7 +172,7 @@ pub fn reference_compact(catalog: &Catalog) -> String {
     writeln!(
         out,
         "\n## Unified programmable kernels (DSL guide: `observe(op=\"catalog\", help=\"kernel\")`)\n\
-         - `kernel.fx@1` (video): `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface`, `stdlib`, `code`, `aux`, `p0..p7`, `c0`, `c1`, `mix`. `map` reads optional external track `aux` (`sample(aux, uv)`) and 3D AOVs (`depth`, `normal`, `velocity`, `ids`) on `gen=camera@1`; `surface` shades `gen=mesh@1` vertices (`world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, DEC `curvature`).\n\
+         - `kernel.fx@1` (video): `op=map|blur|unsharp|bloom|bokeh|sdf_outline|surface|lut`, `stdlib`, `code`, `aux`, `file`, `p0..p7`, `c0`, `c1`, `mix`. `map` reads optional external track `aux` (`sample(aux, uv)`) and 3D AOVs (`depth`, `normal`, `velocity`, `ids`); `surface` shades `gen=mesh@1`; `lut` applies `.cube`/`.3dl` `file` (`p0=1` linear).\n\
          - `kernel.transition@1` (video): `stdlib=transition.dissolve`, `code`, `p0..p7`, `c0`, `c1` mixing `a`, `b`, and progress `u`."
     )
     .expect("writing to a String cannot fail");
@@ -298,7 +298,7 @@ pub fn reference(catalog: &Catalog) -> String {
 
 const UNIFIED_KERNELS: &str = "## Unified programmable kernels
 All visual effects and video transitions run through `kernel.fx@1` and `kernel.transition@1`:
-- `kernel.fx@1` provides the 7-operator basis via `op`: `map` (E-Graph-fused 2D Kernel DSL reading color plus 3D `depth`, `normal`, `velocity`, `ids` AOVs on `gen=camera@1`), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, and `surface` (3D manifold Kernel DSL on `gen=mesh@1` reading `world_pos`, `normal`, `view_dir`, `base_color`, `roughness`, `metallic`, and DEC `curvature`).
+- `kernel.fx@1` provides the 8-operator basis via `op`: `map` (E-Graph-fused 2D Kernel DSL reading color, optional `aux` track, plus 3D `depth`, `normal`, `velocity`, `ids` AOVs), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, `surface` (3D manifold DSL on `gen=mesh@1`), and `lut` (`.cube`/`.3dl` 3D LUT via `file`; `p0=1` linear).
 - `kernel.transition@1` mixes outgoing `a` and incoming `b` by progress `u` (0..1) using `stdlib` (default `transition.dissolve`) or inline `code`.";
 
 /// Secondary 3D physics, PBR material, and outline-border properties summarized on one line in

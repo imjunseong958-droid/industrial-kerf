@@ -638,21 +638,55 @@ impl Lut {
         Ok(out)
     }
 
-    #[cfg(test)]
-    /// The LUT as a single cube over 0..1 (resampled when there is a shaper or a non-unit domain).
-    pub fn baked_cube(&self, size: usize) -> Result<Lut3d, String> {
+    /// Effective input domain `(min, max)`: the shaper's domain when present, else the 3D cube's,
+    /// else `[0, 1]^3`.
+    pub fn input_domain(&self) -> ([f32; 3], [f32; 3]) {
+        if let Some(shaper) = &self.shaper {
+            (shaper.domain_min, shaper.domain_max)
+        } else if let Some(cube) = &self.cube {
+            (cube.domain_min, cube.domain_max)
+        } else {
+            ([0.0; 3], [1.0; 3])
+        }
+    }
+
+    /// The LUT as a single cube over `[domain_min, domain_max]` of at most `size^3` entries.
+    pub fn baked_cube_in_domain(
+        &self,
+        size: usize,
+        domain_min: [f32; 3],
+        domain_max: [f32; 3],
+    ) -> Result<Lut3d, String> {
         if self.shaper.is_none() {
             match &self.cube {
                 None => return Err("empty LUT".into()),
-                Some(cube) if cube.domain_min == [0.0; 3] && cube.domain_max == [1.0; 3] => {
+                Some(cube)
+                    if cube.size <= size
+                        && cube.domain_min == domain_min
+                        && cube.domain_max == domain_max =>
+                {
                     return Ok(cube.clone());
                 }
                 Some(_) => {}
             }
         }
-        let mut resampled = Lut3d::from_fn(size, |c| self.apply(c));
+        let mut resampled = Lut3d::from_fn(size, |t| {
+            let c = [
+                domain_min[0] + t[0] * (domain_max[0] - domain_min[0]),
+                domain_min[1] + t[1] * (domain_max[1] - domain_min[1]),
+                domain_min[2] + t[2] * (domain_max[2] - domain_min[2]),
+            ];
+            self.apply(c)
+        });
+        resampled.domain_min = domain_min;
+        resampled.domain_max = domain_max;
         resampled.title = self.title.clone();
         Ok(resampled)
+    }
+
+    /// The LUT as a single cube over 0..1 (resampled when there is a shaper, non-unit domain, or size > `size`).
+    pub fn baked_cube(&self, size: usize) -> Result<Lut3d, String> {
+        self.baked_cube_in_domain(size, [0.0; 3], [1.0; 3])
     }
 
     /// The shaper (if any), then the cube (if any).

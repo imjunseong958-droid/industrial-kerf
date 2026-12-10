@@ -227,12 +227,12 @@ Physics & cinematography solvers returning ready-to-run `tx` scripts (a cloth re
     },
     Topic {
         name: "python",
-        summary: "Python authoring with the `kpy` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`; alias `kerf`) through the `script` tool.",
+        summary: "Python authoring with the `kpy` SDK (`Scene3D`, `Project`, `World`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`) through the `script` tool.",
         body: "\
-# Python authoring with the `kpy` SDK (alias `kerf`)
+# Python authoring with the `kpy` SDK
 
 Use `observe`, `solve`, `tx`, `produce` for quick timeline edits, deterministic inspection, `.kpb` bundles, and neural preview.
-Use the **`script` tool** with the **`kpy` SDK** (Blender `bpy`-style Kerf Python; `import kerf` remains a 100% compatible alias) for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, authored 4D worlds (`World`), programmable shaders (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), and Posterior v2 packets (`kpy.posterior`). Pass the source as `script(script=..., name=...)`: it is kept as `scripts/<name>.py` and run in the project folder (relative paths are the project's), and the result carries `stdout`/`stderr`, `exit`, and the files it `wrote`. Reuse `name` to revise a script; `script(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, nothing is written into the project, and the user starts it themself by sending `/run scripts/<name>.py` in the chat (the editor offers it as a button; it is then kept in `scripts/` and run, and you are told what it did), or by switching the chat to Auto.
+Use the **`script` tool** with the **`kpy` SDK** (Blender `bpy`-style Kerf Python) for procedural 3D `.glb` scenes (`Scene3D`), loops/math/PBR textures, authored 4D worlds (`World`), programmable shaders (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), and Posterior v2 packets (`kpy.posterior`). Pass the source as `script(script=..., name=...)`: it is kept as `scripts/<name>.py` and run in the project folder (relative paths are the project's), and the result carries `stdout`/`stderr`, `exit`, and the files it `wrote`. Reuse `name` to revise a script; `script(file=\"scripts/<name>.py\")` runs one again. A script runs only in `auto` mode: otherwise the result is `asked`, nothing is written into the project, and the user starts it themself by sending `/run scripts/<name>.py` in the chat (the editor offers it as a button; it is then kept in `scripts/` and run, and you are told what it did), or by switching the chat to Auto.
 
 ```python
 import kpy

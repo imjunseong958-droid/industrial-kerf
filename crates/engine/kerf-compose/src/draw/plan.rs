@@ -266,6 +266,27 @@ pub(super) enum Source {
     Mesh,
 }
 
+/// A parsed rich-text style span on a `title@1` clip.
+#[derive(Clone, Debug)]
+pub(super) struct TitleSpan {
+    /// UTF-8 byte range in `TitlePlan::text`.
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) font: Option<String>,
+    pub(super) style: Option<String>,
+    /// Absolute size in frame heights (overrides `TitlePlan::size` when set).
+    pub(super) size: Option<f64>,
+    /// Relative size multiplier applied to `TitlePlan::size` when `size` is unset.
+    pub(super) scale: Option<f64>,
+    pub(super) color: Option<Rgba>,
+    pub(super) tracking: Option<f32>,
+    pub(super) baseline_shift: Option<f32>,
+    pub(super) underline: Option<bool>,
+    pub(super) caps: Option<text::Caps>,
+    pub(super) faux_bold: Option<bool>,
+    pub(super) faux_italic: Option<bool>,
+}
+
 #[derive(Clone)]
 pub(super) struct TitlePlan {
     pub(super) text: String,
@@ -282,6 +303,8 @@ pub(super) struct TitlePlan {
     pub(super) axes: Vec<([u8; 4], Param)>,
     /// The font's OpenType features it turns on or off, as `features` names them.
     pub(super) features: Vec<([u8; 4], u32)>,
+    /// Optional rich style spans (`spans=` JSON array) rendered via `kerf_text::layout_rich`.
+    pub(super) spans: Vec<TitleSpan>,
     /// How it comes in, when it does.
     pub(super) reveal: Option<Box<Reveals>>,
 }

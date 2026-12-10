@@ -850,10 +850,11 @@ fn builtin_catalog() -> Catalog {
                         "bokeh",
                         "sdf_outline",
                         "surface",
+                        "lut",
                     ],
                 )
                 .doc(
-                    "Operator: `map` (2D DSL + `aux` + camera AOVs), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, or `surface` (3D mesh DSL + DEC `curvature`).",
+                    "Operator: `map` (2D DSL + `aux` + AOVs), `blur`, `unsharp`, `bloom`, `bokeh`, `sdf_outline`, `surface` (3D mesh DSL), or `lut` (`.cube`/`.3dl`).",
                 ),
             )
             .param(
@@ -866,7 +867,11 @@ fn builtin_catalog() -> Catalog {
             )
             .param(
                 P::track("aux")
-                    .doc("Optional video track bound as `aux`/`b` for `op=map` (track mattes, displacement)."),
+                    .doc("Optional video track bound as `aux`/`b` for `op=map`."),
+            )
+            .param(
+                P::file("file", &["cube", "3dl"])
+                    .doc("LUT file for `op=lut` (`.cube` or `.3dl`)."),
             )
             .param(P::number("p0", 0.0).doc("User parameter 0 (animatable)."))
             .param(P::number("p1", 0.0).doc("User parameter 1 (animatable)."))
@@ -1096,7 +1101,8 @@ fn builtin_catalog() -> Catalog {
                 .unit("frame heights")
                 .doc("How far `outline` reaches past the letters; 0 is none."),
         )
-        .param(P::choice("align", &["center", "left", "right"])),
+        .param(P::choice("align", &["center", "left", "right"]))
+        .param(P::text("spans", "")),
         FxDef::new(
             "sound",
             FxKind::Generator,
@@ -1707,6 +1713,7 @@ mod tests {
                 "bokeh".into(),
                 "sdf_outline".into(),
                 "surface".into(),
+                "lut".into(),
             ])
         );
         assert!(catalog.fx("kernel.transition").is_some());

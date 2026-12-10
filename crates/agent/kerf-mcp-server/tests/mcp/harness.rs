@@ -9519,7 +9519,7 @@ fn look_world_reads_compact_matrix_sheet_and_keeps_tool_names_locked() {
     // not read: the folder still holds no world.
     std::fs::write(
         dir.path().join("world.json"),
-        r#"{"schema":"kerf.world.v1","matrix_sheet":{"schema":"kerf.world.sheet.v1","objects":[{"id":"bg_shell"}]}}"#,
+        r#"{"schema":"kpy.world.v1","matrix_sheet":{"schema":"kpy.world.sheet.v1","objects":[{"id":"bg_shell"}]}}"#,
     )
     .unwrap();
     assert_eq!(
@@ -9594,7 +9594,7 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
     world_glb(
         &assets.join("world_0123456789ab.glb"),
         &json!({"asset": {"version": "2.0", "extras": {"kerf": {
-            "schema": "kerf.world.v2",
+            "schema": "kpy.world.v2",
             "camera_base_keys": [
                 {"t": 0.0, "x": 0.0, "y": 0.0, "z": 0.0, "pan": 0.0, "tilt": 0.0, "roll": 0.0, "fov": 35.0},
             ],
@@ -9605,12 +9605,12 @@ fn look_world_computes_the_sheet_from_the_document_and_glb_extras() {
     // A manifest left from before the document held the world is not read beside one that does.
     std::fs::write(
         dir.path().join("world.json"),
-        r#"{"schema":"kerf.world.v1","matrix_sheet":{"schema":"kerf.world.sheet.v1","objects":[{"id":"stale"}]}}"#,
+        r#"{"schema":"kpy.world.v1","matrix_sheet":{"schema":"kpy.world.sheet.v1","objects":[{"id":"stale"}]}}"#,
     )
     .unwrap();
 
     let mut expected = json!({
-        "schema": "kerf.world.sheet.v1",
+        "schema": "kpy.world.sheet.v1",
         "size": [640, 360],
         "fps": 24.0,
         "duration_s": 2.0,
@@ -9784,7 +9784,7 @@ fn run_keeps_a_python_script_and_runs_it_with_the_sdk_only_in_auto() {
     );
     let script = concat!(
         "import os, sys\n",
-        "from kerf import Material, Scene3D\n",
+        "from kpy import Material, Scene3D\n",
         "scene = Scene3D()\n",
         "scene.box(size=(1.0, 0.5, 1.0), mat=Material(color=\"#d08040\", roughness=0.4))\n",
         "scene.save(\"assets/prop.glb\")\n",
@@ -12048,7 +12048,7 @@ import json, os, subprocess, sys
 own, persons, kerf_bin = sys.argv[1], sys.argv[2], sys.argv[3]
 # The SDK calls the same `kerf` this test built.
 os.environ["KERF_BIN"] = kerf_bin
-import kerf
+import kpy
 def run(words, given=None):
     done = subprocess.run([kerf_bin, "--errors", "json", *words], input=given,
                           capture_output=True, text=True)
@@ -12060,7 +12060,7 @@ said = {
     "reject_persons": run(["reject", persons]),
     "load": run(["load", "--yes"]),
 }
-proj = kerf.Project("Scene", dir=".")
+proj = kpy.Project("Scene", dir=".")
 staged = proj._run_kerf(
     ["edit", "project.kerf", "--script", "-", "--propose", "--author", "python-sdk"],
     input_text="marker add at=3f as=sdk\n",

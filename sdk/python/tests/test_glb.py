@@ -1,4 +1,4 @@
-"""`kerf.glb`: the `.glb` writer and reader, checked through their public interface.
+"""`kpy.glb`: the `.glb` writer and reader, checked through their public interface.
 
 Runs on a stdlib-only interpreter as well as one with NumPy:
 `python -m unittest discover -s python/tests -t python`.
@@ -16,8 +16,8 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
-import kerf.glb as kg
-from kerf import GlbDocument, KerfError, Material, Scene3D, read_glb
+import kpy.glb as kg
+from kpy import GlbDocument, KerfError, Material, Scene3D, read_glb
 
 
 def _f32(value: float) -> float:
@@ -184,9 +184,9 @@ class GlbRoundTrip(unittest.TestCase):
 
     def test_a_scene_without_geometry_is_a_file_of_json_alone(self):
         """The world anchor's form: `asset.extras` and no node, mesh or buffer."""
-        data = Scene3D("world", asset_extras={"kerf": {"schema": "kerf.world.v2", "duration_s": 1.25}}).to_glb_bytes()
+        data = Scene3D("world", asset_extras={"kerf": {"schema": "kpy.world.v2", "duration_s": 1.25}}).to_glb_bytes()
         doc = read_glb(data)
-        self.assertEqual(doc.asset_extras, {"kerf": {"schema": "kerf.world.v2", "duration_s": 1.25}})
+        self.assertEqual(doc.asset_extras, {"kerf": {"schema": "kpy.world.v2", "duration_s": 1.25}})
         self.assertEqual(doc.bin, b"")
         for absent in ("nodes", "meshes", "buffers", "bufferViews", "accessors"):
             self.assertNotIn(absent, doc.json)
@@ -533,7 +533,7 @@ class GlbByWorkerOrAlone(unittest.TestCase):
     def test_a_scene_is_the_same_bytes_whether_a_worker_builds_it_or_a_kerf_started_for_it(self):
         """`KERF_WORKER=0` starts `kerf` for every command; without it one that stays answers them."""
         scenes = [_random_scene(seed)[0] for seed in range(6)]
-        from kerf import project
+        from kpy import project
 
         with mock.patch.dict("os.environ", {"KERF_WORKER": "1"}):
             by_worker = [scene.to_glb_bytes() for scene in scenes]
@@ -565,8 +565,8 @@ class GlbByWorkerOrAlone(unittest.TestCase):
 
 class ProjectMeshTexturesTests(unittest.TestCase):
     def test_projects_raw_and_png_frames_with_sheaf_and_optional_fill_without_numpy(self):
-        from kerf import ProjectedTextures, project_mesh_textures
-        from kerf.glb import Material
+        from kpy import ProjectedTextures, project_mesh_textures
+        from kpy.glb import Material
 
         positions = [
             [-0.4, -0.35, 0.0],
@@ -664,7 +664,7 @@ class ProjectMeshTexturesTests(unittest.TestCase):
         self.assertEqual(len(doc.json["images"]), 1)
 
     def test_rejects_invalid_projection_inputs(self):
-        from kerf import project_mesh_textures
+        from kpy import project_mesh_textures
 
         positions = [[-0.4, -0.35, 0.0], [0.4, -0.35, 0.0], [0.4, 0.35, 0.0]]
         uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]
@@ -702,7 +702,7 @@ class ProjectMeshTexturesTests(unittest.TestCase):
                 fn()
 
     def test_vdtm_and_intrinsic_projection_sdk(self):
-        from kerf import VdtmRender, project_mesh_textures, render_vdtm_view
+        from kpy import VdtmRender, project_mesh_textures, render_vdtm_view
 
         positions = [[-0.45, -0.35, 0.25], [0.45, -0.35, 0.25], [0.45, 0.35, 0.25], [-0.45, 0.35, 0.25]]
         normals = [[0.0, 0.0, -1.0]] * 4

@@ -1145,3 +1145,100 @@ sequence main rate=24 size=32x32
         }
     }
 }
+
+#[test]
+fn title_rich_spans_render_multi_color_cpu_and_gpu() {
+    let doc = r##"kerf 1
+project name="RichTitle"
+sequence main rate=24 size=320x120
+  track V1 video
+    clip bg gen=solid@1 at=0f dur=24f
+      set color=#10141c
+  track V2 video
+    clip t gen=title@1 at=0f dur=24f
+      set text="KERF RICH!" size=0.42 color=#1e50ff spans="[{\"start\":5,\"end\":10,\"color\":\"#ff2814\",\"style\":\"Bold\",\"scale\":1.15,\"underline\":true}]"
+"##;
+    let cpu = render(doc, Accel::Never, 0);
+    let (mut blue_px, mut red_px) = (0usize, 0usize);
+    for y in 0..cpu.height {
+        for x in 0..cpu.width {
+            let p = pixel(&cpu, x, y);
+            if p[2] > p[0].saturating_add(70) && p[2] > 140 {
+                blue_px += 1;
+            } else if p[0] > p[2].saturating_add(70) && p[0] > 140 {
+                red_px += 1;
+            }
+        }
+    }
+    assert!(
+        blue_px > 40 && red_px > 40,
+        "expected distinct base blue and rich-span red pixels: blue={blue_px} red={red_px}"
+    );
+    if kerf_gpu::shared().is_some() {
+        let gpu = render(doc, Accel::Always, 0);
+        let diff = max_channel_diff(&cpu, &gpu);
+        assert!(diff <= 2, "rich title CPU vs GPU mismatch: max_diff={diff}");
+    }
+}
+
+#[test]
+fn cube_lut_3d_applies_tetrahedral_cpu_and_gpu_parity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let lut_path = dir.path().join("swap_rb.cube");
+    // 2x2x2 cube that swaps R and B channels and boosts G slightly (exact linear map inside cube).
+    let cube = "\
+TITLE \"SwapRB\"
+LUT_3D_SIZE 2
+0.0 0.0 0.0
+0.0 0.0 1.0
+0.0 1.0 0.0
+0.0 1.0 1.0
+1.0 0.0 0.0
+1.0 0.0 1.0
+1.0 1.0 0.0
+1.0 1.0 1.0
+";
+    std::fs::write(&lut_path, cube).expect("write cube");
+    let lut_str = lut_path.to_str().unwrap().replace('\\', "/");
+
+    let doc = format!(
+        r#"kerf 1
+project name="CubeLut"
+sequence main rate=24 size=32x32
+  track V1 video
+    clip bg gen=solid@1 at=0f dur=24f
+      set color=#cc5522
+      fx kernel.fx@1 op=lut file="{lut_str}" mix=1
+"#
+    );
+    let cpu = render(&doc, Accel::Never, 0);
+    let px = pixel(&cpu, 16, 16);
+    // Input #cc5522 (204, 85, 34) with R/B swap -> ~(34, 85, 204).
+    assert!(
+        px[0].abs_diff(34) <= 2 && px[1].abs_diff(85) <= 2 && px[2].abs_diff(204) <= 2,
+        "expected R/B swapped pixel ~(34, 85, 204), got {px:?}"
+    );
+    if kerf_gpu::shared().is_some() {
+        let gpu = render(&doc, Accel::Always, 0);
+        let diff = max_channel_diff(&cpu, &gpu);
+        assert!(diff <= 2, "LUT CPU vs GPU mismatch: max_diff={diff}");
+    }
+
+    // Half mix (0.5) blends dry and LUT-graded pixels cleanly.
+    let doc_half = format!(
+        r#"kerf 1
+project name="CubeLutHalf"
+sequence main rate=24 size=32x32
+  track V1 video
+    clip bg gen=solid@1 at=0f dur=24f
+      set color=#cc5522
+      fx kernel.fx@1 op=lut file="{lut_str}" mix=0.5
+"#
+    );
+    let cpu_half = render(&doc_half, Accel::Never, 0);
+    let px_half = pixel(&cpu_half, 16, 16);
+    assert!(
+        px_half[0] > 100 && px_half[0] < 180 && px_half[2] > 100 && px_half[2] < 180,
+        "expected blended mid pixel for mix=0.5, got {px_half:?}"
+    );
+}
