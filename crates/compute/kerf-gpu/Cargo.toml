@@ -6,7 +6,6 @@ license.workspace = true
 publish.workspace = true
 description = "Kerf's drawing on the GPU: pictures in textures, and the kernels that composite them"
 
-# The kernels are carried from FilmCraft's GPU compositor (see licenses/README.md).
 [dependencies]
 bytemuck = "1"
 kerf-color = { path = "../../core/kerf-color" }

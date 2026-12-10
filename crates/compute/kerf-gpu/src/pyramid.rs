@@ -15,6 +15,21 @@ struct PyramidUniforms {
     q: [f32; 4],
 }
 
+/// A buffer of kind `kind` bound at `binding` for the compute stage, any size, no dynamic offset.
+fn compute_buffer(binding: u32, kind: wgpu::BufferBindingType) -> wgpu::BindGroupLayoutEntry {
+    let ty = wgpu::BindingType::Buffer {
+        ty: kind,
+        min_binding_size: None,
+        has_dynamic_offset: false,
+    };
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        ty,
+        count: None,
+        visibility: wgpu::ShaderStages::COMPUTE,
+    }
+}
+
 /// Lazy-compiled GPU pipelines for `pyramid.wgsl`.
 pub(crate) struct Kernels {
     layout: wgpu::BindGroupLayout,
@@ -33,29 +48,11 @@ impl Kernels {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kerf-pyramid"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                compute_buffer(0, wgpu::BufferBindingType::Uniform),
                 texture_entry(1),
                 storage_entry(2, WORKING_FORMAT),
                 texture_entry(3),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                compute_buffer(4, wgpu::BufferBindingType::Storage { read_only: true }),
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {

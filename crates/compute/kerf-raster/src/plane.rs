@@ -1,10 +1,11 @@
-//! Single- or multi-channel float planes: the tracker's working images (a crop of the frame in
-//! the matching channel, pre-processed), their pyramids and bilinear sampling.
+//! Float images with any number of interleaved channels, as the feature tracker works on them:
+//! clamped reads, bilinear reads, halving and central-difference derivatives.
 //!
-//! Continuous coordinates follow the raster crate: pixel `i` covers `[i, i + 1)` and its centre is
-//! at `i + 0.5`. Downsampling by 2 keeps that convention (level-1 coordinate = level-0 / 2).
+//! Positions are continuous with the same convention as the rest of this crate: the sample stored
+//! at column `i` stands for the span `[i, i + 1)`, so its centre sits at `i + 0.5`. Halving keeps
+//! that, which makes a position on the half-size plane simply the full-size position over two.
 
-/// An interleaved float plane.
+/// A `w` × `h` grid of `ch` floats per cell, stored row after row.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plane {
     pub w: usize,
@@ -13,98 +14,108 @@ pub struct Plane {
     pub data: Vec<f32>,
 }
 
+/// `i` pulled into `0..n` (the last valid cell for anything past the far edge).
+#[inline]
+fn edge_clamp(i: isize, n: usize) -> usize {
+    i.clamp(0, n as isize - 1) as usize
+}
+
+#[inline]
+fn lerp(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
+
+/// The cell to the left of (or above) a continuous coordinate and the fraction of the way to the
+/// next one, measured between cell centres.
+#[inline]
+fn straddle(coord: f64) -> (isize, f32) {
+    let from_centre = coord - 0.5;
+    let base = from_centre.floor();
+    (base as isize, (from_centre - base) as f32)
+}
+
 impl Plane {
+    /// An all-zero plane.
     pub fn new(w: usize, h: usize, ch: usize) -> Plane {
-        Plane {
-            w,
-            h,
-            ch,
-            data: vec![0.0; w * h * ch],
-        }
+        let data = vec![0.0; w * h * ch];
+        Plane { w, h, ch, data }
     }
 
+    /// Offset into `data` of the first channel of cell `(col, row)`.
     #[inline]
-    fn idx(&self, x: usize, y: usize) -> usize {
-        (y * self.w + x) * self.ch
+    fn offset(&self, col: usize, row: usize) -> usize {
+        self.ch * (col + row * self.w)
     }
 
-    /// Value at integer pixel `(x, y)` with edges repeated.
+    /// Channel `c` of the cell at `(x, y)`; positions off the plane read the nearest border cell.
     #[inline]
     pub fn at(&self, x: isize, y: isize, c: usize) -> f32 {
-        let x = x.clamp(0, self.w as isize - 1) as usize;
-        let y = y.clamp(0, self.h as isize - 1) as usize;
-        self.data[self.idx(x, y) + c]
+        let col = edge_clamp(x, self.w);
+        let row = edge_clamp(y, self.h);
+        self.data[self.offset(col, row) + c]
     }
 
-    /// Bilinear sample at continuous coordinates (edges repeated) into `out[..ch]`.
+    /// All channels bilinearly interpolated at the continuous position `(x, y)`, written to
+    /// `out[..ch]`; the border cells extend outward without end.
     #[inline]
     pub fn sample(&self, x: f64, y: f64, out: &mut [f32]) {
-        let fx = x - 0.5;
-        let fy = y - 0.5;
-        let x0 = fx.floor();
-        let y0 = fy.floor();
-        let tx = (fx - x0) as f32;
-        let ty = (fy - y0) as f32;
-        let (x0, y0) = (x0 as isize, y0 as isize);
-        let inside = x0 >= 0 && y0 >= 0 && (x0 as usize) + 1 < self.w && (y0 as usize) + 1 < self.h;
-        if inside {
-            let i00 = self.idx(x0 as usize, y0 as usize);
-            let i10 = i00 + self.ch;
-            let i01 = i00 + self.w * self.ch;
-            let i11 = i01 + self.ch;
-            for c in 0..self.ch {
-                let top = self.data[i00 + c] + (self.data[i10 + c] - self.data[i00 + c]) * tx;
-                let bot = self.data[i01 + c] + (self.data[i11 + c] - self.data[i01 + c]) * tx;
-                out[c] = top + (bot - top) * ty;
-            }
-        } else {
-            for c in 0..self.ch {
-                let a = self.at(x0, y0, c);
-                let b = self.at(x0 + 1, y0, c);
-                let cc = self.at(x0, y0 + 1, c);
-                let d = self.at(x0 + 1, y0 + 1, c);
-                let top = a + (b - a) * tx;
-                let bot = cc + (d - cc) * tx;
-                out[c] = top + (bot - top) * ty;
-            }
+        let (left, tx) = straddle(x);
+        let (up, ty) = straddle(y);
+        let cols = [edge_clamp(left, self.w), edge_clamp(left + 1, self.w)];
+        let rows = [edge_clamp(up, self.h), edge_clamp(up + 1, self.h)];
+        let upper = [self.offset(cols[0], rows[0]), self.offset(cols[1], rows[0])];
+        let lower = [self.offset(cols[0], rows[1]), self.offset(cols[1], rows[1])];
+        for (c, slot) in out[..self.ch].iter_mut().enumerate() {
+            let above = lerp(self.data[upper[0] + c], self.data[upper[1] + c], tx);
+            let below = lerp(self.data[lower[0] + c], self.data[lower[1] + c], tx);
+            *slot = lerp(above, below, ty);
         }
     }
 
-    /// Half resolution (2 × 2 box average; odd sizes round up with the edge repeated).
+    /// The plane at half size, each cell the mean of the 2 × 2 cells it replaces; an odd last
+    /// column or row averages with a copy of itself.
     pub fn downsample(&self) -> Plane {
-        let w = self.w.div_ceil(2).max(1);
-        let h = self.h.div_ceil(2).max(1);
-        let mut out = Plane::new(w, h, self.ch);
-        for y in 0..h {
-            for x in 0..w {
+        let mut half = Plane::new(
+            self.w.div_ceil(2).max(1),
+            self.h.div_ceil(2).max(1),
+            self.ch,
+        );
+        for row in 0..half.h {
+            let (r0, r1) = (2 * row as isize, 2 * row as isize + 1);
+            for col in 0..half.w {
+                let (c0, c1) = (2 * col as isize, 2 * col as isize + 1);
+                let base = half.offset(col, row);
                 for c in 0..self.ch {
-                    let (sx, sy) = (2 * x as isize, 2 * y as isize);
-                    let v = self.at(sx, sy, c)
-                        + self.at(sx + 1, sy, c)
-                        + self.at(sx, sy + 1, c)
-                        + self.at(sx + 1, sy + 1, c);
-                    let i = out.idx(x, y) + c;
-                    out.data[i] = v * 0.25;
+                    let quad = [
+                        self.at(c0, r0, c),
+                        self.at(c1, r0, c),
+                        self.at(c0, r1, c),
+                        self.at(c1, r1, c),
+                    ];
+                    half.data[base + c] = (quad[0] + quad[1] + quad[2] + quad[3]) * 0.25;
                 }
             }
         }
-        out
+        half
     }
 
-    /// Central-difference gradients `(d/dx, d/dy)`.
+    /// Horizontal and vertical derivatives, each half the difference of the two neighbours
+    /// (border cells repeated).
     pub fn gradients(&self) -> (Plane, Plane) {
-        let mut gx = Plane::new(self.w, self.h, self.ch);
-        let mut gy = Plane::new(self.w, self.h, self.ch);
-        for y in 0..self.h {
-            for x in 0..self.w {
+        let mut along_x = Plane::new(self.w, self.h, self.ch);
+        let mut along_y = along_x.clone();
+        let mut slot = 0;
+        for row in 0..self.h as isize {
+            for col in 0..self.w as isize {
                 for c in 0..self.ch {
-                    let (xi, yi) = (x as isize, y as isize);
-                    let i = self.idx(x, y) + c;
-                    gx.data[i] = 0.5 * (self.at(xi + 1, yi, c) - self.at(xi - 1, yi, c));
-                    gy.data[i] = 0.5 * (self.at(xi, yi + 1, c) - self.at(xi, yi - 1, c));
+                    let dx = self.at(col + 1, row, c) - self.at(col - 1, row, c);
+                    let dy = self.at(col, row + 1, c) - self.at(col, row - 1, c);
+                    along_x.data[slot] = 0.5 * dx;
+                    along_y.data[slot] = 0.5 * dy;
+                    slot += 1;
                 }
             }
         }
-        (gx, gy)
+        (along_x, along_y)
     }
 }

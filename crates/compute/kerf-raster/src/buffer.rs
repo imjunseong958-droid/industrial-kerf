@@ -16,7 +16,8 @@ pub enum ColorEncoding {
     /// Premultiplied linear-light RGBA `f32` (compositor & GPU working space).
     #[default]
     Linear,
-    /// Premultiplied sRGB-encoded RGBA `f32` (EffectCraft raster effects & patch fill).
+    /// Premultiplied sRGB-encoded RGBA `f32` (the raster effects that work on encoded values, and
+    /// patch fill).
     SrgbEncoded,
     /// Non-color numeric data (normals, depth, UV, metallic/roughness, occlusion, precision,
     /// residual): bypasses sRGB transfer encoding/decoding on conversion and export.
@@ -89,13 +90,13 @@ impl FrameBuffer {
         Self { w, h, px, encoding }
     }
 
-    /// Width as `u32` (for GPU textures and EffectCraft raster APIs).
+    /// Width as `u32`, as GPU textures and the `u32`-sized raster APIs take it.
     #[inline]
     pub fn width(&self) -> u32 {
         self.w as u32
     }
 
-    /// Height as `u32` (for GPU textures and EffectCraft raster APIs).
+    /// Height as `u32`, as GPU textures and the `u32`-sized raster APIs take it.
     #[inline]
     pub fn height(&self) -> u32 {
         self.h as u32
@@ -110,7 +111,7 @@ impl FrameBuffer {
     /// Whether the buffer has zero area.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.w == 0 || self.h == 0
+        self.w.min(self.h) == 0
     }
 
     /// Pixel index for `(x, y)` in [`Self::pixels`].
@@ -496,7 +497,7 @@ impl FrameBuffer {
     /// The picture over black as straight sRGB-encoded RGBA bytes, opaque.
     /// Converts from [`ColorEncoding::SrgbEncoded`] to linear light first if needed.
     pub fn to_rgba8_over_black(&self) -> Vec<u8> {
-        if self.w == 0 || self.h == 0 {
+        if self.is_empty() {
             return Vec::new();
         }
         let raw = match self.encoding {
@@ -569,7 +570,7 @@ impl FrameBuffer {
     /// Converts from [`ColorEncoding::SrgbEncoded`] to linear light first if needed; non-color
     /// [`ColorEncoding::RawData`] buffers bypass `signal` and quantize straight linearly.
     pub fn to_signal16_over_black(&self, signal: impl Fn([f32; 3]) -> [f32; 3] + Sync) -> Vec<u8> {
-        if self.w == 0 || self.h == 0 {
+        if self.is_empty() {
             return Vec::new();
         }
         match self.encoding {
@@ -603,7 +604,7 @@ impl FrameBuffer {
     /// for [`ColorEncoding::RawData`]), for a master that keeps more than 8 bits.
     /// Converts from [`ColorEncoding::SrgbEncoded`] to linear light first if needed.
     pub fn to_rgba16_over_black(&self) -> Vec<u8> {
-        if self.w == 0 || self.h == 0 {
+        if self.is_empty() {
             return Vec::new();
         }
         let raw = match self.encoding {
@@ -643,10 +644,10 @@ impl FrameBuffer {
 
     // ------------------------------------------------------------------ pixel access & sampling
 
+    /// The pixel at column `x`, row `y` (which must be inside the picture).
     #[inline]
     pub fn get(&self, x: usize, y: usize) -> Px {
-        let i = (y * self.w + x) * 4;
-        [self.px[i], self.px[i + 1], self.px[i + 2], self.px[i + 3]]
+        self.pixels()[x + y * self.w]
     }
 
     #[inline]
@@ -658,116 +659,75 @@ impl FrameBuffer {
     /// The pixel at `x`, `y`, the nearest edge pixel outside the picture.
     #[inline]
     pub fn get_clamped(&self, x: isize, y: isize) -> Px {
-        if self.w == 0 || self.h == 0 {
+        if self.is_empty() {
             return [0.0; 4];
         }
-        let x = x.clamp(0, self.w as isize - 1) as usize;
-        let y = y.clamp(0, self.h as isize - 1) as usize;
-        self.get(x, y)
+        self.get(clamp_into(x, self.w), clamp_into(y, self.h))
     }
 
     /// The pixel at `x`, `y`, transparent outside the picture.
     #[inline]
     pub fn get_or_clear(&self, x: isize, y: isize) -> Px {
-        if x < 0 || y < 0 || x >= self.w as isize || y >= self.h as isize {
-            [0.0; 4]
-        } else {
-            self.get(x as usize, y as usize)
+        match (usize::try_from(x), usize::try_from(y)) {
+            (Ok(col), Ok(row)) if col < self.w && row < self.h => self.get(col, row),
+            _ => [0.0; 4],
         }
+    }
+
+    /// The four pixels around a sample whose upper-left neighbour is `(col, row)`, read by `read`:
+    /// upper left, upper right, lower left, lower right.
+    #[inline]
+    fn quad(&self, col: isize, row: isize, read: impl Fn(&Self, isize, isize) -> Px) -> [Px; 4] {
+        [
+            read(self, col, row),
+            read(self, col + 1, row),
+            read(self, col, row + 1),
+            read(self, col + 1, row + 1),
+        ]
     }
 
     /// Bilinear sample at continuous `f32` pixel coordinates (pixel centers at
     /// +0.5), transparent outside.
     #[inline]
     pub fn sample_bilinear(&self, x: f32, y: f32) -> Px {
-        let (fx, fy) = (x - 0.5, y - 0.5);
-        let (x0, y0) = (fx.floor(), fy.floor());
-        let (tx, ty) = (fx - x0, fy - y0);
-        let (x0, y0) = (x0 as isize, y0 as isize);
-        let a = self.get_or_clear(x0, y0);
-        let b = self.get_or_clear(x0 + 1, y0);
-        let c = self.get_or_clear(x0, y0 + 1);
-        let d = self.get_or_clear(x0 + 1, y0 + 1);
-        let mut out = [0.0; 4];
-        for k in 0..4 {
-            let top = a[k] + (b[k] - a[k]) * tx;
-            let bottom = c[k] + (d[k] - c[k]) * tx;
-            out[k] = top + (bottom - top) * ty;
-        }
-        out
+        let ((col, tx), (row, ty)) = (cell_f32(x), cell_f32(y));
+        blend_quad(self.quad(col, row, Self::get_or_clear), tx, ty)
     }
 
     /// Bilinear sample at continuous `f32` coordinates, nearest edge pixel outside.
     #[inline]
     pub fn sample_bilinear_clamped(&self, x: f32, y: f32) -> Px {
-        if self.w == 0 || self.h == 0 {
+        if self.is_empty() {
             return [0.0; 4];
         }
-        let fx = (x - 0.5).clamp(0.0, self.w as f32 - 1.0);
-        let fy = (y - 0.5).clamp(0.0, self.h as f32 - 1.0);
-        let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
-        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
-        let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-        let (a, b, c, d) = (
-            self.get(x0, y0),
-            self.get(x1, y0),
-            self.get(x0, y1),
-            self.get(x1, y1),
-        );
-        let mut out = [0.0; 4];
-        for k in 0..4 {
-            let top = a[k] + (b[k] - a[k]) * tx;
-            let bottom = c[k] + (d[k] - c[k]) * tx;
-            out[k] = top + (bottom - top) * ty;
-        }
-        out
+        // Pulling the position inside the outermost pixel centres first makes every read land
+        // inside the picture.
+        let gx = (x - 0.5).clamp(0.0, self.w as f32 - 1.0);
+        let gy = (y - 0.5).clamp(0.0, self.h as f32 - 1.0);
+        let (col, row) = (gx.floor() as usize, gy.floor() as usize);
+        let (next_col, next_row) = ((col + 1).min(self.w - 1), (row + 1).min(self.h - 1));
+        let quad = [
+            self.get(col, row),
+            self.get(next_col, row),
+            self.get(col, next_row),
+            self.get(next_col, next_row),
+        ];
+        blend_quad(quad, gx - col as f32, gy - row as f32)
     }
 
-    /// Bilinear sample at continuous `f64` pixel coordinates (pixel centres at +0.5);
-    /// transparent outside (EffectCraft raster precision).
+    /// Bilinear sample at continuous `f64` pixel coordinates (pixel centres at +0.5), the
+    /// fraction between pixels kept in `f64` until the blend; transparent outside.
     #[inline]
     pub fn sample_bilinear_f64(&self, x: f64, y: f64) -> Px {
-        let fx = x - 0.5;
-        let fy = y - 0.5;
-        let x0 = fx.floor();
-        let y0 = fy.floor();
-        let tx = (fx - x0) as f32;
-        let ty = (fy - y0) as f32;
-        let (x0, y0) = (x0 as isize, y0 as isize);
-        let a = self.get_or_clear(x0, y0);
-        let b = self.get_or_clear(x0 + 1, y0);
-        let c = self.get_or_clear(x0, y0 + 1);
-        let d = self.get_or_clear(x0 + 1, y0 + 1);
-        let mut o = [0.0; 4];
-        for i in 0..4 {
-            let top = a[i] + (b[i] - a[i]) * tx;
-            let bot = c[i] + (d[i] - c[i]) * tx;
-            o[i] = top + (bot - top) * ty;
-        }
-        o
+        let ((col, tx), (row, ty)) = (cell_f64(x), cell_f64(y));
+        blend_quad(self.quad(col, row, Self::get_or_clear), tx, ty)
     }
 
     /// Bilinear sample at continuous `f64` coordinates with edge pixels repeated outside.
     #[inline]
     pub fn sample_bilinear_clamped_f64(&self, x: f64, y: f64) -> Px {
-        let fx = x - 0.5;
-        let fy = y - 0.5;
-        let x0 = fx.floor();
-        let y0 = fy.floor();
-        let tx = (fx - x0) as f32;
-        let ty = (fy - y0) as f32;
-        let (x0, y0) = (x0 as isize, y0 as isize);
-        let a = self.get_clamped(x0, y0);
-        let b = self.get_clamped(x0 + 1, y0);
-        let c = self.get_clamped(x0, y0 + 1);
-        let d = self.get_clamped(x0 + 1, y0 + 1);
-        let mut o = [0.0; 4];
-        for i in 0..4 {
-            let top = a[i] + (b[i] - a[i]) * tx;
-            let bot = c[i] + (d[i] - c[i]) * tx;
-            o[i] = top + (bot - top) * ty;
-        }
-        o
+        let ((col, tx), (row, ty)) = (cell_f64(x), cell_f64(y));
+        blend_quad(self.quad(col, row, Self::get_clamped), tx, ty)
     }
 
     // ------------------------------------------------------------------ resampling & blending
@@ -897,24 +857,15 @@ impl FrameBuffer {
 
     /// The picture at half its size, each pixel the mean of four, preserving [`Self::encoding`].
     pub fn downsample2(&self) -> Self {
-        let (w, h) = ((self.w / 2).max(1), (self.h / 2).max(1));
-        let mut out = Self::with_encoding(w, h, self.encoding);
-        out.px
-            .par_chunks_mut(w * 4)
-            .enumerate()
-            .for_each(|(y, row)| {
-                for x in 0..w {
-                    let (x2, y2) = (2 * x as isize, 2 * y as isize);
-                    let a = self.get_clamped(x2, y2);
-                    let b = self.get_clamped(x2 + 1, y2);
-                    let c = self.get_clamped(x2, y2 + 1);
-                    let d = self.get_clamped(x2 + 1, y2 + 1);
-                    for k in 0..4 {
-                        row[x * 4 + k] = (a[k] + b[k] + c[k] + d[k]) * 0.25;
-                    }
-                }
-            });
-        out
+        let mut half = Self::with_encoding((self.w / 2).max(1), (self.h / 2).max(1), self.encoding);
+        half.rows_mut().for_each(|(row, line)| {
+            let top = 2 * row as isize;
+            for (col, out) in line.iter_mut().enumerate() {
+                let [nw, ne, sw, se] = self.quad(2 * col as isize, top, Self::get_clamped);
+                *out = std::array::from_fn(|k| (nw[k] + ne[k] + sw[k] + se[k]) * 0.25);
+            }
+        });
+        half
     }
 
     /// `self × (1 − t) + other × t`, a cross-fade of premultiplied pictures
@@ -927,9 +878,10 @@ impl FrameBuffer {
             self.encoding, other.encoding,
             "lerp requires matching ColorEncoding"
         );
-        for (a, b) in self.px.iter_mut().zip(&other.px) {
-            *a += (*b - *a) * t;
-        }
+        self.px
+            .iter_mut()
+            .zip(&other.px)
+            .for_each(|(mine, theirs)| *mine += (theirs - *mine) * t);
         self
     }
 
@@ -981,6 +933,40 @@ impl FrameBuffer {
             }
         }
     }
+}
+
+/// `i` pulled into `0..n` (`n` > 0).
+#[inline]
+fn clamp_into(i: isize, n: usize) -> usize {
+    i.clamp(0, n as isize - 1) as usize
+}
+
+/// The pixel at or left of (above) a continuous `f32` coordinate's sample point, measured
+/// between pixel centres, and how far the point is past its centre.
+#[inline]
+fn cell_f32(v: f32) -> (isize, f32) {
+    let shifted = v - 0.5;
+    let base = shifted.floor();
+    (base as isize, shifted - base)
+}
+
+/// [`cell_f32`] for an `f64` coordinate; only the fraction is narrowed to `f32`.
+#[inline]
+fn cell_f64(v: f64) -> (isize, f32) {
+    let shifted = v - 0.5;
+    let base = shifted.floor();
+    (base as isize, (shifted - base) as f32)
+}
+
+/// Bilinear blend of `[upper left, upper right, lower left, lower right]`: first across by `tx`,
+/// then down by `ty`.
+#[inline]
+fn blend_quad(q: [Px; 4], tx: f32, ty: f32) -> Px {
+    std::array::from_fn(|k| {
+        let upper = q[0][k] + (q[1][k] - q[0][k]) * tx;
+        let lower = q[2][k] + (q[3][k] - q[2][k]) * tx;
+        upper + (lower - upper) * ty
+    })
 }
 
 /// Where a picture lands in another: the numbers that place it, whichever
@@ -1040,10 +1026,9 @@ impl Landing {
     /// Whether a picture of `size` placed through `m` shrinks to under half,
     /// and so is sampled from itself at half its size.
     pub fn halves(size: (usize, usize), m: &Affine) -> bool {
-        let sx = (m.a * m.a + m.b * m.b).sqrt();
-        let sy = (m.c * m.c + m.d * m.d).sqrt();
-        let minify = 1.0 / sx.min(sy).max(1e-6);
-        minify >= 2.0 && size.0 >= 4 && size.1 >= 4
+        let length = |p: f64, q: f64| (p * p + q * q).sqrt();
+        let least_stretch = length(m.a, m.b).min(length(m.c, m.d)).max(1e-6);
+        size.0 >= 4 && size.1 >= 4 && 1.0 / least_stretch >= 2.0
     }
 }
 

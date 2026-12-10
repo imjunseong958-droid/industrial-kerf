@@ -1,512 +1,575 @@
-//! Optical Flow time interpolation: the in-between frame of a speed-changed clip synthesised from
-//! the motion between its two neighbouring source frames, so a moving object appears once, at its
-//! interpolated position, instead of as the double image of Frame Blending.
+//! Motion-compensated in-between frames for retimed clips: the frame at time `t` between two
+//! source frames is drawn from the motion that carries one into the other, so a moving object
+//! shows once at its interpolated place rather than twice, faded, as Frame Blending shows it.
 //!
-//! The method (textbook, implemented from the published equations):
+//! Three stages, each a standard technique:
 //!
-//! 1. **Dense flow** — Lucas & Kanade (1981) solved at every pixel: the gradient structure tensor
-//!    and the mismatch term summed over a (2·[`WIN`]+1)² window (box filter), Gauss–Newton iterated
-//!    with bilinear warping, Tikhonov-damped so flat areas keep the coarser estimate, coarse to fine
-//!    over a binomial pyramid of luma at a working width of at most [`WORK_W`] pixels. After each
-//!    level, motion is dropped wherever standing still matches the window as well (brightness
-//!    changes on static content are not motion), then a 3×3 median removes outliers. Computed both
-//!    ways (frame 0 → 1 and 1 → 0).
-//! 2. **Flow at the in-between time** — forward splatting (the interpolation of Baker et al., "A
-//!    Database and Evaluation Methodology for Optical Flow", IJCV 2011): every pixel of frame 0
-//!    lands at `p + t·u`, every pixel of frame 1 at `p + (1−t)·u'`; where several land on one
-//!    pixel the one whose flow is forward–backward consistent and photometrically best wins; holes
-//!    are filled from their neighbours.
-//! 3. **Warp and blend** — each output pixel fetches frame 0 at `x − t·u` and frame 1 at
-//!    `x + (1−t)·u`, weighted `(1−t, t)` times how well the fetched pixel's own flow agrees with
-//!    `u` (a pixel that moves elsewhere is hidden at time `t`), so background an object uncovers
-//!    comes from the frame that shows it. Where neither fetch agrees, or the pixel looks the same in
-//!    both frames, it fades to the plain cross-fade (Frame Blending).
+//! 1. **Dense optical flow, both ways.** Lucas–Kanade (1981) applied at every pixel: the
+//!    structure tensor and the residual-weighted gradients are box-summed over the
+//!    (2·[`WIN`]+1)² window around the pixel and a Gauss–Newton step solves the 2 × 2 system,
+//!    re-warping the second image bilinearly each step. A Tikhonov term (a noise floor added to
+//!    the tensor's diagonal) keeps weakly textured pixels near their coarser estimate. It runs
+//!    coarse to fine on a 5-tap binomial pyramid of luma, at most [`WORK_W`] pixels wide.
+//!    After every level, pixels whose window is matched at least as well by no motion at all are
+//!    reset to zero (a change of brightness on still content is not motion), and a 3 × 3 median
+//!    removes isolated outliers.
+//! 2. **The flow at time `t`.** Forward warping as in Baker et al., "A Database and Evaluation
+//!    Methodology for Optical Flow" (IJCV 2011): each pixel of the first frame is pushed to
+//!    `p + t·u` and each of the second to `p + (1−t)·u'`; a cell reached more than once keeps the
+//!    vector that is most photo-consistent and agrees best with the opposite flow, and cells
+//!    nothing reaches take the mean of their reached neighbours.
+//! 3. **Fetch and mix.** Each output pixel reads the first frame at `x − t·u` and the second at
+//!    `x + (1−t)·u`, weighted `1−t` and `t` and further by how well the flow found there agrees
+//!    with `u` (a point that goes somewhere else is not visible at `t`). Revealed background thus
+//!    comes from the frame where it shows. The result is eased back to the plain cross-fade where
+//!    neither fetch is trusted, or where the pixel barely changes between the frames.
 //!
-//! Everything is deterministic (no randomness, per-pixel parallel work only).
+//! The output depends only on the inputs: all parallel work is independent per pixel.
 
 use rayon::prelude::*;
 
 use crate::Image;
-/// A grey picture, row by row: the luma optical flow tracks (FilmCraft's `track::Gray`).
-#[derive(Clone)]
-struct Gray {
-    w: usize,
-    h: usize,
-    px: Vec<f32>,
-}
 
-impl Gray {
-    #[inline]
-    fn at(&self, x: i32, y: i32) -> f32 {
-        let x = x.clamp(0, self.w as i32 - 1) as usize;
-        let y = y.clamp(0, self.h as i32 - 1) as usize;
-        self.px[y * self.w + x]
-    }
-
-    /// 5-tap binomial blur then 2× decimation.
-    fn down(&self) -> Gray {
-        let k = [1.0, 4.0, 6.0, 4.0, 1.0].map(|v: f32| v / 16.0);
-        let (w, h) = (self.w, self.h);
-        let mut tmp = vec![0.0f32; w * h];
-        tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-            for (x, o) in row.iter_mut().enumerate() {
-                *o = (0..5)
-                    .map(|i| k[i] * self.at(x as i32 + i as i32 - 2, y as i32))
-                    .sum();
-            }
-        });
-        let t = Gray { w, h, px: tmp };
-        let (nw, nh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
-        let mut px = vec![0.0f32; nw * nh];
-        px.par_chunks_mut(nw).enumerate().for_each(|(y, row)| {
-            for (x, o) in row.iter_mut().enumerate() {
-                *o = (0..5)
-                    .map(|i| k[i] * t.at(2 * x as i32, 2 * y as i32 + i as i32 - 2))
-                    .sum();
-            }
-        });
-        Gray { w: nw, h: nh, px }
-    }
-}
-
-/// Widest luma image the flow is estimated on (larger frames are box-reduced to it first).
+/// Frames wider than this are averaged down to it (by a whole factor) before flow is estimated.
 pub const WORK_W: usize = 640;
-/// Window radius of the per-pixel Lucas–Kanade sums.
+/// Radius of the square window the per-pixel Lucas–Kanade sums run over.
 pub const WIN: usize = 4;
-/// Pyramid levels stop above this size (either dimension).
-const MIN_LEVEL: usize = 12;
-const MAX_LEVELS: usize = 7;
-/// Gauss–Newton iterations per pyramid level.
-const ITERS: usize = 6;
-/// Gradient noise floor (square-root luma per pixel): texture weaker than this, summed over the
-/// window, is not trusted to show motion. Damps the structure tensor (Tikhonov).
-const NOISE: f32 = 0.01;
-const DAMP: f32 = ((2 * WIN + 1) * (2 * WIN + 1)) as f32 * NOISE * NOISE;
-/// Largest flow update per iteration (level pixels).
-const MAX_STEP: f32 = 2.0;
-/// Weight of the forward–backward error (pixels) against the luma error when splats collide.
-const FB_WEIGHT: f32 = 0.05;
-/// Flow disagreement (working pixels) at which a fetch counts half.
-const AGREE_PX: f32 = 1.0;
-/// Luma change (square-root luma) below which a pixel counts as unchanged between the frames;
-/// the motion-compensated result fades in over the next `STILL_LUMA`.
-const STILL_LUMA: f32 = 0.004;
-/// Hole-filling passes after splatting (remaining holes keep zero motion).
-const FILL_PASSES: usize = 64;
 
-/// A dense flow field on a working-resolution grid (pixel centres at integers).
-#[derive(Clone, Debug, PartialEq)]
-struct Flow {
+/// The pyramid stops before a level would have a side under this.
+const SMALLEST_LEVEL: usize = 12;
+const MOST_LEVELS: usize = 7;
+/// Gauss–Newton steps on each pyramid level.
+const STEPS: usize = 6;
+/// Cells in the Lucas–Kanade window.
+const WINDOW_CELLS: f32 = ((2 * WIN + 1) * (2 * WIN + 1)) as f32;
+/// Gradient noise (square-root luma per pixel): texture under this is not believed to show
+/// motion. Over the whole window it becomes the regularising term [`TIKHONOV`].
+const NOISE: f32 = 0.01;
+const TIKHONOV: f32 = WINDOW_CELLS * NOISE * NOISE;
+/// Largest change of a vector in one step (pixels of the level).
+const STEP_LIMIT: f32 = 2.0;
+/// How much a pixel of forward–backward disagreement costs against luma mismatch when two
+/// pushed pixels compete for one cell.
+const CONSISTENCY_COST: f32 = 0.05;
+/// Disagreement (working pixels) between two vectors that halves a fetch's weight.
+const HALF_TRUST_PX: f32 = 1.0;
+/// A pixel whose luma changes by less than this between the frames (square-root luma) is taken
+/// as unchanged; motion compensation then fades in over the next step of the same size.
+const UNCHANGED: f32 = 0.004;
+/// Neighbour-averaging rounds for cells no pixel was pushed to (any left over keep no motion).
+const FILL_ROUNDS: usize = 64;
+
+/// Binomial weights (1 4 6 4 1) / 16.
+const BINOMIAL: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625];
+
+/// The binomial-weighted sum of `read` at offsets −2..=2.
+#[inline]
+fn smooth(read: impl Fn(i64) -> f32) -> f32 {
+    BINOMIAL
+        .iter()
+        .zip(-2i64..=2)
+        .map(|(weight, d)| weight * read(d))
+        .sum()
+}
+
+/// Bilinear interpolation of a grid with samples at integer positions, read through `cell`
+/// (which clamps); a non-finite coordinate is read as 0.
+#[inline]
+fn bilinear<const N: usize>(x: f32, y: f32, cell: impl Fn(i64, i64) -> [f32; N]) -> [f32; N] {
+    let x = if x.is_finite() { x } else { 0.0 };
+    let y = if y.is_finite() { y } else { 0.0 };
+    let (left, top) = (x.floor(), y.floor());
+    let (tx, ty) = (x - left, y - top);
+    let (i, j) = (left as i64, top as i64);
+    let (p00, p10, p01, p11) = (
+        cell(i, j),
+        cell(i + 1, j),
+        cell(i, j + 1),
+        cell(i + 1, j + 1),
+    );
+    std::array::from_fn(|k| {
+        let upper = p00[k] + (p10[k] - p00[k]) * tx;
+        let lower = p01[k] + (p11[k] - p01[k]) * tx;
+        upper + (lower - upper) * ty
+    })
+}
+
+/// Index of `(x, y)` clamped into a `w` × `h` grid; `None` for an empty grid.
+#[inline]
+fn clamped_index(x: i64, y: i64, w: usize, h: usize) -> Option<usize> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let col = x.clamp(0, w as i64 - 1) as usize;
+    let row = y.clamp(0, h as i64 - 1) as usize;
+    Some(row * w + col)
+}
+
+/// One channel of luma on a grid whose samples sit at integer positions.
+#[derive(Clone)]
+struct LumaGrid {
     w: usize,
     h: usize,
-    uv: Vec<[f32; 2]>,
+    v: Vec<f32>,
 }
 
-impl Flow {
-    fn zero(w: usize, h: usize) -> Self {
-        Self {
-            w,
-            h,
-            uv: vec![[0.0; 2]; w.saturating_mul(h)],
-        }
-    }
+impl LumaGrid {
+    /// The sample at `(x, y)`, the nearest edge sample outside; 0 for an empty grid.
     #[inline]
-    fn at(&self, x: i64, y: i64) -> [f32; 2] {
-        if self.w == 0 || self.h == 0 {
-            return [0.0; 2];
-        }
-        let x = x.clamp(0, self.w as i64 - 1) as usize;
-        let y = y.clamp(0, self.h as i64 - 1) as usize;
-        self.uv.get(y * self.w + x).copied().unwrap_or([0.0; 2])
+    fn cell(&self, x: i64, y: i64) -> f32 {
+        clamped_index(x, y, self.w, self.h)
+            .and_then(|i| self.v.get(i).copied())
+            .unwrap_or(0.0)
     }
-    /// Bilinear sample, clamped at the edges.
+
     #[inline]
-    fn sample(&self, x: f32, y: f32) -> [f32; 2] {
-        let (x, y) = (
-            if x.is_finite() { x } else { 0.0 },
-            if y.is_finite() { y } else { 0.0 },
-        );
-        let (x0, y0) = (x.floor(), y.floor());
-        let (fx, fy) = (x - x0, y - y0);
-        let (x0, y0) = (x0 as i64, y0 as i64);
-        let (a, b, c, d) = (
-            self.at(x0, y0),
-            self.at(x0 + 1, y0),
-            self.at(x0, y0 + 1),
-            self.at(x0 + 1, y0 + 1),
-        );
-        let mut o = [0.0; 2];
-        for k in 0..2 {
-            let top = a[k] + (b[k] - a[k]) * fx;
-            let bot = c[k] + (d[k] - c[k]) * fx;
-            o[k] = top + (bot - top) * fy;
+    fn sample(&self, x: f32, y: f32) -> f32 {
+        bilinear(x, y, |i, j| [self.cell(i, j)])[0]
+    }
+
+    /// The next pyramid level: binomial smoothing along both axes, keeping every other sample.
+    /// Only the even columns are smoothed across, as they are all the decimation reads.
+    fn reduce(&self) -> LumaGrid {
+        let (w, h) = (self.w, self.h);
+        let (half_w, half_h) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
+        let mut across = vec![0.0f32; half_w * h];
+        across
+            .par_chunks_mut(half_w)
+            .enumerate()
+            .for_each(|(y, line)| {
+                for (x, slot) in line.iter_mut().enumerate() {
+                    let (cx, cy) = (2 * x as i64, y as i64);
+                    *slot = smooth(|d| self.cell(cx + d, cy));
+                }
+            });
+        let mut v = vec![0.0f32; half_w * half_h];
+        v.par_chunks_mut(half_w).enumerate().for_each(|(y, line)| {
+            for (x, slot) in line.iter_mut().enumerate() {
+                let cy = 2 * y as i64;
+                *slot = smooth(|d| {
+                    let row = (cy + d).clamp(0, h as i64 - 1) as usize;
+                    across[row * half_w + x]
+                });
+            }
+        });
+        LumaGrid {
+            w: half_w,
+            h: half_h,
+            v,
         }
-        o
     }
 }
 
-/// Clamped fetch from a luma image.
+/// Luma of linear light, square-rooted so dark areas still have usable gradients, with highlights
+/// capped at 16.
 #[inline]
-fn g_at(g: &Gray, x: i64, y: i64) -> f32 {
-    if g.w == 0 || g.h == 0 {
-        return 0.0;
-    }
-    let x = x.clamp(0, g.w as i64 - 1) as usize;
-    let y = y.clamp(0, g.h as i64 - 1) as usize;
-    g.px.get(y * g.w + x).copied().unwrap_or(0.0)
-}
-
-/// Bilinear luma sample (pixel centres at integers), clamped; non-finite coordinates read the origin.
-#[inline]
-fn g_sample(g: &Gray, x: f32, y: f32) -> f32 {
-    let (x, y) = (
-        if x.is_finite() { x } else { 0.0 },
-        if y.is_finite() { y } else { 0.0 },
-    );
-    let (x0, y0) = (x.floor(), y.floor());
-    let (fx, fy) = (x - x0, y - y0);
-    let (x0, y0) = (x0 as i64, y0 as i64);
-    let top = g_at(g, x0, y0) + (g_at(g, x0 + 1, y0) - g_at(g, x0, y0)) * fx;
-    let bot = g_at(g, x0, y0 + 1) + (g_at(g, x0 + 1, y0 + 1) - g_at(g, x0, y0 + 1)) * fx;
-    top + (bot - top) * fy
-}
-
-/// Perceptual-ish luma of a premultiplied linear pixel (square root lifts the shadows so their
-/// edges carry gradient; HDR highlights are capped).
-#[inline]
-fn luma(p: [f32; 4]) -> f32 {
-    let l = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-    if l.is_finite() {
-        l.clamp(0.0, 16.0).sqrt()
+fn tone(r: f32, g: f32, b: f32) -> f32 {
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if y.is_finite() {
+        y.clamp(0.0, 16.0).sqrt()
     } else {
         0.0
     }
 }
 
-/// Luma of `img` box-reduced by `s` (≥ 1) in each direction.
-fn work_luma(img: &Image, s: usize) -> Gray {
-    let s = s.max(1);
-    let (w, h) = (img.w.div_ceil(s).max(1), img.h.div_ceil(s).max(1));
-    let mut px = vec![0.0f32; w * h];
-    px.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, o) in row.iter_mut().enumerate() {
-            let (mut sum, mut n) = (0.0f32, 0u32);
-            for yy in y * s..((y + 1) * s).min(img.h) {
-                for xx in x * s..((x + 1) * s).min(img.w) {
-                    let i = (yy * img.w + xx) * 4;
-                    if let Some(p) = img.px.get(i..i + 4) {
-                        sum += luma([p[0], p[1], p[2], p[3]]);
-                        n += 1;
+/// [`tone`] of `img`, each sample the mean over a `factor` × `factor` block of pixels (blocks at
+/// the right and bottom may be cut short).
+fn reduced_luma(img: &Image, factor: usize) -> LumaGrid {
+    let factor = factor.max(1);
+    let w = img.w.div_ceil(factor).max(1);
+    let h = img.h.div_ceil(factor).max(1);
+    let mut v = vec![0.0f32; w * h];
+    v.par_chunks_mut(w).enumerate().for_each(|(by, line)| {
+        let rows = by * factor..((by + 1) * factor).min(img.h);
+        for (bx, slot) in line.iter_mut().enumerate() {
+            let cols = bx * factor..((bx + 1) * factor).min(img.w);
+            let mut total = 0.0f32;
+            let mut count = 0u32;
+            for y in rows.clone() {
+                for x in cols.clone() {
+                    let at = (y * img.w + x) * 4;
+                    if let Some(&[r, g, b, _]) = img.px.get(at..at + 4) {
+                        total += tone(r, g, b);
+                        count += 1;
                     }
                 }
             }
-            *o = if n > 0 { sum / n as f32 } else { 0.0 };
+            *slot = if count == 0 {
+                0.0
+            } else {
+                total / count as f32
+            };
         }
     });
-    Gray { w, h, px }
+    LumaGrid { w, h, v }
 }
 
-/// Binomial pyramid, finest first.
-fn pyramid(g: Gray) -> Vec<Gray> {
-    let mut v = vec![g];
-    while v.len() < MAX_LEVELS {
-        let Some(l) = v.last() else { break };
-        if l.w < 2 * MIN_LEVEL || l.h < 2 * MIN_LEVEL {
+/// `base` and its reductions, finest first.
+fn luma_pyramid(base: LumaGrid) -> Vec<LumaGrid> {
+    let mut levels = vec![base];
+    while levels.len() < MOST_LEVELS {
+        let Some(top) = levels.last() else { break };
+        if top.w.min(top.h) < 2 * SMALLEST_LEVEL {
             break;
         }
-        let n = l.down();
-        v.push(n);
+        let next = top.reduce();
+        levels.push(next);
     }
-    v
+    levels
 }
 
-/// Sum of `src` over a (2r+1)² window at every pixel (truncated at the borders).
-fn box_sum<const N: usize>(w: usize, h: usize, src: &[[f32; N]], r: usize) -> Vec<[f32; N]> {
-    if w == 0 || h == 0 || src.len() != w * h {
-        return vec![[0.0; N]; src.len()];
+/// For every cell of a `w` × `h` grid, the sum of `cells` over the `(2r + 1)²` window around it,
+/// cut off at the grid's edges. Rows are summed first, each window the difference of two `f64`
+/// prefix sums (which keeps large sums exact enough to subtract), then columns the same way.
+fn window_sums<const N: usize>(w: usize, h: usize, cells: &[[f32; N]], r: usize) -> Vec<[f32; N]> {
+    if w == 0 || h == 0 || cells.len() != w * h {
+        return vec![[0.0; N]; cells.len()];
     }
-    // horizontal pass: prefix sums per row (f64, so differences of large sums stay exact)
-    let mut tmp = vec![[0.0f64; N]; w * h];
-    tmp.par_chunks_mut(w)
-        .zip(src.par_chunks(w))
-        .for_each(|(o, s)| {
-            let mut pre = vec![[0.0f64; N]; w + 1];
-            for x in 0..w {
-                for k in 0..N {
-                    pre[x + 1][k] = pre[x][k] + s[x][k] as f64;
-                }
+    let span = |i: usize, n: usize| (i.saturating_sub(r), (i + r + 1).min(n));
+    let mut across = vec![[0.0f64; N]; w * h];
+    across
+        .par_chunks_mut(w)
+        .zip(cells.par_chunks(w))
+        .for_each(|(out, line)| {
+            let mut prefix = Vec::with_capacity(w + 1);
+            prefix.push([0.0f64; N]);
+            for (i, c) in line.iter().enumerate() {
+                let before = prefix[i];
+                prefix.push(std::array::from_fn(|k| before[k] + c[k] as f64));
             }
-            for (x, ox) in o.iter_mut().enumerate() {
-                let (lo, hi) = (x.saturating_sub(r), (x + r + 1).min(w));
-                for k in 0..N {
-                    ox[k] = pre[hi][k] - pre[lo][k];
-                }
+            for (x, slot) in out.iter_mut().enumerate() {
+                let (lo, hi) = span(x, w);
+                *slot = std::array::from_fn(|k| prefix[hi][k] - prefix[lo][k]);
             }
         });
-    // vertical pass: column prefix sums, then one output row per task
-    let mut pre = vec![[0.0f64; N]; w * (h + 1)];
-    for y in 0..h {
-        for x in 0..w {
-            for k in 0..N {
-                pre[(y + 1) * w + x][k] = pre[y * w + x][k] + tmp[y * w + x][k];
-            }
+    // Running column totals, one table row per grid row (row 0 is all zeros).
+    let mut table = vec![[0.0f64; N]; w * (h + 1)];
+    for (y, sums) in across.chunks(w).enumerate() {
+        let (done, rest) = table.split_at_mut((y + 1) * w);
+        for ((next, prev), s) in rest.iter_mut().zip(&done[y * w..]).zip(sums) {
+            *next = std::array::from_fn(|k| prev[k] + s[k]);
         }
     }
     let mut out = vec![[0.0f32; N]; w * h];
-    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let (lo, hi) = (y.saturating_sub(r), (y + r + 1).min(h));
-        for (x, o) in row.iter_mut().enumerate() {
-            for k in 0..N {
-                o[k] = (pre[hi * w + x][k] - pre[lo * w + x][k]) as f32;
-            }
+    out.par_chunks_mut(w).enumerate().for_each(|(y, line)| {
+        let (lo, hi) = span(y, h);
+        let (upper, lower) = (&table[lo * w..], &table[hi * w..]);
+        for (x, slot) in line.iter_mut().enumerate() {
+            *slot = std::array::from_fn(|k| (lower[x][k] - upper[x][k]) as f32);
         }
     });
     out
 }
 
-/// Gauss–Newton refinement of `flow` (mapping `a` onto `b`: `a(x) ≈ b(x + u)`) at one level.
-fn refine(a: &Gray, b: &Gray, flow: &mut Flow) {
+/// A dense motion field on the working grid, sampled at integer positions.
+#[derive(Clone, Debug, PartialEq)]
+struct Motion {
+    w: usize,
+    h: usize,
+    uv: Vec<[f32; 2]>,
+}
+
+impl Motion {
+    fn still(w: usize, h: usize) -> Self {
+        Motion {
+            w,
+            h,
+            uv: vec![[0.0; 2]; w.saturating_mul(h)],
+        }
+    }
+
+    /// The vector at `(x, y)`, the nearest edge vector outside; zero for an empty field.
+    #[inline]
+    fn cell(&self, x: i64, y: i64) -> [f32; 2] {
+        clamped_index(x, y, self.w, self.h)
+            .and_then(|i| self.uv.get(i).copied())
+            .unwrap_or([0.0; 2])
+    }
+
+    #[inline]
+    fn sample(&self, x: f32, y: f32) -> [f32; 2] {
+        bilinear(x, y, |i, j| self.cell(i, j))
+    }
+}
+
+/// The regularised Gauss–Newton update for one pixel from its window's structure tensor
+/// `[xx, xy, yy]` and residual-weighted gradient sums; `None` where the system is singular or
+/// the step not finite.
+#[inline]
+fn lk_step(tensor: [f32; 3], residual: [f32; 2]) -> Option<[f32; 2]> {
+    let [xx, xy, yy] = tensor;
+    let (xx, yy) = (xx + TIKHONOV, yy + TIKHONOV);
+    let det = xx * yy - xy * xy;
+    if det <= 1e-12 || det.is_nan() {
+        return None;
+    }
+    let sx = -(yy * residual[0] - xy * residual[1]) / det;
+    let sy = -(xx * residual[1] - xy * residual[0]) / det;
+    (sx.is_finite() && sy.is_finite()).then(|| {
+        [
+            sx.clamp(-STEP_LIMIT, STEP_LIMIT),
+            sy.clamp(-STEP_LIMIT, STEP_LIMIT),
+        ]
+    })
+}
+
+/// Improve `motion` on one level, so that `a(p) ≈ b(p + motion(p))`.
+fn lucas_kanade(a: &LumaGrid, b: &LumaGrid, motion: &mut Motion) {
     let (w, h) = (a.w, a.h);
-    if w == 0
-        || h == 0
-        || a.px.len() != w * h
-        || flow.uv.len() != w * h
-        || (flow.w, flow.h) != (w, h)
-    {
+    let n = w * h;
+    if n == 0 || a.v.len() != n || motion.uv.len() != n || (motion.w, motion.h) != (w, h) {
         return;
     }
-    let grad: Vec<[f32; 2]> = (0..w * h)
+    let gradient: Vec<[f32; 2]> = (0..n)
         .into_par_iter()
         .map(|i| {
             let (x, y) = ((i % w) as i64, (i / w) as i64);
-            [
-                (g_at(a, x + 1, y) - g_at(a, x - 1, y)) * 0.5,
-                (g_at(a, x, y + 1) - g_at(a, x, y - 1)) * 0.5,
-            ]
+            let dx = a.cell(x + 1, y) - a.cell(x - 1, y);
+            let dy = a.cell(x, y + 1) - a.cell(x, y - 1);
+            [dx * 0.5, dy * 0.5]
         })
         .collect();
-    let products: Vec<[f32; 3]> = grad
+    let outer: Vec<[f32; 3]> = gradient
         .iter()
-        .map(|g| [g[0] * g[0], g[0] * g[1], g[1] * g[1]])
+        .map(|&[gx, gy]| [gx * gx, gx * gy, gy * gy])
         .collect();
-    let tensor = box_sum(w, h, &products, WIN);
-    for _ in 0..ITERS {
-        let mismatch: Vec<[f32; 2]> = (0..w * h)
+    let tensor = window_sums(w, h, &outer, WIN);
+    for _ in 0..STEPS {
+        let weighted: Vec<[f32; 2]> = (0..n)
             .into_par_iter()
             .map(|i| {
                 let (x, y) = ((i % w) as f32, (i / w) as f32);
-                let u = flow.uv[i];
-                let e = g_sample(b, x + u[0], y + u[1]) - a.px[i];
-                [grad[i][0] * e, grad[i][1] * e]
+                let [u, v] = motion.uv[i];
+                let residual = b.sample(x + u, y + v) - a.v[i];
+                [gradient[i][0] * residual, gradient[i][1] * residual]
             })
             .collect();
-        let bsum = box_sum(w, h, &mismatch, WIN);
-        flow.uv
+        let residual = window_sums(w, h, &weighted, WIN);
+        motion
+            .uv
             .par_iter_mut()
-            .zip(tensor.par_iter().zip(bsum.par_iter()))
-            .for_each(|(f, (g, bv))| {
-                let (gxx, gxy, gyy) = (g[0] + DAMP, g[1], g[2] + DAMP);
-                let det = gxx * gyy - gxy * gxy;
-                if det > 1e-12 {
-                    let dx = -(gyy * bv[0] - gxy * bv[1]) / det;
-                    let dy = -(gxx * bv[1] - gxy * bv[0]) / det;
-                    if dx.is_finite() && dy.is_finite() {
-                        f[0] += dx.clamp(-MAX_STEP, MAX_STEP);
-                        f[1] += dy.clamp(-MAX_STEP, MAX_STEP);
-                    }
+            .zip(tensor.par_iter().zip(residual.par_iter()))
+            .for_each(|(vector, (&t, &r))| {
+                if let Some([sx, sy]) = lk_step(t, r) {
+                    vector[0] += sx;
+                    vector[1] += sy;
                 }
             });
     }
 }
 
-/// Where standing still explains the window at least as well as the estimated motion, the
-/// motion is dropped: brightness changes (flicker, lights switching, noise) on static content
-/// otherwise read as motion and would drag static detail around.
-fn prefer_still(a: &Gray, b: &Gray, flow: &mut Flow) {
+/// Zero the vectors whose window `b` matches as well (within the noise allowance) without any
+/// motion: flicker, lighting changes or noise on still content would otherwise read as motion
+/// and pull still detail around.
+fn keep_still_still(a: &LumaGrid, b: &LumaGrid, motion: &mut Motion) {
     let (w, h) = (a.w, a.h);
-    if w == 0 || h == 0 || a.px.len() != w * h || b.px.len() != w * h || flow.uv.len() != w * h {
+    let n = w * h;
+    if n == 0 || a.v.len() != n || b.v.len() != n || motion.uv.len() != n {
         return;
     }
-    let errs: Vec<[f32; 2]> = (0..w * h)
+    let squared: Vec<[f32; 2]> = (0..n)
         .into_par_iter()
         .map(|i| {
             let (x, y) = ((i % w) as f32, (i / w) as f32);
-            let u = flow.uv[i];
-            let moved = g_sample(b, x + u[0], y + u[1]) - a.px[i];
-            let still = b.px[i] - a.px[i];
-            [moved * moved, still * still]
+            let [u, v] = motion.uv[i];
+            let moving = b.sample(x + u, y + v) - a.v[i];
+            let staying = b.v[i] - a.v[i];
+            [moving * moving, staying * staying]
         })
         .collect();
-    let sums = box_sum(w, h, &errs, WIN);
-    let slack = ((2 * WIN + 1) * (2 * WIN + 1)) as f32 * NOISE * NOISE * 0.25;
-    flow.uv
+    let totals = window_sums(w, h, &squared, WIN);
+    let allowance = TIKHONOV * 0.25;
+    motion
+        .uv
         .par_iter_mut()
-        .zip(sums.par_iter())
-        .for_each(|(f, e)| {
-            if e[1] <= e[0] + slack {
-                *f = [0.0; 2];
+        .zip(totals.par_iter())
+        .for_each(|(vector, &[moving, staying])| {
+            if staying <= moving + allowance {
+                *vector = [0.0; 2];
             }
         });
 }
 
-/// 3×3 median of each flow component (removes isolated outliers, keeps motion edges).
-fn median3(f: &Flow) -> Flow {
-    let (w, h) = (f.w, f.h);
-    let uv = (0..w * h)
+/// Each component replaced by its median over the 3 × 3 cells around (edges repeated).
+fn median_filtered(motion: &Motion) -> Motion {
+    let w = motion.w;
+    let uv = (0..w * motion.h)
         .into_par_iter()
         .map(|i| {
-            let (x, y) = ((i % w) as i64, (i / w) as i64);
-            let mut xs = [0.0f32; 9];
-            let mut ys = [0.0f32; 9];
-            let mut k = 0;
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let v = f.at(x + dx, y + dy);
-                    xs[k] = v[0];
-                    ys[k] = v[1];
-                    k += 1;
-                }
+            let (cx, cy) = ((i % w) as i64, (i / w) as i64);
+            let mut us = [0.0f32; 9];
+            let mut vs = [0.0f32; 9];
+            for (k, (dx, dy)) in (-1..=1)
+                .flat_map(|dy| (-1..=1).map(move |dx| (dx, dy)))
+                .enumerate()
+            {
+                [us[k], vs[k]] = motion.cell(cx + dx, cy + dy);
             }
-            xs.sort_by(f32::total_cmp);
-            ys.sort_by(f32::total_cmp);
-            [xs[4], ys[4]]
+            us.sort_by(f32::total_cmp);
+            vs.sort_by(f32::total_cmp);
+            [us[4], vs[4]]
         })
         .collect();
-    Flow { w, h, uv }
+    Motion { w, h: motion.h, uv }
 }
 
-/// `f` on a grid twice as fine (`w`×`h`), its vectors doubled.
-fn upsample(f: &Flow, w: usize, h: usize) -> Flow {
+/// `motion` resampled onto the next finer `w` × `h` level, its vectors scaled to match.
+fn refined_grid(motion: &Motion, w: usize, h: usize) -> Motion {
     let uv = (0..w * h)
         .into_par_iter()
         .map(|i| {
-            let v = f.sample((i % w) as f32 * 0.5, (i / w) as f32 * 0.5);
-            [v[0] * 2.0, v[1] * 2.0]
+            let [u, v] = motion.sample((i % w) as f32 * 0.5, (i / w) as f32 * 0.5);
+            [u * 2.0, v * 2.0]
         })
         .collect();
-    Flow { w, h, uv }
+    Motion { w, h, uv }
 }
 
-/// Coarse-to-fine dense flow from `pa[0]` to `pb[0]` (pyramids of equal-sized images).
-fn dense_flow(pa: &[Gray], pb: &[Gray]) -> Option<Flow> {
-    let levels = pa.len().min(pb.len());
-    let mut flow: Option<Flow> = None;
-    for l in (0..levels).rev() {
-        let (a, b) = (pa.get(l)?, pb.get(l)?);
+/// Flow from the finest level of `pa` to that of `pb`, estimated coarse to fine.
+fn optical_flow(pa: &[LumaGrid], pb: &[LumaGrid]) -> Option<Motion> {
+    let mut estimate: Option<Motion> = None;
+    for level in (0..pa.len().min(pb.len())).rev() {
+        let (a, b) = (pa.get(level)?, pb.get(level)?);
         if (a.w, a.h) != (b.w, b.h) {
             return None;
         }
-        let mut f = match &flow {
-            Some(c) => upsample(c, a.w, a.h),
-            None => Flow::zero(a.w, a.h),
+        let mut motion = match &estimate {
+            Some(coarser) => refined_grid(coarser, a.w, a.h),
+            None => Motion::still(a.w, a.h),
         };
-        refine(a, b, &mut f);
-        prefer_still(a, b, &mut f);
-        flow = Some(median3(&f));
+        lucas_kanade(a, b, &mut motion);
+        keep_still_still(a, b, &mut motion);
+        estimate = Some(median_filtered(&motion));
     }
-    flow
+    estimate
 }
 
-/// The flow (in the 0 → 1 direction) of the surface seen at each pixel at time `t`, by forward
-/// splatting both flows (see the module docs).
-fn flow_at(a: &Gray, b: &Gray, f01: &Flow, f10: &Flow, t: f32) -> Flow {
+/// One frame pushed along its flow towards the in-between time.
+struct Push<'a> {
+    from: &'a LumaGrid,
+    onto: &'a LumaGrid,
+    ahead: &'a Motion,
+    back: &'a Motion,
+    /// How far along its own flow the frame is pushed.
+    time: f32,
+    /// Turns the pushed vector into the first-to-second direction.
+    sign: f32,
+}
+
+/// For each working cell, the first-to-second motion of whatever is visible there at time `t`,
+/// found by forward warping both flows (see the module docs).
+fn motion_at(a: &LumaGrid, b: &LumaGrid, f01: &Motion, f10: &Motion, t: f32) -> Motion {
     let (w, h) = (a.w, a.h);
     let n = w * h;
-    if n == 0
-        || [b.px.len(), f01.uv.len(), f10.uv.len(), a.px.len()]
-            .iter()
-            .any(|&l| l != n)
-    {
-        return Flow::zero(w, h);
+    let lengths = [a.v.len(), b.v.len(), f01.uv.len(), f10.uv.len()];
+    if n == 0 || lengths.iter().any(|&len| len != n) {
+        return Motion::still(w, h);
     }
-    let mut best = vec![f32::INFINITY; n];
-    let mut out = vec![[0.0f32; 2]; n];
-    // frame 0 moves forward by t·u01, frame 1 backward by (1−t)·u10 (= forward flow −u10)
-    for (src, dst, f, back, tt, sign) in [
-        (a, b, f01, f10, t, 1.0f32),
-        (b, a, f10, f01, 1.0 - t, -1.0f32),
-    ] {
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let u = f.uv[i];
-                let (qx, qy) = (x as f32 + u[0], y as f32 + u[1]);
-                let photo = (src.px[i] - g_sample(dst, qx, qy)).abs();
-                let r = back.sample(qx, qy);
-                let fb = ((u[0] + r[0]).powi(2) + (u[1] + r[1]).powi(2))
-                    .sqrt()
-                    .min(100.0);
-                let score = photo + FB_WEIGHT * fb;
-                if !score.is_finite() {
+    let pushes = [
+        Push {
+            from: a,
+            onto: b,
+            ahead: f01,
+            back: f10,
+            time: t,
+            sign: 1.0,
+        },
+        Push {
+            from: b,
+            onto: a,
+            ahead: f10,
+            back: f01,
+            time: 1.0 - t,
+            sign: -1.0,
+        },
+    ];
+    let mut cost = vec![f32::INFINITY; n];
+    let mut uv = vec![[0.0f32; 2]; n];
+    for push in &pushes {
+        for i in 0..n {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let [u, v] = push.ahead.uv[i];
+            let (lx, ly) = (x + u, y + v);
+            let photometric = (push.from.v[i] - push.onto.sample(lx, ly)).abs();
+            let returned = push.back.sample(lx, ly);
+            let round_trip = ((u + returned[0]).powi(2) + (v + returned[1]).powi(2))
+                .sqrt()
+                .min(100.0);
+            let mine = photometric + CONSISTENCY_COST * round_trip;
+            if !mine.is_finite() {
+                continue;
+            }
+            let (px, py) = (x + push.time * u, y + push.time * v);
+            let lands = px > -1.0 && py > -1.0 && px < w as f32 && py < h as f32;
+            if !lands {
+                continue;
+            }
+            let (x0, y0) = (px.floor() as i64, py.floor() as i64);
+            for (cx, cy) in [(x0, y0), (x0 + 1, y0), (x0, y0 + 1), (x0 + 1, y0 + 1)] {
+                let (Ok(cx), Ok(cy)) = (usize::try_from(cx), usize::try_from(cy)) else {
+                    continue;
+                };
+                if cx >= w || cy >= h {
                     continue;
                 }
-                let (tx, ty) = (x as f32 + tt * u[0], y as f32 + tt * u[1]);
-                if !(tx > -1.0 && ty > -1.0 && tx < w as f32 && ty < h as f32) {
-                    continue;
-                }
-                let (x0, y0) = (tx.floor() as i64, ty.floor() as i64);
-                for (sx, sy) in [(x0, y0), (x0 + 1, y0), (x0, y0 + 1), (x0 + 1, y0 + 1)] {
-                    if sx < 0 || sy < 0 || sx >= w as i64 || sy >= h as i64 {
-                        continue;
-                    }
-                    let j = sy as usize * w + sx as usize;
-                    if score < best[j] {
-                        best[j] = score;
-                        out[j] = [sign * u[0], sign * u[1]];
-                    }
+                let j = cy * w + cx;
+                if mine < cost[j] {
+                    cost[j] = mine;
+                    uv[j] = [push.sign * u, push.sign * v];
                 }
             }
         }
     }
-    // fill holes from their filled neighbours
-    let mut valid: Vec<bool> = best.iter().map(|s| s.is_finite()).collect();
-    for _ in 0..FILL_PASSES {
-        let (prev, prev_valid) = (out.clone(), valid.clone());
-        let mut changed = false;
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                if prev_valid[i] {
+    let reached = cost.iter().map(|c| c.is_finite()).collect();
+    fill_gaps(w, h, &mut uv, reached);
+    Motion { w, h, uv }
+}
+
+/// Give cells not `reached` the mean of their reached 8-neighbours, round after round (each
+/// round reading the previous one), until nothing changes or [`FILL_ROUNDS`] is spent.
+fn fill_gaps(w: usize, h: usize, uv: &mut [[f32; 2]], mut reached: Vec<bool>) {
+    let ring: Vec<(i64, i64)> = (-1..=1)
+        .flat_map(|dy| (-1..=1).map(move |dx| (dx, dy)))
+        .filter(|&d| d != (0, 0))
+        .collect();
+    for _ in 0..FILL_ROUNDS {
+        let before = uv.to_vec();
+        let reached_before = reached.clone();
+        let mut grew = false;
+        for (i, gap) in reached_before.iter().enumerate() {
+            if *gap {
+                continue;
+            }
+            let (x, y) = ((i % w) as i64, (i / w) as i64);
+            let mut sum = [0.0f32; 2];
+            let mut count = 0u32;
+            for &(dx, dy) in &ring {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
                     continue;
                 }
-                let (mut sum, mut k) = ([0.0f32; 2], 0u32);
-                for (dx, dy) in [
-                    (-1i64, -1i64),
-                    (0, -1),
-                    (1, -1),
-                    (-1, 0),
-                    (1, 0),
-                    (-1, 1),
-                    (0, 1),
-                    (1, 1),
-                ] {
-                    let (nx, ny) = (x as i64 + dx, y as i64 + dy);
-                    if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
-                        continue;
-                    }
-                    let j = ny as usize * w + nx as usize;
-                    if prev_valid[j] {
-                        sum = [sum[0] + prev[j][0], sum[1] + prev[j][1]];
-                        k += 1;
-                    }
-                }
-                if k > 0 {
-                    out[i] = [sum[0] / k as f32, sum[1] / k as f32];
-                    valid[i] = true;
-                    changed = true;
+                let j = ny as usize * w + nx as usize;
+                if reached_before[j] {
+                    sum = [sum[0] + before[j][0], sum[1] + before[j][1]];
+                    count += 1;
                 }
             }
+            if count > 0 {
+                uv[i] = [sum[0] / count as f32, sum[1] / count as f32];
+                reached[i] = true;
+                grew = true;
+            }
         }
-        if !changed {
+        if !grew {
             break;
         }
     }
-    Flow { w, h, uv: out }
 }
 
+/// Weight of a fetch whose own vector differs from the wanted one by `miss` working pixels.
 #[inline]
-fn agree(d: f32) -> f32 {
-    let q = d / AGREE_PX;
+fn trust(miss: f32) -> f32 {
+    let q = miss / HALF_TRUST_PX;
     1.0 / (1.0 + q * q)
 }
 
@@ -518,8 +581,13 @@ pub fn interpolate(a: &Image, b: &Image, t: f32) -> Image {
     } else {
         0.0
     };
-    let n = a.w.saturating_mul(a.h).saturating_mul(4);
-    if (a.w, a.h) != (b.w, b.h) || a.w == 0 || a.h == 0 || a.px.len() != n || b.px.len() != n {
+    let floats = a.w.saturating_mul(a.h).saturating_mul(4);
+    let usable = (a.w, a.h) == (b.w, b.h)
+        && a.w > 0
+        && a.h > 0
+        && a.px.len() == floats
+        && b.px.len() == floats;
+    if !usable {
         return a.clone().lerp(b, t);
     }
     if t <= 0.0 {
@@ -528,65 +596,61 @@ pub fn interpolate(a: &Image, b: &Image, t: f32) -> Image {
     if t >= 1.0 {
         return b.clone();
     }
-    let s = a.w.div_ceil(WORK_W).max(1);
-    let (pa, pb) = (pyramid(work_luma(a, s)), pyramid(work_luma(b, s)));
-    let (Some(ga), Some(gb), Some(f01), Some(f10)) = (
-        pa.first(),
-        pb.first(),
-        dense_flow(&pa, &pb),
-        dense_flow(&pb, &pa),
-    ) else {
+    let factor = a.w.div_ceil(WORK_W).max(1);
+    let pa = luma_pyramid(reduced_luma(a, factor));
+    let pb = luma_pyramid(reduced_luma(b, factor));
+    let forward = optical_flow(&pa, &pb);
+    let backward = optical_flow(&pb, &pa);
+    let (Some(la), Some(lb), Some(f01), Some(f10)) = (pa.first(), pb.first(), forward, backward)
+    else {
         return a.clone().lerp(b, t);
     };
-    let ft = flow_at(ga, gb, &f01, &f10, t);
-    let sf = s as f32;
-    let to_work = |v: f32| v / sf - 0.5;
+    let at_t = motion_at(la, lb, &f01, &f10, t);
+    let scale = factor as f32;
+    let work = |v: f32| v / scale - 0.5;
     let mut out = Image::with_encoding(a.w, a.h, a.encoding);
-    out.px
-        .par_chunks_mut(a.w * 4)
-        .enumerate()
-        .for_each(|(y, row)| {
-            for (x, o) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                let u = ft.sample(to_work(px), to_work(py));
-                let (ux, uy) = (u[0] * sf, u[1] * sf);
-                let (x0, y0) = (px - t * ux, py - t * uy);
-                let (x1, y1) = (px + (1.0 - t) * ux, py + (1.0 - t) * uy);
-                // does the fetched pixel itself move along this trajectory?
-                let ua = f01.sample(to_work(x0), to_work(y0));
-                let ub = f10.sample(to_work(x1), to_work(y1));
-                let ka = agree(((ua[0] - u[0]).powi(2) + (ua[1] - u[1]).powi(2)).sqrt());
-                let kb = agree(((ub[0] + u[0]).powi(2) + (ub[1] + u[1]).powi(2)).sqrt());
-                let (wa, wb) = ((1.0 - t) * ka, t * kb);
-                let ca = a.sample_bilinear_clamped(x0, y0);
-                let cb = b.sample_bilinear_clamped(x1, y1);
-                let i = (y * a.w + x) * 4;
-                let (Some(pa), Some(pb)) = (a.px.get(i..i + 4), b.px.get(i..i + 4)) else {
-                    continue;
-                };
-                let sum = wa + wb;
-                // a pixel that looks the same in both frames needs no motion compensation (static
-                // content, flat interiors): the cross-fade is right there and immune to flow errors
-                let changed = (luma([pa[0], pa[1], pa[2], 0.0]) - luma([pb[0], pb[1], pb[2], 0.0]))
-                    .abs()
-                    .max((pa[3] - pb[3]).abs());
-                let changed = if changed.is_finite() {
-                    ((changed - STILL_LUMA) / STILL_LUMA).clamp(0.0, 1.0)
+    out.rows_mut().for_each(|(y, row)| {
+        let py = y as f32 + 0.5;
+        for (x, slot) in row.iter_mut().enumerate() {
+            let px = x as f32 + 0.5;
+            let u = at_t.sample(work(px), work(py));
+            let (ux, uy) = (u[0] * scale, u[1] * scale);
+            // Where the point seen here at time t sits in each source frame.
+            let (ax, ay) = (px - t * ux, py - t * uy);
+            let (bx, by) = (px + (1.0 - t) * ux, py + (1.0 - t) * uy);
+            // Is that source pixel itself on this trajectory?
+            let own_a = f01.sample(work(ax), work(ay));
+            let own_b = f10.sample(work(bx), work(by));
+            let trust_a = trust(((own_a[0] - u[0]).powi(2) + (own_a[1] - u[1]).powi(2)).sqrt());
+            let trust_b = trust(((own_b[0] + u[0]).powi(2) + (own_b[1] + u[1]).powi(2)).sqrt());
+            let (wa, wb) = ((1.0 - t) * trust_a, t * trust_b);
+            let fetched_a = a.sample_bilinear_clamped(ax, ay);
+            let fetched_b = b.sample_bilinear_clamped(bx, by);
+            let (here_a, here_b) = (a.get(x, y), b.get(x, y));
+            let total = wa + wb;
+            // Pixels that hardly change (still content, flat areas) are best served by the
+            // cross-fade, which flow errors cannot disturb.
+            let change = (tone(here_a[0], here_a[1], here_a[2])
+                - tone(here_b[0], here_b[1], here_b[2]))
+            .abs()
+            .max((here_a[3] - here_b[3]).abs());
+            let change = if change.is_finite() {
+                ((change - UNCHANGED) / UNCHANGED).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let confidence = trust_a.max(trust_b) * change;
+            for k in 0..4 {
+                let warped = if total > 1e-6 {
+                    (fetched_a[k] * wa + fetched_b[k] * wb) / total
                 } else {
-                    0.0
+                    fetched_a[k] * (1.0 - t) + fetched_b[k] * t
                 };
-                let conf = ka.max(kb) * changed;
-                for k in 0..4 {
-                    let warped = if sum > 1e-6 {
-                        (ca[k] * wa + cb[k] * wb) / sum
-                    } else {
-                        ca[k] * (1.0 - t) + cb[k] * t
-                    };
-                    let plain = pa[k] + (pb[k] - pa[k]) * t;
-                    o[k] = plain + (warped - plain) * conf;
-                }
+                let faded = here_a[k] + (here_b[k] - here_a[k]) * t;
+                slot[k] = faded + (warped - faded) * confidence;
             }
-        });
+        }
+    });
     out
 }
 
