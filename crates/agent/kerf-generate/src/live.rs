@@ -26,7 +26,7 @@
 use kerf_generate_api::kpb2::{
     self, Data, FrameRequest, FrameResponse, Kind, Kpb2Manifest, PacketData, TensorOut,
 };
-use kerf_generate_api::posterior::{Continuity, SessionOpen, StreamC};
+use kerf_generate_api::posterior::{Continuity, PairedRef, SessionOpen, StreamC};
 use kerf_generate_api::session::{Delivery, Outcome, Placement, SlabLedger, StreamState};
 use kerf_generate_api::Sha256;
 use kerf_model::{FrameAsk, Id, Project};
@@ -69,6 +69,16 @@ pub struct LiveOptions {
     pub prompt: Option<String>,
     /// What a slab's round trip costs, as [`SlabLedger::new`] takes it.
     pub round_trip_bytes: u64,
+    /// The paired references the session keeps: each sent as slabs before a session is
+    /// opened, and named as it opens.
+    pub refs: Vec<LiveRef>,
+}
+
+/// A paired reference of a session: what names it, and the bytes of each slab it names.
+#[derive(Clone, Debug)]
+pub struct LiveRef {
+    pub said: PairedRef,
+    pub slabs: Vec<Vec<u8>>,
 }
 
 impl Default for LiveOptions {
@@ -78,6 +88,7 @@ impl Default for LiveOptions {
             chunk: None,
             prompt: None,
             round_trip_bytes: SlabLedger::ROUND_TRIP_BYTES,
+            refs: Vec::new(),
         }
     }
 }
@@ -203,10 +214,17 @@ pub fn drive(
         size,
         chunk_frames: chunk,
         prompt: options.prompt.clone(),
-        paired_refs: Vec::new(),
+        paired_refs: options.refs.iter().map(|held| held.said.clone()).collect(),
         extra: Map::new(),
     };
     let opened = || -> Result<(Box<dyn PosteriorSession + '_>, usize), String> {
+        // Sent before every session, the first and one opened again: what the server holds
+        // of them is not known then, and it is asked before any byte is sent.
+        for bytes in options.refs.iter().flat_map(|held| &held.slabs) {
+            oracle
+                .put_slab(bytes, ctx)
+                .map_err(|error| format!("a reference could not be sent: {}", said(error)))?;
+        }
         let session = oracle.open_session(&open, ctx).map_err(said)?;
         // Fewer frames at once than asked, where the server says so.
         let chunk = session.chunk_frames().clamp(1, chunk) as usize;

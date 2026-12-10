@@ -9,7 +9,7 @@
 use kerf_engine::render::kpb2::{PacketOptions, Packets};
 use kerf_generate::api::kpb2::Kind;
 use kerf_generate::api::session::Outcome;
-use kerf_generate::live::{self, Ask, LiveOptions, Made, OracleContext};
+use kerf_generate::live::{self, Ask, LiveOptions, LiveRef, Made, OracleContext};
 use kerf_generate::posterior::PosteriorClient;
 use kerf_model::{Catalog, Project};
 use serde_json::{json, Value};
@@ -139,6 +139,23 @@ pub fn stream(
         .ok_or_else(|| format!("{} names no file", out.display()))?;
     let size = packets.size();
     let asks: Vec<Ask> = asked.iter().copied().map(Ask::play).collect();
+    // The references every frame names, which the session is sent before it opens.
+    let options = &LiveOptions {
+        refs: packets
+            .refs()
+            .iter()
+            .map(|held| LiveRef {
+                said: held.said.clone(),
+                slabs: held.slabs().map(<[u8]>::to_vec).collect(),
+            })
+            .collect(),
+        ..options.clone()
+    };
+    let refs: Vec<Value> = packets
+        .refs()
+        .iter()
+        .map(kerf_engine::render::kpb2::Reference::about)
+        .collect();
     let mut made = Vec::new();
     let report = live::drive(
         client,
@@ -168,6 +185,9 @@ pub fn stream(
         })
         .collect();
     let mut said = serde_json::to_value(&report).map_err(|error| error.to_string())?;
+    if !refs.is_empty() {
+        said["refs"] = json!(refs);
+    }
     said["made"] = json!(made.len());
     said["dropped"] = json!(dropped.len());
     if made.is_empty() {

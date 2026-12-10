@@ -5,7 +5,7 @@ use super::tools::{input, BundleInput, Kpb2Input, LiveInput, RenderInput};
 use super::{program, program_position};
 use crate::{engine_error, Begins, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::render::kpb2::{
-    pack, parse_frames, parse_holdout, parse_policy, PackOptions, PacketOptions,
+    pack, parse_frames, parse_holdout, parse_policy, parse_ref, PackOptions, PacketOptions, RefAsk,
 };
 use kerf_engine::render::still::{write_multipass_bundle_with_catalog, MultipassBundleSpec};
 use kerf_generate::api::posterior::PosteriorPolicy;
@@ -66,6 +66,16 @@ fn as_named(why: String, out: &Path, rel: &str) -> String {
 
 /// The policy `said` as `field.policy`: a mode or a whole policy, read as `kerf posterior pack`
 /// reads `--policy`; the default where none is said.
+/// `kpb2.refs`, each as [`parse_ref`] reads it.
+fn refs_of(asked: &Kpb2Input) -> Result<Vec<RefAsk>, McpError> {
+    asked
+        .refs
+        .iter()
+        .map(|said| parse_ref(said, "kpb2.refs"))
+        .collect::<Result<_, _>>()
+        .map_err(|why| McpError::new(McpCode::InvalidArguments, why))
+}
+
 fn policy_of(field: &str, said: Option<&Value>) -> Result<PosteriorPolicy, McpError> {
     let named = format!("{field}.policy");
     let refused = |why: String| McpError::new(McpCode::InvalidArguments, why);
@@ -444,6 +454,7 @@ impl KerfMcpRouter {
                 policy,
                 metres_per_frame_height: asked.metres_per_frame_height,
                 accel: kerf_engine::compose::Accel::Settled,
+                refs: refs_of(asked)?,
             },
             frames,
             holdout,
@@ -548,6 +559,7 @@ impl KerfMcpRouter {
                 policy,
                 metres_per_frame_height: asked.metres_per_frame_height,
                 accel: kerf_engine::compose::Accel::Settled,
+                refs: refs_of(asked)?,
             },
             asked.frames.as_deref(),
             "kpb2.frames",

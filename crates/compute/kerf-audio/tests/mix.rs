@@ -341,6 +341,80 @@ sequence s1 rate=24 size=64x36 audio=48000
     assert!(worst < 1e-6, "{worst:e} off the curves");
 }
 
+/// The largest step from one sample to the next, in either channel.
+fn largest_step(mixed: &[f32]) -> f64 {
+    mixed
+        .as_chunks::<2>()
+        .0
+        .windows(2)
+        .flat_map(|pair| [pair[1][0] - pair[0][0], pair[1][1] - pair[0][1]])
+        .fold(0.0, |most, step| most.max(f64::from(step.abs())))
+}
+
+/// A parameter that keyframes move plays the same samples however the blocks are cut, and on a
+/// steady tone takes no step from one sample to the next larger than the tone takes with the
+/// parameter held anywhere along its move: nothing clicks on the way. Each row is a parameter
+/// of a clip or of an effect, written with `{}` where its value goes, and the two values it
+/// moves between over two seconds.
+#[test]
+fn a_keyed_parameter_moves_without_a_click_however_the_blocks_are_cut() {
+    let rows = [
+        ("set pan={}", -1.0, 1.0),
+        ("fx audio.eq3 low={} mid=2 high=-3", -12.0, 12.0),
+        ("fx audio.eq3 low=1 mid={} high=-3", -12.0, 12.0),
+        ("fx audio.eq3 low=1 mid=2 high={}", -12.0, 12.0),
+        ("fx audio.eq lowcut_hz={} presence_db=3", 20.0, 300.0),
+        ("fx audio.eq lowcut_hz=80 presence_db={}", -12.0, 12.0),
+        ("fx audio.limiter limit_db=-9 release_ms={}", 10.0, 1000.0),
+        ("fx audio.compressor threshold_db={} ratio=4", -40.0, -6.0),
+        ("fx audio.compressor threshold_db=-24 ratio={}", 1.0, 20.0),
+        ("fx audio.compressor attack_ms={}", 0.5, 500.0),
+        ("fx audio.compressor release_ms={}", 10.0, 2000.0),
+        ("fx audio.compressor makeup_db={}", 0.0, 12.0),
+        ("fx audio.gate threshold_db={} ratio=4", -60.0, 0.0),
+        ("fx audio.gate threshold_db=-6 ratio={}", 1.0, 20.0),
+        ("fx audio.gate threshold_db=-6 attack_ms={}", 0.5, 500.0),
+        ("fx audio.gate threshold_db=-6 release_ms={}", 10.0, 2000.0),
+        ("fx audio.deesser amount={}", 0.0, 1.0),
+        ("fx audio.denoise reduction_db={} noise_db=-30", 0.0, 60.0),
+        ("fx audio.denoise reduction_db=20 noise_db={}", -80.0, -20.0),
+        ("fx audio.reverb size=0.6 mix={}", 0.0, 1.0),
+    ];
+    let frames = 2 * RATE as usize;
+    let media = library(&[("a", tone(440.0, 0.5))]);
+    let plan = |line: &str, value: &str| {
+        let text = format!(
+            "sequence s1 rate=24 size=64x36 audio=48000\n  track A1 audio\n    \
+             clip a1 media=a src=0s at=0s dur=3s\n      {}\n",
+            line.replace("{}", value)
+        );
+        program(&project(&text))
+    };
+    for (line, from, to) in rows {
+        let keyed = plan(line, &format!("{{0f:{from} 48f:{to}}}"));
+        let whole = keyed.render(media.clone(), 0, frames);
+        for block in [5usize, 33, 1000] {
+            let mut mixer = Mixer::new(&keyed, media.clone(), 0);
+            let mut cut = vec![0.0; whole.len()];
+            for out in cut.chunks_mut(block * 2) {
+                mixer.pull(out);
+            }
+            assert!(cut == whole, "`{line}`: blocks of {block} differ");
+        }
+        let held = [from, (from + to) / 2.0, to]
+            .map(|value| {
+                largest_step(&plan(line, &value.to_string()).render(media.clone(), 0, frames))
+            })
+            .into_iter()
+            .fold(0.0, f64::max);
+        let moving = largest_step(&whole);
+        assert!(
+            moving <= held * 1.02,
+            "`{line}`: a step of {moving} while it moves, {held} at most while it is held"
+        );
+    }
+}
+
 #[test]
 fn an_equal_power_crossfade_keeps_the_power_of_two_uncorrelated_sounds() {
     let text = "\

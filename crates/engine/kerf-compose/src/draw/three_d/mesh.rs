@@ -1223,6 +1223,26 @@ fn fit(read: &super::gltf::Read) -> (Vector, Vector, f64) {
     read.fit_bounds()
 }
 
+/// The box a `gen=mesh` clip's mesh fills at rest ([`Mesh::at_rest`]), and the `height` that
+/// sizes it; none for a mesh with no corner.
+pub(in crate::draw) fn rest_box(clip: &Clip) -> Option<crate::MeshRest> {
+    let rest = Mesh::at_rest(clip);
+    let first = rest.points.first()?;
+    let (low, high) = rest
+        .points
+        .iter()
+        .fold((*first, *first), |(low, high), point| {
+            (
+                [0, 1, 2].map(|axis| low[axis].min(point[axis])),
+                [0, 1, 2].map(|axis| high[axis].max(point[axis])),
+            )
+        });
+    let height = generated(Catalog::builtin().fx("mesh"), clip, "height", clip.start)
+        .and_then(|value| value.as_number())
+        .unwrap_or(0.0);
+    Some(crate::MeshRest { low, high, height })
+}
+
 /// What a `gen=mesh` clip's file holds besides its triangles, for one who is to write of it.
 pub(in crate::draw) fn holds(clip: &Clip) -> std::result::Result<crate::MeshFile, String> {
     let path = file_of(clip).ok_or("it is of no file")?;

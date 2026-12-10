@@ -1485,9 +1485,6 @@ fn lower_set(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Op, Ru
             })
             .ok_or_else(|| invalid(format!("clip `{clip}` has no property `{name}`")))?;
         let param = param_value(name, def, value, Some(rate))?;
-        if prop.is_some() && domain == Some(Domain::Audio) {
-            sound_keyframes(None, name, param.as_ref())?;
-        }
         changes.push(ClipChange::Param(name.clone(), param));
     }
     if let Some(name) = name {
@@ -1657,7 +1654,6 @@ fn lower_bus_set(project: &Project, catalog: &Catalog, op: &EditOp) -> Result<Op
             .prop(Domain::Audio, key)
             .ok_or_else(|| invalid(format!("audio bus `{bus}` has no property `{key}`")))?;
         let param = param_value(key, def, value, Some(sequence.rate))?;
-        sound_keyframes(None, key, param.as_ref())?;
         parsed_params.push((key.clone(), param));
     }
     let name = name
@@ -2224,7 +2220,7 @@ fn fx_params(
                 .ok_or_else(|| invalid(format!("`{}` has no parameter `{name}`", def.id)))?;
             let value = param_value(name, param, value, rate)?;
             if def.domain == Domain::Audio {
-                sound_keyframes(Some(def.id.as_str()), name, value.as_ref())?;
+                sound_keyframes(def.id.as_str(), name, value.as_ref())?;
             }
             Ok((name.clone(), value))
         })
@@ -2266,28 +2262,40 @@ fn param_value(
     })
 }
 
-/// Refuse keyframes on sound other than a clip's gain: an edit that makes
-/// them on pan or on a sound effect's parameters is refused here, with the
-/// reason, before it lands.
-fn sound_keyframes(
-    fx: Option<&str>,
-    name: &str,
-    param: Option<&Param>,
-) -> Result<(), RuntimeError> {
-    if !matches!(param, Some(Param::Animated(_))) {
+/// Refuse keyframes on the parameters of the sound effect `fx` that the mixer
+/// cannot move without a click; it follows keyframes on every other, as on
+/// gain and pan. An edit that makes them is refused here, with the reason,
+/// before it lands.
+///
+/// An echo is read a whole number of samples back and plays from a level of
+/// 0.01 up, so one that moves or comes in does so by a step (`audio.delay`,
+/// the size of `audio.reverb`). The limiter has already set its gain for the
+/// peaks it holds when its limit changes. The low cut of `audio.eq` is off at
+/// 0 and starts afresh above it, so its keyframes stay above 0.
+fn sound_keyframes(fx: &str, name: &str, param: Option<&Param>) -> Result<(), RuntimeError> {
+    let Some(Param::Animated(keys)) = param else {
         return Ok(());
-    }
-    match fx {
-        None if name == "gain" => Ok(()),
-        None => Err(invalid(format!(
-            "`{name}` cannot be animated on sound: playback and renders follow keyframes on \
-             gain only"
-        ))),
-        Some(fx) => Err(invalid(format!(
-            "`{fx}` {name} cannot be animated: playback and renders do not follow keyframes on \
-             sound effects"
-        ))),
-    }
+    };
+    let why = match (fx, name) {
+        ("audio.delay", _) => "an echo that moves or comes in clicks",
+        ("audio.reverb", "size") => "a reflection that moves clicks",
+        ("audio.limiter", "limit_db") => "peaks already looked at would pass a limit that falls",
+        ("audio.eq", "lowcut_hz") => {
+            let reaches_off = keys.iter().any(|key| {
+                key.value.as_number().is_none_or(|hertz| hertz <= 0.0)
+                    || matches!(key.interp, Interp::Bezier(curve) if curve.overshoots())
+            });
+            if reaches_off {
+                return Err(invalid(
+                    "`audio.eq` lowcut_hz keyframes stay above 0, with no curve that \
+                     overshoots: the low cut turning on or off clicks",
+                ));
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    Err(invalid(format!("`{fx}` {name} cannot be animated: {why}")))
 }
 
 /// The largest keyframe offset a typed op takes, in frames: well past any

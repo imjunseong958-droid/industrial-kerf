@@ -517,6 +517,12 @@ impl Drawing {
             .map(|plan| (sequence, plan))
     }
 
+    /// See [`Compositor::mesh_rest`](crate::Compositor::mesh_rest).
+    pub fn mesh_rest(&self, id: &str) -> Option<crate::MeshRest> {
+        let (_, plan) = self.mesh_plan(id)?;
+        three_d::mesh::rest_box(&plan.clip)
+    }
+
     /// See [`Compositor::mesh_file`](crate::Compositor::mesh_file).
     pub fn mesh_file(&self, id: &str) -> std::result::Result<crate::MeshFile, String> {
         let (_, plan) = self.mesh_plan(id).ok_or("it is no mesh of this sequence")?;

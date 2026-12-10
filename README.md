@@ -242,11 +242,16 @@ kerf posterior probe               # end-to-end round-trip check on a small scen
 kerf posterior inspect shot.kpb2   # validate a .kpb2 container (--verify checks observed pixels)
 kerf posterior pack shot.kerf --frames 0..48 --scale 0.5 -o shot.kpb2
 kerf posterior pack shot.kerf --holdout anchors=near2,seed=7,exposure=0.75 -o held.kpb2
+kerf posterior pack shot.kerf --ref 12:hero -o shot.kpb2   # a paired reference: frame 12 of mesh clip `hero`
 kerf posterior stream shot.kerf --frames 0..48,12..24 --chunk 4 -o made.kpb2
 ```
 
 `kerf posterior pack` runs offline with no provider or network (`--holdout`
-generates cross-time reprojection training targets). Pass `--provider <name>`
+generates cross-time reprojection training targets). `--ref <frame>:<clip>`
+(on `pack` and `stream`, repeatable) names a paired reference in every frame:
+that frame as the `gen=mesh` clip shows in it, with where each of its pixels is
+on the mesh at rest; a file holds it and says the gauge of those places, and a
+session is sent it as slabs. Pass `--provider <name>`
 when multiple Posterior v2 providers are configured.
 
 An agent asks the same of `produce`: `export_kpb` with `kpb2` writes what `pack`

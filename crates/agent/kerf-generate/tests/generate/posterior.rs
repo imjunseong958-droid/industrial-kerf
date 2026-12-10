@@ -388,6 +388,8 @@ struct Wire {
     slabs: std::collections::HashMap<kerf_generate_api::Sha256, Vec<u8>>,
     puts: usize,
     opened: usize,
+    /// The paired references each session was opened with.
+    refs: Vec<Vec<kerf_generate_api::posterior::PairedRef>>,
     closed: usize,
     chunks: usize,
     frames: Vec<WireFrame>,
@@ -474,7 +476,18 @@ impl PosteriorOracle for InProcess {
         open: &kerf_generate_api::posterior::SessionOpen,
         _: &OracleContext,
     ) -> kerf_oracle::OracleResult<Box<dyn kerf_oracle::PosteriorSession + '_>> {
-        self.wire.lock().unwrap().opened += 1;
+        let mut wire = self.wire.lock().unwrap();
+        wire.opened += 1;
+        // A session is opened with references whose slabs were sent, as a server refuses
+        // one that names a slab it does not hold.
+        for named in &open.paired_refs {
+            let slabs = [Some(&named.ref_rgb), Some(&named.ref_canonical_xyz)];
+            for sha256 in slabs.into_iter().chain([named.ref_mask.as_ref()]).flatten() {
+                assert!(wire.slabs.contains_key(sha256), "no slab {sha256}");
+            }
+        }
+        wire.refs.push(open.paired_refs.clone());
+        drop(wire);
         assert!([1, 4, 8].contains(&open.chunk_frames));
         Ok(Box::new(InProcessSession {
             model: self,
@@ -890,6 +903,71 @@ fn a_server_that_loses_its_slabs_is_sent_them_again() {
     assert_eq!(wire.puts, 2 * tensors);
     assert_eq!(report.slabs.sent, 2 * tensors as u64);
     assert_eq!(report.sessions, 1);
+}
+
+/// A session's paired references are sent as slabs before it is opened and named as it opens,
+/// as is a session opened after a chunk was not taken, and every frame names them.
+#[test]
+fn a_sessions_references_are_sent_before_it_opens() {
+    use kerf_engine::render::kpb2::{PacketOptions, Packets, RefAsk};
+    use kerf_generate::live::{Ask, LiveOptions, LiveRef};
+    let project = moving_scene();
+    let mut packets = Packets::new(
+        &project,
+        kerf_model::Catalog::builtin(),
+        &PacketOptions {
+            refs: vec![RefAsk {
+                frame: 2,
+                clip: "orb".to_owned(),
+            }],
+            ..packet_options()
+        },
+    )
+    .unwrap();
+    let said: Vec<_> = packets
+        .refs()
+        .iter()
+        .map(|held| held.said.clone())
+        .collect();
+    let options = LiveOptions {
+        chunk: Some(4),
+        refs: packets
+            .refs()
+            .iter()
+            .map(|held| LiveRef {
+                said: held.said.clone(),
+                slabs: held.slabs().map(<[u8]>::to_vec).collect(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    // The second chunk is not taken: a session is opened again, with them again.
+    let model = InProcess::new(|_| Fate::Made, &[2]);
+    let asks: Vec<Ask> = (0..8).map(Ask::play).collect();
+    let size = packets.size();
+    let report = kerf_generate::live::drive(
+        &model,
+        &project,
+        &kerf_model::Id::new("s1").unwrap(),
+        size,
+        &asks,
+        &mut |frame| packets.request(frame),
+        &options,
+        &OracleContext::default(),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(report.sessions, 2);
+    let wire = model.wire.lock().unwrap();
+    assert_eq!(wire.refs, [said.clone(), said.clone()]);
+    for bytes in packets.refs()[0].slabs() {
+        let sha256 = kerf_generate_api::kpb2::sha256(bytes);
+        assert_eq!(wire.slabs.get(&sha256).map(Vec::as_slice), Some(bytes));
+    }
+    assert!(!wire.frames.is_empty());
+    for (_, _, stream_c, _) in &wire.frames {
+        assert_eq!(stream_c.paired_refs, said);
+    }
 }
 
 /// A drive that ends in an error closes every session it opened.
