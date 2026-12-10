@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use skrifa::instance::{Location, LocationRef, NormalizedCoord, Size};
 use skrifa::Tag;
@@ -32,40 +32,34 @@ pub static INTER_ITALIC: &[u8] = include_bytes!("../fonts/Inter-Italic.ttf");
 pub static JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../fonts/JetBrainsMono-Regular.ttf");
 pub static NOTO_SERIF_REGULAR: &[u8] = include_bytes!("../fonts/NotoSerif-Regular.ttf");
 
-/// A font from the optional craft-fonts build input (empty unless built with `CRAFT_FONTS_DIR`; see
-/// `build.rs` and storytold/craft-fonts `docs/integration.md`).
+/// One font of the optional craft-fonts build input, which `build.rs` lists in [`CRAFT_FONTS`]
+/// (empty unless built with `CRAFT_FONTS_DIR`; see storytold/craft-fonts `docs/integration.md`).
 pub struct CraftFont {
     pub family: &'static str,
     pub style: &'static str,
-    /// ISO 15924 scripts the font is for, e.g. `"Jpan"`.
+    /// The ISO 15924 scripts it is meant for, such as `"Jpan"`.
     pub scripts: &'static [&'static str],
     pub bytes: &'static [u8],
 }
 
-include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
-
-#[cfg(test)]
-/// The craft-fonts entries for Japanese (`Jpan`), in [`CRAFT_FONTS`] order. Empty when the app was
-/// built without craft-fonts.
-pub fn craft_japanese() -> impl Iterator<Item = &'static CraftFont> {
-    CRAFT_FONTS.iter().filter(|f| f.scripts.contains(&"Jpan"))
-}
-
-/// Origin of faces registered from [`CRAFT_FONTS`].
-pub const CRAFT_ORIGIN: &str = "craft-fonts";
-
-/// The default family for new text.
-pub const DEFAULT_FAMILY: &str = "Inter";
-
-/// Index of a face in the database.
-pub type FaceId = usize;
-
-/// An axis of a variable font and where to set it, by its OpenType tag (`wght`, `wdth`, ...).
+/// A variable-font axis by OpenType tag (`wght`, `wdth`, ...) and the value to set it to.
 pub type Axis = ([u8; 4], f32);
 
-/// An OpenType feature by its tag (`tnum`, `smcp`, `ss01`, ...) and what to set it to: 0 turns it
-/// off, 1 on, and where a feature offers alternates, the number of the one to take.
+/// An OpenType feature by tag (`tnum`, `smcp`, `ss01`, ...) and its setting: 0 off, 1 on, and for
+/// a feature with alternates, which alternate.
 pub type Feature = ([u8; 4], u32);
+
+/// A face's index in the database; it stays the same for as long as the process runs.
+pub type FaceId = usize;
+
+/// The family new text starts in.
+pub const DEFAULT_FAMILY: &str = "Inter";
+
+/// The origin given to faces from [`CRAFT_FONTS`].
+pub const CRAFT_ORIGIN: &str = "craft-fonts";
+
+// Defines `CRAFT_FONTS: &[CraftFont]` (see `build.rs`).
+include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
 
 /// An axis a variable font has, on the scale it has it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,10 +74,13 @@ pub struct AxisRange {
 /// number of instances a cache can hold.
 const AXIS_STEPS: f32 = 64.0;
 
+/// A face and its axis settings in steps of 1/[`AXIS_STEPS`].
+type InstanceKey = (FaceId, Vec<([u8; 4], i32)>);
+
 /// Where axes are set, as each face reads them.
 #[derive(Default)]
 struct Instances {
-    ids: HashMap<(FaceId, Vec<([u8; 4], i32)>), u32>,
+    ids: HashMap<InstanceKey, u32>,
     locations: Vec<Arc<Location>>,
 }
 
@@ -112,7 +109,7 @@ pub fn instance(face: FaceId, axes: &[Axis]) -> u32 {
     );
     if let Some(id) = instances()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .ids
         .get(&key)
     {
@@ -123,7 +120,7 @@ pub fn instance(face: FaceId, axes: &[Axis]) -> u32 {
         font.axes()
             .location(settled(axes).map(|(tag, value)| (Tag::new(&tag), value)))
     });
-    let mut held = instances().lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = instances().lock().unwrap_or_else(PoisonError::into_inner);
     let id = match location.filter(|at| {
         at.coords()
             .iter()
@@ -141,13 +138,15 @@ pub fn instance(face: FaceId, axes: &[Axis]) -> u32 {
 
 /// Where instance `id` sets its axes; none for the font as it comes.
 pub(crate) fn location_of(id: u32) -> Option<Arc<Location>> {
-    let index = id.checked_sub(1)? as usize;
-    instances()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .locations
-        .get(index)
-        .cloned()
+    // Instance 0 is the font as it comes; instance k is `locations[k - 1]`.
+    let slot = usize::try_from(id.checked_sub(1)?).ok()?;
+    let held = instances().lock().unwrap_or_else(PoisonError::into_inner);
+    held.locations.get(slot).cloned()
+}
+
+/// Anything that offers faces: the system's font folders, a project's, a web font picker.
+pub trait FontSource: Send + Sync {
+    fn faces(&self) -> Vec<FaceInfo>;
 }
 
 /// Where a face's bytes come from.
@@ -177,128 +176,179 @@ pub struct FaceInfo {
     pub color: bool,
 }
 
-/// Something that can list fonts (system folders, a web font picker, a project's font folder…).
-pub trait FontSource: Send + Sync {
-    fn faces(&self) -> Vec<FaceInfo>;
+impl FaceInfo {
+    fn from_names(names: FaceNames, data: FaceData, origin: &'static str) -> FaceInfo {
+        let FaceNames {
+            family,
+            style,
+            weight,
+            italic,
+            index,
+            names: aliases,
+            color,
+            ..
+        } = names;
+        FaceInfo {
+            family,
+            style,
+            weight,
+            italic,
+            index,
+            data,
+            origin,
+            names: aliases,
+            color,
+        }
+    }
 }
 
-/// Scans font folders on disk (reading only name tables). Native only; on the web there are no
-/// folders and the scan finds nothing.
+/// Font folders on disk, of which only the name tables are read. On the web there are no folders
+/// and it finds nothing.
 pub struct DirectorySource {
     pub dirs: Vec<PathBuf>,
 }
 
 impl DirectorySource {
-    /// The platform's standard font folders.
+    /// Where this platform keeps installed fonts, for all users and for the user.
     pub fn system() -> Self {
-        let mut dirs: Vec<PathBuf> = Vec::new();
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        if cfg!(target_os = "macos") {
-            dirs.extend(["/System/Library/Fonts", "/Library/Fonts"].map(PathBuf::from));
-            if let Some(h) = &home {
-                dirs.push(h.join("Library/Fonts"));
-            }
+        let dirs = if cfg!(target_os = "macos") {
+            under_home(
+                &["/System/Library/Fonts", "/Library/Fonts"],
+                &["Library/Fonts"],
+            )
         } else if cfg!(windows) {
-            let win = std::env::var_os("WINDIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
-            dirs.push(win.join("Fonts"));
-            if let Some(l) = std::env::var_os("LOCALAPPDATA") {
-                dirs.push(PathBuf::from(l).join("Microsoft\\Windows\\Fonts"));
-            }
+            let windows = std::env::var_os("WINDIR")
+                .map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+            let per_user = std::env::var_os("LOCALAPPDATA")
+                .map(|local| PathBuf::from(local).join("Microsoft\\Windows\\Fonts"));
+            std::iter::once(windows.join("Fonts"))
+                .chain(per_user)
+                .collect()
         } else if cfg!(unix) && !cfg!(target_arch = "wasm32") {
-            dirs.extend(["/usr/share/fonts", "/usr/local/share/fonts"].map(PathBuf::from));
-            if let Some(h) = &home {
-                dirs.push(h.join(".local/share/fonts"));
-                dirs.push(h.join(".fonts"));
-            }
-        }
-        Self { dirs }
+            under_home(
+                &["/usr/share/fonts", "/usr/local/share/fonts"],
+                &[".local/share/fonts", ".fonts"],
+            )
+        } else {
+            Vec::new()
+        };
+        DirectorySource { dirs }
     }
 }
 
-fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
+/// The folders `shared`, then `personal` inside the home folder where `HOME` names one. Only the
+/// macOS and Linux font folders are found this way, which is why `HOME` is read directly.
+fn under_home(shared: &[&str], personal: &[&str]) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut dirs: Vec<PathBuf> = shared.iter().map(PathBuf::from).collect();
+    if let Some(home) = home {
+        dirs.extend(personal.iter().map(|sub| home.join(sub)));
+    }
+    dirs
+}
+
+/// How many folders deep a font folder is searched.
+const MAX_FONT_DEPTH: u32 = 4;
+
+/// Whether `path` names a font file Kerf reads: TrueType or OpenType, single or collection.
+fn is_font_file(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    ["ttf", "otf", "ttc", "otc"]
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
+/// Add the font files in `dir` and its subfolders, `depth` folders down already, to `found`.
+///
+/// The search stays inside the folders it was given: a link to a folder is never followed, so it
+/// can lead neither round in a loop nor out into an unrelated tree. A link to a font file still
+/// counts (NixOS, home-manager and Debian alternatives install fonts that way).
+fn collect_font_files(dir: &std::path::Path, depth: u32, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for e in rd.flatten() {
-        let p = e.path();
-        let Ok(file_type) = e.file_type() else {
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
             continue;
         };
-        // Font discovery is bounded to the configured folders: never follow a symlinked folder
-        // into a loop or an unrelated tree. Symlinked font files (NixOS, home-manager, Debian
-        // alternatives) still count.
-        let is_file = if file_type.is_symlink() {
-            std::fs::metadata(&p).is_ok_and(|m| m.is_file())
-        } else {
-            file_type.is_file()
-        };
-        if file_type.is_dir() {
-            if depth < 4 {
-                walk(&p, depth + 1, out);
+        let path = entry.path();
+        if kind.is_dir() {
+            if depth < MAX_FONT_DEPTH {
+                collect_font_files(&path, depth + 1, found);
             }
-        } else if is_file
-            && p.extension().and_then(|x| x.to_str()).is_some_and(|x| {
-                matches!(
-                    x.to_ascii_lowercase().as_str(),
-                    "ttf" | "otf" | "ttc" | "otc"
-                )
-            })
-        {
-            out.push(p);
+            continue;
+        }
+        let file = match kind.is_symlink() {
+            true => std::fs::metadata(&path).is_ok_and(|target| target.is_file()),
+            false => kind.is_file(),
+        };
+        if file && is_font_file(&path) {
+            found.push(path);
         }
     }
 }
 
 #[cfg(all(test, unix))]
 mod directory_tests {
-    use super::walk;
+    use super::collect_font_files;
+    use std::fs;
 
     #[test]
     fn directory_source_does_not_follow_symlinked_font_trees() {
-        use std::os::unix::fs::symlink;
+        // A configured folder holding one font, a link to a folder outside it and a link to a
+        // font outside it.
+        let scratch = tempfile::tempdir().unwrap();
+        let (inside, outside) = (
+            scratch.path().join("configured"),
+            scratch.path().join("foreign"),
+        );
+        for dir in [&inside, &outside] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(inside.join("inside.ttf"), b"").unwrap();
+        fs::write(outside.join("outside.ttf"), b"").unwrap();
+        std::os::unix::fs::symlink(&outside, inside.join("loop")).unwrap();
+        std::os::unix::fs::symlink(outside.join("outside.ttf"), inside.join("linked.ttf")).unwrap();
 
-        let root = tempfile::tempdir().unwrap();
-        let configured = root.path().join("configured");
-        let foreign = root.path().join("foreign");
-        std::fs::create_dir_all(&configured).unwrap();
-        std::fs::create_dir_all(&foreign).unwrap();
-        std::fs::write(configured.join("inside.ttf"), b"").unwrap();
-        std::fs::write(foreign.join("outside.ttf"), b"").unwrap();
-        symlink(&foreign, configured.join("loop")).unwrap();
-        symlink(foreign.join("outside.ttf"), configured.join("linked.ttf")).unwrap();
+        let mut listed = Vec::new();
+        collect_font_files(&inside, 0, &mut listed);
+        listed.sort();
+        let expected = ["inside.ttf", "linked.ttf"].map(|name| inside.join(name));
+        assert_eq!(listed, expected);
+    }
+}
 
-        let mut found = Vec::new();
-        walk(&configured, 0, &mut found);
-        found.sort();
-        assert_eq!(
-            found,
-            vec![configured.join("inside.ttf"), configured.join("linked.ttf")]
+/// The faces in `files`, read in path order, as coming from `origin`.
+fn faces_in_files(mut files: Vec<PathBuf>, origin: &'static str) -> Vec<FaceInfo> {
+    files.sort();
+    let mut faces = Vec::new();
+    for path in files {
+        let Ok(mut handle) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let named = read_faces(&mut handle);
+        faces.extend(
+            named
+                .into_iter()
+                .map(|names| FaceInfo::from_names(names, FaceData::File(path.clone()), origin)),
         );
     }
+    faces
 }
 
 impl FontSource for DirectorySource {
     fn faces(&self) -> Vec<FaceInfo> {
         let mut files = Vec::new();
-        for d in &self.dirs {
-            walk(d, 0, &mut files);
+        for dir in &self.dirs {
+            collect_font_files(dir, 0, &mut files);
         }
-        files.sort();
-        let mut out = Vec::new();
-        for f in files {
-            let Ok(mut file) = std::fs::File::open(&f) else {
-                continue;
-            };
-            for n in read_faces(&mut file) {
-                out.push(info_from(n, FaceData::File(f.clone()), "system"));
-            }
-        }
-        out
+        faces_in_files(files, "system")
     }
 }
 
+/// A project's own font folder.
 struct ProjectDirectorySource {
     dir: PathBuf,
 }
@@ -306,40 +356,17 @@ struct ProjectDirectorySource {
 impl FontSource for ProjectDirectorySource {
     fn faces(&self) -> Vec<FaceInfo> {
         let mut files = Vec::new();
-        walk(&self.dir, 0, &mut files);
-        files.sort();
-        let mut out = Vec::new();
-        for f in files {
-            let Ok(mut file) = std::fs::File::open(&f) else {
-                continue;
-            };
-            for n in read_faces(&mut file) {
-                out.push(info_from(n, FaceData::File(f.clone()), "project"));
-            }
-        }
-        out
+        collect_font_files(&self.dir, 0, &mut files);
+        faces_in_files(files, "project")
     }
 }
 
-fn info_from(n: FaceNames, data: FaceData, origin: &'static str) -> FaceInfo {
-    FaceInfo {
-        family: n.family,
-        style: n.style,
-        weight: n.weight,
-        italic: n.italic,
-        index: n.index,
-        data,
-        origin,
-        names: n.names,
-        color: n.color,
-    }
-}
-
-/// A loaded (or loadable) face.
+/// A face of the database, its bytes read the first time they are needed.
 pub struct Face {
     pub id: FaceId,
     pub info: FaceInfo,
-    bytes: OnceLock<Option<FaceBytes>>,
+    /// The font data, once read; None inside when it could not be.
+    loaded: OnceLock<Option<FontBytes>>,
     /// The face as harfrust shapes it. It shares the bytes, and keeps the layout tables harfrust
     /// reads from them, so they are read once for every instance shaped.
     shaper: OnceLock<Option<harfrust::Font>>,
@@ -347,23 +374,24 @@ pub struct Face {
     charset: OnceLock<Vec<(u32, u32)>>,
 }
 
+/// A face's font data in memory: compiled in, or read and shared.
 #[derive(Clone)]
-enum FaceBytes {
+enum FontBytes {
     Static(&'static [u8]),
     Shared(Arc<Vec<u8>>),
 }
 
-impl FaceBytes {
-    fn get(&self) -> &[u8] {
+impl FontBytes {
+    fn as_slice(&self) -> &[u8] {
         match self {
-            FaceBytes::Static(b) => b,
-            FaceBytes::Shared(b) => b,
+            FontBytes::Static(bytes) => bytes,
+            FontBytes::Shared(bytes) => bytes.as_slice(),
         }
     }
 }
 
-/// Vertical metrics at a pixel size (all positive distances, y down from the baseline for the
-/// underline position).
+/// A face's vertical metrics at a pixel size. Every value is a positive distance; the underline
+/// position is measured down from the baseline.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VMetrics {
     pub ascent: f32,
@@ -376,19 +404,28 @@ pub struct VMetrics {
 }
 
 impl Face {
-    fn face_bytes(&self) -> Option<&FaceBytes> {
-        self.bytes
-            .get_or_init(|| match &self.info.data {
-                FaceData::Static(b) => Some(FaceBytes::Static(b)),
-                FaceData::Shared(b) => Some(FaceBytes::Shared(b.clone())),
-                FaceData::File(p) => std::fs::read(p)
-                    .ok()
-                    .map(|v| FaceBytes::Shared(Arc::new(v))),
-            })
-            .as_ref()
+    fn new(id: FaceId, info: FaceInfo) -> Face {
+        Face {
+            id,
+            info,
+            loaded: OnceLock::new(),
+            shaper: OnceLock::new(),
+            charset: OnceLock::new(),
+        }
+    }
+    fn font_bytes(&self) -> Option<&FontBytes> {
+        let loaded = self.loaded.get_or_init(|| {
+            let bytes = match &self.info.data {
+                FaceData::Static(bytes) => FontBytes::Static(bytes),
+                FaceData::Shared(bytes) => FontBytes::Shared(Arc::clone(bytes)),
+                FaceData::File(path) => FontBytes::Shared(Arc::new(std::fs::read(path).ok()?)),
+            };
+            Some(bytes)
+        });
+        loaded.as_ref()
     }
     fn bytes(&self) -> Option<&[u8]> {
-        self.face_bytes().map(FaceBytes::get)
+        Some(self.font_bytes()?.as_slice())
     }
     /// The parsed font (None if the file is missing or unreadable).
     pub fn font(&self) -> Option<FontRef<'_>> {
@@ -399,9 +436,9 @@ impl Face {
         self.shaper
             .get_or_init(|| {
                 self.font()?;
-                let blob = match self.face_bytes()? {
-                    FaceBytes::Static(b) => harfrust::font::Blob::Static(b),
-                    FaceBytes::Shared(b) => harfrust::font::Blob::Shared(b.clone()),
+                let blob = match self.font_bytes()? {
+                    FontBytes::Static(b) => harfrust::font::Blob::Static(b),
+                    FontBytes::Shared(b) => harfrust::font::Blob::Shared(b.clone()),
                 };
                 harfrust::Font::new(blob, self.info.index)
             })
@@ -477,7 +514,7 @@ impl Face {
     fn charset(&self) -> &[(u32, u32)] {
         self.charset.get_or_init(|| {
             use skrifa::raw::TableProvider;
-            if let (FaceData::File(path), None) = (&self.info.data, self.bytes.get()) {
+            if let (FaceData::File(path), None) = (&self.info.data, self.loaded.get()) {
                 let Ok(mut file) = std::fs::File::open(path) else {
                     return Vec::new();
                 };
@@ -496,133 +533,131 @@ impl Face {
                 .unwrap_or_default()
         })
     }
-    /// Height of the glyph's vertical origin above its baseline, in pixels.
-    /// OpenType VORG takes precedence; TrueType uses the ink top plus vmtx's top bearing.
+    /// How far above its baseline glyph `gid`'s vertical origin is, in pixels: by `VORG` where
+    /// the font has it, else the top of the glyph's ink plus its top side bearing in `vmtx`.
     pub(crate) fn vertical_origin(&self, gid: u32, px: f32) -> Option<f32> {
-        use skrifa::raw::TableProvider;
+        use skrifa::raw::TableProvider as _;
         let font = self.font()?;
         let glyph = skrifa::GlyphId::new(gid);
-        let units = match font.vorg() {
-            Ok(table) => f32::from(table.vertical_origin_y(glyph)),
-            Err(_) => {
-                let bounds = font
-                    .glyph_metrics(Size::unscaled(), LocationRef::default())
-                    .bounds(glyph)?;
-                bounds.y_max + f32::from(font.vmtx().ok()?.side_bearing(glyph)?)
-            }
+        let in_units = if let Ok(vorg) = font.vorg() {
+            f32::from(vorg.vertical_origin_y(glyph))
+        } else {
+            let ink = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+            let top = ink.bounds(glyph)?.y_max;
+            let bearing = font.vmtx().ok()?.side_bearing(glyph)?;
+            top + f32::from(bearing)
         };
-        let origin = units * px / self.units_per_em();
-        (origin.is_finite() && origin.abs() < px * 4.0).then_some(origin)
+        let origin = in_units * px / self.units_per_em();
+        let plausible = origin.is_finite() && origin.abs() < px * 4.0;
+        plausible.then_some(origin)
     }
 
+    /// The face's vertical metrics at `px` pixels to the em; rough proportions of `px` for a face
+    /// that cannot be read.
     pub fn metrics(&self, px: f32) -> VMetrics {
-        let Some(f) = self.font() else {
+        let of_size = |share: f32| px * share;
+        let Some(font) = self.font() else {
             return VMetrics {
-                ascent: px * 0.8,
-                descent: px * 0.2,
-                cap_height: px * 0.7,
-                x_height: px * 0.5,
-                underline_pos: px * 0.1,
-                underline_thickness: px * 0.06,
-                ..Default::default()
+                ascent: of_size(0.8),
+                descent: of_size(0.2),
+                line_gap: 0.0,
+                cap_height: of_size(0.7),
+                x_height: of_size(0.5),
+                underline_pos: of_size(0.1),
+                underline_thickness: of_size(0.06),
             };
         };
-        let m = f.metrics(Size::new(px), LocationRef::default());
-        VMetrics {
-            ascent: m.ascent,
-            descent: -m.descent,
-            line_gap: m.leading,
-            cap_height: m.cap_height.unwrap_or(m.ascent * 0.7),
-            x_height: m.x_height.unwrap_or(m.ascent * 0.5),
-            underline_pos: m.underline.map_or(px * 0.1, |u| -u.offset),
-            underline_thickness: m
-                .underline
-                .map_or(px * 0.06, |u| u.thickness.max(px * 0.03)),
-        }
-    }
-    #[cfg(test)]
-    /// Whether the face's GSUB offers an OpenType feature (e.g. `smcp`).
-    pub fn has_feature(&self, tag: &[u8; 4]) -> bool {
-        use skrifa::raw::TableProvider;
-        let Some(f) = self.font() else { return false };
-        let Ok(gsub) = f.gsub() else { return false };
-        let Ok(list) = gsub.feature_list() else {
-            return false;
+        let read = font.metrics(Size::new(px), LocationRef::default());
+        let of_ascent = |share: f32| read.ascent * share;
+        let (underline_pos, underline_thickness) = match read.underline {
+            Some(line) => (-line.offset, line.thickness.max(of_size(0.03))),
+            None => (of_size(0.1), of_size(0.06)),
         };
-        list.feature_records()
-            .iter()
-            .any(|r| r.feature_tag().to_be_bytes() == *tag)
+        VMetrics {
+            ascent: read.ascent,
+            descent: -read.descent,
+            line_gap: read.leading,
+            cap_height: read.cap_height.unwrap_or_else(|| of_ascent(0.7)),
+            x_height: read.x_height.unwrap_or_else(|| of_ascent(0.5)),
+            underline_pos,
+            underline_thickness,
+        }
     }
 }
 
+/// Every face known, in the order they were registered, and whether the system's font folders
+/// have been looked through yet.
 struct Db {
     faces: Vec<Arc<Face>>,
     scanned: bool,
 }
 
-fn db() -> &'static RwLock<Db> {
-    static DB: OnceLock<RwLock<Db>> = OnceLock::new();
-    DB.get_or_init(|| {
+/// The fonts compiled into every build.
+const BUNDLED: [&[u8]; 7] = [
+    INTER_REGULAR,
+    INTER_MEDIUM,
+    INTER_SEMIBOLD,
+    INTER_BOLD,
+    INTER_ITALIC,
+    JETBRAINS_MONO_REGULAR,
+    NOTO_SERIF_REGULAR,
+];
+
+impl Db {
+    /// The bundled faces, then the craft-fonts: before anything a [`FontSource`] finds, so that
+    /// an installed copy of the same family and style is the one skipped as a duplicate.
+    fn built_in() -> Db {
         let mut db = Db {
             faces: Vec::new(),
             scanned: false,
         };
-        for b in [
-            INTER_REGULAR,
-            INTER_MEDIUM,
-            INTER_SEMIBOLD,
-            INTER_BOLD,
-            INTER_ITALIC,
-            JETBRAINS_MONO_REGULAR,
-            NOTO_SERIF_REGULAR,
-        ] {
-            for n in read_faces_bytes(b) {
-                push(&mut db, info_from(n, FaceData::Static(b), "bundled"));
+        let bundled = BUNDLED.iter().map(|&bytes| (bytes, "bundled"));
+        let craft = CRAFT_FONTS.iter().map(|f| (f.bytes, CRAFT_ORIGIN));
+        for (bytes, origin) in bundled.chain(craft) {
+            for names in read_faces_bytes(bytes) {
+                db.add(FaceInfo::from_names(names, FaceData::Static(bytes), origin));
             }
         }
-        // after the bundled faces, before anything a FontSource finds (a system copy of the same
-        // family + style is then skipped as a duplicate)
-        for f in CRAFT_FONTS {
-            for n in read_faces_bytes(f.bytes) {
-                push(
-                    &mut db,
-                    info_from(n, FaceData::Static(f.bytes), CRAFT_ORIGIN),
-                );
-            }
-        }
-        RwLock::new(db)
-    })
+        db
+    }
+
+    fn add(&mut self, info: FaceInfo) {
+        let id = self.faces.len();
+        self.faces.push(Arc::new(Face::new(id, info)));
+    }
+
+    fn has_style(&self, family: &str, style: &str) -> bool {
+        self.faces.iter().any(|f| {
+            f.info.family.eq_ignore_ascii_case(family) && f.info.style.eq_ignore_ascii_case(style)
+        })
+    }
 }
 
-fn push(db: &mut Db, info: FaceInfo) -> FaceId {
-    let id = db.faces.len();
-    db.faces.push(Arc::new(Face {
-        id,
-        info,
-        bytes: OnceLock::new(),
-        shaper: OnceLock::new(),
-        charset: OnceLock::new(),
-    }));
-    id
+fn db() -> &'static RwLock<Db> {
+    static FACES: OnceLock<RwLock<Db>> = OnceLock::new();
+    FACES.get_or_init(|| RwLock::new(Db::built_in()))
 }
 
-/// Add faces from a source (skipping family+style pairs already present). Returns how many were
-/// added.
+fn read_db() -> std::sync::RwLockReadGuard<'static, Db> {
+    db().read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_db() -> std::sync::RwLockWriteGuard<'static, Db> {
+    db().write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Add the faces a source offers, leaving out those whose family and style are there already.
+/// Returns how many it added.
 pub fn add_source(src: &dyn FontSource) -> usize {
-    let faces = src.faces();
-    let mut d = db().write().unwrap_or_else(|e| e.into_inner());
-    let mut n = 0;
-    for f in faces {
-        let dup = d.faces.iter().any(|g| {
-            g.info.family.eq_ignore_ascii_case(&f.family)
-                && g.info.style.eq_ignore_ascii_case(&f.style)
-        });
-        if !dup {
-            push(&mut d, f);
-            n += 1;
+    let offered = src.faces();
+    let mut db = write_db();
+    let before = db.faces.len();
+    for info in offered {
+        if !db.has_style(&info.family, &info.style) {
+            db.add(info);
         }
     }
-    n
+    db.faces.len() - before
 }
 
 /// Register fonts from a directory (`.ttf`, `.otf`, `.ttc`, `.otc`) as project-local faces.
@@ -640,7 +675,7 @@ pub fn register_directory(dir: &std::path::Path) -> usize {
         OnceLock::new();
     let seen = REGISTERED.get_or_init(Default::default);
     {
-        let guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = seen.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.get(&canonical) == Some(&mtime) {
             return 0;
         }
@@ -649,7 +684,7 @@ pub fn register_directory(dir: &std::path::Path) -> usize {
         dir: canonical.clone(),
     });
     seen.lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .insert(canonical, mtime);
     added
 }
@@ -682,63 +717,66 @@ pub fn missing_glyphs(text: &str, family: &str, style: &str) -> Vec<char> {
     missing
 }
 
-/// Scan the system font folders once (native only; a no-op on wasm). Returns the number of faces
-/// added by this call.
+/// Look through the system's font folders, once (native builds only; on wasm it finds nothing).
+/// Returns how many faces this call added.
 pub fn scan_system() -> usize {
-    // Held for the whole scan: a concurrent caller waits for the complete list instead of
-    // returning early and resolving against a half-filled database.
-    static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _scan = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+    // Whoever scans holds this until the database is complete, so a second caller waits for the
+    // whole list rather than resolving against part of it.
+    static SCANNING: Mutex<()> = Mutex::new(());
+    let _turn = SCANNING.lock().unwrap_or_else(PoisonError::into_inner);
     if system_scanned() {
         return 0;
     }
-    let n = if cfg!(target_arch = "wasm32") {
-        0
-    } else {
-        add_source(&DirectorySource::system())
+    let added = match cfg!(target_arch = "wasm32") {
+        true => 0,
+        false => add_source(&DirectorySource::system()),
     };
-    db().write().unwrap_or_else(|e| e.into_inner()).scanned = true;
-    n
+    write_db().scanned = true;
+    added
 }
 
+/// Whether [`scan_system`] has run.
 pub fn system_scanned() -> bool {
-    db().read().unwrap_or_else(|e| e.into_inner()).scanned
+    read_db().scanned
 }
 
-/// A face by id (unknown ids give the default face).
+/// The face with id `id`; the first face (bundled Inter Regular) for an id no face has.
 #[expect(
     clippy::expect_used,
-    reason = "the bundled faces are compiled in (`include_bytes!`) and registered when the database is created, so `faces` is never empty"
+    reason = "the database starts out holding the bundled faces, compiled in with `include_bytes!`, and faces are never removed"
 )]
 pub fn face(id: FaceId) -> Arc<Face> {
-    let d = db().read().unwrap_or_else(|e| e.into_inner());
-    d.faces
-        .get(id)
-        .or_else(|| d.faces.first())
-        .cloned()
-        .expect("`db` is made with the bundled faces in it, and faces are only ever added")
+    let db = read_db();
+    let found = db.faces.get(id).or_else(|| db.faces.first());
+    Arc::clone(found.expect("the bundled faces are always in the database"))
 }
 
-/// All faces (bundled first).
+/// Every face, bundled ones first.
 pub fn all_faces() -> Vec<Arc<Face>> {
-    db().read().unwrap_or_else(|e| e.into_inner()).faces.clone()
+    read_db().faces.clone()
 }
 
-/// Families with their style names, sorted by family; styles in weight order.
+/// Every family with the names of its styles: families in name order, each family's upright
+/// styles before its italic ones and lighter before heavier.
 pub fn families() -> Vec<(String, Vec<String>)> {
-    let mut m: std::collections::BTreeMap<String, Vec<(bool, u16, String)>> = Default::default();
+    let mut by_family: std::collections::BTreeMap<String, Vec<(bool, u16, String)>> =
+        std::collections::BTreeMap::new();
     for f in all_faces() {
-        let v = m.entry(f.info.family.clone()).or_default();
-        if !v.iter().any(|(_, _, s)| s == &f.info.style) {
-            v.push((f.info.italic, f.info.weight, f.info.style.clone()));
+        let info = &f.info;
+        let styles = by_family.entry(info.family.clone()).or_default();
+        if styles.iter().all(|(_, _, name)| *name != info.style) {
+            styles.push((info.italic, info.weight, info.style.clone()));
         }
     }
-    m.into_iter()
-        .map(|(k, mut v)| {
-            v.sort();
-            (k, v.into_iter().map(|(_, _, s)| s).collect())
-        })
-        .collect()
+    let mut listed = Vec::with_capacity(by_family.len());
+    for (family, mut styles) in by_family {
+        styles.sort();
+        listed.push((
+            family,
+            styles.into_iter().map(|(_, _, name)| name).collect(),
+        ));
+    }
+    listed
 }
 
 /// The faces of a family, found as [`resolve`] finds it: none when no font has that name.
@@ -773,39 +811,39 @@ pub struct Resolved {
 /// ("W6"). None for "Regular", "Italic" and names with no weight in them.
 pub fn style_weight(style: &str) -> Option<u16> {
     let lower = style.to_ascii_lowercase();
-    for word in lower.split(|c: char| c.is_whitespace() || c == '-' || c == '_' || c == ',') {
-        if let Ok(n) = word.parse::<u16>()
-            && (100..=1000).contains(&n)
-        {
-            return Some(n);
-        }
-        if let Some(d) = word.strip_prefix('w').and_then(|d| d.parse::<u16>().ok())
-            && (1..=9).contains(&d)
-        {
-            return Some(d * 100);
+    let is_separator = |c: char| c.is_whitespace() || matches!(c, '-' | '_' | ',');
+    for word in lower.split(is_separator) {
+        let number = word
+            .parse::<u16>()
+            .ok()
+            .filter(|n| (100..=1000).contains(n));
+        // Japanese faces count W1 (thin) to W9 (black).
+        let w_number = word
+            .strip_prefix('w')
+            .and_then(|digits| digits.parse::<u16>().ok())
+            .filter(|n| (1..=9).contains(n))
+            .map(|n| n * 100);
+        if let Some(weight) = number.or(w_number) {
+            return Some(weight);
         }
     }
-    let s = lower.replace([' ', '-', '_'], "");
-    let w = if s.contains("thin") || s.contains("hairline") {
-        100
-    } else if s.contains("extralight") || s.contains("ultralight") {
-        200
-    } else if s.contains("light") {
-        300
-    } else if s.contains("medium") {
-        500
-    } else if s.contains("semibold") || s.contains("demibold") || s == "demi" {
-        600
-    } else if s.contains("extrabold") || s.contains("ultrabold") {
-        800
-    } else if s.contains("black") || s.contains("heavy") {
-        900
-    } else if s.contains("bold") {
-        700
-    } else {
-        return None;
-    };
-    Some(w)
+    // Checked in this order, so that "extralight" is not read as light nor "semibold" as bold.
+    const NAMED: [(&[&str], u16); 8] = [
+        (&["thin", "hairline"], 100),
+        (&["extralight", "ultralight"], 200),
+        (&["light"], 300),
+        (&["medium"], 500),
+        (&["semibold", "demibold"], 600),
+        (&["extrabold", "ultrabold"], 800),
+        (&["black", "heavy"], 900),
+        (&["bold"], 700),
+    ];
+    let joined = lower.replace([' ', '-', '_'], "");
+    let named = NAMED
+        .iter()
+        .find(|(words, _)| words.iter().any(|w| joined.contains(w)))
+        .map(|&(_, weight)| weight);
+    named.or((joined == "demi").then_some(600))
 }
 
 /// Whether a style name asks for italic (or oblique).
@@ -1009,49 +1047,45 @@ fn by_face_name(faces: &[Arc<Face>], name: &str, style: &str) -> Option<Found> {
     })
 }
 
-/// The face of `fam` for `style`: the one named so, else the nearest weight of the same slant.
-/// Whether it is exact: named so, or of the weight and slant asked for.
+/// The face of `fam` for `style`: the one of that name, else the one nearest the weight it asks
+/// for, a face of the wrong slant counting as 1000 units of weight away. The flag says whether it
+/// is exact: of that name, or of that weight and slant.
 fn pick(fam: &[&Arc<Face>], style: &str) -> Option<(Resolved, bool)> {
-    if let Some(f) = fam
-        .iter()
-        .find(|f| f.info.style.eq_ignore_ascii_case(style.trim()))
-    {
-        return Some((
-            Resolved {
-                face: f.id,
-                synth_bold: false,
-                synth_italic: false,
-                missing: false,
-            },
-            true,
-        ));
-    }
-    let (w, it) = style_wants(style);
-    let best = fam.iter().min_by_key(|f| {
-        let italic_pen = if f.info.italic == it { 0 } else { 1000 };
-        italic_pen + (f.info.weight as i32 - w as i32).unsigned_abs()
-    })?;
-    let exact = best.info.weight == w && best.info.italic == it;
-    // A variable face sets its own `wght` and `ital` axes for what it lacks (`style_axes`).
-    let wants_bold = w >= 600 && best.info.weight <= 500;
-    let wants_italic = it && !best.info.italic;
-    let axes = if wants_bold || wants_italic {
-        best.axes()
-    } else {
-        Vec::new()
+    let as_is = |id: FaceId| Resolved {
+        face: id,
+        synth_bold: false,
+        synth_italic: false,
+        missing: false,
     };
-    let has = |tag: &[u8; 4]| axes.iter().any(|a| &a.tag == tag);
-    let synth_bold = wants_bold && !has(b"wght");
-    let synth_italic = wants_italic && !has(b"ital");
-    Some((
-        Resolved {
-            face: best.id,
-            synth_bold,
-            synth_italic,
-            missing: false,
-        },
-        exact,
-    ))
+    let wanted_name = style.trim();
+    if let Some(named) = fam
+        .iter()
+        .find(|f| f.info.style.eq_ignore_ascii_case(wanted_name))
+    {
+        return Some((as_is(named.id), true));
+    }
+    let (weight, italic) = style_wants(style);
+    let distance = |f: &&&Arc<Face>| {
+        let slant_miss: u32 = if f.info.italic != italic { 1000 } else { 0 };
+        slant_miss + (i32::from(f.info.weight) - i32::from(weight)).unsigned_abs()
+    };
+    let best = fam.iter().min_by_key(distance)?;
+    let exact = (best.info.weight, best.info.italic) == (weight, italic);
+    // What the face lacks is synthesised, unless it is variable and sets it with its own `wght`
+    // or `ital` axis (`style_axes`).
+    let lacks_bold = weight >= 600 && best.info.weight <= 500;
+    let lacks_italic = italic && !best.info.italic;
+    let axes = match lacks_bold || lacks_italic {
+        true => best.axes(),
+        false => Vec::new(),
+    };
+    let has_axis = |tag: &[u8; 4]| axes.iter().any(|a| &a.tag == tag);
+    let resolved = Resolved {
+        synth_bold: lacks_bold && !has_axis(b"wght"),
+        synth_italic: lacks_italic && !has_axis(b"ital"),
+        ..as_is(best.id)
+    };
+    Some((resolved, exact))
 }
 
 /// The axes text in `style` is shaped and drawn at in the face `r` resolved it to: `axes`, and
@@ -1085,17 +1119,20 @@ pub fn style_axes(r: &Resolved, style: &str, axes: &[Axis]) -> Vec<Axis> {
     out
 }
 
-/// Whether a family name reads as a serif face (Noto Serif, Shippori Mincho, …), to pick a Mincho
-/// fallback for serif text and a Gothic one otherwise.
+/// Whether a family's name says it is a serif face (Noto Serif, Shippori Mincho, ...): serif text
+/// falls back to Mincho faces, other text to Gothic ones.
 fn is_serif(family: &str) -> bool {
-    let f = family.to_ascii_lowercase();
-    (f.contains("serif") && !f.contains("sans")) || f.contains("mincho")
+    let name = family.to_ascii_lowercase();
+    let says_serif = name.contains("serif") && !name.contains("sans");
+    says_serif || name.contains("mincho")
 }
 
-/// A face that covers `c`, preferring `prefer`: [`face_for_cluster`] for one character.
+/// A face that covers `c`, preferring `prefer`: [`face_for_cluster`] for one character, at the
+/// weight and slant of `prefer` itself.
 pub fn fallback_for(c: char, prefer: FaceId) -> FaceId {
-    let p = face(prefer);
-    face_for_cluster(&[c], prefer, (p.info.weight, p.info.italic))
+    let preferred = face(prefer);
+    let FaceInfo { weight, italic, .. } = preferred.info;
+    face_for_cluster(&[c], prefer, (weight, italic))
 }
 
 /// Characters that only join or vary the cluster they are in, and that no face needs to have for
@@ -1303,7 +1340,7 @@ fn fallback_families(serif: bool) -> Arc<Vec<Vec<FaceId>>> {
     type Order = (usize, Option<Arc<Vec<Vec<FaceId>>>>);
     static ORDER: Mutex<[Order; 2]> = Mutex::new([(0, None), (0, None)]);
     let faces = all_faces();
-    let mut held = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = ORDER.lock().unwrap_or_else(PoisonError::into_inner);
     let slot = &mut held[usize::from(serif)];
     if slot.0 == faces.len()
         && let Some(order) = &slot.1
@@ -1350,10 +1387,13 @@ fn emoji_faces() -> Vec<FaceId> {
 }
 
 /// Recently chosen fallbacks, by cluster and preferred face, for as long as no face is added.
-fn fallback_cache() -> &'static Mutex<(usize, HashMap<(String, FaceId, u16, bool), FaceId>)> {
-    static C: OnceLock<Mutex<(usize, HashMap<(String, FaceId, u16, bool), FaceId>)>> =
-        OnceLock::new();
-    C.get_or_init(Default::default)
+/// The fallbacks chosen while the database held a number of faces: by cluster, preferred face,
+/// weight and slant.
+type FallbackCache = (usize, HashMap<(String, FaceId, u16, bool), FaceId>);
+
+fn fallback_cache() -> &'static Mutex<FallbackCache> {
+    static CHOSEN: OnceLock<Mutex<FallbackCache>> = OnceLock::new();
+    CHOSEN.get_or_init(Default::default)
 }
 
 /// The face a grapheme cluster is drawn in when its text is set in `prefer`, at `want` (the
@@ -1376,9 +1416,11 @@ pub fn face_for_cluster(cluster: &[char], prefer: FaceId, want: (u16, bool)) -> 
         return prefer;
     }
     let key = (cluster.iter().collect::<String>(), prefer, want.0, want.1);
-    let generation = db().read().unwrap_or_else(|e| e.into_inner()).faces.len();
+    let generation = read_db().faces.len();
     {
-        let cache = fallback_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let cache = fallback_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if cache.0 == generation
             && let Some(id) = cache.1.get(&key)
         {
@@ -1386,8 +1428,10 @@ pub fn face_for_cluster(cluster: &[char], prefer: FaceId, want: (u16, bool)) -> 
         }
     }
     let found = search(&need, first, emoji, &p, want);
-    let generation = db().read().unwrap_or_else(|e| e.into_inner()).faces.len();
-    let mut cache = fallback_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let generation = read_db().faces.len();
+    let mut cache = fallback_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if cache.0 != generation || cache.1.len() > 4096 {
         *cache = (generation, HashMap::new());
     }
@@ -1475,9 +1519,9 @@ mod tests {
 
     #[test]
     fn missing_family_falls_back_to_inter() {
-        let r = resolve("No Such Font Family 123", "Regular");
-        assert_eq!(face(r.face).info.family, "Inter");
-        assert!(r.missing);
+        let unknown = resolve("No Such Font Family 123", "Regular");
+        assert!(unknown.missing);
+        assert_eq!(face(unknown.face).info.family, "Inter");
     }
 
     #[test]

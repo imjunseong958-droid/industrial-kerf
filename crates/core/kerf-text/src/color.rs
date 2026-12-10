@@ -22,7 +22,7 @@ use skrifa::GlyphId;
 
 use crate::fonts::{self, FaceId};
 use crate::layout::Glyph;
-use crate::raster::{apply, compose, fill_into, xform_scale, Mask, Path, Xform};
+use crate::raster::{apply, compose, fill_into, overlap, xform_scale, Mask, Path, Xform};
 
 /// A colour picture: RGBA, premultiplied, sRGB-encoded, 0 to 1, row by row.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -42,25 +42,18 @@ impl ColorImage {
     }
     /// Draw `src`, its top-left at (`ox`, `oy`), over this (source over).
     pub fn over(&mut self, src: &ColorImage, ox: i32, oy: i32) {
-        for y in 0..src.h {
-            let ty = oy + y as i32;
-            if ty < 0 || ty >= self.h as i32 {
-                continue;
-            }
-            let x0 = (-ox).max(0) as usize;
-            let x1 = src.w.min((self.w as i32 - ox).max(0) as usize);
-            if x0 >= x1 {
-                continue;
-            }
-            let d0 = ty as usize * self.w + (ox + x0 as i32) as usize;
-            for (d, s) in self.px[d0..d0 + (x1 - x0)]
-                .iter_mut()
-                .zip(&src.px[y * src.w + x0..y * src.w + x1])
-            {
+        let cols = overlap(ox, src.w, self.w);
+        if cols.is_empty() {
+            return;
+        }
+        for sy in overlap(oy, src.h, self.h) {
+            let dy = (i64::from(oy) + sy as i64) as usize;
+            let start = dy * self.w + (i64::from(ox) + cols.start as i64) as usize;
+            let dst = &mut self.px[start..start + cols.len()];
+            let row = &src.px[sy * src.w..][cols.clone()];
+            for (d, s) in dst.iter_mut().zip(row) {
                 let keep = 1.0 - s[3];
-                for k in 0..4 {
-                    d[k] = s[k] + d[k] * keep;
-                }
+                *d = [0, 1, 2, 3].map(|k| s[k] + d[k] * keep);
             }
         }
     }
@@ -209,12 +202,15 @@ fn xform(t: &Transform) -> Xform {
 }
 
 fn invert(m: &Xform) -> Option<Xform> {
-    let det = m[0] * m[3] - m[1] * m[2];
+    let [xx, xy, yx, yy, tx, ty] = *m;
+    let det = xx * yy - xy * yx;
     if det.abs() < 1e-12 || !det.is_finite() {
         return None;
     }
-    let (a, b, c, d) = (m[3] / det, -m[1] / det, -m[2] / det, m[0] / det);
-    Some([a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])])
+    let (a, b, c, d) = (yy / det, -xy / det, -yx / det, xx / det);
+    // The inverse undoes the translation after the matrix: -(M^-1 t).
+    let (ux, uy) = (a * tx + c * ty, b * tx + d * ty);
+    Some([a, b, c, d, -ux, -uy])
 }
 
 fn union(a: Option<[f32; 4]>, b: [f32; 4]) -> [f32; 4] {
@@ -327,7 +323,9 @@ impl Painter {
                 .unwrap_or([0.0; 4])
         };
         let a = (c[3] * alpha).clamp(0.0, 1.0);
-        [c[0] * a, c[1] * a, c[2] * a, a]
+        let mut premultiplied = c.map(|v| v * a);
+        premultiplied[3] = a;
+        premultiplied
     }
     fn stops(&self, stops: &[ColorStop]) -> Vec<(f32, [f32; 4])> {
         stops

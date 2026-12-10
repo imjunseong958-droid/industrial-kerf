@@ -1,46 +1,45 @@
-//! Whole-style underline must follow `baseline_shift` the same way character-style runs do.
+//! An underline drawn for the whole style moves with `baseline_shift`, as one drawn for a styled
+//! run does.
 use kerf_text::{layout, layout_rich, ParagraphStyle, StyleRun, TextStyle};
 
-fn style(shift: f32) -> TextStyle {
-    TextStyle {
+const TEXT: &str = "Hi";
+
+/// The top edge of the first underline of [`TEXT`] set at `baseline_shift`: laid out with the
+/// style as the base style, and with the style as a run over the whole text.
+fn underline_tops(baseline_shift: f32) -> [f32; 2] {
+    let underlined = TextStyle {
         size: 100.0,
         underline: true,
-        baseline_shift: shift,
-        ..Default::default()
-    }
-}
-
-fn underline_y(shift: f32) -> (f32, f32) {
-    let para = ParagraphStyle::default();
-    let s = style(shift);
-    let plain = layout("Hi", &s, &para);
-    let rich = layout_rich(
-        "Hi",
-        &s,
-        &[StyleRun {
-            range: 0..2,
-            style: s.clone(),
-        }],
-        &para,
-    );
-    (plain.underlines[0][1], rich.underlines[0][1])
+        baseline_shift,
+        ..TextStyle::default()
+    };
+    let paragraph = ParagraphStyle::default();
+    let whole = StyleRun {
+        range: 0..TEXT.len(),
+        style: underlined.clone(),
+    };
+    let base_style = layout(TEXT, &underlined, &paragraph);
+    let as_run = layout_rich(TEXT, &underlined, &[whole], &paragraph);
+    [base_style.underlines[0][1], as_run.underlines[0][1]]
 }
 
 #[test]
 fn whole_style_underline_follows_baseline_shift() {
-    let (p0, r0) = underline_y(0.0);
+    let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+    let [plain_at_rest, rich_at_rest] = underline_tops(0.0);
     for shift in [40.0, -40.0] {
-        let (plain, rich) = underline_y(shift);
+        let [plain, rich] = underline_tops(shift);
         assert!(
-            (plain - rich).abs() < 1e-3,
+            close(plain, rich),
             "plain {plain} vs rich {rich} at shift {shift}"
         );
+        // Raising the baseline (positive shift) moves the underline up, to smaller y.
         assert!(
-            (plain - (p0 - shift)).abs() < 1e-3,
+            close(plain, plain_at_rest - shift),
             "plain underline y {plain} should move with shift {shift}"
         );
         assert!(
-            (rich - (r0 - shift)).abs() < 1e-3,
+            close(rich, rich_at_rest - shift),
             "rich underline y {rich} should move with shift {shift}"
         );
     }

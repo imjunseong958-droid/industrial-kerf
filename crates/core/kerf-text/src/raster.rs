@@ -1,279 +1,284 @@
-//! Anti-aliased path rasteriser for glyph outlines and vector shapes.
+//! Kerf's coverage rasteriser for glyph outlines and vector shapes.
 //!
-//! Paths are flattened to closed polylines (contours). [`fill`] samples each pixel row at [`SUB`]
-//! sub-scanlines with an active-edge list and accumulates the non-zero winding spans of each
-//! sub-scanline with exact horizontal coverage at the span ends. Coverage is linear (fractional
-//! area), so compositing it in linear light gives correct anti-aliasing. Original implementation
-//! for FilmCraft (it started as the caption rasteriser).
+//! A [`Path`] is kept as closed polygons: curves are cut into line segments as they are added,
+//! finely enough for the pixel size they are drawn at. [`fill`] then scans each pixel row at
+//! [`SUB`] evenly spaced heights. At each height the edges crossing it are sorted by where they
+//! cross, the non-zero winding rule picks the covered intervals, and every interval adds its exact
+//! horizontal overlap with each pixel, weighted by `1 / SUB`. The result is fractional area
+//! (linear coverage), the quantity that blends correctly in linear light.
 
-/// Vertical sub-samples per pixel row.
+/// How many heights each pixel row is sampled at.
 pub const SUB: usize = 5;
 
-/// A 2×3 affine transform `[a, b, c, d, e, f]`: (x, y) → (a x + c y + e, b x + d y + f).
+/// An affine map stored as `[a, b, c, d, e, f]`, sending (x, y) to
+/// (a x + c y + e, b x + d y + f): the columns of its matrix, then its translation.
 pub type Xform = [f32; 6];
 
+/// The map that moves nothing.
 pub const IDENTITY: Xform = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
+/// The matrix part of `m` applied to (x, y), without the translation.
+#[inline]
+fn linear(m: &Xform, x: f32, y: f32) -> (f32, f32) {
+    (m[0] * x + m[2] * y, m[1] * x + m[3] * y)
+}
+
+/// `m` applied to the point (x, y).
 #[inline]
 pub fn apply(m: &Xform, x: f32, y: f32) -> (f32, f32) {
-    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+    let (lx, ly) = linear(m, x, y);
+    (lx + m[4], ly + m[5])
 }
 
-/// `a ∘ b`: apply `b` first, then `a`.
+/// The map that does `b`, then `a`.
 pub fn compose(a: &Xform, b: &Xform) -> Xform {
-    [
-        a[0] * b[0] + a[2] * b[1],
-        a[1] * b[0] + a[3] * b[1],
-        a[0] * b[2] + a[2] * b[3],
-        a[1] * b[2] + a[3] * b[3],
-        a[0] * b[4] + a[2] * b[5] + a[4],
-        a[1] * b[4] + a[3] * b[5] + a[5],
-    ]
+    let (xx, xy) = linear(a, b[0], b[1]);
+    let (yx, yy) = linear(a, b[2], b[3]);
+    let (tx, ty) = apply(a, b[4], b[5]);
+    [xx, xy, yx, yy, tx, ty]
 }
 
-/// Average linear scale of a transform (for flattening tolerances and stroke widths).
+/// The factor by which `m` scales lengths on average: the square root of how it scales areas.
+/// Flattening tolerances and stroke widths go by it.
 pub fn xform_scale(m: &Xform) -> f32 {
-    (m[0] * m[3] - m[1] * m[2]).abs().sqrt()
+    let area_scale = m[0] * m[3] - m[1] * m[2];
+    area_scale.abs().sqrt()
 }
 
-/// A flattened path: closed contours of points in pixel space, y down.
+/// Weighted sum of control coordinates, the terms added from first to last.
+fn blend(weights: &[f32], coords: &[f32]) -> f32 {
+    weights
+        .iter()
+        .zip(coords)
+        .map(|(w, c)| w * c)
+        .reduce(|sum, term| sum + term)
+        .unwrap_or(0.0)
+}
+
+/// `a - 2b + c`: how far a curve's middle control bends away from its neighbours.
+fn bend(a: f32, b: f32, c: f32) -> f32 {
+    a - 2.0 * b + c
+}
+
+/// Line segments to cut a curve into for a bend measure `bend_sum` (already scaled by the path's
+/// detail), a curve-order factor and an upper limit.
+fn pieces(bend_sum: f32, order: f32, most: usize) -> usize {
+    ((bend_sum * order).sqrt().ceil() as usize).clamp(1, most)
+}
+
+/// A shape as closed polygons ("contours") of points in pixels, y down.
 #[derive(Clone, Debug, Default)]
 pub struct Path {
     pub contours: Vec<Vec<(f32, f32)>>,
+    /// Where the next segment starts.
     cur: (f32, f32),
+    /// Whether the last contour still takes segments.
     open: bool,
-    /// Flattening tolerance multiplier (curves are split more finely for larger values).
+    /// How finely curves are cut, as a multiple of the usual (more pieces when larger).
     pub detail: f32,
 }
 
 impl Path {
     pub fn new() -> Self {
-        Self {
+        Path {
+            contours: Vec::new(),
+            cur: (0.0, 0.0),
+            open: false,
             detail: 1.0,
-            ..Default::default()
         }
     }
-    fn tol(&self) -> f32 {
-        if self.detail > 0.0 {
-            self.detail
-        } else {
-            1.0
+
+    /// The detail curves are cut at: [`Path::detail`], or 1 where that is not positive.
+    fn fineness(&self) -> f32 {
+        match self.detail {
+            d if d > 0.0 => d,
+            _ => 1.0,
         }
     }
+
     pub fn move_to(&mut self, x: f32, y: f32) {
         self.close();
         self.contours.push(vec![(x, y)]);
         self.cur = (x, y);
         self.open = true;
     }
+
     pub fn line_to(&mut self, x: f32, y: f32) {
         if !self.open {
-            self.move_to(self.cur.0, self.cur.1);
+            let (px, py) = self.cur;
+            self.move_to(px, py);
         }
-        if (x, y) != self.cur
-            && let Some(c) = self.contours.last_mut()
+        let to = (x, y);
+        if to != self.cur
+            && let Some(contour) = self.contours.last_mut()
         {
-            c.push((x, y));
+            contour.push(to);
         }
-        self.cur = (x, y);
+        self.cur = to;
     }
+
+    /// Run `n` evenly spaced steps of a curve through `point(t)` (t from 1/n to 1) as lines.
+    fn trace(&mut self, n: usize, point: impl Fn(f32) -> (f32, f32)) {
+        for step in 1..=n {
+            let (x, y) = point(step as f32 / n as f32);
+            self.line_to(x, y);
+        }
+    }
+
     pub fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
         let (x0, y0) = self.cur;
-        let dd = ((x0 - 2.0 * cx + x).abs() + (y0 - 2.0 * cy + y).abs()).max(0.01) * self.tol();
-        let n = ((dd * 2.0).sqrt().ceil() as usize).clamp(1, 64);
-        for i in 1..=n {
-            let t = i as f32 / n as f32;
-            let u = 1.0 - t;
-            self.line_to(
-                u * u * x0 + 2.0 * u * t * cx + t * t * x,
-                u * u * y0 + 2.0 * u * t * cy + t * t * y,
-            );
-        }
+        let curvature = (bend(x0, cx, x).abs() + bend(y0, cy, y).abs()).max(0.01) * self.fineness();
+        let (xs, ys) = ([x0, cx, x], [y0, cy, y]);
+        self.trace(pieces(curvature, 2.0, 64), |t| {
+            let s = 1.0 - t;
+            let w = [s * s, 2.0 * s * t, t * t];
+            (blend(&w, &xs), blend(&w, &ys))
+        });
     }
+
     pub fn cubic_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
         let (x0, y0) = self.cur;
-        let dd = ((x0 - 2.0 * c1x + c2x).abs()
-            + (y0 - 2.0 * c1y + c2y).abs()
-            + (c1x - 2.0 * c2x + x).abs()
-            + (c1y - 2.0 * c2y + y).abs())
+        let curvature = (bend(x0, c1x, c2x).abs()
+            + bend(y0, c1y, c2y).abs()
+            + bend(c1x, c2x, x).abs()
+            + bend(c1y, c2y, y).abs())
         .max(0.01)
-            * self.tol();
-        let n = ((dd * 3.0).sqrt().ceil() as usize).clamp(1, 96);
-        for i in 1..=n {
-            let t = i as f32 / n as f32;
-            let u = 1.0 - t;
-            let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-            self.line_to(
-                a * x0 + b * c1x + c * c2x + d * x,
-                a * y0 + b * c1y + c * c2y + d * y,
-            );
-        }
+            * self.fineness();
+        let (xs, ys) = ([x0, c1x, c2x, x], [y0, c1y, c2y, y]);
+        self.trace(pieces(curvature, 3.0, 96), |t| {
+            let s = 1.0 - t;
+            let w = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+            (blend(&w, &xs), blend(&w, &ys))
+        });
     }
-    /// Close the current contour (contours are always filled as closed polygons).
+
+    /// End the current contour. Every contour is filled as a closed polygon whatever its ends;
+    /// one with fewer than two points is dropped.
     pub fn close(&mut self) {
-        if self.open {
-            if let Some(c) = self.contours.last()
-                && let Some(&p) = c.first()
-            {
-                self.cur = p;
-            }
-            if self.contours.last().is_some_and(|c| c.len() < 2) {
-                self.contours.pop();
-            }
+        if !self.open {
+            return;
         }
         self.open = false;
+        let Some(last) = self.contours.last() else {
+            return;
+        };
+        if let Some(&start) = last.first() {
+            self.cur = start;
+        }
+        if last.len() < 2 {
+            self.contours.pop();
+        }
     }
-    /// Append all contours of `o`.
-    pub fn extend(&mut self, o: &Path) {
+
+    /// Add the contours of `other` after this one's.
+    pub fn extend(&mut self, other: &Path) {
         self.close();
-        self.contours.extend(o.contours.iter().cloned());
+        self.contours.extend_from_slice(&other.contours);
     }
+
     pub fn is_empty(&self) -> bool {
         self.contours.is_empty()
     }
+
     pub fn transform(&mut self, m: &Xform) {
-        for c in &mut self.contours {
-            for p in c.iter_mut() {
-                *p = apply(m, p.0, p.1);
-            }
+        for p in self.contours.iter_mut().flatten() {
+            *p = apply(m, p.0, p.1);
         }
     }
+
     pub fn transformed(&self, m: &Xform) -> Path {
-        let mut p = self.clone();
-        p.transform(m);
-        p
+        let mut out = self.clone();
+        out.transform(m);
+        out
     }
-    /// Bounding box `(x0, y0, x1, y1)` of all points.
+
+    /// The box `(x0, y0, x1, y1)` around every point; None for a path with none.
     pub fn bounds(&self) -> Option<(f32, f32, f32, f32)> {
-        let mut it = self.contours.iter().flatten();
-        let f = it.next()?;
-        let mut b = (f.0, f.1, f.0, f.1);
-        for p in it {
-            b = (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1));
-        }
-        Some(b)
+        self.contours
+            .iter()
+            .flatten()
+            .fold(None, |acc, &(x, y)| match acc {
+                None => Some((x, y, x, y)),
+                Some((l, t, r, b)) => Some((l.min(x), t.min(y), r.max(x), b.max(y))),
+            })
     }
-    /// Signed area (shoelace, y down: positive = clockwise on screen) of all contours.
+
+    /// The sum of the contours' signed areas; with y down, clockwise on screen counts positive.
     pub fn signed_area(&self) -> f32 {
-        self.contours.iter().map(|c| contour_area(c)).sum()
+        self.contours.iter().map(|c| shoelace(c)).sum()
     }
-    /// Grow (d > 0) or shrink every contour by `d` pixels along its normals (faux bold). Holes
-    /// shrink because they wind the other way.
+
+    /// Move every point `d` pixels outward (shrink for negative `d`), along the bisector of the
+    /// normals of the two edges that meet there: a synthetic bold. Holes, which wind the other
+    /// way, close up as the outline grows.
     pub fn embolden(&mut self, d: f32) {
         if d == 0.0 {
             return;
         }
-        let sign = if self.signed_area() >= 0.0 { 1.0 } else { -1.0 };
-        for c in &mut self.contours {
-            let n = c.len();
-            if n < 3 {
-                continue;
-            }
-            let src = c.clone();
-            for i in 0..n {
-                let p0 = src[(i + n - 1) % n];
-                let p1 = src[i];
-                let p2 = src[(i + 1) % n];
-                let n1 = normal(p0, p1, sign);
-                let n2 = normal(p1, p2, sign);
-                let (mx, my) = (n1.0 + n2.0, n1.1 + n2.1);
-                let ml = (mx * mx + my * my).sqrt();
-                if ml < 1e-6 {
-                    c[i] = (p1.0 + n1.0 * d, p1.1 + n1.1 * d);
-                    continue;
-                }
-                let (mx, my) = (mx / ml, my / ml);
-                let cos = (mx * n1.0 + my * n1.1).max(0.35);
-                c[i] = (p1.0 + mx * d / cos, p1.1 + my * d / cos);
+        let orientation = if self.signed_area() >= 0.0 { 1.0 } else { -1.0 };
+        for contour in self.contours.iter_mut().filter(|c| c.len() >= 3) {
+            let n = contour.len();
+            // edge_normals[i] belongs to the edge from point i to point i + 1.
+            let edge_normals: Vec<(f32, f32)> = (0..n)
+                .map(|i| outward(contour[i], contour[(i + 1) % n], orientation))
+                .collect();
+            for (i, point) in contour.iter_mut().enumerate() {
+                let before = edge_normals[(i + n - 1) % n];
+                let after = edge_normals[i];
+                *point = offset_corner(*point, before, after, d);
             }
         }
     }
 
-    // ---- shapes ----
-
+    /// An axis-aligned rectangle between two corners.
     pub fn rect(x0: f32, y0: f32, x1: f32, y1: f32) -> Path {
         let mut p = Path::new();
         p.move_to(x0, y0);
-        p.line_to(x1, y0);
-        p.line_to(x1, y1);
-        p.line_to(x0, y1);
-        p.close();
-        p
-    }
-    #[cfg(test)]
-    /// Rectangle with rounded corners of radius `r` (clamped to half the shorter side).
-    pub fn round_rect(x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> Path {
-        let r = r
-            .min((x1 - x0).abs() / 2.0)
-            .min((y1 - y0).abs() / 2.0)
-            .max(0.0);
-        if r < 0.01 {
-            return Path::rect(x0, y0, x1, y1);
+        for (x, y) in [(x1, y0), (x1, y1), (x0, y1)] {
+            p.line_to(x, y);
         }
-        let k = 0.552_284_8 * r;
-        let mut p = Path::new();
-        p.move_to(x0 + r, y0);
-        p.line_to(x1 - r, y0);
-        p.cubic_to(x1 - r + k, y0, x1, y0 + r - k, x1, y0 + r);
-        p.line_to(x1, y1 - r);
-        p.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
-        p.line_to(x0 + r, y1);
-        p.cubic_to(x0 + r - k, y1, x0, y1 - r + k, x0, y1 - r);
-        p.line_to(x0, y0 + r);
-        p.cubic_to(x0, y0 + r - k, x0 + r - k, y0, x0 + r, y0);
         p.close();
         p
     }
-    #[cfg(test)]
-    /// Ellipse centred at (cx, cy) with radii (rx, ry), wound clockwise on screen.
-    pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Path {
-        let (kx, ky) = (0.552_284_8 * rx, 0.552_284_8 * ry);
-        let mut p = Path::new();
-        p.move_to(cx + rx, cy);
-        p.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
-        p.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
-        p.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
-        p.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
-        p.close();
-        p
+}
+
+/// Where corner `p` goes when the edges meeting at it, with unit normals `before` and `after`,
+/// move `d` along them. The bisector is lengthened so both edges move by `d`, up to a limit at
+/// sharp corners; where the normals cancel the first one is taken.
+fn offset_corner(p: (f32, f32), before: (f32, f32), after: (f32, f32), d: f32) -> (f32, f32) {
+    let sum = (before.0 + after.0, before.1 + after.1);
+    let len = (sum.0 * sum.0 + sum.1 * sum.1).sqrt();
+    if len < 1e-6 {
+        return (p.0 + before.0 * d, p.1 + before.1 * d);
     }
-    #[cfg(test)]
-    /// Closed polygon through `pts`.
-    pub fn polygon(pts: &[(f32, f32)]) -> Path {
-        let mut p = Path::new();
-        if let Some(&(x, y)) = pts.first() {
-            p.move_to(x, y);
-            for &(x, y) in &pts[1..] {
-                p.line_to(x, y);
-            }
-            p.close();
-        }
-        p
+    let dir = (sum.0 / len, sum.1 / len);
+    let cos = (dir.0 * before.0 + dir.1 * before.1).max(0.35);
+    (p.0 + dir.0 * d / cos, p.1 + dir.1 * d / cos)
+}
+
+/// Signed area of one closed polygon (shoelace formula).
+fn shoelace(c: &[(f32, f32)]) -> f32 {
+    let twice = (0..c.len()).fold(0.0, |acc, i| {
+        let (ax, ay) = c[i];
+        let (bx, by) = c[(i + 1) % c.len()];
+        acc + (ax * by - bx * ay)
+    });
+    twice / 2.0
+}
+
+/// Unit normal pointing out of an outline of the given orientation, for its edge `a` → `b`;
+/// zero for an edge of no length.
+fn outward(a: (f32, f32), b: (f32, f32), orientation: f32) -> (f32, f32) {
+    let (ex, ey) = (b.0 - a.0, b.1 - a.1);
+    let len = (ex * ex + ey * ey).sqrt();
+    if len < 1e-9 {
+        (0.0, 0.0)
+    } else {
+        (orientation * ey / len, -orientation * ex / len)
     }
 }
 
-fn contour_area(c: &[(f32, f32)]) -> f32 {
-    let n = c.len();
-    let mut a = 0.0;
-    for i in 0..n {
-        let (x0, y0) = c[i];
-        let (x1, y1) = c[(i + 1) % n];
-        a += x0 * y1 - x1 * y0;
-    }
-    a / 2.0
-}
-
-/// Outward unit normal of edge p0→p1 for an outline of orientation `sign`.
-fn normal(p0: (f32, f32), p1: (f32, f32), sign: f32) -> (f32, f32) {
-    let (dx, dy) = (p1.0 - p0.0, p1.1 - p0.1);
-    let l = (dx * dx + dy * dy).sqrt();
-    if l < 1e-9 {
-        return (0.0, 0.0);
-    }
-    (sign * dy / l, -sign * dx / l)
-}
-
-/// Coverage mask (0..1), row-major.
+/// Coverage from 0 to 1 per pixel, row after row.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mask {
     pub w: usize,
@@ -283,176 +288,207 @@ pub struct Mask {
 
 impl Mask {
     pub fn new(w: usize, h: usize) -> Self {
-        Self {
+        Mask {
             w,
             h,
             a: vec![0.0; w * h],
         }
     }
+
     #[cfg(test)]
     pub fn get(&self, x: usize, y: usize) -> f32 {
-        self.a[y * self.w + x]
+        self.a[x + y * self.w]
     }
-    /// Add `src` placed at (`ox`, `oy`) (saturating at 1).
+
+    /// Add `src` with its top-left pixel at (`ox`, `oy`), keeping each sum at most 1. What falls
+    /// outside this mask is dropped.
     pub fn add(&mut self, src: &Mask, ox: i32, oy: i32) {
-        for y in 0..src.h {
-            let ty = oy + y as i32;
-            if ty < 0 || ty >= self.h as i32 {
-                continue;
-            }
-            let x0 = (-ox).max(0) as usize;
-            let x1 = src.w.min((self.w as i32 - ox).max(0) as usize);
-            if x0 >= x1 {
-                continue;
-            }
-            let srow = &src.a[y * src.w + x0..y * src.w + x1];
-            let d0 = ty as usize * self.w + (ox + x0 as i32) as usize;
-            for (d, s) in self.a[d0..d0 + (x1 - x0)].iter_mut().zip(srow) {
+        // The columns and rows of `src` that land inside this mask.
+        let cols = overlap(ox, src.w, self.w);
+        let rows = overlap(oy, src.h, self.h);
+        if cols.is_empty() {
+            return;
+        }
+        for sy in rows {
+            let from = sy * src.w;
+            let to = (oy as i64 + sy as i64) as usize * self.w
+                + (ox as i64 + cols.start as i64) as usize;
+            let dst = &mut self.a[to..to + cols.len()];
+            for (d, s) in dst
+                .iter_mut()
+                .zip(&src.a[from + cols.start..from + cols.end])
+            {
                 *d = (*d + s).min(1.0);
             }
         }
     }
 }
 
-/// Fill `path` (non-zero winding) into a `w`×`h` mask, offsetting the path by `(dx, dy)`.
+/// The indices `0..len` of a source placed at `offset` that fall within `0..room`.
+pub(crate) fn overlap(offset: i32, len: usize, room: usize) -> std::ops::Range<usize> {
+    let lo = (-(offset as i64)).max(0) as usize;
+    let hi = (room as i64 - offset as i64).clamp(0, len as i64) as usize;
+    lo..hi.max(lo)
+}
+
+/// The coverage of `path` (non-zero winding) in a new `w` × `h` mask, the path moved by
+/// `(dx, dy)` first.
 pub fn fill(path: &Path, w: usize, h: usize, dx: f32, dy: f32) -> Mask {
     let mut m = Mask::new(w, h);
     fill_into(path, &mut m, dx, dy);
     m
 }
 
+/// A polygon edge that is not horizontal, stored from its upper end down.
 struct Edge {
-    ytop: f32,
-    ybot: f32,
-    x: f32,
-    slope: f32,
-    dir: i32,
+    top: f32,
+    bottom: f32,
+    /// x where it starts, at `top`.
+    x_top: f32,
+    /// Change of x per unit of y.
+    dxdy: f32,
+    /// +1 where the contour runs down along it, -1 where it runs up.
+    winding: i32,
 }
 
-/// Fill `path` into `m`, adding coverage (saturating at 1) — the union of what was there and the
-/// path for disjoint content.
+impl Edge {
+    fn x_at(&self, y: f32) -> f32 {
+        self.x_top + (y - self.top) * self.dxdy
+    }
+}
+
+/// The edges of `path`, moved by `(dx, dy)`, that can touch rows `0..h`, by their top.
+fn edge_list(path: &Path, dx: f32, dy: f32, h: usize) -> Vec<Edge> {
+    let mut edges = Vec::new();
+    for contour in path.contours.iter().filter(|c| c.len() >= 2) {
+        let next = contour.iter().cycle().skip(1);
+        for (&(ax, ay), &(bx, by)) in contour.iter().zip(next) {
+            let (ax, ay, bx, by) = (ax + dx, ay + dy, bx + dx, by + dy);
+            let finite = [ax, ay, bx, by].iter().all(|v| v.is_finite());
+            if ay == by || !finite {
+                continue;
+            }
+            let (winding, (x_top, top), (x_bottom, bottom)) = if ay < by {
+                (1, (ax, ay), (bx, by))
+            } else {
+                (-1, (bx, by), (ax, ay))
+            };
+            if bottom <= 0.0 || top >= h as f32 {
+                continue;
+            }
+            let dxdy = (x_bottom - x_top) / (bottom - top);
+            edges.push(Edge {
+                top,
+                bottom,
+                x_top,
+                dxdy,
+                winding,
+            });
+        }
+    }
+    edges.sort_by(|a, b| a.top.total_cmp(&b.top));
+    edges
+}
+
+/// One pixel row's coverage while its sub-scanlines are added up.
+struct RowAccumulator {
+    cells: Vec<f32>,
+    /// The pixels touched since the last flush, if any.
+    dirty: Option<(usize, usize)>,
+}
+
+impl RowAccumulator {
+    /// Add `weight` over `[x0, x1)`, the end pixels by the fraction of them covered.
+    fn interval(&mut self, x0: f32, x1: f32, weight: f32) {
+        let w = self.cells.len();
+        let (x0, x1) = (x0.clamp(0.0, w as f32), x1.clamp(0.0, w as f32));
+        if x1 <= x0 {
+            return;
+        }
+        let (first, last) = (x0.floor() as usize, x1.floor() as usize);
+        if first == last {
+            self.cells[first] += (x1 - x0) * weight;
+        } else {
+            self.cells[first] += (first as f32 + 1.0 - x0) * weight;
+            for c in &mut self.cells[first + 1..last] {
+                *c += weight;
+            }
+            if let Some(c) = self.cells.get_mut(last) {
+                *c += (x1 - last as f32) * weight;
+            }
+        }
+        let last = last.min(w - 1);
+        self.dirty = Some(match self.dirty {
+            None => (first, last),
+            Some((lo, hi)) => (lo.min(first), hi.max(last)),
+        });
+    }
+
+    /// Add the row into `out` (each pixel kept at most 1) and clear it for the next.
+    fn flush(&mut self, out: &mut [f32]) {
+        let Some((lo, hi)) = self.dirty.take() else {
+            return;
+        };
+        for (o, c) in out[lo..=hi].iter_mut().zip(&mut self.cells[lo..=hi]) {
+            *o = (*o + *c).min(1.0);
+            *c = 0.0;
+        }
+    }
+}
+
+/// Add the coverage of `path` (non-zero winding), moved by `(dx, dy)`, into `m`, keeping each
+/// pixel at most 1: where the path and what `m` holds do not overlap, their union.
 pub fn fill_into(path: &Path, m: &mut Mask, dx: f32, dy: f32) {
     let (w, h) = (m.w, m.h);
     if w == 0 || h == 0 {
         return;
     }
-    let mut edges: Vec<Edge> = Vec::new();
-    for c in &path.contours {
-        let n = c.len();
-        if n < 2 {
-            continue;
-        }
-        for i in 0..n {
-            let (x0, y0) = c[i];
-            let (x1, y1) = c[(i + 1) % n];
-            let (x0, y0, x1, y1) = (x0 + dx, y0 + dy, x1 + dx, y1 + dy);
-            if y0 == y1 || !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-                continue;
-            }
-            let (dir, xa, ya, xb, yb) = if y0 < y1 {
-                (1, x0, y0, x1, y1)
-            } else {
-                (-1, x1, y1, x0, y0)
-            };
-            if yb <= 0.0 || ya >= h as f32 {
-                continue;
-            }
-            edges.push(Edge {
-                ytop: ya,
-                ybot: yb,
-                x: xa,
-                slope: (xb - xa) / (yb - ya),
-                dir,
-            });
-        }
-    }
-    if edges.is_empty() {
+    let edges = edge_list(path, dx, dy, h);
+    let Some(first) = edges.first() else {
         return;
-    }
-    edges.sort_by(|a, b| a.ytop.total_cmp(&b.ytop));
-    let ymin = edges[0].ytop.floor().max(0.0) as usize;
-    let ymax = (edges
-        .iter()
-        .map(|e| e.ybot)
-        .fold(f32::MIN, f32::max)
-        .ceil()
-        .max(0.0) as usize)
-        .min(h);
-    let mut next = 0usize;
-    let mut active: Vec<usize> = Vec::new();
-    let mut xs: Vec<(f32, i32)> = Vec::new();
-    let mut row = vec![0.0f32; w + 1];
+    };
+    let lowest = edges.iter().fold(f32::MIN, |b, e| b.max(e.bottom));
+    let rows = first.top.floor().max(0.0) as usize..(lowest.ceil().max(0.0) as usize).min(h);
     let weight = 1.0 / SUB as f32;
-    for y in ymin..ymax {
-        let mut lo = usize::MAX;
-        let mut hi = 0usize;
+    let mut row = RowAccumulator {
+        cells: vec![0.0; w],
+        dirty: None,
+    };
+    // Edges are taken in as the scan reaches their tops and let go below their bottoms.
+    let mut waiting = edges.iter().peekable();
+    let mut live: Vec<&Edge> = Vec::new();
+    let mut hits: Vec<(f32, i32)> = Vec::new();
+    for y in rows {
         for k in 0..SUB {
             let sy = y as f32 + (k as f32 + 0.5) / SUB as f32;
-            while next < edges.len() && edges[next].ytop <= sy {
-                active.push(next);
-                next += 1;
+            while let Some(e) = waiting.next_if(|e| e.top <= sy) {
+                live.push(e);
             }
-            active.retain(|&i| edges[i].ybot > sy);
-            xs.clear();
-            for &i in &active {
-                let e = &edges[i];
-                if e.ytop <= sy {
-                    xs.push((e.x + (sy - e.ytop) * e.slope, e.dir));
-                }
-            }
-            if xs.len() < 2 {
+            live.retain(|e| e.bottom > sy);
+            hits.clear();
+            hits.extend(
+                live.iter()
+                    .filter(|e| e.top <= sy)
+                    .map(|e| (e.x_at(sy), e.winding)),
+            );
+            if hits.len() < 2 {
                 continue;
             }
-            xs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut wind = 0;
-            let mut span_start = 0.0f32;
-            for &(x, d) in &xs {
-                let before = wind;
-                wind += d;
-                if before == 0 && wind != 0 {
-                    span_start = x;
-                } else if before != 0
-                    && wind == 0
-                    && let Some((a, b)) = add_span(&mut row, span_start, x, weight, w)
-                {
-                    lo = lo.min(a);
-                    hi = hi.max(b);
+            hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut winding = 0;
+            let mut entered = 0.0f32;
+            for &(x, dir) in &hits {
+                let was_inside = winding != 0;
+                winding += dir;
+                match (was_inside, winding != 0) {
+                    (false, true) => entered = x,
+                    (true, false) => row.interval(entered, x, weight),
+                    _ => {}
                 }
             }
         }
-        if lo <= hi && lo < w {
-            let hi = hi.min(w - 1);
-            let out = &mut m.a[y * w..(y + 1) * w];
-            for x in lo..=hi {
-                out[x] = (out[x] + row[x]).min(1.0);
-                row[x] = 0.0;
-            }
-            row[w] = 0.0;
-        }
+        row.flush(&mut m.a[y * w..(y + 1) * w]);
     }
-}
-
-/// Add coverage `weight` over `[x0, x1)` with fractional ends; returns the touched pixel range.
-fn add_span(row: &mut [f32], x0: f32, x1: f32, weight: f32, w: usize) -> Option<(usize, usize)> {
-    let x0 = x0.clamp(0.0, w as f32);
-    let x1 = x1.clamp(0.0, w as f32);
-    if x1 <= x0 {
-        return None;
-    }
-    let i0 = x0.floor() as usize;
-    let i1 = x1.floor() as usize;
-    if i0 == i1 {
-        row[i0] += (x1 - x0) * weight;
-        return Some((i0, i0));
-    }
-    row[i0] += (i0 as f32 + 1.0 - x0) * weight;
-    for v in &mut row[i0 + 1..i1] {
-        *v += weight;
-    }
-    if i1 < w {
-        row[i1] += (x1 - i1 as f32) * weight;
-    }
-    Some((i0, i1.min(w - 1)))
 }
 
 #[cfg(test)]
@@ -461,14 +497,15 @@ mod tests {
 
     #[test]
     fn hole_with_opposite_winding() {
-        let mut p = Path::rect(0.0, 0.0, 10.0, 10.0);
-        p.move_to(3.0, 3.0);
-        p.line_to(3.0, 7.0);
-        p.line_to(7.0, 7.0);
-        p.line_to(7.0, 3.0);
-        p.close();
-        let m = fill(&p, 10, 10, 0.0, 0.0);
-        assert_eq!(m.get(5, 5), 0.0);
-        assert!((m.get(1, 5) - 1.0).abs() < 1e-5);
+        // A 10 px square with a 4 px square hole wound the other way.
+        let mut shape = Path::rect(0.0, 0.0, 10.0, 10.0);
+        shape.move_to(3.0, 3.0);
+        for (x, y) in [(3.0, 7.0), (7.0, 7.0), (7.0, 3.0)] {
+            shape.line_to(x, y);
+        }
+        shape.close();
+        let filled = fill(&shape, 10, 10, 0.0, 0.0);
+        assert_eq!(filled.get(5, 5), 0.0, "the hole stays empty");
+        assert!((filled.get(1, 5) - 1.0).abs() < 1e-5, "the ring is solid");
     }
 }
