@@ -10,10 +10,10 @@ use kerf_editor::model::{Snapshot, SnapshotShow, Timeline};
 use kerf_editor::session::{fitted_size, resample_bgra};
 use kerf_editor::stage::{
     base64_decode, hud, kerf_cutting, meter_bar_fill, next_volume_step, placed_clips,
-    poster_source, preview_chip_words, preview_offer, previewed_version, releases_cover, scrub_fraction,
-    scrub_time, snap_bounds, time_fraction, transport_reasons, transport_reasons_typed,
-    transport_tip, volume_button_label, wide, zoom_words, zoomed, Heard, Kept, PreviewOffer, TRANSPORT,
-    WIDE_FROM, ZOOMS,
+    poster_source, preview_chip_words, preview_offer, previewed_version, releases_cover,
+    scrub_fraction, scrub_time, snap_bounds, time_fraction, transport_reasons,
+    transport_reasons_typed, transport_tip, volume_button_label, wide, zoom_words, zoomed, Heard,
+    Kept, PreviewOffer, TRANSPORT, WIDE_FROM, ZOOMS,
 };
 use kerf_editor::store::{EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
