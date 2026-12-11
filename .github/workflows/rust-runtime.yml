@@ -248,9 +248,10 @@ jobs:
           (cd crates/engine/kerf-compose && CARGO_MANIFEST_DIR="$PWD" "$compose_bin" gpu::)
 
   # Heavy FFmpeg render, multi-second daemon, and 3D solver E2E tests marked
-  # `#[ignore = "slow ..."]`, run in parallel with `linux` using the same
-  # read-only dependency cache so they do not sit behind the fast suite.
-  linux-slow:
+  # `#[ignore = "slow ..."]`, split into two parallel shards alongside `linux`
+  # using the same read-only dependency cache so no single Linux job dominates
+  # wall time.
+  linux-slow-1:
     needs: changes
     if: ${{ needs.changes.outputs.workspace == 'true' }}
     runs-on: ubuntu-26.04
@@ -271,10 +272,36 @@ jobs:
           save-if: false
       - name: Build workspace tests
         run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-run
-      - name: Test workspace (slow / E2E)
+      - name: Test workspace (slow / E2E, shard 1/2)
         run: >-
           cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --run-ignored only
-          -E 'not (${{ env.MANUAL_IGNORED_FILTER }})'
+          --partition hash:1/2 -E 'not (${{ env.MANUAL_IGNORED_FILTER }})'
+
+  linux-slow-2:
+    needs: changes
+    if: ${{ needs.changes.outputs.workspace == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: ./.github/actions/linux-setup
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+          save-if: false
+      - name: Build workspace tests
+        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-run
+      - name: Test workspace (slow / E2E, shard 2/2)
+        run: >-
+          cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --run-ignored only
+          --partition hash:2/2 -E 'not (${{ env.MANUAL_IGNORED_FILTER }})'
 
   # The Python SDK (sdk/python/kpy, sdk/python/kerf) and the generation service,
   # tested against fresh `kerf` and `kerfd` binaries. Runs in parallel with
@@ -465,6 +492,11 @@ jobs:
     if: ${{ needs.changes.outputs.workspace == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 75
+    env:
+      # MSVC resolves backtrace function names from PDBs (not PE symbol tables),
+      # which `kerf-runtime::crash` checks. External dependencies still stay at
+      # debug=0 via `[profile.dev.package."*"]` in Cargo.toml.
+      CARGO_PROFILE_DEV_DEBUG: "1"
     steps:
       - uses: actions/checkout@v7
       # The release rust-toolchain.toml names, with clippy and rustfmt.
@@ -644,7 +676,8 @@ jobs:
     needs:
       - changes
       - linux
-      - linux-slow
+      - linux-slow-1
+      - linux-slow-2
       - linux-python
       - linux-lint
       - deny
@@ -666,7 +699,8 @@ jobs:
             .changes.result == "success"
               and .deny.result == want(.changes.outputs.rust)
               and .linux.result == want(.changes.outputs.workspace)
-              and ."linux-slow".result == want(.changes.outputs.workspace)
+              and ."linux-slow-1".result == want(.changes.outputs.workspace)
+              and ."linux-slow-2".result == want(.changes.outputs.workspace)
               and ."linux-python".result == want(.changes.outputs.python)
               and ."linux-lint".result == want(.changes.outputs.workspace)
               and ."windows-runtime".result == want(.changes.outputs.workspace)
