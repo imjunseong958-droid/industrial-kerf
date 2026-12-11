@@ -48,6 +48,12 @@ Install locally (`~/.local/bin`, macOS `~/Applications/Industrial Kerf.app`):
 scripts/install-kerf-local.sh          # or: cli, editor
 ```
 
+For fast local dev iteration (auto-selects `wild`/`mold`/`lld`, plus optional `--no-debug` or nightly `--cranelift`):
+
+```bash
+scripts/dev-fast.sh run -p kerf-editor
+```
+
 Launch editor, terminal agent, or project CLI:
 
 ```bash
