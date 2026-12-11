@@ -366,7 +366,7 @@ impl KerfMcpRouter {
             }
             return Ok(Some(out));
         }
-        if input.shows || input.stands {
+        if input.shows || input.stands || input.interactions {
             return self.look_shows(input).map(Some);
         }
         if let Some(direct) = &input.direct {
@@ -581,14 +581,16 @@ impl KerfMcpRouter {
         Ok(result)
     }
 
-    /// `look` with `shows` or `stands`: what shows of each clip on the frames at `at`, what
-    /// each clip in depth stands on, or both.
+    /// `look` with `shows`, `stands`, or `interactions`: what shows of each clip on the frames
+    /// at `at`, what each clip in depth stands on, and/or the full-shot kinetic interaction report.
     fn look_shows(&self, input: &LookInput) -> Result<Value, McpError> {
         if input.media.is_some() {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
                 if input.shows {
                     "`shows` is of program frames, not with `media`"
+                } else if input.interactions {
+                    "`interactions` is of a program's sequence, not with `media`"
                 } else {
                     "`stands` is of the clips in depth of a program's sequence, not with `media`"
                 },
@@ -612,6 +614,18 @@ impl KerfMcpRouter {
         };
         if input.stands {
             result["stands"] = self.clips_stand(&project, sequence, &input.at)?;
+        }
+        if input.interactions {
+            let catalog = self.catalog();
+            let report = kerf_engine::analysis::interaction_report::report_project_with_catalog(
+                &project,
+                &catalog,
+                sequence,
+                &kerf_engine::analysis::interaction_report::ReportOptions::default(),
+            )
+            .map_err(engine_error)?;
+            result["interactions"] = serde_json::to_value(&report)
+                .map_err(|e| McpError::new(McpCode::HandlerFailed, e.to_string()))?;
         }
         Ok(result)
     }
@@ -956,6 +970,7 @@ fn has_named_reading(input: &LookInput) -> bool {
         || input.mesh.is_some()
         || input.shows
         || input.stands
+        || input.interactions
         || input.direct.is_some()
         || input.proxy.is_some()
         || input.match_grade.is_some()

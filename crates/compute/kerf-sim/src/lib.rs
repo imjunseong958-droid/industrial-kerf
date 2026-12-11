@@ -22,6 +22,7 @@ mod corot;
 pub mod director;
 mod obstacle;
 pub mod solver;
+pub mod stl;
 pub mod surface;
 pub mod variational;
 pub mod world;
@@ -31,6 +32,10 @@ pub use cache::{SurfaceStepDrive, SurfaceTimeline, WorldTimeline};
 pub use director::{plan_tracking_camera, solve_launch_velocity, LaunchSolution, TrajectoryGoal};
 pub use obstacle::SurfaceObstacle;
 pub use solver::{interpolate_state, rollout_position_and_jacobian_v0, step_world};
+pub use stl::{
+    evaluate_stl, smooth_max, smooth_min, solve_stl_velocity, StlEvaluation, StlFormula,
+    StlPredicate, StlSolution, StlSolveConfig,
+};
 pub use surface::{
     build_surface_variational_problem, smooth_surface_heat, solve_surface_step_pcg,
     step_surface_variational, SurfaceElasticModel, SurfaceMeshSpec, SurfacePin, SurfaceState,

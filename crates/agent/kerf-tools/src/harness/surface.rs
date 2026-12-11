@@ -46,6 +46,7 @@ pub(super) const MEASURE_FIELDS: &[&str] = &[
     "eye",
     "shows",
     "stands",
+    "interactions",
     "cost",
     "flicker",
     "follows",

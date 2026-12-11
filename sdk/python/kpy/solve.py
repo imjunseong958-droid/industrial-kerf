@@ -608,11 +608,31 @@ def track_roto(
     )
 
 
+def interactions(
+    *,
+    dir: str | Path | None = None,
+    sequence: str | None = None,
+    proposal: str | None = None,
+    kerfd: str | Path | None = None,
+    kerf_bin: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compute the full-shot kinetic spatiotemporal interaction report (`interactions=true`)."""
+    return _project_look(
+        {"interactions": True},
+        dir=dir,
+        sequence=sequence,
+        proposal=proposal,
+        kerfd=kerfd,
+        kerf_bin=kerf_bin,
+    )
+
+
 __all__ = [
     "direct",
     "fit",
     "fit_scene",
     "horizon",
+    "interactions",
     "match_grade",
     "match_sensor",
     "proxy_auto_block",
