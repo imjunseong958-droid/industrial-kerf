@@ -251,14 +251,26 @@ pub fn spawn_background_server(
             Some(path) => windows_pipe_name(path),
             None => default_windows_pipe_name(router.directory()),
         };
-        let listener = kerf_runtime::PipeListener::bind(&pipe_name)
-            .map_err(|error| format!("bind worker named pipe {pipe_name}: {error}"))?;
         let endpoint = pipe_name.clone();
         let thread_router = router.clone();
         let thread_stop = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let thread = thread::Builder::new()
             .name("kerf-worker-ipc".into())
             .spawn(move || {
+                // Bind inside the accept thread because `PipeListener` owns an `OVERLAPPED`
+                // buffer (`*mut c_void`) and is `!Send`.
+                let listener = match kerf_runtime::PipeListener::bind(&pipe_name) {
+                    Ok(listener) => {
+                        let _ = ready_tx.send(Ok(()));
+                        listener
+                    }
+                    Err(error) => {
+                        let _ = ready_tx
+                            .send(Err(format!("bind worker named pipe {pipe_name}: {error}")));
+                        return;
+                    }
+                };
                 if let Err(error) =
                     run_pipe_accept_loop(listener, thread_router, config, thread_stop)
                 {
@@ -266,6 +278,19 @@ pub fn spawn_background_server(
                 }
             })
             .map_err(|error| format!("spawn worker pipe thread: {error}"))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = thread.join();
+                return Err(format!(
+                    "worker pipe thread exited before binding {endpoint}"
+                ));
+            }
+        }
         router.set_worker_endpoint(endpoint.clone());
         Ok(WorkerServerHandle {
             endpoint,
