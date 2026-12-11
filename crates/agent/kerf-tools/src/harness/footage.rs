@@ -1503,7 +1503,7 @@ fn write_bytes_to_path(path: &Path, bytes: &[u8]) -> Result<(), McpError> {
 }
 
 /// Composite `frames` into a `columns × rows` contact sheet RGB8 buffer with crisp high-contrast
-/// bottom-left timestamp badges, entirely in-process (zero `ffmpeg` subprocesses).
+/// top-left timestamp badges, entirely in-process (zero `ffmpeg` subprocesses).
 fn build_labelled_sheet(
     frames: &[Arc<PreviewRgb>],
     columns: usize,
@@ -1547,8 +1547,8 @@ fn build_labelled_sheet(
     }
 }
 
-/// Draw a semi-transparent dark pill and crisp 5×7 bitmap timestamp in the bottom-left corner
-/// of a contact sheet tile.
+/// Draw a semi-transparent dark pill and crisp 5×7 bitmap timestamp in the top-left corner
+/// of a contact sheet tile (matching `create_labelled_contact_sheet`).
 fn draw_timestamp_badge(
     rgb: &mut [u8],
     (sheet_w, sheet_h): (u32, u32),
@@ -1565,9 +1565,10 @@ fn draw_timestamp_badge(
     let text_w = (label.len() as u32).saturating_mul(advance);
     let box_w = (text_w + pad_x * 2).min(tile_w);
     let box_h = (glyph_h + pad_y * 2).min(tile_h);
-    let margin = (4 * scale).min(tile_w.saturating_sub(box_w));
-    let bx = ox + margin;
-    let by = oy + tile_h.saturating_sub(box_h + margin.min(tile_h.saturating_sub(box_h)));
+    let margin_x = (4 * scale).min(tile_w.saturating_sub(box_w));
+    let margin_y = (4 * scale).min(tile_h.saturating_sub(box_h));
+    let bx = ox + margin_x;
+    let by = oy + margin_y;
 
     for y in by..(by + box_h).min(sheet_h) {
         for x in bx..(bx + box_w).min(sheet_w) {
