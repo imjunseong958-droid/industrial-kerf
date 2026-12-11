@@ -142,6 +142,9 @@ pub struct Sequence {
     /// What the 4D world its clips are keeps beyond what they say ([`crate::world`]); none
     /// for a sequence that holds no world, or one whose clips say all of it.
     pub world: Option<World>,
+    /// Optional non-monotone stratified observer-to-world time warp (bullet-time freeze, rewind,
+    /// or piecewise speed ramp) authored directly on the sequence.
+    pub warp: Option<crate::TimeWarp>,
 }
 
 /// Sound tracks mixed together, then through gain, pan, and effects of their own, on to another bus

@@ -65,3 +65,4 @@
 {"line":"generate model=video: step 12 of 20","media":"shot","take":3,"type":"media_making"}
 {"media":"shot","take":3,"type":"media_made"}
 {"media":"shot","type":"media_make_cancelled"}
+{"markers":[{"clips":["a","b"],"endSec":1.5,"kind":"contact3d","note":"3D contact (penetration)","peakSec":1.0,"penetrates":true,"screenXy":[0.45,0.52],"startSec":0.5},{"clips":["a","b"],"endSec":2.0,"kind":"z_swap","note":"depth order swap","peakSec":2.0,"penetrates":false,"screenXy":[0.5,0.5],"startSec":2.0},{"clips":["a","b"],"endSec":3.0,"kind":"screen_overlap","note":"2D overlap","peakSec":2.5,"penetrates":false,"startSec":2.2}],"revision":7,"type":"interactions"}

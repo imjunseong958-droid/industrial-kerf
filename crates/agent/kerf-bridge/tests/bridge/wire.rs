@@ -6,8 +6,9 @@
 use kerf_bridge::event::{
     AgentState, AgentUpdate, CaptionsExport, CloudAccess, CloudAccount, CloudStatus,
     ConnectionStatus, ConversationSummary, ErrorCode, ErrorEvent, Export, ExportStatus,
-    ListedModel, MeterReading, Preview, PreviewSide, PreviewStatus, QueuedRender, RenderCodec,
-    RenderExport, RenderQuality, RenderStatus, Snapshot, TimelineView, ToolState, ViewParamDef,
+    InteractionKind, InteractionMarker, ListedModel, MeterReading, Preview, PreviewSide,
+    PreviewStatus, QueuedRender, RenderCodec, RenderExport, RenderQuality, RenderStatus, Snapshot,
+    TimelineView, ToolState, ViewParamDef,
 };
 use kerf_bridge::{AgentSettings, Command, Event, Mode};
 use kerf_model::{Content, Interp, Param, Rgba, Time, Value};
@@ -295,7 +296,42 @@ fn event() -> impl Strategy<Value = Event> {
         state(),
         cloud(),
         models(),
+        interactions(),
     ]
+}
+
+fn interactions() -> impl Strategy<Value = Event> {
+    let kind = select(vec![
+        InteractionKind::Contact3d,
+        InteractionKind::ZSwap,
+        InteractionKind::ScreenOverlap,
+    ]);
+    let marker = (
+        kind,
+        number(),
+        number(),
+        number(),
+        vec(text(), 0..3),
+        option::of([number(), number()]),
+        any::<bool>(),
+        text(),
+    )
+        .prop_map(
+            |(kind, start_sec, end_sec, peak_sec, clips, screen_xy, penetrates, note)| {
+                InteractionMarker {
+                    kind,
+                    start_sec,
+                    end_sec,
+                    peak_sec,
+                    clips,
+                    screen_xy,
+                    penetrates,
+                    note,
+                }
+            },
+        );
+    (any::<u64>(), vec(marker, 0..3))
+        .prop_map(|(revision, markers)| Event::Interactions { revision, markers })
 }
 
 /// A parameter's definition: a type this build may not know, a default of each kind a
@@ -711,6 +747,8 @@ fn command() -> impl Strategy<Value = Command> {
             proposal_id,
             revision,
         }),
+        text().prop_map(|pass| Command::ViewerPass { pass }),
+        Just(Command::Interactions),
     ]
 }
 
@@ -938,6 +976,7 @@ fn event_kind(event: &Event) -> Option<&'static str> {
         Event::MediaMaking { .. } => "media_making",
         Event::MediaMade { .. } => "media_made",
         Event::MediaMakeCancelled { .. } => "media_make_cancelled",
+        Event::Interactions { .. } => "interactions",
         Event::Unknown => return None,
     })
 }
@@ -970,6 +1009,7 @@ const EVENT_KINDS: &[&str] = &[
     "media_making",
     "media_made",
     "media_make_cancelled",
+    "interactions",
 ];
 
 // ------------------------------------------------- what a command or an event holds
@@ -1393,6 +1433,14 @@ wire_names! {
     }
 }
 
+wire_names! {
+    fn interaction_kind_name(InteractionKind) in INTERACTION_KINDS {
+        InteractionKind::Contact3d => "contact3d",
+        InteractionKind::ZSwap => "z_swap",
+        InteractionKind::ScreenOverlap => "screen_overlap",
+    }
+}
+
 /// A value renamed inside an event, or one added to what an event holds (a status, a stage, a
 /// kind of agent update), is one the file has no line for.
 #[test]
@@ -1564,5 +1612,14 @@ fn each_value_an_event_of_the_wire_holds_is_filed() {
         EVENTS,
         &[("export", "format")],
         CAPTION_FORMATS,
+    );
+    every_value_is_filed(
+        "an interaction's kind",
+        EVENTS,
+        &[("interactions", "markers.*.kind")],
+        Said::Itself,
+        as_read,
+        interaction_kind_name,
+        INTERACTION_KINDS,
     );
 }

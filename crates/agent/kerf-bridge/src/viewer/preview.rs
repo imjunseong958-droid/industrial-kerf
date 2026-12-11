@@ -524,6 +524,7 @@ fn rendered_preview(
             tracks: vec![picture, sound],
             markers: Vec::new(),
             world: None,
+            warp: None,
             start: Time::ZERO,
             ..sequence.clone()
         }],

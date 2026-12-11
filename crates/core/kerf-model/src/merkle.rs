@@ -377,6 +377,14 @@ fn compute_sequence_entry(
         }
         None => h.u8(0),
     }
+    match &seq.warp {
+        Some(warp) => {
+            h.u8(1);
+            let dbg = format!("{warp:?}");
+            h.str(&dbg);
+        }
+        None => h.u8(0),
+    }
 
     let root = h.finish();
     visiting.remove(&seq.id);
@@ -847,6 +855,7 @@ mod tests {
             tracks: Vec::new(),
             markers: Vec::new(),
             world: None,
+            warp: None,
         };
         let mut v1 = Track::new(Id::new("V1").unwrap(), TrackKind::Video);
         let mut c1 = Clip::new(

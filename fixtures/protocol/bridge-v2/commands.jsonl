@@ -41,3 +41,5 @@
 {"token":"kc_example_0000","type":"cloud_sign_in"}
 {"type":"cloud_sign_out"}
 {"type":"cloud_refresh"}
+{"pass":"cue","type":"viewer_pass"}
+{"type":"interactions"}

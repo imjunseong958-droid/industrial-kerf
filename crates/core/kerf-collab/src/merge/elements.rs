@@ -214,6 +214,7 @@ impl Flat {
                 tracks: Vec::new(),
                 markers: Vec::new(),
                 world: sequence.world.clone(),
+                warp: sequence.warp.clone(),
                 ..*sequence
             };
             flat.sequences.push((id.clone(), head));

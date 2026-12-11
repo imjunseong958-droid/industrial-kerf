@@ -819,3 +819,50 @@ fn the_transport_names_the_clip_at_the_playhead() {
     assert_eq!(now_showing(&cut, -1.0).map(|shown| shown.0), Some(1));
     assert_eq!(now_showing(&Timeline::default(), 0.0), None);
 }
+
+#[test]
+fn active_interactions_filters_markers_near_the_playhead() {
+    let markers = vec![
+        kerf_bridge::InteractionMarker {
+            kind: kerf_bridge::InteractionKind::Contact3d,
+            start_sec: 1.0,
+            end_sec: 1.5,
+            peak_sec: 1.25,
+            clips: vec!["a".into(), "b".into()],
+            screen_xy: Some([0.4, 0.6]),
+            penetrates: true,
+            note: "3D penetration: a × b".into(),
+        },
+        kerf_bridge::InteractionMarker {
+            kind: kerf_bridge::InteractionKind::ZSwap,
+            start_sec: 3.0,
+            end_sec: 3.0,
+            peak_sec: 3.0,
+            clips: vec!["a".into(), "c".into()],
+            screen_xy: Some([0.5, 0.5]),
+            penetrates: false,
+            note: "Z-swap: a → c".into(),
+        },
+        kerf_bridge::InteractionMarker {
+            kind: kerf_bridge::InteractionKind::ScreenOverlap,
+            start_sec: 1.0,
+            end_sec: 1.5,
+            peak_sec: 1.2,
+            clips: vec!["x".into(), "y".into()],
+            screen_xy: None,
+            penetrates: false,
+            note: "no screen position".into(),
+        },
+    ];
+    let at_1 = kerf_editor::stage::active_interactions(&markers, 1.2, 0.15);
+    assert_eq!(at_1.len(), 1);
+    assert_eq!(at_1[0].kind, kerf_bridge::InteractionKind::Contact3d);
+    assert!(at_1[0].penetrates);
+    assert_eq!(at_1[0].uv, [0.4, 0.6]);
+
+    let at_3 = kerf_editor::stage::active_interactions(&markers, 3.1, 0.15);
+    assert_eq!(at_3.len(), 1);
+    assert_eq!(at_3[0].kind, kerf_bridge::InteractionKind::ZSwap);
+
+    assert!(kerf_editor::stage::active_interactions(&markers, 5.0, 0.15).is_empty());
+}

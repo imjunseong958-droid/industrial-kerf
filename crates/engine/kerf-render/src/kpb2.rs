@@ -253,13 +253,17 @@ impl Packets {
         if !(metres.is_finite() && metres > 0.0) {
             return Err("a frame height is a number of metres above 0".to_owned());
         }
+        let mut effective_options = options.clone();
+        if effective_options.warp.is_none() {
+            effective_options.warp = sequence.warp.clone();
+        }
         let compositor = Compositor::new(
             project,
             catalog,
             &ComposeOptions {
                 sequence: Some(sequence.id.to_string()),
-                accel: options.accel,
-                warp: options.warp.clone(),
+                accel: effective_options.accel,
+                warp: effective_options.warp.clone(),
                 ..ComposeOptions::default()
             },
         )
@@ -276,7 +280,7 @@ impl Packets {
             compositor,
             sequence,
             inst,
-            options: options.clone(),
+            options: effective_options,
             metres,
             last: None,
             refs: Vec::new(),

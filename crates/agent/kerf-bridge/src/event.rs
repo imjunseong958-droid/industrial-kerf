@@ -198,11 +198,46 @@ pub enum Event {
         #[serde(default)]
         media: String,
     },
+    /// Spatiotemporal interaction markers (3D contacts, screen overlaps, and Z-order swaps)
+    /// extracted for the active project revision so the viewer can overlay them on the picture.
+    Interactions {
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        markers: Vec<InteractionMarker>,
+    },
 
     /// An event of a type this build does not know, or without one. It is never sent;
     /// one read from JSON is this, so what a newer Kerf wrote still reads.
     #[serde(other)]
     Unknown,
+}
+
+/// Kind of spatiotemporal interaction marker drawn over the viewer picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionKind {
+    Contact3d,
+    ZSwap,
+    ScreenOverlap,
+}
+
+/// One spatiotemporal interaction pin (with normalized `[u, v]` picture coordinates).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionMarker {
+    pub kind: InteractionKind,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub peak_sec: f64,
+    #[serde(default)]
+    pub clips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_xy: Option<[f64; 2]>,
+    #[serde(default)]
+    pub penetrates: bool,
+    #[serde(default)]
+    pub note: String,
 }
 
 impl Serialize for Event {

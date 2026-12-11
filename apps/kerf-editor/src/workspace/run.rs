@@ -134,6 +134,8 @@ impl Workspace {
             ("view.sidebar", self.sidebar_open),
             ("view.picture", self.panel_open),
             ("view.safeZones", session.prefs.safe_zones),
+            ("view.cuePass", session.prefs.cue_pass),
+            ("view.interactions", session.prefs.interactions_overlay),
             ("playback.loop", looping),
         ]
         .into_iter()
@@ -331,6 +333,14 @@ impl Workspace {
             "view.safeZones" => session.update(cx, |session, _| {
                 session.prefs.safe_zones = !session.prefs.safe_zones;
                 session.save_prefs();
+            }),
+            "view.cuePass" => session.update(cx, |session, _| {
+                let next = !session.prefs.cue_pass;
+                session.set_cue_pass(next);
+            }),
+            "view.interactions" => session.update(cx, |session, _| {
+                let next = !session.prefs.interactions_overlay;
+                session.set_interactions_overlay(next);
             }),
             "playback.loop" => session.update(cx, |session, _| session.toggle_loop()),
             _ => return false,

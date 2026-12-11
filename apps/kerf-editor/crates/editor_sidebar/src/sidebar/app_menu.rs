@@ -198,6 +198,12 @@ fn view_rows(input: &AppMenuInput) -> Vec<AppRow> {
         command_row(input, "view.picture", Some("Preview")),
     ];
     rows.push(command_row(input, "view.safeZones", Some("Safe Zones")).separated());
+    rows.push(command_row(input, "view.cuePass", Some("Cue Pass")));
+    rows.push(command_row(
+        input,
+        "view.interactions",
+        Some("Interactions"),
+    ));
     let zooms = editor_stage::stage::ZOOMS
         .into_iter()
         .map(|zoom| AppRow {

@@ -278,6 +278,14 @@ pub enum Command {
     CloudSignOut,
     /// Read the Kerf Cloud account again: `cloud`.
     CloudRefresh,
+    /// Switch the live viewer compositor pass (`"picture"`, `"cue"`, `"clay"`, `"depth"`,
+    /// `"relative"`, `"normals"`, `"motion"`, `"ids"`).
+    ViewerPass {
+        pass: String,
+    },
+    /// Compute the spatiotemporal interaction report (3D contacts, screen overlaps, Z-swaps)
+    /// for the active project sequence and emit [`Event::Interactions`].
+    Interactions,
 }
 
 impl Command {
@@ -318,6 +326,8 @@ impl Command {
             Self::CloudSignIn { .. } => &CommandName::CloudSignIn,
             Self::CloudSignOut => &CommandName::CloudSignOut,
             Self::CloudRefresh => &CommandName::CloudRefresh,
+            Self::ViewerPass { .. } => &CommandName::ViewerPass,
+            Self::Interactions => &CommandName::Interactions,
         }
     }
 
@@ -389,6 +399,8 @@ kerf_runtime::named! {
         CloudSignIn = "cloud_sign_in",
         CloudSignOut = "cloud_sign_out",
         CloudRefresh = "cloud_refresh",
+        ViewerPass = "viewer_pass",
+        Interactions = "interactions",
 
         // What an error is about, where no one command is.
         /// Changing a conversation: renaming, archiving, deleting or opening it.

@@ -363,6 +363,7 @@ fn compose_generator(
         tracks: vec![track],
         markers: Vec::new(),
         world: None,
+        warp: None,
     };
     let project = Project {
         sequences: vec![sequence.clone()],

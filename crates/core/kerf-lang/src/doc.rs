@@ -42,8 +42,8 @@ use kerf_model::Align;
 use kerf_model::{
     validate, AudioInfo, Catalog, Clip, Content, Diagnostic, Domain, Effect, FxDef, Id, Interp,
     Marker, MarkerColor, Mask, MaskMode, MaskShape, Media, MissingKind, OutlineKey, Param,
-    ParamDef, ParamType, Params, Project, Rate, Sequence, Speed, Synced, Time, Track, TrackKind,
-    Transition, Value, VideoInfo,
+    ParamDef, ParamType, Params, Project, Rate, Sequence, Speed, Synced, Time, TimeWarp, Track,
+    TrackKind, Transition, Value, VideoInfo, WarpInterp, WarpKnot,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -558,9 +558,16 @@ impl Parser<'_> {
                                     world = Some(crate::world::Body::default());
                                 })
                             }
+                            "warp" => {
+                                track = None;
+                                bus = None;
+                                self.warp_line(s, line)
+                            }
                             other => Err(line.error(
                                 1,
-                                format!("expected track, bus, marker, or world, not `{other}`"),
+                                format!(
+                                    "expected track, bus, marker, world, or warp, not `{other}`"
+                                ),
                             )),
                         }
                     }
@@ -699,6 +706,132 @@ impl Parser<'_> {
             return Err(line.error(1, "a sequence has one world"));
         }
         sequence.world = Some(crate::world::read_header(line, 1)?);
+        Ok(())
+    }
+
+    fn warp_line(&mut self, s: usize, line: &Line) -> Step {
+        if self.project.sequences[s].warp.is_some() {
+            return Err(line.error(1, "a sequence has one warp"));
+        }
+        let clock = Clock::of_sequence(&self.project.sequences[s]);
+        let mut fields = Fields::new(line)?;
+        let kind = match fields.positional().get(1) {
+            Some(Arg {
+                value: Atom::Word(word),
+                ..
+            }) => Some(word.as_str()),
+            Some(arg) => {
+                return Err(fields.error(
+                    arg,
+                    "expected `bullet_time`, `rewind`, or `knots={...}` after `warp`",
+                ));
+            }
+            None => None,
+        };
+        let parse_f64 = |text: &str| -> Result<f64, String> {
+            let v: f64 = text
+                .parse()
+                .map_err(|_| format!("`{text}` is not a number"))?;
+            if !v.is_finite() {
+                return Err(format!("`{text}` must be finite"));
+            }
+            Ok(v)
+        };
+        let warp = match kind {
+            Some("bullet_time") => {
+                let at = fields
+                    .take_with("at", |text| clock.position(text))?
+                    .ok_or_else(|| line.error(1, "`warp bullet_time` requires `at=`"))?;
+                let dur = fields
+                    .take_with("dur", |text| clock.duration(text))?
+                    .ok_or_else(|| line.error(1, "`warp bullet_time` requires `dur=`"))?;
+                let ramp = fields
+                    .take_with("ramp", |text| clock.duration(text))?
+                    .unwrap_or(Time::ZERO);
+                fields.finish(2)?;
+                TimeWarp::bullet_time(at, dur, ramp).ok_or_else(|| {
+                    line.error(1, "invalid `warp bullet_time` (dur and ramp must be >= 0)")
+                })?
+            }
+            Some("rewind") => {
+                let at = fields
+                    .take_with("at", |text| clock.position(text))?
+                    .ok_or_else(|| line.error(1, "`warp rewind` requires `at=`"))?;
+                let dur = fields
+                    .take_with("dur", |text| clock.duration(text))?
+                    .ok_or_else(|| line.error(1, "`warp rewind` requires `dur=`"))?;
+                let speed = fields.take_with("speed", parse_f64)?.unwrap_or(1.0);
+                let resume = fields.take_with("resume", parse_f64)?.unwrap_or(1.0);
+                fields.finish(2)?;
+                TimeWarp::rewind(at, dur, speed, resume).ok_or_else(|| {
+                    line.error(1, "invalid `warp rewind` (dur > 0 and speed > 0 required)")
+                })?
+            }
+            None => {
+                let knots_arg = fields.require("knots")?;
+                let words = match &knots_arg.value {
+                    Atom::Group(words) => words,
+                    _ => {
+                        return Err(fields.error(
+                            knots_arg,
+                            "`knots=` takes a braced list like `{0f->0f 24f->24f 48f->24f}`",
+                        ));
+                    }
+                };
+                let mut knots = Vec::with_capacity(words.len());
+                for token in words {
+                    let (lhs, rhs_full) = token.split_once("->").ok_or_else(|| {
+                        fields.error(
+                            knots_arg,
+                            format!(
+                                "invalid warp knot `{token}`: expected `<obs>-><world>` (optional `@linear|@smooth|@step`)"
+                            ),
+                        )
+                    })?;
+                    let (rhs, interp) = match rhs_full.split_once('@') {
+                        Some((w, "linear")) => (w, WarpInterp::Linear),
+                        Some((w, "hold" | "step")) => (w, WarpInterp::Hold),
+                        Some((w, "ease_in")) => (w, WarpInterp::QuadEaseIn),
+                        Some((w, "ease_out")) => (w, WarpInterp::QuadEaseOut),
+                        Some((w, "smoothstep" | "smooth")) => (w, WarpInterp::Smoothstep),
+                        Some((_, bad)) => {
+                            return Err(fields.error(
+                                knots_arg,
+                                format!(
+                                    "unknown warp interpolation `@{bad}`: use `@linear`, `@hold`, `@ease_in`, `@ease_out`, or `@smoothstep`"
+                                ),
+                            ));
+                        }
+                        None => (rhs_full, WarpInterp::Linear),
+                    };
+                    let obs = clock
+                        .delta(lhs)
+                        .map_err(|msg| fields.error(knots_arg, msg))?;
+                    let world = clock
+                        .delta(rhs)
+                        .map_err(|msg| fields.error(knots_arg, msg))?;
+                    knots.push(WarpKnot::new(obs, world, interp));
+                }
+                let before = fields.take_with("before", parse_f64)?.unwrap_or(1.0);
+                let after = fields.take_with("after", parse_f64)?.unwrap_or(1.0);
+                fields.finish(1)?;
+                TimeWarp::piecewise(knots, before, after).ok_or_else(|| {
+                    line.error(
+                        1,
+                        "invalid `warp knots`: need >= 1 knot with strictly increasing observer times",
+                    )
+                })?
+            }
+            Some(other) => {
+                return Err(line.error(
+                    1,
+                    format!(
+                        "unknown warp `{other}`: use `warp bullet_time`, `warp rewind`, or `warp knots={{...}}`"
+                    ),
+                ));
+            }
+        };
+        self.project.sequences[s].warp = Some(warp);
         Ok(())
     }
 
@@ -1449,6 +1582,7 @@ pub(crate) fn sequence_fields(fields: &mut Fields<'_>, id: Id) -> Result<Sequenc
         tracks: Vec::new(),
         markers: Vec::new(),
         world: None,
+        warp: None,
     })
 }
 
@@ -1891,6 +2025,9 @@ fn print_sequence(
     if let Some(world) = &sequence.world {
         crate::world::print_world(out, world, 1);
     }
+    if let Some(warp) = &sequence.warp {
+        print_warp(out, &clock, warp);
+    }
     for track in &sequence.tracks {
         write!(out, "  track {} {}", track.id, track.kind.name())
             .expect("writing to a String cannot fail");
@@ -2185,6 +2322,52 @@ pub(crate) fn params_text(params: &Params, defs: &[ParamDef], rate: Rate) -> Str
     out
 }
 
+fn print_warp_time(clock: &Clock, time: Time) -> String {
+    let neg = if time.is_negative() { "-" } else { "" };
+    match clock.rate.frames_exact(time.abs()) {
+        Some(frames) => format!("{neg}{frames}f"),
+        None => format!("{neg}{}fl", time.abs().flicks()),
+    }
+}
+
+fn print_warp(out: &mut String, clock: &Clock, warp: &TimeWarp) {
+    let TimeWarp::Piecewise {
+        knots,
+        before_rate,
+        after_rate,
+    } = warp
+    else {
+        return;
+    };
+    if knots.is_empty() {
+        return;
+    }
+    out.push_str("  warp knots={");
+    for (idx, knot) in knots.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        let obs = print_warp_time(clock, knot.obs);
+        let world = print_warp_time(clock, knot.world);
+        let suffix = match knot.interp {
+            WarpInterp::Linear => "",
+            WarpInterp::Hold => "@hold",
+            WarpInterp::QuadEaseIn => "@ease_in",
+            WarpInterp::QuadEaseOut => "@ease_out",
+            WarpInterp::Smoothstep => "@smoothstep",
+        };
+        write!(out, "{obs}->{world}{suffix}").expect("writing to a String cannot fail");
+    }
+    out.push('}');
+    if (*before_rate - 1.0).abs() > 1e-12 {
+        write!(out, " before={}", number(*before_rate)).expect("writing to a String cannot fail");
+    }
+    if (*after_rate - 1.0).abs() > 1e-12 {
+        write!(out, " after={}", number(*after_rate)).expect("writing to a String cannot fail");
+    }
+    out.push('\n');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2397,5 +2580,31 @@ sequence s1 rate=24 size=1280x720
             (n - 0.0448).abs() < 1e-6,
             "expected 0.28*0.16=0.0448, got {n}"
         );
+    }
+
+    #[test]
+    fn warp_dsl_bullet_time_rewind_and_knots_round_trip() {
+        let cases = [
+            "kerf 1\nproject name=\"bt\"\nsequence s1 rate=24 size=1280x720\n  warp bullet_time at=24f dur=24f ramp=4f\n  track V1 video\n",
+            "kerf 1\nproject name=\"rw\"\nsequence s1 rate=24 size=1280x720\n  warp rewind at=48f dur=24f speed=1.5 resume=1\n  track V1 video\n",
+            "kerf 1\nproject name=\"kn\"\nsequence s1 rate=24 size=1280x720\n  warp knots={0f->0f 24f->24f@smooth 48f->24f@step 72f->48f} before=0.5 after=2\n  track V1 video\n",
+        ];
+        for src in cases {
+            let parsed = parse_document(src, Catalog::builtin())
+                .unwrap_or_else(|e| panic!("failed to parse `{src}`: {e:?}"));
+            let warp = parsed.project.sequences[0]
+                .warp
+                .clone()
+                .expect("warp parsed");
+            let printed =
+                print_document(&parsed.project, Catalog::builtin(), PrintOptions::default());
+            assert!(printed.contains("  warp knots={"), "printed:\n{printed}");
+            let reparsed = parse_document(&printed, Catalog::builtin())
+                .unwrap_or_else(|e| panic!("failed to reparse:\n{printed}\n{e:?}"));
+            assert_eq!(reparsed.project.sequences[0].warp, Some(warp));
+        }
+        // Duplicate warp on one sequence is refused cleanly.
+        let dup = "kerf 1\nproject name=\"dup\"\nsequence s1 rate=24 size=1280x720\n  warp bullet_time at=12f dur=12f\n  warp rewind at=24f dur=12f\n";
+        assert!(parse_document(dup, Catalog::builtin()).is_err());
     }
 }
