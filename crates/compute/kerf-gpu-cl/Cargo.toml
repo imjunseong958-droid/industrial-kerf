@@ -14,7 +14,7 @@ naga = { version = "30", features = ["wgsl-in"] }
 # machine without one builds and runs as before.
 opencl3 = "0.12"
 sha2.workspace = true
-wgpu = { version = "30", default-features = false, features = ["wgsl", "custom"] }
+wgpu = { version = "31", default-features = false, features = ["wgsl", "custom"] }
 
 [lints]
 workspace = true
