@@ -83,6 +83,9 @@ pub struct OverlapInterval {
     pub peak_at_sec: f64,
     /// True iff the pair also comes within `contact_margin` in 3D during this overlap interval.
     pub is_3d_contact: bool,
+    /// Normalized `[u, v]` screen-space center of peak overlap in `[0, 1]^2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_xy: Option<[f64; 2]>,
 }
 
 /// Codimension-1 Aspect Graph depth-crossing event: two screen-overlapping entities swap which one
@@ -97,6 +100,9 @@ pub struct ZSwapEvent {
     pub now_front: String,
     /// Minimum 3D AABB gap across the two bracketing samples.
     pub min_3d_gap: f64,
+    /// Normalized `[u, v]` screen-space center of the depth crossing in `[0, 1]^2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_xy: Option<[f64; 2]>,
 }
 
 /// Maximal interval during which two entities are within 3D proximity/contact (or penetrating).
@@ -110,6 +116,9 @@ pub struct ContactInterval {
     pub min_gap_3d: f64,
     pub peak_at_sec: f64,
     pub penetrates: bool,
+    /// Normalized `[u, v]` screen-space center of peak 3D proximity/contact in `[0, 1]^2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_xy: Option<[f64; 2]>,
 }
 
 /// Maximal interval during which an entity is heavily or fully occluded by closer entities.
@@ -324,11 +333,12 @@ pub fn report_project_with_catalog(
     let aspect = target.width.max(1) as f64 / target.height.max(1) as f64;
     let fallback_cam = resting_scene_camera();
 
+    let effective_warp = options.warp.as_ref().or(target.warp.as_ref());
     let snapshots: Vec<FrameSnapshot> = frames
         .par_iter()
         .map(|&frame| {
             let obs_t = rate.time_of(frame);
-            let eval_t = match &options.warp {
+            let eval_t = match effective_warp {
                 Some(warp) => warp.eval(obs_t).max(Time::ZERO),
                 None => obs_t,
             };
@@ -470,6 +480,23 @@ pub fn report_snapshots(snapshots: &[FrameSnapshot], options: &ReportOptions) ->
     }
 }
 
+fn pair_screen_xy(a: Option<[f64; 4]>, b: Option<[f64; 4]>) -> Option<[f64; 2]> {
+    let (ba, bb) = (a?, b?);
+    let ix0 = ba[0].max(bb[0]);
+    let iy0 = ba[1].max(bb[1]);
+    let ix1 = ba[2].min(bb[2]);
+    let iy1 = ba[3].min(bb[3]);
+    let (u, v) = if ix1 > ix0 && iy1 > iy0 {
+        (0.5 * (ix0 + ix1), 0.5 * (iy0 + iy1))
+    } else {
+        (
+            0.25 * (ba[0] + ba[2] + bb[0] + bb[2]),
+            0.25 * (ba[1] + ba[3] + bb[1] + bb[3]),
+        )
+    };
+    (u.is_finite() && v.is_finite()).then_some([u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)])
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "keeps pairwise sweep zero-allocation and flat"
@@ -505,6 +532,7 @@ fn analyze_pair(
             continue;
         };
 
+        let pin_xy = pair_screen_xy(ea.screen_box, eb.screen_box);
         let gap_3d = aabb_signed_gap(ea.aabb_min, ea.aabb_max, eb.aabb_min, eb.aabb_max);
         let in_contact = gap_3d <= contact_margin;
         match &mut cur_contact {
@@ -513,6 +541,7 @@ fn analyze_pair(
                 if gap_3d < ct.min_gap_3d {
                     ct.min_gap_3d = gap_3d;
                     ct.peak_at_sec = t;
+                    ct.screen_xy = pin_xy;
                 }
                 ct.penetrates |= gap_3d < 0.0;
             }
@@ -530,6 +559,7 @@ fn analyze_pair(
                     min_gap_3d: gap_3d,
                     peak_at_sec: t,
                     penetrates: gap_3d < 0.0,
+                    screen_xy: pin_xy,
                 });
             }
             None => {}
@@ -551,6 +581,7 @@ fn analyze_pair(
                     ov.peak_iou = iou;
                     ov.peak_at_sec = t;
                     ov.front = front_now.to_owned();
+                    ov.screen_xy = pin_xy;
                 }
             }
             Some(_) => {
@@ -568,6 +599,7 @@ fn analyze_pair(
                     peak_iou: iou,
                     peak_at_sec: t,
                     is_3d_contact: in_contact,
+                    screen_xy: pin_xy,
                 });
             }
             None => {}
@@ -593,6 +625,7 @@ fn analyze_pair(
                     was_front,
                     now_front,
                     min_3d_gap: min_gap.min(gap_3d),
+                    screen_xy: pin_xy,
                 });
             }
             last_nonzero_depth = Some((t, depth_diff, is_overlapping, gap_3d));

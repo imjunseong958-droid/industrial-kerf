@@ -288,8 +288,10 @@ impl Drawing {
         if options.only_filmed {
             only_filmed(&mut sequences[0], &top.id)?;
         }
-        if let Some(seq0) = sequences.first_mut() {
-            seq0.warp = options.warp.clone();
+        if let Some(seq0) = sequences.first_mut()
+            && let Some(warp) = options.warp.clone()
+        {
+            seq0.warp = Some(warp);
         }
         Ok(Self {
             hdr: HdrOutput::new(top.color),

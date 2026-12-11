@@ -740,6 +740,8 @@ fn the_app_menus_view_holds_the_panes_the_zoom_and_the_keyboard() {
             "Sidebar",
             "Preview",
             "Safe Zones",
+            "Cue Pass",
+            "Interactions",
             "Viewer Zoom",
             "Keyboard"
         ]

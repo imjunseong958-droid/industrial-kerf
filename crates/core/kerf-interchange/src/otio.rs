@@ -594,6 +594,7 @@ pub fn from_timeline(
         tracks: Vec::new(),
         markers: Vec::new(),
         world: None,
+        warp: None,
     };
     for wire in &timeline.tracks {
         let kind = match wire.kind {

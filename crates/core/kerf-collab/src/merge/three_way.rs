@@ -213,6 +213,7 @@ pub(super) fn merge_sequence(
         // A world merges entry by entry once the clips are merged, which it must agree with
         // (`worlds::merge_worlds`).
         world: ours.world.clone(),
+        warp: pick("warp", &base.warp, &ours.warp, &theirs.warp, clashes),
         tracks: Vec::new(),
         markers: Vec::new(),
     }

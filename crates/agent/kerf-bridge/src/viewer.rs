@@ -106,6 +106,8 @@ pub(crate) fn media_worker(rx: Receiver<Command>, tx: Outbox, shared: Arc<Shared
         playing: false,
         volume: 1.0,
         native: false,
+        pass: kerf_model::Pass::Picture,
+        last_project: None,
     };
     let mut swept = Instant::now();
     let mut meter = meter::Meter::default();
@@ -114,7 +116,7 @@ pub(crate) fn media_worker(rx: Receiver<Command>, tx: Outbox, shared: Arc<Shared
         // `play` never starts from the stale playhead and flushes the audio buffer mid-stream.
         player.apply_seek(&tx, &shared);
         for command in rx.try_iter() {
-            player.command(command, &tx);
+            player.command(command, &tx, &shared);
         }
         // What waits in the slot becomes what is shown with the slot held,
         // so `preview_exit` finds a preview in one place or the other.
@@ -166,6 +168,10 @@ struct Player {
     volume: f32,
     /// What plays is the program itself, not a rendered preview of it.
     native: bool,
+    /// Active compositor render pass for live playback (`Picture` by default, or `Cue`, etc.).
+    pass: kerf_model::Pass,
+    /// Last native project shown, kept so switching `pass` can reopen live at the current playhead.
+    last_project: Option<(Project, Shows)>,
 }
 
 /// What a session of a program was opened as. A session takes another program in place of
@@ -174,6 +180,7 @@ struct Player {
 struct Opened {
     size: (u32, u32),
     composited: bool,
+    pass: kerf_model::Pass,
 }
 
 /// What the viewer shows of a project: whether it is a rendered preview, and the proposal it
@@ -222,9 +229,9 @@ fn take_waiting(shared: &Shared) -> Option<(Project, Shows, Option<PathBuf>)> {
 }
 
 impl Player {
-    /// Carry out `play`, `pause` or `volume` on the session playing; what it sets carries
-    /// over to the next session.
-    fn command(&mut self, command: Command, tx: &Outbox) {
+    /// Carry out `play`, `pause`, `volume`, or `viewer_pass` on the session playing; what it sets
+    /// carries over to the next session.
+    fn command(&mut self, command: Command, tx: &Outbox, shared: &Shared) {
         let handle = self.session.as_ref().map(PlaybackSession::handle);
         let result = match command {
             Command::Play => {
@@ -238,6 +245,19 @@ impl Player {
             Command::Volume { value } => {
                 self.volume = value;
                 handle.map(|handle| handle.set_volume(value))
+            }
+            Command::ViewerPass { pass } => {
+                let Some(parsed) = kerf_model::Pass::parse(pass.trim()) else {
+                    error(tx, format!("unknown viewer pass `{pass}`"));
+                    return;
+                };
+                if parsed != self.pass {
+                    self.pass = parsed;
+                    if let Some((project, shows)) = self.last_project.clone() {
+                        self.show(project, shows, None, tx, shared);
+                    }
+                }
+                None
             }
             _ => None,
         };
@@ -260,6 +280,7 @@ impl Player {
     ) -> bool {
         let rendered = shows.rendered;
         self.native = !rendered;
+        self.last_project = (!rendered).then(|| (project.clone(), shows.clone()));
         // A proposal previewed live says which proposal, and which side, every status of it.
         let live = |status: PreviewStatus, message: Option<String>| Preview {
             status,
@@ -295,7 +316,7 @@ impl Player {
             .map(|reason| reason.message.as_str())
             .collect::<Vec<_>>()
             .join("; ");
-        let composited = !rendered && plan.composited();
+        let composited = !rendered && (plan.composited() || self.pass != kerf_model::Pass::Picture);
         if !rendered && !plan.native_exact() && !composited {
             self.session = None;
             self.opened = None;
@@ -318,7 +339,7 @@ impl Player {
         // or an export does not match yet comes along as a note.
         emit(
             tx,
-            Event::Preview(if composited {
+            Event::Preview(if composited && plan.composited() {
                 live(PreviewStatus::Live, Some(message))
             } else if rendered && let Some(proposal) = &shows.proposal {
                 Preview {
@@ -345,7 +366,16 @@ impl Player {
         shared: &Shared,
     ) {
         let size = preview_frame_size(&project);
-        let opened = self.native.then_some(Opened { size, composited });
+        let active_pass = if self.native {
+            self.pass
+        } else {
+            kerf_model::Pass::Picture
+        };
+        let opened = self.native.then_some(Opened {
+            size,
+            composited,
+            pass: active_pass,
+        });
         // A session that plays a program shown the same way takes this one in its place: its
         // worker, its sound and what draws for it stay, and nothing it showed of the program
         // before is shown after (`PlaybackHandle::open`). Anything else is a new session, and
@@ -364,6 +394,7 @@ impl Player {
                 PlaybackConfig::default()
                     .with_frame_size(size.0, size.1)
                     .with_composited(composited)
+                    .with_pass(active_pass)
                     .with_drawers(shared.drawers.clone())
                     .with_catalog(shared.catalog()),
             ),

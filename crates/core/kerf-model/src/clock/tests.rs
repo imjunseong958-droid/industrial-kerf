@@ -541,6 +541,7 @@ fn edited() -> Project {
         tracks: vec![track, cameras],
         markers: Vec::new(),
         world: None,
+        warp: None,
     });
     project
 }

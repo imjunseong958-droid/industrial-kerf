@@ -125,7 +125,7 @@ mod workers;
 
 pub use command::{AgentSettings, ChatProvider, Command, CommandName, UnnamedCommand};
 pub use conversations::Request as ConversationsRequest;
-pub use event::{Event, Snapshot};
+pub use event::{Event, InteractionKind, InteractionMarker, Snapshot};
 pub use kerf_collab::git::Tools as GitTools;
 pub use kerf_collab::scaffold::Created as CreatedProject;
 pub use kerf_playback::drawing_settled;
@@ -522,8 +522,17 @@ impl Bridge {
                     _ => Err(Refused::Busy),
                 }
             }
-            Command::Play | Command::Pause | Command::Volume { .. } => {
-                room(self.media.try_send(command))
+            Command::Play
+            | Command::Pause
+            | Command::Volume { .. }
+            | Command::ViewerPass { .. } => room(self.media.try_send(command)),
+            Command::Interactions => {
+                let shared = self.shared.clone();
+                let tx = self.events_tx.clone();
+                self.shared.workers.spawn("bridge:interactions", move || {
+                    emit(&tx, interactions_event(&shared));
+                });
+                Ok(())
             }
             Command::Abort => self
                 .shared
@@ -744,4 +753,80 @@ pub struct Frame {
     pub height: u32,
     /// Where it is on the program, in seconds.
     pub time: f64,
+}
+
+/// Compute spatiotemporal interaction markers (3D contacts, Z-order swaps, and screen-only
+/// overlaps) for the active project revision so the viewer can overlay them on the picture.
+fn interactions_event(shared: &Shared) -> Event {
+    let revision = shared.revision.load(Ordering::Relaxed);
+    let project = shared.model.lock().ok().and_then(|slot| slot.clone());
+    let Some(project) = project else {
+        return Event::Interactions {
+            revision,
+            markers: Vec::new(),
+        };
+    };
+    let catalog = shared.catalog();
+    let opts = kerf_engine::analysis::interaction_report::ReportOptions {
+        max_samples: 96,
+        ..Default::default()
+    };
+    let report = match kerf_engine::analysis::interaction_report::report_project_with_catalog(
+        &project, &catalog, None, &opts,
+    ) {
+        Ok(report) => report,
+        Err(err) => {
+            log::debug!("interactions report unavailable: {err}");
+            return Event::Interactions {
+                revision,
+                markers: Vec::new(),
+            };
+        }
+    };
+    let mut markers =
+        Vec::with_capacity(report.contacts.len() + report.z_swaps.len() + report.overlaps.len());
+    for c in &report.contacts {
+        markers.push(InteractionMarker {
+            kind: InteractionKind::Contact3d,
+            start_sec: c.start_sec,
+            end_sec: c.end_sec,
+            peak_sec: c.peak_at_sec,
+            clips: vec![c.a.clone(), c.b.clone()],
+            screen_xy: c.screen_xy,
+            penetrates: c.penetrates,
+            note: if c.penetrates {
+                format!("3D penetration: {} × {}", c.a, c.b)
+            } else {
+                format!("3D contact: {} × {}", c.a, c.b)
+            },
+        });
+    }
+    for z in &report.z_swaps {
+        markers.push(InteractionMarker {
+            kind: InteractionKind::ZSwap,
+            start_sec: z.at_sec,
+            end_sec: z.at_sec,
+            peak_sec: z.at_sec,
+            clips: vec![z.a.clone(), z.b.clone()],
+            screen_xy: z.screen_xy,
+            penetrates: false,
+            note: format!("Z-swap: {} → {}", z.was_front, z.now_front),
+        });
+    }
+    for o in &report.overlaps {
+        if o.is_3d_contact {
+            continue;
+        }
+        markers.push(InteractionMarker {
+            kind: InteractionKind::ScreenOverlap,
+            start_sec: o.start_sec,
+            end_sec: o.end_sec,
+            peak_sec: o.peak_at_sec,
+            clips: vec![o.a.clone(), o.b.clone()],
+            screen_xy: o.screen_xy,
+            penetrates: false,
+            note: format!("2D overlap ({} in front): {} × {}", o.front, o.a, o.b),
+        });
+    }
+    Event::Interactions { revision, markers }
 }

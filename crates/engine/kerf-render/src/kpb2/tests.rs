@@ -1317,3 +1317,33 @@ sequence s1 rate=24 size=64x36 audio=48000
         "expected zero observer-pulled-back twist during freeze: {v3:?}"
     );
 }
+
+#[test]
+fn dsl_sequence_warp_drives_kpb2_without_options_override() {
+    let doc = r#"kerf 1
+project name="dsl_warp"
+sequence s1 rate=24 size=64x36 audio=48000
+  warp bullet_time at=2f dur=4f
+  track V1 video
+    clip orb gen=mesh@1 at=0f dur=12f
+      set kind=ball three_d=true physics=dynamic width=0.3 height=0.3 length=0.3 x=-0.1 y=0.0 z=1.5 vel_x=0.6 vel_y=0.0 vel_z=0.0 world_gravity=0.0
+"#;
+    let project = kerf_lang::parse_document(doc, Catalog::builtin())
+        .expect("parses")
+        .project;
+    let mut opts = options(None);
+    // Explicitly leave opts.packets.warp = None so the .kerf document's warp drives everything.
+    opts.packets.warp = None;
+    opts.frames = Some(0..8);
+    let (bytes, _) = packed(&project, &opts);
+    let file = Container::parse(&bytes, Kind::File).expect("kpb2 file");
+    let manifest: Kpb2Manifest = file.manifest_as().expect("manifest");
+    assert!((manifest.stream_c[1].clock.speed_ratio - 1.0).abs() < 1e-6);
+    assert!(manifest.stream_c[3].clock.speed_ratio.abs() < 1e-6);
+    let v3 = manifest.stream_c[3]
+        .entities
+        .first()
+        .expect("orb visible")
+        .velocity;
+    assert!(v3.linear.iter().all(|c| c.abs() < 1e-6));
+}

@@ -228,6 +228,47 @@ pub(super) struct ScaledPicture {
     pub(super) image: Arc<RenderImage>,
 }
 
+/// One spatiotemporal interaction pin ready to paint in normalized `[0, 1]^2` picture coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InteractionPin {
+    pub kind: kerf_bridge::InteractionKind,
+    pub uv: [f32; 2],
+    pub penetrates: bool,
+    pub note: String,
+}
+
+/// Filters `markers` down to spatiotemporal interaction pins active around `at_sec` (within
+/// `window_sec` on either side of `[start_sec, end_sec]`) that have valid normalized screen coords.
+pub fn active_interactions(
+    markers: &[kerf_bridge::InteractionMarker],
+    at_sec: f64,
+    window_sec: f64,
+) -> Vec<InteractionPin> {
+    if !at_sec.is_finite() {
+        return Vec::new();
+    }
+    let pad = window_sec.max(0.0);
+    markers
+        .iter()
+        .filter_map(|m| {
+            let [u, v] = m.screen_xy?;
+            if !(u.is_finite() && v.is_finite()) {
+                return None;
+            }
+            if at_sec >= m.start_sec - pad && at_sec <= m.end_sec + pad {
+                Some(InteractionPin {
+                    kind: m.kind,
+                    uv: [u.clamp(0.0, 1.0) as f32, v.clamp(0.0, 1.0) as f32],
+                    penetrates: m.penetrates,
+                    note: m.note.clone(),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// What the picture's canvas paints this frame, worked out as the stage
 /// draws.
 pub(super) struct Painting {
@@ -245,6 +286,8 @@ pub(super) struct Painting {
     /// The reel's Before still, and where its line is across the picture.
     pub(super) compare: Option<(Arc<RenderImage>, f32)>,
     pub(super) safe_zones: bool,
+    /// Active spatiotemporal interaction pins at the playhead (when View ▸ Interactions is on).
+    pub(super) interactions: Vec<InteractionPin>,
     /// How clear the light round the picture is, its hue, and since when
     /// it runs.
     pub(super) edge: f32,
@@ -393,6 +436,7 @@ fn paint_picture(prepared: Prepared, painting: Painting, window: &mut Window) {
         wipe,
         compare,
         safe_zones,
+        interactions,
         edge,
         hue_color,
         since,
@@ -486,8 +530,96 @@ fn paint_picture(prepared: Prepared, painting: Painting, window: &mut Window) {
             |window| paint_safe_zones(window, drawn),
         );
     }
+    if !interactions.is_empty() && framed {
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: placement.picture,
+            }),
+            |window| paint_interactions(window, drawn, &interactions),
+        );
+    }
     if edge > 0.001 {
         paint_edge_light(window, placement, hue_color, edge, since);
+    }
+}
+
+/// Crisp, non-animated spatiotemporal interaction pins over the picture:
+/// - `Contact3d`: amber (or red on penetration) target reticle + inner crosshair;
+/// - `ZSwap`: accent depth-swap bracket pair;
+/// - `ScreenOverlap`: subtle neutral corner brackets.
+fn paint_interactions(window: &mut Window, picture: Bounds<Pixels>, pins: &[InteractionPin]) {
+    let (x, y) = (f32::from(picture.origin.x), f32::from(picture.origin.y));
+    let (w, h) = (
+        f32::from(picture.size.width),
+        f32::from(picture.size.height),
+    );
+    if w < 24.0 || h < 24.0 {
+        return;
+    }
+    let rect = |left: f32, top: f32, across: f32, down: f32| {
+        Bounds::new(
+            point(px(left.round()), px(top.round())),
+            size(px(across.round().max(1.0)), px(down.round().max(1.0))),
+        )
+    };
+    for pin in pins {
+        let cx = x + w * pin.uv[0];
+        let cy = y + h * pin.uv[1];
+        match pin.kind {
+            kerf_bridge::InteractionKind::Contact3d => {
+                let color = if pin.penetrates {
+                    theme::neg()
+                } else {
+                    theme::warn()
+                };
+                let r = 10.0;
+                let t = 5.0;
+                // Four corner ticks + 8 pt crosshair.
+                for line in [
+                    rect(cx - r, cy - r, t, 2.0),
+                    rect(cx - r, cy - r, 2.0, t),
+                    rect(cx + r - t, cy - r, t, 2.0),
+                    rect(cx + r - 2.0, cy - r, 2.0, t),
+                    rect(cx - r, cy + r - 2.0, t, 2.0),
+                    rect(cx - r, cy + r - t, 2.0, t),
+                    rect(cx + r - t, cy + r - 2.0, t, 2.0),
+                    rect(cx + r - 2.0, cy + r - t, 2.0, t),
+                    rect(cx - 4.0, cy - 0.5, 8.0, 1.5),
+                    rect(cx - 0.5, cy - 4.0, 1.5, 8.0),
+                ] {
+                    window.paint_quad(fill(line, color));
+                }
+            }
+            kerf_bridge::InteractionKind::ZSwap => {
+                let color = theme::accent();
+                let r = 8.0;
+                // Left and right depth-crossing brackets + centre dot.
+                for line in [
+                    rect(cx - r, cy - r, 2.0, r * 2.0),
+                    rect(cx - r, cy - r, 5.0, 2.0),
+                    rect(cx - r, cy + r - 2.0, 5.0, 2.0),
+                    rect(cx + r - 2.0, cy - r, 2.0, r * 2.0),
+                    rect(cx + r - 5.0, cy - r, 5.0, 2.0),
+                    rect(cx + r - 5.0, cy + r - 2.0, 5.0, 2.0),
+                    rect(cx - 2.0, cy - 2.0, 4.0, 4.0),
+                ] {
+                    window.paint_quad(fill(line, color));
+                }
+            }
+            kerf_bridge::InteractionKind::ScreenOverlap => {
+                let color = over_picture::tick();
+                let r = 7.0;
+                let t = 4.0;
+                for line in [
+                    rect(cx - r, cy - r, t, 1.0),
+                    rect(cx - r, cy - r, 1.0, t),
+                    rect(cx + r - t, cy + r - 1.0, t, 1.0),
+                    rect(cx + r - 1.0, cy + r - t, 1.0, t),
+                ] {
+                    window.paint_quad(fill(line, color));
+                }
+            }
+        }
     }
 }
 

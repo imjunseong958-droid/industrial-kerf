@@ -518,6 +518,16 @@ pub static COMMANDS: &[Command] = &[
         )),
         &["'"],
     )),
+    checkable(frontend(menu(
+        command("view.cuePass", "Cue Pass", always),
+        Menu::View,
+        0,
+    ))),
+    checkable(frontend(menu(
+        command("view.interactions", "Interactions", always),
+        Menu::View,
+        0,
+    ))),
     keys(
         frontend(menu(
             command("viewer.zoom", "Viewer Zoom…", always),

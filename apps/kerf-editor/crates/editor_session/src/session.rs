@@ -224,6 +224,9 @@ pub struct Session {
     making_second: Option<Instant>,
     /// How many notices there had been when the window last drew them.
     noticed: u64,
+    /// Spatiotemporal interaction markers (3D contacts, Z-swaps, 2D overlaps) for the active
+    /// project revision, populated when View ▸ Interactions is on.
+    pub interactions: Vec<kerf_bridge::InteractionMarker>,
     _pump: Option<Task<()>>,
     _due_sooner: gpui::Subscription,
 }
@@ -562,6 +565,7 @@ impl Session {
                 pump_due: None,
                 making_second: None,
                 noticed: 0,
+                interactions: Vec::new(),
                 _pump: pump,
                 // A seek or a reel's wait set from the window: the pump wakes
                 // for it if it is due sooner than it waits for.
@@ -702,12 +706,19 @@ impl Session {
             if let Event::Preview(preview) = &*event {
                 self.reel_follow_preview(preview.status, preview.proposal_id.as_deref());
             }
+            if let Event::Interactions { markers, .. } = &*event {
+                self.interactions = markers.clone();
+                changed = true;
+            }
             match &change {
                 Change::Snapshot => {
                     self.follow_link();
                     self.follow_media();
                     self.follow_live_proposal();
                     self.follow_cut();
+                    if self.prefs.interactions_overlay {
+                        self.send(Command::Interactions);
+                    }
                 }
                 Change::Preview => {
                     // A picture that needs a render shows none until it is
@@ -729,10 +740,21 @@ impl Session {
                     // The jobs kerfd has, this window's or another's, finished
                     // ones among them (the toolbar's Export).
                     self.send(Command::RenderQueue);
+                    if self.prefs.cue_pass {
+                        self.send(Command::ViewerPass {
+                            pass: "cue".to_owned(),
+                        });
+                    }
+                    if self.prefs.interactions_overlay {
+                        self.send(Command::Interactions);
+                    }
                 }
                 // Gone, or only connecting: nothing plays, and the picture
                 // and its caption go.
-                Change::Connection => self.lose_picture(window, cx),
+                Change::Connection => {
+                    self.interactions.clear();
+                    self.lose_picture(window, cx);
+                }
                 Change::Playback => self.follow_playing(was_playing),
                 Change::ViewerReset => self.viewer_reset(window, cx),
                 Change::Work if matches!(*event, Event::AgentFocus { .. }) => self.follow_kerf(),
@@ -1151,6 +1173,26 @@ impl Session {
         }
         let effective = if self.muted { 0.0 } else { self.volume };
         self.send(Command::Volume { value: effective })
+    }
+
+    /// Switch the live viewer between the regular picture pass and the symbolic RGB `Pass::Cue`.
+    pub fn set_cue_pass(&mut self, on: bool) {
+        self.prefs.cue_pass = on;
+        self.save_prefs();
+        self.send(Command::ViewerPass {
+            pass: if on { "cue" } else { "picture" }.to_owned(),
+        });
+    }
+
+    /// Toggle the spatiotemporal interactions overlay over the picture and refresh markers.
+    pub fn set_interactions_overlay(&mut self, on: bool) {
+        self.prefs.interactions_overlay = on;
+        self.save_prefs();
+        if on {
+            self.send(Command::Interactions);
+        } else {
+            self.interactions.clear();
+        }
     }
 
     pub fn undo(&mut self) {

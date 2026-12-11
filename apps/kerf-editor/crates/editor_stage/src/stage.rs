@@ -22,7 +22,10 @@ mod transport;
 
 pub use activity::{kerf_cutting, pulse_level};
 pub use hud::{render_card_shows, render_stop_holds, RenderCard};
-pub use picture::{shown_aspect, snap_bounds, wide, zoom_words, zoomed, WIDE_FROM, ZOOMS};
+pub use picture::{
+    active_interactions, shown_aspect, snap_bounds, wide, zoom_words, zoomed, InteractionPin,
+    WIDE_FROM, ZOOMS,
+};
 pub use preview::{preview_chip_words, preview_offer, previewed_version, PreviewOffer};
 pub use reel::{base64_decode, compare_at};
 pub use skim::{Heard, Kept};
@@ -341,6 +344,40 @@ impl StageView {
                     cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.stop_render(cx)),
                 ),
             });
+        } else if let Some(badge) = over.mode_badge {
+            let inset_x = f32::from(picture.size.width) * picture::TITLE_SAFE;
+            let inset_y = f32::from(picture.size.height) * picture::TITLE_SAFE;
+            overlays = overlays.child(
+                div()
+                    .absolute()
+                    .top(picture.origin.y + px(inset_y.max(theme::layout::CHIP_IN)))
+                    .left(
+                        picture.origin.x + picture.size.width
+                            - px(inset_x.max(theme::layout::CHIP_IN)),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(-140.0))
+                            .w(px(140.0))
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .px(px(theme::space::S8))
+                                    .py(px(3.0))
+                                    .rounded(px(theme::radius::CONTROL))
+                                    .bg(theme::over_picture::tag())
+                                    .border_1()
+                                    .border_color(theme::line2())
+                                    .child(ui::label(
+                                        badge,
+                                        theme::text::CONTROL,
+                                        theme::over_picture::tag_ink(),
+                                    )),
+                            ),
+                    ),
+            );
         }
         overlays
     }
@@ -357,6 +394,7 @@ struct Over {
     aspect: f32,
     frame_size: (u32, u32),
     preview_card: Option<(String, String, f64)>,
+    mode_badge: Option<String>,
 }
 
 impl Render for StageView {
@@ -375,6 +413,23 @@ impl Render for StageView {
         });
         let framed = frame.is_some();
         let safe_zones = session.prefs.safe_zones;
+        let cue_pass = session.prefs.cue_pass;
+        let interactions_on = session.prefs.interactions_overlay;
+        let interactions = if interactions_on {
+            let fps = session.timeline().rate().max(1.0);
+            let at = self.skim.unwrap_or(session.state.position);
+            picture::active_interactions(&session.interactions, at, (2.0 / fps).max(0.12))
+        } else {
+            Vec::new()
+        };
+        let mode_badge = match (cue_pass, interactions_on, interactions.len()) {
+            (true, true, n) if n > 0 => Some(format!("Cue · {n} pins")),
+            (true, true, _) => Some("Cue · Interactions".to_owned()),
+            (true, false, _) => Some("Cue".to_owned()),
+            (false, true, n) if n > 0 => Some(format!("{n} interactions")),
+            (false, true, _) => Some("Interactions".to_owned()),
+            (false, false, _) => None,
+        };
         let compare = self.compare_now(window);
         let comparing = compare.is_some();
         let wipe = self.wipe_now(window);
@@ -406,6 +461,7 @@ impl Render for StageView {
                 wipe,
                 compare,
                 safe_zones,
+                interactions,
                 edge,
                 hue_color: self.last_hue.color(),
                 since: self.edge_since,
@@ -424,6 +480,7 @@ impl Render for StageView {
                 aspect,
                 frame_size,
                 preview_card: self.preview_card(cx),
+                mode_badge,
             },
             window,
             cx,

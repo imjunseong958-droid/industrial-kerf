@@ -317,6 +317,13 @@ pub struct Prefs {
     pub recent: Vec<PathBuf>,
     /// Action and title safe drawn over the picture (View ▸ Safe Zones).
     pub safe_zones: bool,
+    /// Render the picture using the symbolic RGB cue pass (`Pass::Cue`, View ▸ Cue Pass).
+    #[serde(default)]
+    pub cue_pass: bool,
+    /// Draw spatiotemporal interaction pins (3D contacts, Z-swaps, 2D overlaps) over the picture
+    /// (View ▸ Interactions).
+    #[serde(default)]
+    pub interactions_overlay: bool,
     /// A request carries where the playhead was when it was asked.
     pub send_playhead: bool,
     /// API keys kept here because the system's keychain could not be
@@ -368,6 +375,8 @@ impl Default for Prefs {
             sidebar_folded: BTreeMap::new(),
             recent: Vec::new(),
             safe_zones: false,
+            cue_pass: false,
+            interactions_overlay: false,
             send_playhead: true,
             kept_keys: Default::default(),
             launcher_way: String::new(),
