@@ -501,7 +501,7 @@ fn carries(device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
         let _ = sender.send(result);
     });
     let waited = device.poll(wgpu::PollType::Wait {
-        submission_index: Some(submission),
+        submission_index: submission,
         timeout: Some(FRAME_TIMEOUT),
     });
     waited.is_ok()
@@ -980,6 +980,7 @@ fn dummy_view(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             wgpu::util::TextureDataOrder::LayerMajor,
             &[0; 4],
@@ -1230,7 +1231,7 @@ impl Gpu {
             let _ = sender.send(result);
         });
         let waited = self.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: Some(FRAME_TIMEOUT),
         });
         if waited.is_err() || !matches!(receiver.recv_timeout(FRAME_TIMEOUT), Ok(Ok(()))) {
@@ -1306,6 +1307,7 @@ impl Gpu {
             format: key.2,
             usage: key.3,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     }
 
@@ -1488,7 +1490,7 @@ pub struct QueuedOutput {
 /// still-mapped buffer to the pool.
 pub struct PendingReadback<'a> {
     gpu: &'a Gpu,
-    submission: wgpu::SubmissionIndex,
+    submission: Option<wgpu::SubmissionIndex>,
     buffer: Option<wgpu::Buffer>,
     receiver: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     layout: UnpackLayout,
@@ -1500,7 +1502,7 @@ impl PendingReadback<'_> {
     pub fn wait_and_read(mut self) -> Option<Vec<u8>> {
         let buffer = self.buffer.take()?;
         let waited = self.gpu.device.poll(wgpu::PollType::Wait {
-            submission_index: Some(self.submission),
+            submission_index: self.submission,
             timeout: Some(FRAME_TIMEOUT),
         });
         if waited.is_err() {
@@ -2522,6 +2524,7 @@ impl<'a> Frame<'a> {
             format: WORKING_FORMAT,
             usage: WORKING_USAGE,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -2588,6 +2591,7 @@ impl<'a> Frame<'a> {
             format: WORKING_FORMAT,
             usage: WORKING_USAGE,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         self.encoder.copy_texture_to_texture(
             picture.texture.as_image_copy(),
@@ -3379,7 +3383,7 @@ impl<'a> Frame<'a> {
         self.gpu
             .device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: Some(FRAME_TIMEOUT),
             })
             .ok()?;
@@ -3931,7 +3935,7 @@ impl<'a> Frame<'a> {
         self.wait_and_read(submission, buffer, read)
     }
 
-    fn submit(&mut self) -> wgpu::SubmissionIndex {
+    fn submit(&mut self) -> Option<wgpu::SubmissionIndex> {
         let encoder = std::mem::replace(
             &mut self.encoder,
             self.gpu
@@ -3958,7 +3962,7 @@ impl<'a> Frame<'a> {
 
     fn wait_and_read<T>(
         &mut self,
-        submission: wgpu::SubmissionIndex,
+        submission: Option<wgpu::SubmissionIndex>,
         buffer: wgpu::Buffer,
         read: impl FnOnce(&[u8]) -> T,
     ) -> Option<T> {
@@ -3971,7 +3975,7 @@ impl<'a> Frame<'a> {
         self.gpu
             .device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: Some(FRAME_TIMEOUT),
             })
             .ok()?;

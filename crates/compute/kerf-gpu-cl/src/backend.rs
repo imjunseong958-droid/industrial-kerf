@@ -25,12 +25,12 @@ use wgpu::custom::{
     DispatchBindGroupLayout, DispatchBlas, DispatchBuffer, DispatchBufferMappedRange,
     DispatchCommandBuffer, DispatchCommandEncoder, DispatchComputePass, DispatchComputePipeline,
     DispatchDevice, DispatchExternalTexture, DispatchPipelineCache, DispatchPipelineLayout,
-    DispatchQuerySet, DispatchQueue, DispatchQueueWriteBuffer, DispatchRenderBundleEncoder,
-    DispatchRenderPass, DispatchRenderPipeline, DispatchSampler, DispatchShaderModule,
-    DispatchSurface, DispatchSurfaceOutputDetail, DispatchTexture, DispatchTextureView,
-    DispatchTlas, PipelineLayoutInterface, PopErrorScopeFuture, QueueInterface,
-    RequestDeviceFuture, ShaderCompilationInfoFuture, ShaderModuleInterface, TextureInterface,
-    TextureViewInterface,
+    DispatchQuerySet, DispatchQueue, DispatchQueueWriteBuffer, DispatchRayTracingPass,
+    DispatchRayTracingPipeline, DispatchRenderBundleEncoder, DispatchRenderPass,
+    DispatchRenderPipeline, DispatchSampler, DispatchShaderModule, DispatchSurface,
+    DispatchSurfaceOutputDetail, DispatchTexture, DispatchTextureView, DispatchTlas,
+    PipelineLayoutInterface, PopErrorScopeFuture, QueueInterface, RequestDeviceFuture,
+    ShaderCompilationInfoFuture, ShaderModuleInterface, TextureInterface, TextureViewInterface,
 };
 use wgpu::WriteOnly;
 
@@ -548,6 +548,10 @@ impl AdapterInterface for Adapter {
     fn cooperative_matrix_properties(&self) -> Vec<wgpu::wgt::CooperativeMatrixProperties> {
         Vec::new()
     }
+
+    fn ray_tracing_invocation_reorder_mode(&self) -> wgpu::wgt::RayTracingInvocationReorderMode {
+        wgpu::wgt::RayTracingInvocationReorderMode::None
+    }
 }
 
 #[derive(Debug)]
@@ -568,8 +572,18 @@ impl DeviceInterface for Device {
         self.shared.limits.clone()
     }
 
+    fn is_surface_supported(&self, _surface: &DispatchSurface) -> bool {
+        false
+    }
+
     fn adapter_info(&self) -> wgpu::AdapterInfo {
         self.shared.info.clone()
+    }
+
+    fn queue(&self) -> DispatchQueue {
+        DispatchQueue::custom(Queue {
+            shared: self.shared.clone(),
+        })
     }
 
     fn create_shader_module(
@@ -702,6 +716,13 @@ impl DeviceInterface for Device {
         }))
     }
 
+    fn create_ray_tracing_pipeline(
+        &self,
+        _desc: &wgpu::RayTracingPipelineDescriptor<'_>,
+    ) -> DispatchRayTracingPipeline {
+        never!("ray tracing pipeline")
+    }
+
     unsafe fn create_pipeline_cache(
         &self,
         _desc: &wgpu::PipelineCacheDescriptor<'_>,
@@ -717,6 +738,8 @@ impl DeviceInterface for Device {
         };
         DispatchBuffer::custom(Buffer(Arc::new(BufferInner {
             held,
+            size: desc.size,
+            usage: desc.usage,
             shared: self.shared.clone(),
             mapped: Mutex::new(desc.mapped_at_creation.then_some(Mapped::ToWrite)),
             read_scratch: Mutex::new(None),
@@ -742,7 +765,16 @@ impl DeviceInterface for Device {
                 None
             }
         };
-        DispatchTexture::custom(Texture(inner))
+        DispatchTexture::custom(Texture {
+            inner,
+            size: desc.size,
+            mip_level_count: desc.mip_level_count,
+            sample_count: desc.sample_count,
+            dimension: desc.dimension,
+            format: desc.format,
+            usage: desc.usage,
+            texture_binding_view_dimension: desc.texture_binding_view_dimension,
+        })
     }
 
     fn create_external_texture(
@@ -1144,7 +1176,7 @@ impl QueueInterface for Queue {
         &self,
         _buffer: &DispatchBuffer,
         _offset: wgpu::BufferAddress,
-        _staging_buffer: &DispatchQueueWriteBuffer,
+        _staging_buffer: DispatchQueueWriteBuffer,
     ) {
     }
 
@@ -1158,7 +1190,7 @@ impl QueueInterface for Queue {
         let Some(inner) = texture
             .texture
             .as_custom::<Texture>()
-            .and_then(|texture| texture.0.as_ref())
+            .and_then(|texture| texture.inner.as_ref())
         else {
             self.shared
                 .report("a write into a texture that was not made");
@@ -1185,7 +1217,10 @@ impl QueueInterface for Queue {
         }
     }
 
-    fn submit(&self, command_buffers: &mut dyn Iterator<Item = DispatchCommandBuffer>) -> u64 {
+    fn submit(
+        &self,
+        command_buffers: &mut dyn Iterator<Item = DispatchCommandBuffer>,
+    ) -> Option<u64> {
         let mut failed = Vec::new();
         let sub_id = {
             // All of a submission goes to the queue as one: whatever another thread submits or
@@ -1215,7 +1250,7 @@ impl QueueInterface for Queue {
         for why in failed {
             self.shared.report(why);
         }
-        sub_id
+        Some(sub_id)
     }
 
     fn get_timestamp_period(&self) -> f32 {
@@ -1293,6 +1328,10 @@ impl ComputePipelineInterface for ComputePipeline {
     fn get_bind_group_layout(&self, _index: u32) -> DispatchBindGroupLayout {
         DispatchBindGroupLayout::custom(BindGroupLayout)
     }
+
+    fn get_subgroup_size(&self) -> Option<u32> {
+        None
+    }
 }
 
 // --------------------------------------------------------------------------- buffers, textures
@@ -1309,6 +1348,8 @@ struct BufferInner {
     shared: Arc<Shared>,
     /// None where the device had no memory for it.
     held: Option<Arc<Held>>,
+    size: wgpu::BufferAddress,
+    usage: wgpu::BufferUsages,
     mapped: Mutex<Option<Mapped>>,
     /// Reusable fixed-address write-back pinned host readback buffer kept across pooled staging
     /// frames to avoid repeated multi-megabyte mmap/page-fault/KFD-pin cycles on 4K readback.
@@ -1488,6 +1529,14 @@ impl BufferInterface for Buffer {
     }
 
     fn destroy(&self) {}
+
+    fn size(&self) -> wgpu::BufferAddress {
+        self.0.size
+    }
+
+    fn usage(&self) -> wgpu::BufferUsages {
+        self.0.usage
+    }
 }
 
 enum MappedStorage {
@@ -1535,10 +1584,6 @@ impl std::fmt::Debug for MappedRange {
     reason = "wgpu's interface declares these functions unsafe; here they lend bytes this view owns"
 )]
 impl BufferMappedRangeInterface for MappedRange {
-    fn len(&self) -> usize {
-        self.storage.len()
-    }
-
     unsafe fn read_slice(&self) -> &[u8] {
         self.storage.as_slice()
     }
@@ -1590,14 +1635,51 @@ struct TextureInner {
 }
 
 #[derive(Debug)]
-struct Texture(Option<Arc<TextureInner>>);
+struct Texture {
+    inner: Option<Arc<TextureInner>>,
+    size: wgpu::Extent3d,
+    mip_level_count: u32,
+    sample_count: u32,
+    dimension: wgpu::TextureDimension,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+    texture_binding_view_dimension: Option<wgpu::TextureViewDimension>,
+}
 
 impl TextureInterface for Texture {
     fn create_view(&self, _desc: &wgpu::TextureViewDescriptor<'_>) -> DispatchTextureView {
-        DispatchTextureView::custom(TextureView(self.0.clone()))
+        DispatchTextureView::custom(TextureView(self.inner.clone()))
     }
 
     fn destroy(&self) {}
+
+    fn size(&self) -> wgpu::Extent3d {
+        self.size
+    }
+
+    fn mip_level_count(&self) -> u32 {
+        self.mip_level_count
+    }
+
+    fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    fn dimension(&self) -> wgpu::TextureDimension {
+        self.dimension
+    }
+
+    fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    fn usage(&self) -> wgpu::TextureUsages {
+        self.usage
+    }
+
+    fn texture_binding_view_dimension(&self) -> Option<wgpu::TextureViewDimension> {
+        self.texture_binding_view_dimension
+    }
 }
 
 #[derive(Debug)]
@@ -1861,7 +1943,7 @@ impl CommandEncoder {
         let found = info
             .texture
             .as_custom::<Texture>()
-            .and_then(|texture| texture.0.as_ref());
+            .and_then(|texture| texture.inner.as_ref());
         if found.is_none() {
             self.shared.report("a copy of a texture that was not made");
         }
@@ -2015,6 +2097,13 @@ impl CommandEncoderInterface for CommandEncoder {
 
     fn begin_render_pass(&self, _desc: &wgpu::RenderPassDescriptor<'_>) -> DispatchRenderPass {
         never!("render pass")
+    }
+
+    fn begin_ray_tracing_pass(
+        &self,
+        _desc: &wgpu::RayTracingPassDescriptor<'_>,
+    ) -> DispatchRayTracingPass {
+        never!("ray tracing pass")
     }
 
     fn finish(&mut self) -> DispatchCommandBuffer {
