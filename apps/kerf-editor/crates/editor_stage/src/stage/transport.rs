@@ -1,4 +1,4 @@
-//! The transport under the scrub bar: Go to start, Previous frame, Play,
+//! The transport under the picture: Go to start, Previous frame, Play,
 //! Next frame and Go to end (each its command, its key in its tip, greyed
 //! with why while it cannot run), the tabular timecode, Loop, the viewer's
 //! zoom menu, audio monitor mute/VU meter, and preview status when relevant.
@@ -143,7 +143,7 @@ impl StageView {
         changed
     }
 
-    /// The clean studio transport strip under the scrub bar.
+    /// The clean studio transport strip under the picture.
     pub(super) fn transport(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let keys = self.keys.1.clone();
         let reasons = self
@@ -153,12 +153,7 @@ impl StageView {
             .unwrap_or_default();
         let session = self.session.read(cx);
         let fps = session.timeline().rate();
-        let shown_pos = if self.scrubbing {
-            self.scrub_hover.unwrap_or(session.state.position)
-        } else {
-            session.state.position
-        };
-        let position = model::timecode(shown_pos, fps);
+        let position = model::timecode(session.state.position, fps);
         let length = model::timecode(session.state.program_length(), fps);
         let playing = session.state.playing;
         let (mark_in, mark_out, looping) = session.marks();

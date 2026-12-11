@@ -42,7 +42,7 @@ pub use flights::{
     let_go_flight_at, FlightKind,
 };
 pub use keys::{escape_goes, holds_keys_itself, settle_keys, EscapeAt, EscapeGoes, Holder, KeysGo};
-pub use panel::{picture_in, picture_within};
+pub use panel::{dock_rest, dock_room, dock_top, picture_in, picture_within};
 pub use projects::{
     folder_media, open_conversation_in, open_folder, open_folder_in, open_folder_with,
     window_title, FOLDER_MEDIA,
@@ -71,8 +71,8 @@ use editor_ui::theme::{self, layout, motion as scene, text};
 use editor_ui::ui;
 use flights::{flown, Flight};
 use gpui::{
-    div, prelude::*, px, AnyElement, AnyView, App, Context, Entity, FocusHandle, Focusable, Pixels,
-    StyleRefinement, Subscription, Window,
+    div, prelude::*, px, AnyElement, AnyView, App, Bounds, Context, Entity, FocusHandle, Focusable,
+    Pixels, StyleRefinement, Subscription, Window,
 };
 use panel::StageSlot;
 use std::cell::Cell;
@@ -164,8 +164,8 @@ pub struct Workspace {
     working_in: Option<String>,
     /// When the project was last edited (`revisionTime`), seconds since 1970.
     revision_time: Option<i64>,
-    /// While what a proposal changed is watched, the stage reaches over
-    /// the conversation, which falls back (`ChatView` dims itself).
+    /// Whether what a proposal changed is being watched (1) or not (0):
+    /// the picture is brought in as watching starts.
     reel_reach: Tween,
     /// Drawn again as the title tip's "Edited 2 min ago" turns over.
     ages: editor_ui::motion::Redraw,
@@ -185,22 +185,16 @@ struct Regions {
     /// The bars under the toolbar, and the room under them.
     bars_height: f32,
     content_height: f32,
-    /// How far the panel has come in, and its room beside the rail the
-    /// conversation keeps.
+    /// How far the picture has come up in the conversation's column, and
+    /// where it rests there: over the composer, as wide as the column.
     panel: f32,
-    panel_width: f32,
+    dock: Bounds<Pixels>,
     conversation_width: f32,
-    /// How far the stage reaches over the conversation while changes are
-    /// watched.
-    reach: f32,
     /// The toolbar is at the window's leading edge (the sidebar away).
     leading: bool,
     /// Where the toolbar's controls and their popups start.
     places: ToolbarPlaces,
     title_left: f32,
-    /// Where the panel's left edge is drawn, and where it comes to rest.
-    panel_left: f32,
-    rest_left: f32,
 }
 
 impl Workspace {
@@ -283,7 +277,7 @@ impl Workspace {
         };
         // What the window's first frame would otherwise have had to set: the
         // sidebar given way in a window too narrow for it, the keys the
-        // toolbar's tips name, the stage reaching over a change being
+        // toolbar's tips name, the picture brought in for a change being
         // watched, and whether the picture shows, told to the session.
         this.follow_window_width(window, cx);
         this.refresh_keys(cx);
@@ -372,7 +366,6 @@ impl Workspace {
         } else {
             self.sidebar_shown.sample(window)
         };
-        let reach = self.reel_reach.sample(window);
         let panel = self.panel_shown.sample(window);
         let main_left = sidebar_width * sidebar;
         let main_width = (window_width - main_left).max(0.0);
@@ -384,14 +377,17 @@ impl Workspace {
             0.0
         };
         let content_height = (window_height - layout::TOOLBAR - bars_height - update_foot).max(0.0);
-        // The conversation keeps a rail beside an open preview panel.
-        let rail = layout::RAIL
-            .min((main_width * 0.45).max(layout::RAIL_LEAST))
-            .min(main_width);
-        let panel_width = (main_width - rail).max(0.0);
-        let conversation_width = main_width - panel_width * panel;
-        // How far the stage reaches over the conversation while changes are watched.
-        let reach = REEL_REACH.min(conversation_width) * reach * panel;
+        // The conversation keeps the main column's whole width: the picture
+        // comes up inside it, over the composer.
+        let conversation_width = main_width;
+        let dock = panel::dock_rest(
+            self.chat.read(cx).dock_at(),
+            editor_stage::stage::shown_aspect(session),
+            main_left,
+            main_width,
+            window_height,
+            content_height,
+        );
         // Where the title and ⋯ are, for their menus to open under them.
         let places = toolbar_places(leading, editor_ui::chrome::window_buttons_room(window));
         Regions {
@@ -403,15 +399,11 @@ impl Workspace {
             bars_height,
             content_height,
             panel,
-            panel_width,
+            dock,
             conversation_width,
-            reach,
             leading,
             places,
             title_left: main_left + places.title,
-            // Where the panel's left edge is drawn, and where it comes to rest.
-            panel_left: main_left + conversation_width - reach,
-            rest_left: main_left + main_width - panel_width,
         }
     }
 
@@ -431,7 +423,7 @@ impl Workspace {
     }
 
     /// The main column, right of the sidebar: the toolbar, the bars under
-    /// it, and the conversation with the preview stage beside it.
+    /// it, and the conversation with the picture in its column.
     fn main_column(
         &self,
         regions: &Regions,
@@ -466,21 +458,17 @@ impl Workspace {
                             .child(still(&self.chat)),
                     )
                     .when(regions.panel > 0.001, |content| {
+                        // The picture comes up in the conversation's column as an
+                        // answer does: from the composer's top, in the room the
+                        // conversation keeps for it.
+                        let top = panel::dock_top(regions.dock, regions.panel);
                         content.child(
-                            // The preview stage comes in from the right, its left edge
-                            // against the conversation's right.
                             div()
                                 .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(px(regions.conversation_width - regions.reach))
-                                .w(px(regions.panel_width + regions.reach))
-                                .pr(px(theme::space::S8))
-                                .pb(px(theme::space::S8))
-                                // Reaching over the conversation, the
-                                // words under it take no press.
+                                .top(px(top - layout::TOOLBAR - regions.bars_height))
+                                .left(px(f32::from(regions.dock.origin.x) - regions.main_left))
                                 .occlude()
-                                .child(self.panel(regions, stage_shows)),
+                                .child(self.panel(regions, top, stage_shows)),
                         )
                     }),
             )
@@ -529,6 +517,9 @@ impl Render for Workspace {
             editor_session::session::update_banner(&editor_session::session::update_status(cx))
                 .is_some();
         let regions = self.regions(bars.len(), has_update, window, cx);
+        // The conversation keeps the picture's room over its composer.
+        let room = panel::dock_room(regions.dock, regions.panel);
+        self.chat.update(cx, |chat, cx| chat.set_dock(room, cx));
         let update_foot = (regions.sidebar <= 0.0 && has_update)
             .then(|| {
                 let project_path = self.session.read(cx).project.clone();
@@ -589,10 +580,6 @@ impl Render for Workspace {
 pub fn points(value: Pixels) -> f32 {
     f32::from(value)
 }
-
-/// How far the stage grows over the conversation while changes are
-/// watched.
-use editor_ui::theme::motion::REEL_REACH;
 
 /// `view` filling its place, drawn again only when it says it changed (or its place does):
 /// what it laid out and painted last is used again meanwhile. Playback draws the window

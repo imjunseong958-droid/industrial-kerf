@@ -1,5 +1,6 @@
-//! The stage: a clean, neutral video preview monitor with an interactive scrub
-//! bar and studio transport controls underneath.
+//! The stage: a clean, neutral video preview monitor with its transport
+//! underneath. No timeline lies under the picture: time is moved through on
+//! the picture itself, or by the transport's keys.
 //!
 //! Nothing colours the picture: the room around it stays neutral. While
 //! something works a light runs round just outside the picture's edge (blue
@@ -7,8 +8,7 @@
 //! left says what runs. Under Reduce Motion the ring is still.
 //!
 //! A click on the picture plays or pauses; moving the pointer across it skims
-//! the program and leaving it restores the playhead's frame. Dragging the
-//! scrub bar below seeks smoothly and commits exact frames on release.
+//! the program and leaving it restores the playhead's frame.
 
 mod activity;
 mod caption;
@@ -16,7 +16,6 @@ pub mod hud;
 mod picture;
 mod preview;
 mod reel;
-pub mod scrub;
 mod skim;
 mod stand_in;
 mod transport;
@@ -26,7 +25,6 @@ pub use hud::{render_card_shows, render_stop_holds, RenderCard};
 pub use picture::{shown_aspect, snap_bounds, wide, zoom_words, zoomed, WIDE_FROM, ZOOMS};
 pub use preview::{preview_chip_words, preview_offer, previewed_version, PreviewOffer};
 pub use reel::{base64_decode, compare_at};
-pub use scrub::{scrub_fraction, scrub_time, time_fraction};
 pub use skim::{Heard, Kept};
 pub use stand_in::{placed_clips, poster_source, releases_cover};
 pub use transport::{
@@ -84,12 +82,6 @@ pub struct StageView {
     area: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The picture as last placed, in the window: what a press and skim hit.
     picture: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// The scrub bar rail as last placed, in the window.
-    scrub_rail: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// Pointer is hovering or dragging the scrub bar.
-    scrub_hovered: bool,
-    scrubbing: bool,
-    scrub_hover: Option<f64>,
     /// The viewer's zoom: 0 fits the frame to the picture; else the share
     /// of its own pixels it is drawn at.
     zoom: f32,
@@ -154,7 +146,7 @@ impl StageView {
         let playhead = session.read(cx).playhead.clone();
         let subscriptions = vec![
             cx.observe(&session, |_, _, cx| cx.notify()),
-            // The picture, its caption, the scrub bar and the transport's time.
+            // The picture, its caption and the transport's time.
             cx.observe(&playhead, |_, _, cx| cx.notify()),
             // A keymap bound: the transport's tips say its keys.
             cx.observe_global::<KeymapBound>(|this, cx| {
@@ -176,10 +168,6 @@ impl StageView {
             focus_handle: cx.focus_handle(),
             area: Rc::new(Cell::new(None)),
             picture: Rc::new(Cell::new(None)),
-            scrub_rail: Rc::new(Cell::new(None)),
-            scrub_hovered: false,
-            scrubbing: false,
-            scrub_hover: None,
             zoom: 0.0,
             zoom_menu: None,
             hue: None,
@@ -266,8 +254,6 @@ impl StageView {
             {
                 self.skim = None;
                 self.kept = None;
-                self.scrubbing = false;
-                self.scrub_hover = None;
                 if let Some(old) = self.scaled.borrow_mut().take() {
                     self.retired.borrow_mut().push(old.image);
                 }
@@ -302,9 +288,6 @@ impl StageView {
 
     /// Moving the pointer over the picture skims the program while paused.
     fn hover(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.scrubbing {
-            return;
-        }
         let Some(picture) = self.picture.get() else {
             return;
         };
@@ -477,8 +460,9 @@ impl Render for StageView {
                     .border_t_1()
                     .border_color(theme::line())
                     .bg(theme::chrome())
+                    // The card it stands in has round corners at its foot.
+                    .rounded_b(px(theme::radius::PANEL - 1.0))
                     .pt(px(theme::space::S2))
-                    .child(self.scrub_bar(cx))
                     .child(self.transport(cx)),
             )
     }

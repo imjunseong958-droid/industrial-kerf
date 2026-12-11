@@ -549,8 +549,6 @@ pub mod motion {
     pub const COMPARE_TO: f32 = 0.78;
     /// Points of glow either side of the line.
     pub const COMPARE_GLOW: f32 = 8.0;
-    /// Points the stage reaches over the conversation while a change reel plays.
-    pub const REEL_REACH: f32 = 120.0;
     /// How many times a pass of the light over a working conversation's
     /// title is drawn: it moves in steps, not every frame.
     pub const TITLE_SHIMMER_STEPS: u32 = 66;
@@ -588,16 +586,13 @@ pub mod layout {
     pub const SIDEBAR_GRIP: f32 = 8.0;
     pub const SIDEBAR_WINDOW_LEAST: f32 = 1100.0;
     pub const SIDEBAR_FOOT: f32 = 44.0;
-    pub const RAIL: f32 = 448.0;
-    pub const RAIL_LEAST: f32 = 320.0;
     pub const CONVERSATION_COLUMN: f32 = 720.0;
     pub const TRANSPORT: f32 = 42.0;
-    /// Interactive scrub bar above the transport controls: hit area height,
-    /// resting rail thickness, hovered/active rail thickness, and handle size.
-    pub const SCRUB_BAR: f32 = 22.0;
-    pub const SCRUB_RAIL: f32 = 3.0;
-    pub const SCRUB_RAIL_ACTIVE: f32 = 5.0;
-    pub const SCRUB_THUMB: f32 = 11.0;
+    /// The picture in the conversation's column: the air between it and
+    /// the composer, and the most of the conversation's height it takes.
+    pub const DOCK_GAP: f32 = 12.0;
+    pub const DOCK_MOST: f32 = 0.62;
+    pub const DOCK_LEAST: f32 = 200.0;
     /// The widest why a rendered preview is needed is said before the
     /// stage's Render preview button; the rest in its tip.
     pub const PREVIEW_REASON_MOST: f32 = 320.0;

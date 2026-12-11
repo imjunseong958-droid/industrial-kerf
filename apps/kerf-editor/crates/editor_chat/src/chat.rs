@@ -221,6 +221,11 @@ pub struct ChatView {
     taken: HashSet<String>,
     /// Where the composer was last laid out.
     composer_at: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// The room kept over the composer for the picture, as tall as the
+    /// window last asked ([`ChatView::set_dock`]), and where it was laid
+    /// out: the window draws the stage there.
+    dock: f32,
+    dock_at: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     focus_handle: FocusHandle,
     /// Drawn again as a settled card's age ("· 4 min") turns over.
     ages: editor_ui::motion::Redraw,
@@ -324,6 +329,8 @@ impl ChatView {
             tiles: Default::default(),
             taken: HashSet::new(),
             composer_at: Default::default(),
+            dock: 0.0,
+            dock_at: Default::default(),
             focus_handle: cx.focus_handle(),
             ages: editor_ui::motion::Redraw::default(),
             _subscriptions: subscriptions,
@@ -534,6 +541,44 @@ impl ChatView {
             .collect()
     }
 
+    /// Keeps `height` of room over the composer for the picture, which
+    /// comes up there as an answer does.
+    pub fn set_dock(&mut self, height: f32, cx: &mut Context<Self>) {
+        if (self.dock - height).abs() > 0.01 {
+            self.dock = height;
+            cx.notify();
+        }
+    }
+
+    /// Where the picture's room was last laid out, in the window: as wide
+    /// as the conversation's column, its foot on the composer's top.
+    pub fn dock_at(&self) -> Option<gpui::Bounds<gpui::Pixels>> {
+        self.dock_at.get()
+    }
+
+    /// The picture's room in the conversation's column: empty, for the
+    /// window to draw the stage over.
+    fn dock_room(&self) -> impl IntoElement + use<> {
+        let at = self.dock_at.clone();
+        div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .justify_center()
+            .px(px(24.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .max_w(px(layout::CONVERSATION_COLUMN))
+                    .h(px(self.dock))
+                    .child(
+                        gpui::canvas(move |bounds, _, _| at.set(Some(bounds)), |_, _, _, _| {})
+                            .size_full(),
+                    ),
+            )
+    }
+
     /// The list, scrolling in the conversation's column.
     fn scroller(&self, list: gpui::Div) -> impl IntoElement + use<> {
         div()
@@ -644,6 +689,8 @@ impl Render for ChatView {
             // Its fades: where an answer is cut at the top, and at the foot
             // while there is more below.
             .child(ui::scroll_fade(&self.scroll, theme::surround()))
+            // The picture's room, between the newest words and the composer.
+            .child(self.dock_room())
             .child(self.composer_foot(composer))
             .children(self.words_menu.as_ref().map(|(menu, at)| {
                 deferred(
