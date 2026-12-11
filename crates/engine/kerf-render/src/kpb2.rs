@@ -86,6 +86,9 @@ pub struct PacketOptions {
     pub accel: Accel,
     /// The paired references every frame names ([`Packets::paired_ref`]), in this order.
     pub refs: Vec<RefAsk>,
+    /// Optional non-monotone observer-to-world [`kerf_model::TimeWarp`] applied to physics
+    /// evaluation, `StreamC.clock.speed_ratio`, and $T(SE(3))$ pulled-back `VisibleEntity::velocity`.
+    pub warp: Option<kerf_model::TimeWarp>,
 }
 
 /// A paired reference asked for: a frame of the sequence, and the mesh clip it is of.
@@ -164,6 +167,7 @@ impl Default for PacketOptions {
             metres_per_frame_height: None,
             accel: Accel::Settled,
             refs: Vec::new(),
+            warp: None,
         }
     }
 }
@@ -255,6 +259,7 @@ impl Packets {
             &ComposeOptions {
                 sequence: Some(sequence.id.to_string()),
                 accel: options.accel,
+                warp: options.warp.clone(),
                 ..ComposeOptions::default()
             },
         )
@@ -578,6 +583,25 @@ impl Packets {
                 }
             }
         }
+        let physics_twists = self.compositor.physics_twists_at(seen.at);
+        let inst_to_twist: HashMap<u32, kerf_generate_api::posterior::Twist> = physics_twists
+            .into_iter()
+            .filter_map(|(clip_id, tw)| {
+                let inst = self.inst.get(&clip_id)?;
+                Some((
+                    inst.id,
+                    kerf_generate_api::posterior::Twist {
+                        angular: tw.omega,
+                        linear: tw.v.map(|v| v * metres),
+                    },
+                ))
+            })
+            .collect();
+        let speed_ratio = self
+            .options
+            .warp
+            .as_ref()
+            .map_or(1.0, |w| w.speed_ratio(seen.at));
         let mut entities: Vec<u32> = (0..seen.pixels())
             .filter_map(|at| {
                 let pixel = seen.pixel(at);
@@ -614,7 +638,7 @@ impl Packets {
             clock: Clock {
                 time_flicks: seen.at.flicks(),
                 dt_flicks: rate.frame_duration().flicks(),
-                speed_ratio: 1.0,
+                speed_ratio,
                 shot_id: shot,
                 continuity,
                 transition_alpha: None,
@@ -624,7 +648,7 @@ impl Packets {
                 .into_iter()
                 .map(|inst_id| VisibleEntity {
                     inst_id,
-                    velocity: Default::default(),
+                    velocity: inst_to_twist.get(&inst_id).copied().unwrap_or_default(),
                     dirty: false,
                     ref_hash: None,
                 })

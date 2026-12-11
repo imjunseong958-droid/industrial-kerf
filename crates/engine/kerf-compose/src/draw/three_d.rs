@@ -880,7 +880,12 @@ impl Scene {
         } = sequence
             .physics
             .as_ref()
-            .and_then(|world| world.lock().ok().map(|mut w| w.sample(at)))
+            .and_then(|world| {
+                world
+                    .lock()
+                    .ok()
+                    .map(|mut w| w.sample_warped(at, sequence.warp.as_ref()))
+            })
             .unwrap_or_default();
         let look_at = camera
             .and_then(|clip| generated(def, clip, "look_at", at))
@@ -1536,6 +1541,36 @@ impl Scene {
         [g, g, g]
     }
 
+    /// Domain-invariant symbolic RGB cue color: clip identity hue (`id_linear`) modulated by
+    /// camera-space studio shading plus a crisp Fresnel silhouette rim highlight.
+    pub(super) fn cue(&self, at: Vector, normal: Vector, id_linear: [f32; 3]) -> [f32; 3] {
+        let to_eye = minus(self.camera.eye, at);
+        let seen = if dot(to_eye, normal) < 0.0 {
+            times(normal, -1.0)
+        } else {
+            normal
+        };
+        let sx = dot(seen, self.camera.right);
+        let sy = -dot(seen, self.camera.down);
+        let sz = -dot(seen, self.camera.forward);
+        let key = 0.5 + 0.5 * (sx * -0.35 + sy * 0.55 + sz * 0.758_287_5);
+        let fill = (sx * 0.60 + sy * 0.20 + sz * 0.774_596_7).max(0.0);
+        let shade_lin =
+            kerf_draw::color::to_linear((0.36 + 0.50 * key + 0.14 * fill).clamp(0.0, 1.0) as f32);
+        let ndotv = dot(unit(to_eye), seen).clamp(0.0, 1.0) as f32;
+        let rim = if ndotv < 0.35 {
+            let t = (0.35 - ndotv) / 0.35;
+            t * t * 0.45
+        } else {
+            0.0
+        };
+        [
+            (id_linear[0] * shade_lin + rim * (0.35 + 0.65 * id_linear[0])).clamp(0.0, 1.0),
+            (id_linear[1] * shade_lin + rim * (0.35 + 0.65 * id_linear[1])).clamp(0.0, 1.0),
+            (id_linear[2] * shade_lin + rim * (0.35 + 0.65 * id_linear[2])).clamp(0.0, 1.0),
+        ]
+    }
+
     /// How far away a clip is, along the camera's way, for drawing far to near: its middle, where
     /// its plane has it.
     pub fn depth(&self, plan: &ClipPlan, placement: &Placement) -> f64 {
@@ -2041,6 +2076,29 @@ pub(super) fn shade_by_clay(
     });
 }
 
+/// A clip in depth shaded as a symbolic RGB cue pass (matching [`Scene::cue`]).
+pub(super) fn shade_by_cue(
+    scene: &Scene,
+    plan: &ClipPlan,
+    picture: &mut Image,
+    placement: &Placement,
+    id_linear: [f32; 3],
+) {
+    let (w, h) = (picture.w, picture.h);
+    let plane = Plane::of(scene, plan, (w as f64, h as f64), placement);
+    let color = scene.cue(
+        plane.point(w as f64 / 2.0, h as f64 / 2.0),
+        plane.normal,
+        id_linear,
+    );
+    picture.px.par_chunks_mut(4).for_each(|pixel| {
+        let alpha = pixel[3];
+        for (channel, color) in pixel[..3].iter_mut().zip(color) {
+            *channel = color * alpha;
+        }
+    });
+}
+
 /// A clip's plane in the world: where its picture's first pixel is, and how far each of its pixels
 /// goes across and down.
 #[derive(Clone, Copy)]
@@ -2445,6 +2503,21 @@ impl Scene {
     ) -> [f32; 3] {
         let plane = Plane::of(self, plan, size, placement);
         self.clay(plane.point(size.0 / 2.0, size.1 / 2.0), plane.normal)
+    }
+
+    pub(super) fn cue_for_gpu(
+        &self,
+        plan: &ClipPlan,
+        size: (f64, f64),
+        placement: &Placement,
+        id_linear: [f32; 3],
+    ) -> [f32; 3] {
+        let plane = Plane::of(self, plan, size, placement);
+        self.cue(
+            plane.point(size.0 / 2.0, size.1 / 2.0),
+            plane.normal,
+            id_linear,
+        )
     }
 
     /// Projective camera-plane dot products in f64 for [`motion_for_gpu`].

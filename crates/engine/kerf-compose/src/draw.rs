@@ -288,6 +288,9 @@ impl Drawing {
         if options.only_filmed {
             only_filmed(&mut sequences[0], &top.id)?;
         }
+        if let Some(seq0) = sequences.first_mut() {
+            seq0.warp = options.warp.clone();
+        }
         Ok(Self {
             hdr: HdrOutput::new(top.color),
             sequences,
@@ -485,6 +488,15 @@ impl Drawing {
                 three_d::shade_by_clay(&scene, plan, picture, placement);
             }
             Pass::Clay => flat(picture, three_d::clay_backdrop_color()),
+            Pass::Cue if plan.three_d => {
+                let [r, g, b, _] = self.id_color(&plan.clip.id);
+                let scene = three_d::Scene::at(sequence, at, size);
+                three_d::shade_by_cue(&scene, plan, picture, placement, [r, g, b]);
+            }
+            Pass::Cue => {
+                let [r, g, b, _] = self.id_color(&plan.clip.id);
+                flat(picture, [r, g, b]);
+            }
         }
     }
 
@@ -593,6 +605,26 @@ impl Drawing {
                 .map(|camera| camera.clip.id.to_string()),
             lights: scene.lights_in_frame_heights(),
         }
+    }
+
+    /// Observer-frame $T(SE(3))$ twists (linear in frame heights/s, angular in rad/s) of every
+    /// simulated rigid body at observer time `at`, pulled back through `sequence.warp` when set.
+    pub fn physics_twists_at(&self, at: Time) -> HashMap<String, kerf_geom::lie::Twist> {
+        let Some(sequence) = self.sequences.first() else {
+            return HashMap::new();
+        };
+        let Some(world) = sequence.physics.as_ref() else {
+            return HashMap::new();
+        };
+        let Ok(mut guard) = world.lock() else {
+            return HashMap::new();
+        };
+        guard
+            .sample_warped(at, sequence.warp.as_ref())
+            .rigid
+            .into_iter()
+            .map(|(id, (_, twist))| (id.to_string(), twist))
+            .collect()
     }
 
     /// See [`Compositor::in_depth`](crate::Compositor::in_depth).

@@ -450,6 +450,7 @@ fn render_title(pass: Pass, matte: Option<&str>) -> String {
         (Pass::Normals, None) => "Normals guide".to_owned(),
         (Pass::Motion, None) => "Motion guide".to_owned(),
         (Pass::Clay, None) => "Clay guide".to_owned(),
+        (Pass::Cue, None) => "Cue guide".to_owned(),
     }
 }
 

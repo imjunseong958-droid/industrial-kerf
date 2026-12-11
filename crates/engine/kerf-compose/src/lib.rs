@@ -99,6 +99,9 @@ pub struct ComposeOptions {
     /// lights and what its clips move with: a guide without what Kerf draws over the take.
     /// Refused where the sequence has no such clip.
     pub only_filmed: bool,
+    /// Optional non-monotone observer-to-world [`kerf_model::TimeWarp`] decoupling observer/camera
+    /// time from simulated physics proper time (bullet-time freezes, rewinds, per-shot retiming).
+    pub warp: Option<kerf_model::TimeWarp>,
 }
 
 /// A stamp of the code that draws frames: what was drawn under one stamp is what would be drawn
@@ -475,6 +478,15 @@ impl Compositor {
     /// footage fitted to the frame, which is fitted to whole pixels of it.
     pub fn in_depth(&self, at: Time) -> World {
         self.drawing.in_depth(at)
+    }
+
+    /// Observer-frame $T(SE(3))$ twists (linear in frame heights/s, angular in rad/s) of every
+    /// simulated rigid body at observer time `at`, pulled back through [`ComposeOptions::warp`].
+    pub fn physics_twists_at(
+        &self,
+        at: Time,
+    ) -> std::collections::HashMap<String, kerf_geom::lie::Twist> {
+        self.drawing.physics_twists_at(at)
     }
 
     /// The lossless AOVs of the program's mesh clips at sequence time `at`, drawn at `scale`:

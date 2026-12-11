@@ -229,8 +229,8 @@ pub(super) struct LookInput {
     /// Frame width in pixels (default 960; 320 per contact-sheet tile).
     #[schemars(range(min = 64, max = 1920))]
     pub(super) width: Option<u32>,
-    /// With `at` or `sheet` on a sequence: G-buffer pass (`clay`, `depth`, `relative`, `normals`, `motion`, `ids`) instead of `picture`.
-    #[schemars(extend("enum" = ["picture", "clay", "depth", "relative", "normals", "motion", "ids"]))]
+    /// With `at` or `sheet` on a sequence: G-buffer pass (`clay`, `cue`, `depth`, `relative`, `normals`, `motion`, `ids`) instead of `picture`.
+    #[schemars(extend("enum" = ["picture", "clay", "cue", "depth", "relative", "normals", "motion", "ids"]))]
     pub(super) pass: Option<String>,
     #[schemars(description = SEQUENCE)]
     pub(super) sequence: Option<String>,
@@ -555,6 +555,67 @@ pub(crate) struct DirectInput {
     /// Stage the generated edit script immediately as a reviewable proposal.
     #[serde(default)]
     pub(crate) stage: bool,
+    /// Differentiable Signal Temporal Logic (STL) trajectory director over XPBD physics.
+    pub(crate) stl: Option<StlDirectInput>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct StlConstraintInput {
+    /// Predicate kind (`minClearance`, `maxDistance`, `reachPoint`, `inFrontOf`, `abovePlane`, `speedBelow`, `speedAbove`).
+    #[schemars(extend("enum" = [
+        "minClearance",
+        "maxDistance",
+        "reachPoint",
+        "inFrontOf",
+        "abovePlane",
+        "speedBelow",
+        "speedAbove"
+    ]))]
+    pub(crate) kind: String,
+    /// Temporal operator: `always` (globally G, default) or `eventually` (finally F).
+    #[schemars(extend("enum" = ["always", "eventually"]))]
+    pub(crate) temporal: Option<String>,
+    /// Temporal window start (default `"0s"`).
+    pub(crate) from: Option<String>,
+    /// Temporal window end (e.g. `"1.5s"` or `"36f"`).
+    pub(crate) to: String,
+    /// Primary clip id (defaults to `stl.clip`).
+    pub(crate) a: Option<String>,
+    /// Secondary clip id (required for `minClearance`, `maxDistance`, `inFrontOf`).
+    pub(crate) b: Option<String>,
+    /// World-space `[x, y, z]` target position (for `reachPoint`).
+    pub(crate) target: Option<[f64; 3]>,
+    /// World-space plane normal `[nx, ny, nz]` (for `abovePlane`, default `[0, -1, 0]`).
+    pub(crate) normal: Option<[f64; 3]>,
+    /// Signed threshold (`minDist`, `maxDist`, `radius`, `minMargin`, `offset`, `maxSpeed`, or `minSpeed`).
+    pub(crate) value: f64,
+    /// Negate the atomic predicate before applying the temporal operator.
+    #[serde(default)]
+    pub(crate) negate: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = fields_unsaid)]
+pub(crate) struct StlDirectInput {
+    /// Dynamic 3D physics clip id whose initial velocity is synthesized.
+    pub(crate) clip: String,
+    /// Declarative spatiotemporal constraints combined by conjunction.
+    pub(crate) constraints: Vec<StlConstraintInput>,
+    /// Optional initial velocity guess `[vx, vy, vz]` (defaults to the clip's current velocity).
+    #[serde(rename = "initialVelocity")]
+    pub(crate) initial_velocity: Option<[f64; 3]>,
+    /// Target exact robustness margin (default `0.02`).
+    #[serde(rename = "targetMargin")]
+    pub(crate) target_margin: Option<f64>,
+    /// Optional velocity axes to hold fixed via `GaugeConnection` horizontal projection (`"x"`, `"y"`, `"z"`).
+    #[serde(default, rename = "lockAxes")]
+    pub(crate) lock_axes: Vec<String>,
+    /// Optional bullet-time freeze window `[freezeStart, freezeDuration]` under which STL is evaluated.
+    #[serde(rename = "freezeWindow")]
+    pub(crate) freeze_window: Option<[String; 2]>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

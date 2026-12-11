@@ -1065,6 +1065,10 @@ impl Drawing {
             Pass::Depth | Pass::Relative => three_d::mesh::Shade::Near,
             Pass::Normals => three_d::mesh::Shade::Facing,
             Pass::Clay => three_d::mesh::Shade::Clay,
+            Pass::Cue => {
+                let [r, g, b, _] = self.id_color(&clip.id);
+                three_d::mesh::Shade::Cue([r, g, b])
+            }
             Pass::Motion => {
                 next = (
                     three_d::Scene::ahead(sequence, at, self.step, size),

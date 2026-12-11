@@ -2015,6 +2015,7 @@ impl Drawing {
             | Pass::Normals
             | Pass::Clay
             | Pass::Motion => true,
+            Pass::Cue => false,
         }
     }
 
@@ -2201,6 +2202,7 @@ impl Drawing {
                 &[],
                 depths,
             )?,
+            Pass::Cue => return None,
             Pass::Motion => {
                 let step = self.step;
                 let owned_next: Option<three_d::Scene>;
@@ -3171,6 +3173,16 @@ impl Drawing {
                 frame.shade_flat(picture, color)
             }
             Pass::Clay => frame.shade_flat(picture, three_d::clay_backdrop_color()),
+            Pass::Cue if plan.three_d => {
+                let [r, g, b, _] = self.id_color(&plan.clip.id);
+                let scene = three_d::Scene::at(sequence, at, size);
+                let color = scene.cue_for_gpu(plan, pic_size, placement, [r, g, b]);
+                frame.shade_flat(picture, color)
+            }
+            Pass::Cue => {
+                let [r, g, b, _] = self.id_color(&plan.clip.id);
+                frame.shade_flat(picture, [r, g, b])
+            }
             Pass::Motion => {
                 let Some(moving) = sequence.moving(plan, at, scale) else {
                     return frame.shade_flat(picture, three_d::motion_color((0.0, 0.0), 1.0));

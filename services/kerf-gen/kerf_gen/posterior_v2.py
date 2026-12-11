@@ -170,7 +170,12 @@ class ReferenceModel:
         return outputs, rms, said
 
 
-MODELS = {ReferenceModel.NAME: ReferenceModel}
+from .interim_posterior import InterimPosteriorModel
+
+MODELS = {
+    ReferenceModel.NAME: ReferenceModel,
+    InterimPosteriorModel.NAME: InterimPosteriorModel,
+}
 
 
 def capabilities(models):

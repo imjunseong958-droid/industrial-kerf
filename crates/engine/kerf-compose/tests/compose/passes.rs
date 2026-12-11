@@ -224,6 +224,29 @@ fn a_normals_pass_says_which_way_each_pixel_faces() {
         upper_left[0] > lower_right[0] + 10,
         "studio key light from upper-left must shade upper-left brighter than lower-right: ul={upper_left:?} lr={lower_right:?}"
     );
+    // Cue pass combines deterministic clip identity color (ignoring clip albedo) with 3D studio
+    // facing modulation and rim highlights.
+    assert_eq!(Pass::parse("cue"), Some(Pass::Cue));
+    assert_eq!(Pass::Cue.name(), "cue");
+    let red_cue = self::frame(&ball("#ff1010"), Pass::Cue);
+    let blue_cue = self::frame(&ball("#1020ff"), Pass::Cue);
+    assert_eq!(
+        red_cue.rgba, blue_cue.rgba,
+        "cue pass must depend on clip identity, not material albedo"
+    );
+    let cue_ul = pixel(&red_cue, 146, 78);
+    let cue_lr = pixel(&red_cue, 174, 102);
+    let lum = |p: [u8; 3]| p[0] as u32 + p[1] as u32 + p[2] as u32;
+    assert!(
+        lum(cue_ul) > lum(cue_lr) + 15,
+        "cue pass must modulate identity color by 3D facing: ul={cue_ul:?} lr={cue_lr:?}"
+    );
+    assert!(
+        cue_ul[0].abs_diff(cue_ul[1]) > 15
+            || cue_ul[1].abs_diff(cue_ul[2]) > 15
+            || cue_ul[0].abs_diff(cue_ul[2]) > 15,
+        "cue pass must preserve non-neutral clip identity hue: {cue_ul:?}"
+    );
 }
 
 #[test]
