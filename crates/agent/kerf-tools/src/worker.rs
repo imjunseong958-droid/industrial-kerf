@@ -57,7 +57,8 @@ const IO_CHUNK_BYTES: usize = 8192;
 
 /// Supported worker methods advertised in `ping`.
 const CAPABILITIES: &[&str] = &[
-    "ping", "tx", "observe", "solve", "preset", "look", "check", "frame", "kerfd", "shutdown",
+    "ping", "tx", "observe", "solve", "preset", "look", "check", "frame", "picture", "index",
+    "kerfd", "shutdown",
 ];
 
 /// Configuration for a persistent NDJSON worker server.
@@ -802,6 +803,8 @@ fn handle_method(
         "frame" => handle_frame(router, params),
         "solve" => handle_solve(router, params),
         "preset" => handle_preset(router, params),
+        "picture" => handle_picture(router, params),
+        "index" => handle_index(router, params),
         other => Err(McpError::new(
             McpCode::UnknownTool,
             format!(
@@ -818,6 +821,7 @@ fn handle_ping(router: &KerfMcpRouter) -> Value {
     let (qc_hits, qc_misses) = kerf_qc::qc_cache_stats();
     let (ws_hits, ws_misses) = kerf_compose::CompiledWorldsheet::cache_stats();
     let (pf_hits, pf_misses) = crate::harness::preview_frame_cache_stats();
+    let (sf_hits, sf_misses) = crate::harness::source_frame_cache_stats();
     json!({
         "pong": true,
         "pid": std::process::id(),
@@ -829,6 +833,7 @@ fn handle_ping(router: &KerfMcpRouter) -> Value {
             "qc": {"hits": qc_hits, "misses": qc_misses},
             "worldsheet": {"hits": ws_hits, "misses": ws_misses},
             "previewFrame": {"hits": pf_hits, "misses": pf_misses},
+            "sourceFrame": {"hits": sf_hits, "misses": sf_misses},
         },
     })
 }
@@ -1911,6 +1916,122 @@ fn handle_preset(
     }
 }
 
+/// Run a `PictureSpec` (`mask`, `resize`, or `crop`) in-process without spawning `kerf picture`.
+fn handle_picture(router: &KerfMcpRouter, params: Map<String, Value>) -> Result<Value, McpError> {
+    let spec_val = params.get("spec").ok_or_else(|| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            "`picture` requires `spec` object",
+        )
+    })?;
+    let base_dir_str = params
+        .get("baseDir")
+        .or_else(|| params.get("base_dir"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`picture` requires non-empty `baseDir`",
+            )
+        })?;
+    let base_dir = PathBuf::from(base_dir_str);
+    if !base_dir.is_dir() {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            format!("`picture` `baseDir` is not a directory: {base_dir_str}"),
+        ));
+    }
+    // Enforce that any output inside the project folder stays in `.kerf/cache/` or an allowed
+    // project output path (never overwriting `project.kerf` or source media).
+    if let (Ok(real_base), Ok(real_proj)) = (
+        kerf_paths::canonicalize(&base_dir),
+        kerf_paths::canonicalize(router.directory()),
+    ) && real_base.starts_with(&real_proj)
+        && let Some(out_rel) = spec_val.get("out").and_then(Value::as_str)
+    {
+        let resolved_out = real_base.join(out_rel);
+        if let Ok(rel_to_proj) = resolved_out.strip_prefix(&real_proj) {
+            let rel_str = rel_to_proj.to_string_lossy().replace('\\', "/");
+            crate::harness::safe_project_output(router.directory(), "picture.out", &rel_str)?;
+        }
+    }
+    let parsed: kerf_engine::analysis::picture::PictureSpec =
+        serde_json::from_value(spec_val.clone()).map_err(|error| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("parsing PictureSpec JSON: {error}"),
+            )
+        })?;
+    let report = kerf_engine::analysis::picture::run_picture_spec(&parsed, &base_dir)
+        .map_err(crate::engine_error)?;
+    serde_json::to_value(&report)
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))
+}
+
+/// Read a media file's index (beats, onsets, cuts, pauses, tempo, optional white flashes)
+/// in-process without spawning `kerf index`.
+fn handle_index(router: &KerfMcpRouter, params: Map<String, Value>) -> Result<Value, McpError> {
+    const MOST_FRAMES_A_SECOND: f64 = 1000.0;
+    let raw_path = params
+        .get("path")
+        .or_else(|| params.get("media"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| McpError::new(McpCode::InvalidArguments, "`index` requires `path`"))?;
+    let path = {
+        let candidate = Path::new(raw_path);
+        if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            router.directory().join(candidate)
+        }
+    };
+    if !path.is_file() {
+        return Err(McpError::new(
+            McpCode::UnknownFile,
+            format!("{} is no file", path.display()),
+        ));
+    }
+    let flash_luma = params
+        .get("flashLuma")
+        .or_else(|| params.get("flash_luma"))
+        .and_then(Value::as_f64);
+    if flash_luma.is_some_and(|luma| !(0.0..=255.0).contains(&luma)) {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            "`flashLuma` must be between 0 and 255",
+        ));
+    }
+    let cache = kerf_engine::media::derivatives::DerivativeCache::new(router.directory());
+    let probe = kerf_engine::info(&path.to_string_lossy()).map_err(crate::engine_error)?;
+    let index =
+        kerf_engine::media_index(&path, &cache, &router.cancel).map_err(crate::engine_error)?;
+    let mut said = serde_json::to_value(&index)
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    for list in ["beats", "kicks", "snares"] {
+        if said.get(list).is_none() {
+            said[list] = json!([]);
+        }
+    }
+    let canonical = kerf_paths::canonicalize(&path).unwrap_or(path.clone());
+    said["media"] = json!(canonical);
+    said["duration"] = json!(probe.duration);
+    let rate = probe
+        .fps
+        .filter(|rate| probe.width.is_some() && *rate > 0.0 && *rate <= MOST_FRAMES_A_SECOND);
+    said["rate"] = json!(rate);
+    if let Some(luma) = flash_luma {
+        said["flashes"] = match rate {
+            Some(rate) => {
+                json!(kerf_engine::bright_frames(&path, rate, luma).map_err(crate::engine_error)?)
+            }
+            None => json!([]),
+        };
+    }
+    Ok(said)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2097,5 +2218,60 @@ mod tests {
             sock_path.display()
         );
         assert_eq!(router.worker_endpoint(), None);
+    }
+
+    #[test]
+    fn picture_worker_method_runs_in_process_and_ping_reports_source_frame_stats() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let router = test_router(tmp.path());
+        let scratch = tempfile::tempdir().expect("scratch");
+        // 16x16 dark border with bright 6x6 center foreground.
+        let (w, h) = (16usize, 16usize);
+        let mut rgb = vec![10u8; w * h * 3];
+        for y in 5..11 {
+            for x in 5..11 {
+                let idx = (y * w + x) * 3;
+                rgb[idx] = 240;
+                rgb[idx + 1] = 240;
+                rgb[idx + 2] = 240;
+            }
+        }
+        fs::write(scratch.path().join("rgb.u8"), &rgb).expect("write rgb");
+
+        let responses = round_trip(
+            &router,
+            &[
+                json!({"id": 1, "method": "ping"}),
+                json!({
+                    "id": 2,
+                    "method": "picture",
+                    "params": {
+                        "baseDir": scratch.path().to_string_lossy(),
+                        "spec": {
+                            "op": "mask",
+                            "rgb_path": "rgb.u8",
+                            "width": w,
+                            "height": h,
+                            "border_frac": 0.1,
+                            "threshold": 30.0,
+                            "out": "mask.u8"
+                        }
+                    }
+                }),
+            ],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(responses[0]["ok"], true, "{responses:?}");
+        assert!(responses[0]["result"]["cacheStats"]["sourceFrame"]["hits"].is_u64());
+        let caps = responses[0]["result"]["capabilities"].as_array().unwrap();
+        assert!(caps.iter().any(|c| c == "picture"));
+        assert!(caps.iter().any(|c| c == "index"));
+
+        assert_eq!(responses[1]["ok"], true, "{responses:?}");
+        let mask = fs::read(scratch.path().join("mask.u8")).expect("read mask");
+        assert_eq!(mask.len(), w * h);
+        // Corner pixel is background (0), center pixel is foreground (>0).
+        assert_eq!(mask[0], 0);
+        assert!(mask[8 * w + 8] > 0);
     }
 }

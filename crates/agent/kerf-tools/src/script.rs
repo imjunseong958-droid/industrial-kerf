@@ -20,7 +20,7 @@
 //!
 //! How Python and the SDK are found is here too, and `kerf run` uses the same.
 
-use super::harness::{input, input_schema};
+use super::harness::{inline_image_bytes, input, input_schema};
 use super::{KerfMcpRouter, McpCode, McpError, ToolAnnotations};
 use kerf_engine::error::EngineError;
 use kerf_engine::process::sidecar::output_cancellable;
@@ -29,7 +29,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -41,6 +41,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// The folder of a project its scripts are kept in.
 const SCRIPTS: &str = "scripts";
+
+/// Environment variable pointing to the JSONL manifest populated by `kpy.show_image(...)`.
+const SHOW_IMAGES_ENV: &str = "KERF_SHOW_IMAGES_FILE";
 
 /// Sensitive environment variables stripped before running agent-authored Python scripts so
 /// printing `os.environ` never leaks provider/cloud/git credentials into tool transcripts.
@@ -158,12 +161,22 @@ const MAX_WROTE: usize = 50;
 const MAX_SEEN: usize = 20_000;
 const MAX_DEPTH: usize = 6;
 /// Folders a script's work is not looked for in.
-const UNSEEN: &[&str] = &[".git", "target", "node_modules", "__pycache__"];
+const UNSEEN: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+];
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RunInput {
-    /// Python source to save as `scripts/<name>.py` and run. `import kpy` (`Scene3D`, `Material`, `Project`, `World`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`) is available (`observe(op="catalog", help="python")`).
+    /// Python source to save as `scripts/<name>.py` and run. `import kpy` (`Scene3D`, `Material`, `Project`, `World`, `Kernel`, `Transition`, `kpy.solve`, `kpy.posterior`, `kpy.show_image`) is available (`observe(op="catalog", help="python")`).
     script: Option<String>,
     /// Instead of `script`: a `.py` file already in the project (relative path) to run.
     file: Option<String>,
@@ -180,7 +193,7 @@ struct RunInput {
 
 pub(super) fn metadata() -> (&'static str, Value, ToolAnnotations) {
     (
-        "Run a sandboxed Python authoring script with the `kpy` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), authored 4D scenes (`World`), math-computed filters/transitions (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), and atomic CAS proposals (`Project.submit()` / `World.submit()`). Returns exit status, stdout/stderr, `wrote`, `sandbox`, and automatically collected `proposals` + `casAttachments`. Runs in `auto` mode; otherwise nothing is written and the user is asked (`asked`). See `observe` `catalog` `help: \"python\"`.",
+        "Run a sandboxed Python authoring script with the `kpy` SDK in the project folder: procedural 3D `.glb` scenes (`Scene3D`), authored 4D scenes (`World`), math-computed filters/transitions (`Kernel`/`Transition`), Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), inline visual inspection (`kpy.show_image`), and atomic CAS proposals (`Project.submit()` / `World.submit()`). Returns exit status, stdout/stderr, `wrote`, `sandbox`, optional inline `images`, and automatically collected `proposals` + `casAttachments`. Runs in `auto` mode; otherwise nothing is written and the user is asked (`asked`). See `observe` `catalog` `help: \"python\"`.",
         input_schema::<RunInput>(),
         ToolAnnotations {
             read_only_hint: Some(false),
@@ -701,6 +714,7 @@ while True:
     target = req["target"]
     args = req["args"]
     tmpdir = req.get("tmpdir")
+    show_images = req.get("show_images")
     cpu = int(req["cpu"])
     fsize = int(req["fsize"])
     nofile = int(req["nofile"])
@@ -730,6 +744,10 @@ while True:
                 os.environ["TMPDIR"] = tmpdir
                 os.environ["TEMP"] = tmpdir
                 os.environ["TMP"] = tmpdir
+            if show_images:
+                os.environ["KERF_SHOW_IMAGES_FILE"] = show_images
+            else:
+                os.environ.pop("KERF_SHOW_IMAGES_FILE", None)
             devnull = os.open(os.devnull, os.O_RDONLY)
             out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             err_fd = os.open(err_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -923,6 +941,7 @@ impl PythonZygote {
         shown: &str,
         args: &[String],
         tmpdir: &Path,
+        show_images_manifest: Option<&Path>,
         timeout: Duration,
         stop: Option<&CancellationToken>,
     ) -> Option<ZygoteRun> {
@@ -936,6 +955,7 @@ impl PythonZygote {
             "target": shown,
             "args": args,
             "tmpdir": tmpdir.to_string_lossy(),
+            "show_images": show_images_manifest.map(|p| p.to_string_lossy().into_owned()),
             "cpu": timeout.as_secs(),
             "fsize": SANDBOX_MAX_FILE_BYTES,
             "nofile": SANDBOX_MAX_NOFILE,
@@ -1042,6 +1062,11 @@ fn execute(
     };
     let isolated_tmp_active = isolated_tmp.as_ref().is_some_and(|t| t.path().is_some());
 
+    let show_images_manifest = isolated_tmp
+        .as_ref()
+        .and_then(IsolatedTmp::path)
+        .map(|tmp_path| tmp_path.join(".kerf-show-images.jsonl"));
+
     // Fast path (Unix, sandboxed): fork from the router's pre-warmed PythonZygote so `kpy`
     // is inherited via CoW without re-parsing ~12k LOC per call while keeping full process
     // and RLIMIT isolation. Falls back seamlessly if busy, disabled, or non-standard Python.
@@ -1074,9 +1099,20 @@ fn execute(
             *guard = PythonZygote::spawn(key, directory, &program, &envs);
         }
         if let Some(zygote) = guard.as_mut() {
-            match zygote.run_script(shown, args, tmp_path, timeout, stop) {
+            match zygote.run_script(
+                shown,
+                args,
+                tmp_path,
+                show_images_manifest.as_deref(),
+                timeout,
+                stop,
+            ) {
                 Some(run) => {
                     drop(guard);
+                    let shown_images = show_images_manifest
+                        .as_deref()
+                        .map(|manifest| collect_shown_images(&project, Some(tmp_path), manifest))
+                        .unwrap_or_default();
                     drop(isolated_tmp);
                     let wrote = wrote(directory, &before, started);
                     let mut answer = json!({
@@ -1089,6 +1125,9 @@ fn execute(
                             "maxFileBytes": SANDBOX_MAX_FILE_BYTES,
                         },
                     });
+                    if !shown_images.is_empty() {
+                        answer["images"] = json!(shown_images);
+                    }
                     match run {
                         ZygoteRun::Ran {
                             exit_code,
@@ -1171,6 +1210,11 @@ fn execute(
         command.env("TEMP", tmp_path);
         command.env("TMP", tmp_path);
     }
+    if let Some(manifest) = &show_images_manifest {
+        command.env(SHOW_IMAGES_ENV, manifest);
+    } else {
+        command.env_remove(SHOW_IMAGES_ENV);
+    }
     // It ends when it is done, when its time is up, or when it is stopped: whichever is first.
     // Condvar wakes the watchdog immediately on process exit (eliminating up to 50 ms idle wait).
     let ending = CancellationToken::new();
@@ -1208,6 +1252,16 @@ fn execute(
         done_pair.1.notify_all();
     }
     let _ = watch.join();
+    let shown_images = show_images_manifest
+        .as_deref()
+        .map(|manifest| {
+            collect_shown_images(
+                &project,
+                isolated_tmp.as_ref().and_then(IsolatedTmp::path),
+                manifest,
+            )
+        })
+        .unwrap_or_default();
     drop(isolated_tmp);
     let output = match output {
         Ok(output) => Some(output),
@@ -1224,6 +1278,9 @@ fn execute(
     };
     let wrote = wrote(directory, &before, started);
     let mut answer = json!({"script": shown, "wrote": wrote});
+    if !shown_images.is_empty() {
+        answer["images"] = json!(shown_images);
+    }
     if sandboxed {
         answer["sandbox"] = json!({
             "isolatedTmp": isolated_tmp_active,
@@ -1257,6 +1314,86 @@ fn execute(
         }
     }
     Ok(answer)
+}
+
+/// Collect images recorded via `kpy.show_image(...)` into `manifest`, restricting paths to the
+/// project directory or this run's isolated scratch directory and enforcing multimodal byte/count
+/// budgets.
+fn collect_shown_images(
+    project: &Path,
+    isolated_tmp: Option<&Path>,
+    manifest: &Path,
+) -> Vec<Value> {
+    let Ok(raw) = fs::read_to_string(manifest) else {
+        return Vec::new();
+    };
+    let proj_root = kerf_paths::canonicalize(project).ok();
+    let tmp_root = isolated_tmp.and_then(|p| kerf_paths::canonicalize(p).ok());
+    let mut images = Vec::new();
+    let mut total_bytes = 0usize;
+    for line in raw.lines() {
+        if images.len() >= kerf_providers::MAX_TOOL_RESULT_IMAGES {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(raw_path) = entry.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(real) = kerf_paths::canonicalize(Path::new(raw_path)) else {
+            continue;
+        };
+        let in_project = proj_root
+            .as_ref()
+            .is_some_and(|root| real.starts_with(root));
+        let in_tmp = tmp_root.as_ref().is_some_and(|root| real.starts_with(root));
+        if !in_project && !in_tmp {
+            continue;
+        }
+        let media_type = match real.extension().and_then(|ext| ext.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") => {
+                "image/jpeg"
+            }
+            Some(ext) if ext.eq_ignore_ascii_case("png") => "image/png",
+            _ => continue,
+        };
+        let Ok(meta) = fs::metadata(&real) else {
+            continue;
+        };
+        let len = meta.len() as usize;
+        if len == 0
+            || len > kerf_providers::MAX_TOOL_RESULT_IMAGE_BYTES
+            || total_bytes.saturating_add(len) > kerf_providers::MAX_TOOL_RESULT_TOTAL_IMAGE_BYTES
+        {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&real) else {
+            continue;
+        };
+        let display_path = if in_tmp {
+            real.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw_path.to_owned())
+        } else {
+            shown(project, &real)
+        };
+        let mut item = json!({ "path": display_path });
+        if let Some(label) = entry.get("label").and_then(Value::as_str)
+            && !label.is_empty()
+        {
+            item["label"] = json!(label);
+        }
+        if inline_image_bytes(&mut item, &bytes, media_type).is_ok() {
+            total_bytes += bytes.len();
+            images.push(item);
+        }
+    }
+    images
 }
 
 /// FNV-1a of `bytes`, folded to 32 bits: a short name for a script given none, the same for
@@ -1315,10 +1452,10 @@ fn tail(bytes: &[u8]) -> String {
     format!("… (earlier output left out)\n{}", &text[start..])
 }
 
-type Seen = BTreeMap<PathBuf, (u64, Option<SystemTime>)>;
+type Seen = HashMap<PathBuf, (u64, Option<SystemTime>)>;
 
 /// The project's files, each with its size and when it was last written.
-fn seen(directory: &Path) -> Seen {
+fn seen_with_capacity(directory: &Path, capacity: usize) -> Seen {
     fn walk(folder: &Path, depth: usize, found: &mut Seen) {
         let Ok(entries) = fs::read_dir(folder) else {
             return;
@@ -1330,7 +1467,6 @@ fn seen(directory: &Path) -> Seen {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
-            let path = entry.path();
             // Kerf's own state (`.kerf/`, kerfd's journal) is not the script's work.
             let skipped = entry
                 .file_name()
@@ -1339,6 +1475,7 @@ fn seen(directory: &Path) -> Seen {
             if skipped {
                 continue;
             }
+            let path = entry.path();
             if kind.is_dir() {
                 if depth < MAX_DEPTH {
                     walk(&path, depth + 1, found);
@@ -1348,9 +1485,13 @@ fn seen(directory: &Path) -> Seen {
             }
         }
     }
-    let mut found = Seen::new();
+    let mut found = Seen::with_capacity(capacity);
     walk(directory, 0, &mut found);
     found
+}
+
+fn seen(directory: &Path) -> Seen {
+    seen_with_capacity(directory, 64)
 }
 
 /// The files that are new or changed since `before`, taken at `started`, as results name
@@ -1361,13 +1502,15 @@ fn wrote(directory: &Path, before: &Seen, started: SystemTime) -> Vec<String> {
     let since = started
         .checked_sub(Duration::from_secs(2))
         .unwrap_or(started);
-    seen(directory)
+    let mut changed: Vec<String> = seen_with_capacity(directory, before.len())
         .into_iter()
         .filter(|(path, now)| before.get(path) != Some(now))
         .filter(|(_, (_, modified))| !partial || modified.is_some_and(|at| at >= since))
         .map(|(path, _)| shown(directory, &path))
-        .take(MAX_WROTE)
-        .collect()
+        .collect();
+    changed.sort();
+    changed.truncate(MAX_WROTE);
+    changed
 }
 
 /// The checkout this crate was built in (`crates/agent/kerf-tools`, three below it), whose
@@ -1661,5 +1804,55 @@ mod tests {
             .map(|entry| entry.expect("an entry").path())
             .collect();
         assert_eq!(beside, vec![carried]);
+    }
+
+    #[test]
+    fn collect_shown_images_confines_paths_and_inlines_images() {
+        let project = tempfile::tempdir().expect("project");
+        let outside = tempfile::tempdir().expect("outside");
+        let tmp = IsolatedTmp::new(project.path());
+        let tmp_dir = tmp.path().expect("isolated tmp");
+
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+            .encode(&[255u8, 0, 0], 1, 1, image::ExtendedColorType::Rgb8)
+            .expect("encode jpeg");
+
+        let proj_img = project.path().join("diag.jpg");
+        let tmp_img = tmp_dir.join("plot.jpg");
+        let outside_img = outside.path().join("secret.jpg");
+        fs::write(&proj_img, &jpeg).expect("write proj img");
+        fs::write(&tmp_img, &jpeg).expect("write tmp img");
+        fs::write(&outside_img, &jpeg).expect("write outside img");
+
+        let manifest = tmp_dir.join(".kerf-show-images.jsonl");
+        fs::write(
+            &manifest,
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"path": proj_img, "label": "in-project"}),
+                json!({"path": tmp_img, "label": "in-tmp"}),
+                json!({"path": outside_img, "label": "must-reject"}),
+            ),
+        )
+        .expect("write manifest");
+
+        let collected = collect_shown_images(project.path(), Some(tmp_dir), &manifest);
+        assert_eq!(
+            collected.len(),
+            2,
+            "outside image must be rejected: {collected:?}"
+        );
+        assert_eq!(collected[0]["label"], "in-project");
+        assert_eq!(collected[0]["path"], "diag.jpg");
+        assert_eq!(collected[0]["mediaType"], "image/jpeg");
+        assert_eq!(collected[1]["label"], "in-tmp");
+        assert_eq!(collected[1]["path"], "plot.jpg");
+
+        let mut payload = json!({"images": collected});
+        let extracted = kerf_providers::take_inline_images(&mut payload, "imageIndex");
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[0].media_type, "image/jpeg");
+        assert_eq!(extracted[1].media_type, "image/jpeg");
     }
 }

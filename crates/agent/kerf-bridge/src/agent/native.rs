@@ -70,6 +70,15 @@ pub(super) fn native_agent(
     // The editor's own lease covers it too, but an agent session holds
     // kerfd for as long as it lives wherever it runs.
     let router = KerfMcpRouter::new(directory, Some(binary))?.held();
+    // Keep a local worker IPC endpoint open so sandboxed `python` tool runs reuse this process's
+    // warm Phase 3 caches (`SharedFootage`, `CompiledWorldsheet`, `QcCache`, frame LRUs) across turns.
+    let worker = match router.start_worker_server() {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            log::warn!("native agent: worker IPC endpoint unavailable: {error}");
+            None
+        }
+    };
     crate::tools::begin_on_drawers(&router, shared);
     // What it makes on its own, where its person lets it, shows as their own making does.
     router.watch_makings(media::agent_makings(shared.clone(), tx.clone()));
@@ -150,7 +159,6 @@ pub(super) fn native_agent(
             hosted,
         },
     );
-    let worker = router.start_worker_server().ok();
     let session = AgentSession::new(AgentSessionOptions {
         provider,
         api_mode,

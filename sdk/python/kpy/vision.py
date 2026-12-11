@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import tempfile
 import warnings
 from pathlib import Path
@@ -28,7 +29,11 @@ try:
 except ImportError:  # pragma: no cover
     Image = None  # type: ignore[assignment]
 
+from ._worker import WorkerUnavailable, get_worker
 from .project import _find_kerf_bin, _kerf_ran
+
+SHOW_IMAGES_ENV = "KERF_SHOW_IMAGES_FILE"
+_SHOW_IMAGE_SEQ = 0
 
 
 def _require_vision_deps() -> None:
@@ -47,6 +52,49 @@ def _load_rgb(frame: str | Path | object) -> Any:
     if arr.ndim == 2:
         arr = np.stack([arr, arr, arr], axis=-1)
     return arr[..., :3].astype(np.uint8)
+
+
+def show_image(image: str | Path | object, *, label: str | None = None) -> str:
+    """Attach an image (file path, `PIL.Image`, or `numpy.ndarray`) directly to the `python`
+    tool's multimodal result so the agent can visually inspect it without an extra `observe` turn.
+
+    Returns the image path recorded for attachment. Outside a `python` tool run (when
+    `KERF_SHOW_IMAGES_FILE` is unset), saves in-memory images to a temporary PNG and returns
+    its path as a no-op.
+    """
+    global _SHOW_IMAGE_SEQ
+    manifest = os.environ.get(SHOW_IMAGES_ENV, "").strip()
+    if isinstance(image, (str, Path)):
+        path = Path(image)
+        if not path.is_absolute():
+            path = (Path.cwd() / path).resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"image not found: {path}")
+        resolved = str(path)
+    else:
+        _require_vision_deps()
+        if isinstance(image, Image.Image):
+            pil = image.convert("RGB")
+        else:
+            arr = np.asarray(image)
+            if arr.ndim == 2:
+                if arr.dtype == np.bool_:
+                    arr = arr.astype(np.uint8) * 255
+                pil = Image.fromarray(arr.astype(np.uint8), mode="L").convert("RGB")
+            else:
+                pil = Image.fromarray(arr[..., :3].astype(np.uint8), mode="RGB")
+        _SHOW_IMAGE_SEQ += 1
+        out_dir = Path(manifest).parent if manifest else Path(tempfile.gettempdir())
+        out_path = out_dir / f"kpy-show-{os.getpid()}-{_SHOW_IMAGE_SEQ}.jpg"
+        pil.save(out_path, format="JPEG", quality=85)
+        resolved = str(out_path)
+    if manifest:
+        entry: dict[str, Any] = {"path": resolved}
+        if label:
+            entry["label"] = str(label)
+        with open(manifest, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    return resolved
 
 
 def _asked_of_the_engine(
@@ -73,9 +121,17 @@ def _asked_of_the_engine(
             spec[key] = {"path": name, "width": plane.shape[1], "height": plane.shape[0]}
         for key, (name, _dtype) in outs.items():
             spec[key] = name
-        spec_p = tmp / "picture.json"
-        spec_p.write_text(json.dumps(spec), encoding="utf-8")
-        said = json.loads(_kerf_ran(_find_kerf_bin(), ["picture", str(spec_p)]).stdout)
+        said: dict[str, Any] | None = None
+        worker = get_worker(None, locate_kerf=_find_kerf_bin, match_dir=False)
+        if worker is not None:
+            try:
+                said = worker.call("picture", {"spec": spec, "baseDir": str(tmp)})
+            except WorkerUnavailable:
+                said = None
+        if said is None:
+            spec_p = tmp / "picture.json"
+            spec_p.write_text(json.dumps(spec), encoding="utf-8")
+            said = json.loads(_kerf_ran(_find_kerf_bin(), ["picture", str(spec_p)]).stdout)
         return said, {key: np.fromfile(tmp / name, dtype=dtype) for key, (name, dtype) in outs.items()}
 
 
@@ -164,8 +220,16 @@ def analyze_video_beats_and_cuts(
             DeprecationWarning,
             stacklevel=2,
         )
-    ran = _kerf_ran(_find_kerf_bin(), ["index", str(vp), f"--flash-luma={float(flash_luma)!r}"])
-    said = json.loads(ran.stdout)
+    said: dict[str, Any] | None = None
+    worker = get_worker(None, locate_kerf=_find_kerf_bin, match_dir=False)
+    if worker is not None:
+        try:
+            said = worker.call("index", {"path": str(vp), "flashLuma": float(flash_luma)})
+        except WorkerUnavailable:
+            said = None
+    if said is None:
+        ran = _kerf_ran(_find_kerf_bin(), ["index", str(vp), f"--flash-luma={float(flash_luma)!r}"])
+        said = json.loads(ran.stdout)
     duration = float(said.get("duration") or 0.0)
     fps = float(said.get("rate") or 0.0)
     tempo = said.get("tempo") or {}

@@ -900,10 +900,17 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    // The agent holds kerfd for the whole session, and shares a warm local worker socket
-    // with any sandboxed Python scripts it runs.
+    // The agent holds kerfd for the whole session.
     let router = router.held();
-    let _worker_server = router.start_worker_server().ok();
+    // Keep a local worker IPC endpoint open so sandboxed `python` tool runs reuse this process's
+    // warm Phase 3 caches across turns instead of spawning a fresh worker per script.
+    let _worker = match router.start_worker_server() {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            eprintln!("kerf agent: worker IPC endpoint unavailable: {error}");
+            None
+        }
+    };
     let mut tools = router.agent_tools();
     inbound::add_agent_tools(&mut tools, &directory, args.mcp_tools, |line| {
         eprintln!("{line}")

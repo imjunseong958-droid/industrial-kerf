@@ -177,6 +177,24 @@ fn shared_footage() -> &'static SharedFootage {
     })
 }
 
+/// Decode frame `index` of video `path` (at `rate`, scaled to at most `max_width` wide with even
+/// height) into packed RGB8 bytes via the process-wide shared libav [`DecoderPool`] (zero
+/// external `ffmpeg` subprocesses).
+pub fn decode_video_frame_rgb8(
+    path: &str,
+    rate: Rate,
+    index: i64,
+    max_width: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if crate::packets::names_packets(path) {
+        return Err(format!("{path}: packet footage uses compositor decode"));
+    }
+    let stamp = file_stamp(path);
+    shared_footage()
+        .pool
+        .decode_rgb8(path, rate, stamp, index, max_width)
+}
+
 /// Open decoders, shared by reads on several threads.
 pub struct DecoderPool {
     decoders: Mutex<Decoders>,
@@ -286,20 +304,30 @@ impl DecoderPool {
         stamp: FileStamp,
         index: i64,
     ) -> Result<(u64, Decoder), String> {
-        let ahead = i64::from(clip.rate.num()) * READ_AHEAD_SECONDS / i64::from(clip.rate.den());
+        self.checkout_path(&clip.path, clip.rate, stamp, index)
+    }
+
+    fn checkout_path(
+        &self,
+        path: &str,
+        rate: Rate,
+        stamp: FileStamp,
+        index: i64,
+    ) -> Result<(u64, Decoder), String> {
+        let ahead = i64::from(rate.num()) * READ_AHEAD_SECONDS / i64::from(rate.den());
         let reads_on = |at: i64| at <= index && index - at <= ahead.max(1);
         let mut decoders = lock(&self.decoders);
         // Drop any stale idle decoders for this path if the underlying file changed on disk.
         decoders
             .idle
-            .retain(|decoder| decoder.path != clip.path || decoder.stamp == stamp);
+            .retain(|decoder| decoder.path != path || decoder.stamp == stamp);
         loop {
             let free = decoders
                 .idle
                 .iter()
                 .enumerate()
                 .filter(|(_, decoder)| {
-                    decoder.path == clip.path && decoder.stamp == stamp && decoder.rate == clip.rate
+                    decoder.path == path && decoder.stamp == stamp && decoder.rate == rate
                 })
                 .filter_map(|(at, decoder)| {
                     decoder
@@ -311,16 +339,16 @@ impl DecoderPool {
                 .map(|(at, _)| at);
             if let Some(at) = free {
                 let decoder = decoders.idle.remove(at);
-                return Ok((decoders.lend(&clip.path, stamp, clip.rate, index), decoder));
+                return Ok((decoders.lend(path, stamp, rate, index), decoder));
             }
             // One being read to around it has it or soon will, whichever finishes first.
             let coming = decoders
                 .busy
                 .iter()
-                .any(|(_, path, busy_stamp, busy_rate, to)| {
-                    *path == clip.path
+                .any(|(_, busy_path, busy_stamp, busy_rate, to)| {
+                    busy_path == path
                         && *busy_stamp == stamp
-                        && *busy_rate == clip.rate
+                        && *busy_rate == rate
                         && (reads_on(*to) || (index..=index + KEPT_BEHIND as i64).contains(to))
                 });
             if !coming {
@@ -331,19 +359,69 @@ impl DecoderPool {
                 .wait(decoders)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
-        let loan = decoders.lend(&clip.path, stamp, clip.rate, index);
+        let loan = decoders.lend(path, stamp, rate, index);
         if let Some(at) = decoders.idle.iter().rposition(|decoder| {
-            decoder.path == clip.path && decoder.stamp == stamp && decoder.rate == clip.rate
+            decoder.path == path && decoder.stamp == stamp && decoder.rate == rate
         }) {
             return Ok((loan, decoders.idle.remove(at)));
         }
         drop(decoders);
-        Decoder::open(&clip.path, stamp, clip.rate)
+        Decoder::open(path, stamp, rate)
             .map(|decoder| (loan, decoder))
             .inspect_err(|_| {
                 lock(&self.decoders).busy.retain(|(lent, ..)| *lent != loan);
                 self.returned.notify_all();
             })
+    }
+
+    /// Decode frame `index` of `path` at `rate`, scaled down to at most `max_width` wide
+    /// (preserving aspect ratio with even height), returning packed `(width, height, rgb8)`.
+    fn decode_rgb8(
+        &self,
+        path: &str,
+        rate: Rate,
+        stamp: FileStamp,
+        index: i64,
+        max_width: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let (loan, mut decoder) = self.checkout_path(path, rate, stamp, index)?;
+        let read = (|| {
+            let shown = decoder.shown(index)?.clone();
+            let (src_w, src_h) = (shown.width(), shown.height());
+            if src_w == 0 || src_h == 0 {
+                return Err(format!("{path}: decoded frame has empty dimensions"));
+            }
+            let target_w = if max_width > 0 && src_w > max_width {
+                max_width
+            } else {
+                src_w
+            }
+            .max(2);
+            let target_h = if target_w == src_w && src_h.is_multiple_of(2) {
+                src_h.max(2)
+            } else {
+                let scaled = ((u64::from(src_h) * u64::from(target_w) + u64::from(src_w) / 2)
+                    / u64::from(src_w)) as u32;
+                ((scaled + 1) & !1).max(2)
+            };
+            let rgba = decoder.picture(index, (target_w, target_h), false)?;
+            let w = rgba.width() as usize;
+            let h = rgba.height() as usize;
+            let stride = rgba.stride(0);
+            let data = rgba.data(0);
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            for y in 0..h {
+                let row = &data[y * stride..y * stride + w * 4];
+                for px in row.as_chunks::<4>().0 {
+                    rgb.push(px[0]);
+                    rgb.push(px[1]);
+                    rgb.push(px[2]);
+                }
+            }
+            Ok((rgba.width(), rgba.height(), rgb))
+        })();
+        self.give_back(loan, decoder);
+        read
     }
 
     fn give_back(&self, loan: u64, decoder: Decoder) {

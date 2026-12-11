@@ -1,7 +1,7 @@
 //! What an edit's preview shows: the span of the sequence it changed, and contact sheets of
 //! the frames that show what it changed there, before and after.
 
-use super::inline_image;
+use super::{inline_image, inline_image_bytes};
 use crate::{KerfMcpRouter, McpError};
 use kerf_lang::Clock;
 use kerf_model::{Catalog, Clip, Content, Project, Sequence, Time};
@@ -45,7 +45,7 @@ impl KerfMcpRouter {
             // Frames this small are as the proxies show them, where they show as much.
             let shown = self.with_proxies(project, sequence.id.as_str(), &times, PREVIEW_WIDTH);
             let capture = self.capture_frames(
-                &shown,
+                shown.as_ref(),
                 sequence.id.as_str(),
                 &times,
                 PREVIEW_WIDTH,
@@ -55,7 +55,10 @@ impl KerfMcpRouter {
                 "frames": times.iter().map(|time| clock.print_position(*time)).collect::<Vec<_>>(),
                 "path": capture.sheet,
             });
-            inline_image(&mut sheet)?;
+            match capture.sheet_bytes.as_deref() {
+                Some(bytes) => inline_image_bytes(&mut sheet, bytes, "image/jpeg")?,
+                None => inline_image(&mut sheet)?,
+            }
             result[side] = sheet;
         }
         Ok(result)

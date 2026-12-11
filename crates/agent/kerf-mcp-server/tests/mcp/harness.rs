@@ -13471,3 +13471,40 @@ fn phase3_merkle_proxy_tx_stage_is_fast_and_produces_valid_preview_sheets() {
         "expected fast 1080p warm tx(stage) in debug build, took {warm_ms}ms (cold={cold_ms}ms)"
     );
 }
+
+#[test]
+fn produce_job_wait_waits_for_render_completion() {
+    let dir = TempDir::new().unwrap();
+    let doc = concat!(
+        "kerf 1\n",
+        "project name=\"WaitRender\"\n",
+        "sequence s1 name=\"Main\" rate=24 size=160x90 audio=48000 start=00:00:00:00\n",
+        "  track V1 video\n",
+        "    clip bg gen=solid@1 at=0f dur=12f\n",
+        "      set color=#335577\n",
+    );
+    std::fs::write(dir.path().join("project.kerf"), doc).unwrap();
+    let kerfd = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../target/debug/kerfd");
+    let router = router_on(dir.path(), Some(&kerfd)).held();
+    let started = ok(
+        &router,
+        "produce",
+        json!({"op": "render", "quality": "draft"}),
+    );
+    let job_id = started["job"].as_str().expect("job id");
+    let done = ok(
+        &router,
+        "produce",
+        json!({"op": "job", "job": job_id, "wait": true}),
+    );
+    assert_eq!(
+        done["status"], "completed",
+        "expected completed render: {done}"
+    );
+    let output = done["output"].as_str().expect("output path");
+    assert!(
+        Path::new(output).is_file(),
+        "rendered output should exist: {output}"
+    );
+    router.finish_renders(false);
+}

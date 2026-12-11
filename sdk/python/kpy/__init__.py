@@ -62,6 +62,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "analyze_video_beats_and_cuts": (".vision", "analyze_video_beats_and_cuts"),
     "extract_foreground_mask": (".vision", "extract_foreground_mask"),
     "extract_instance_crop": (".vision", "extract_instance_crop"),
+    "show_image": (".vision", "show_image"),
     # world
     "SE3": (".world", "SE3"),
     "CameraKey": (".world", "CameraKey"),
@@ -114,6 +115,7 @@ __all__ = [
     "read_glb",
     "read_project",
     "render_vdtm_view",
+    "show_image",
     "solve",
     "tex_checker",
     "tex_concrete",
