@@ -4,7 +4,6 @@
 //! adapters translate at the boundary, so tool execution and proposal
 //! handling stay independent from a vendor SDK.
 
-use base64::Engine;
 use kerf_skills::{compose_system_prompt, Skill};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1020,17 +1019,21 @@ fn normalize_tool_result(mut value: Value) -> Result<Value, String> {
                 index + 1
             ));
         }
-        let compact = encoded.split_whitespace().collect::<String>();
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(&compact)
-            .map_err(|_| format!("tool result image {} is not valid base64", index + 1))?;
-        if decoded.is_empty() || decoded.len() > MAX_TOOL_RESULT_IMAGE_BYTES {
+        let compact: std::borrow::Cow<'_, str> = if encoded.bytes().any(|b| b.is_ascii_whitespace())
+        {
+            std::borrow::Cow::Owned(encoded.split_whitespace().collect())
+        } else {
+            std::borrow::Cow::Borrowed(encoded)
+        };
+        let decoded_len = validated_base64_decoded_len(&compact)
+            .ok_or_else(|| format!("tool result image {} is not valid base64", index + 1))?;
+        if decoded_len == 0 || decoded_len > MAX_TOOL_RESULT_IMAGE_BYTES {
             return Err(format!(
                 "tool result image {} exceeds its byte limit",
                 index + 1
             ));
         }
-        total += decoded.len();
+        total += decoded_len;
         if total > MAX_TOOL_RESULT_TOTAL_IMAGE_BYTES {
             return Err("tool result images exceed their total byte limit".into());
         }
@@ -1058,6 +1061,46 @@ fn normalize_tool_result(mut value: Value) -> Result<Value, String> {
         );
     }
     Ok(Value::Array(blocks))
+}
+
+/// Validate canonical padded standard base64 (RFC 4648) and return its exact decoded byte length
+/// without allocating a decoded buffer.
+fn validated_base64_decoded_len(encoded: &str) -> Option<usize> {
+    let bytes = encoded.as_bytes();
+    if bytes.is_empty() {
+        return Some(0);
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let data = &bytes[..bytes.len() - pad];
+    for &b in data {
+        val(b)?;
+    }
+    if pad == 1 && (val(*data.last()?)? & 0x03) != 0 {
+        return None;
+    }
+    if pad == 2 && (val(*data.last()?)? & 0x0f) != 0 {
+        return None;
+    }
+    Some((bytes.len() / 4) * 3 - pad)
 }
 
 /// An image a tool's answer carried inline, taken out of it.
@@ -1847,5 +1890,41 @@ mod tests {
             .filter_map(|m| m["role"].as_str())
             .collect();
         assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
+    }
+
+    #[test]
+    fn validated_base64_decoded_len_matches_standard_decoder() {
+        use base64::Engine;
+        let samples: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"ab",
+            b"abc",
+            b"abcd",
+            b"\x00\xff\x7f\x80\x01\x02\x03\x04\x05",
+        ];
+        for bytes in samples {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            assert_eq!(validated_base64_decoded_len(&encoded), Some(bytes.len()));
+        }
+        for invalid in [
+            "A",    // bad length
+            "AB",   // missing padding
+            "ABC",  // missing padding
+            "AB==", // non-canonical trailing bits (0x01 != 0 in low 4 bits)
+            "ABB=", // non-canonical trailing bits (0x01 != 0 in low 2 bits)
+            "A=AA", // padding in middle
+            "====", // all padding
+            "AB$D", // invalid alphabet
+            "AB-D", // URL-safe alphabet rejected by STANDARD
+        ] {
+            assert_eq!(
+                validated_base64_decoded_len(invalid).is_some(),
+                base64::engine::general_purpose::STANDARD
+                    .decode(invalid)
+                    .is_ok(),
+                "mismatch on {invalid:?}"
+            );
+        }
     }
 }

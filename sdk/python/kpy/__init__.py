@@ -46,6 +46,7 @@ from .vision import (
     analyze_video_beats_and_cuts,
     extract_foreground_mask,
     extract_instance_crop,
+    show_image,
 )
 from .world import (
     SE3,
@@ -99,6 +100,7 @@ __all__ = [
     "read_glb",
     "read_project",
     "render_vdtm_view",
+    "show_image",
     "solve",
     "tex_checker",
     "tex_concrete",

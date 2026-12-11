@@ -30,7 +30,7 @@ mod tools;
 mod track;
 mod tx;
 
-pub(crate) use footage::preview_frame_cache_stats;
+pub(crate) use footage::{preview_frame_cache_stats, source_frame_cache_stats};
 pub use project::{models_listed, render_models_listed, ListedModel};
 pub(crate) use surface::disclosed;
 pub use tools::system_prompt;
@@ -463,6 +463,24 @@ fn resolve_project_source_path(dir: &Path, input: &str) -> PathBuf {
     }
 }
 
+/// Inline already-encoded image `bytes` of `media_type` into `object` as `imageBase64`,
+/// avoiding a redundant disk read when the caller just encoded the image in memory.
+pub(super) fn inline_image_bytes(
+    object: &mut Value,
+    bytes: &[u8],
+    media_type: &str,
+) -> Result<(), McpError> {
+    if bytes.len() > MAX_INLINE_ARTIFACT_BYTES {
+        return Err(McpError::new(
+            McpCode::ResultTooLarge,
+            format!("inline artifact exceeds {MAX_INLINE_ARTIFACT_BYTES} bytes"),
+        ));
+    }
+    object["imageBase64"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+    object["mediaType"] = json!(media_type);
+    Ok(())
+}
+
 /// Inline the image at `object.path` as `imageBase64`, with its `mediaType`.
 fn inline_image(object: &mut Value) -> Result<(), McpError> {
     let path = object
@@ -488,9 +506,7 @@ fn inline_image(object: &mut Value) -> Result<(), McpError> {
         ));
     }
     let data = fs::read(path).map_err(io_error)?;
-    object["imageBase64"] = json!(base64::engine::general_purpose::STANDARD.encode(data));
-    object["mediaType"] = json!(media_type);
-    Ok(())
+    inline_image_bytes(object, &data, media_type)
 }
 
 fn io_error(error: io::Error) -> McpError {
