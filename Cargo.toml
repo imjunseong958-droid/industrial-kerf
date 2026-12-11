@@ -123,6 +123,9 @@ toml = "1"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 ureq = "3"
+# Matches gpui_renderer_wgpu 0.3.0 so the editor and workspace compile one copy
+# of wgpu/naga instead of both 30 and 31.
+wgpu = { version = "31", default-features = false }
 windows-sys = "0.61"
 # `--screenshot` reads the window back from the X server (a GPUI window on X11 gives
 # no raw handle of its own), with the x11rb gpui already brings.
@@ -212,4 +215,8 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.kerf-compose]
+opt-level = 2
+
+# 48 kHz sample-by-sample mixing and stretching loops dominate audio and sound E2E tests.
+[profile.dev.package.kerf-audio]
 opt-level = 2

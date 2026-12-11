@@ -52,11 +52,13 @@ fi
 rm -rf "$out"
 mkdir -p "$out"
 
-# Optimized, as the editor draws frames in kerf-bridge, which it links.
-cargo build --release -p kerf-editor --bin kerf-editor
-cargo build --release -p kerfd --bin kerfd
-cargo build --release -p kerf-cli --bin kerf
-cargo build --release -p kerf-mcp --bin kerf-mcp
+# Optimized, as the editor draws frames in kerf-bridge, which it links. Build all four
+# binaries in one Cargo invocation so shared engine/media crates compile once.
+cargo build --release \
+    -p kerf-editor --bin kerf-editor \
+    -p kerfd --bin kerfd \
+    -p kerf-cli --bin kerf \
+    -p kerf-mcp --bin kerf-mcp
 scripts/bundle-kerf-macos.sh target/release/kerf-editor "$app"
 mkdir -p "$frameworks"
 

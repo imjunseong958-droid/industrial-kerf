@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Build the editor and its tools for Windows and pack them into a folder that runs
     on its own, as a zip: unpack it anywhere and run kerf-editor.exe. The same folder
@@ -140,10 +140,11 @@ try {
         # GPUI passes over a GPUI_FXC_PATH that is not there.
         if (-not $env:GPUI_FXC_PATH -or -not (Test-Path $env:GPUI_FXC_PATH)) { $env:GPUI_FXC_PATH = Find-Fxc }
         Write-Host "GPUI's shaders are compiled with $env:GPUI_FXC_PATH"
-        Invoke-Tool cargo build --release -p kerf-editor --bin kerf-editor
-        Invoke-Tool cargo build --release -p kerf-cli --bin kerf
-        Invoke-Tool cargo build --release -p kerfd --bin kerfd
-        Invoke-Tool cargo build --release -p kerf-mcp --bin kerf-mcp
+        Invoke-Tool cargo build --release `
+            -p kerf-editor --bin kerf-editor `
+            -p kerf-cli --bin kerf `
+            -p kerfd --bin kerfd `
+            -p kerf-mcp --bin kerf-mcp
     }
 
     $stage = Join-Path $OutDir $name
