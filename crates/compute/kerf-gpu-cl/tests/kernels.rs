@@ -82,6 +82,7 @@ fn a_kernel_runs_on_opencl_as_its_arithmetic_says() {
             format,
             usage,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
     };
     use wgpu::TextureUsages as Usage;
@@ -708,6 +709,7 @@ fn pinned_upload_ring_wraparound_strided_textures_and_pooled_readback_preserve_b
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: Tex::COPY_DST | Tex::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         queue.write_texture(
             tex.as_image_copy(),
@@ -755,7 +757,7 @@ fn pinned_upload_ring_wraparound_strided_textures_and_pooled_readback_preserve_b
         });
         device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(sub),
+                submission_index: sub,
                 timeout: None,
             })
             .expect("poll");
