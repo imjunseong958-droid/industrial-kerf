@@ -3,7 +3,8 @@
 
 use super::tools::LookInput;
 use super::{
-    inline_image, program, program_position, resolve_project_source_path, MAX_SHEET_FRAMES,
+    inline_image, inline_image_bytes, program, program_position, resolve_project_source_path,
+    MAX_SHEET_FRAMES,
 };
 use crate::{engine_error, KerfMcpRouter, McpCode, McpError};
 use kerf_engine::media::derivatives::{DerivativeCache, SourceIdentity};
@@ -14,9 +15,9 @@ use kerf_model::{
     Time,
 };
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -289,6 +290,10 @@ impl KerfMcpRouter {
 
     /// A contact sheet of `media`: `input.sheet` frames spread over its
     /// range, from its proxy when one is made and wide enough.
+    ///
+    /// Decodes frames in-process via the process-wide libav decoder pool with per-frame LRU
+    /// caching and composites timestamp badges in-process (zero `ffmpeg` subprocesses), falling
+    /// back to `cached_exact_frames` only if in-process decoding cannot open the file.
     pub(super) fn source_sheet(
         &self,
         media: &Media,
@@ -304,38 +309,70 @@ impl KerfMcpRouter {
         let clock = Clock::of_media(media);
         let (from, to) = self.media_range(media, &clock, input)?;
         let count = input.sheet.unwrap_or(MAX_SHEET_FRAMES);
-        let times: Vec<f64> = (0..count)
+        let times: Vec<Time> = (0..count)
             .map(|index| {
                 let time =
                     Time::from_seconds(from + (to - from) * (index as f64 + 0.5) / count as f64)
                         .unwrap_or(Time::ZERO);
-                media.rate.round(time).seconds()
+                media.rate.round(time)
             })
             .collect();
-        let grabbed = kerf_engine::cached_exact_frames(
-            &self.viewable(media, width).to_string_lossy(),
-            &DerivativeCache::new(&self.dir),
-            &times,
-            width,
-        )
-        .map_err(engine_error)?;
+        let labels: Vec<String> = times
+            .iter()
+            .map(|time| print_seconds(&clock, time.seconds()))
+            .collect();
+        let viewable = self.viewable(media, width);
+        let cols = SHEET_COLUMNS.min(count);
+        let cache = DerivativeCache::new(&self.dir);
+        let sheet_options = json!({
+            "times": times.iter().map(|t| t.flicks()).collect::<Vec<_>>(),
+            "width": width,
+            "columns": cols,
+            "v": 2,
+        });
+        if let Ok(entry) = cache.source_entry(&viewable, "source-sheet", &sheet_options) {
+            let sheet = entry.path("sheet-timed.jpg");
+            if entry.is_complete(&["sheet-timed.jpg"]) {
+                let mut result = json!({
+                    "media": media.id.to_string(),
+                    "frames": labels,
+                    "path": sheet,
+                });
+                inline_image(&mut result)?;
+                return Ok(result);
+            }
+            if let Ok(ordered) = self.decode_source_frames_rgb(&viewable, media, &times, width) {
+                let composited = build_labelled_sheet(&ordered, cols, &labels);
+                let jpeg = encode_rgb_jpeg(&composited)?;
+                write_bytes_to_path(&sheet, &jpeg)?;
+                entry
+                    .mark_complete(&["sheet-timed.jpg"])
+                    .map_err(engine_error)?;
+                let mut result = json!({
+                    "media": media.id.to_string(),
+                    "frames": labels,
+                    "path": sheet,
+                });
+                inline_image_bytes(&mut result, &jpeg, "image/jpeg")?;
+                return Ok(result);
+            }
+        }
+        // Fallback for containers/formats libav cannot seek directly.
+        let secs: Vec<f64> = times.iter().map(|t| t.seconds()).collect();
+        let grabbed =
+            kerf_engine::cached_exact_frames(&viewable.to_string_lossy(), &cache, &secs, width)
+                .map_err(engine_error)?;
         let paths: Vec<String> = grabbed
             .frames
             .iter()
             .map(|frame| frame.path.clone())
             .collect();
-        let labels: Vec<String> = times
-            .iter()
-            .map(|time| print_seconds(&clock, *time))
-            .collect();
-        // Each frame with its time on it. The frames are kept by what they are of; the sheet
-        // beside them by what it says on them.
         let sheet = Path::new(&paths[0]).with_file_name("sheet-timed.jpg");
         if !sheet.is_file() {
             kerf_engine::create_labelled_contact_sheet(
                 &paths,
                 &sheet,
-                SHEET_COLUMNS.min(count),
+                cols,
                 &labels,
                 &sheet_font(),
             )
@@ -393,8 +430,13 @@ impl KerfMcpRouter {
         let catalog = self.catalog();
         let mut resolved = project.clone();
         kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
+        let shown = if pass == kerf_compose::Pass::Picture {
+            self.with_proxies(&resolved, sequence.id.as_str(), &times, width)
+        } else {
+            Cow::Borrowed(&resolved)
+        };
         let capture = self.capture_frames_pass(
-            &resolved,
+            shown.as_ref(),
             sequence.id.as_str(),
             &times,
             width,
@@ -410,7 +452,10 @@ impl KerfMcpRouter {
         if pass != kerf_compose::Pass::Picture {
             result["pass"] = json!(pass.name());
         }
-        inline_image(&mut result)?;
+        match capture.sheet_bytes.as_deref() {
+            Some(bytes) => inline_image_bytes(&mut result, bytes, "image/jpeg")?,
+            None => inline_image(&mut result)?,
+        }
         Ok(result)
     }
 
@@ -432,13 +477,13 @@ impl KerfMcpRouter {
     /// neither in depth nor in a sequence nested in this one. A frame of the original is mostly
     /// the keyframe before it decoded on to it, which for 4K HEVC can be seconds; a proxy's
     /// keyframes are close.
-    pub(super) fn with_proxies(
+    pub(super) fn with_proxies<'a>(
         &self,
-        project: &Project,
+        project: &'a Project,
         sequence: &str,
         times: &[Time],
         width: u32,
-    ) -> Project {
+    ) -> Cow<'a, Project> {
         let cache = DerivativeCache::new(&self.dir);
         let mut proxies: HashMap<&str, (PathBuf, &Media)> = project
             .media
@@ -449,9 +494,11 @@ impl KerfMcpRouter {
                 Some((media.id.as_str(), (proxy, media)))
             })
             .collect();
-        let mut proxied = project.clone();
-        let Some(drawn) = project.sequence(sequence).filter(|_| !proxies.is_empty()) else {
-            return proxied;
+        if proxies.is_empty() {
+            return Cow::Borrowed(project);
+        }
+        let Some(drawn) = project.sequence(sequence) else {
+            return Cow::Borrowed(project);
         };
         let catalog = self.catalog();
         let Ok(compositor) = kerf_compose::Compositor::new(
@@ -463,7 +510,7 @@ impl KerfMcpRouter {
                 ..kerf_compose::ComposeOptions::default()
             },
         ) else {
-            return proxied;
+            return Cow::Borrowed(project);
         };
         // The frame as it is taken: the canvas, brought down to `width` when wider.
         let canvas = compositor.size();
@@ -523,12 +570,16 @@ impl KerfMcpRouter {
             }
         }
         proxies.retain(|id, _| !original.contains(*id));
+        if proxies.is_empty() {
+            return Cow::Borrowed(project);
+        }
+        let mut proxied = project.clone();
         for media in &mut proxied.media {
             if let Some((proxy, _)) = proxies.get(media.id.as_str()) {
                 media.path = proxy.to_string_lossy().into_owned();
             }
         }
-        proxied
+        Cow::Owned(proxied)
     }
 
     fn transcript(
@@ -735,16 +786,79 @@ impl KerfMcpRouter {
                         format!("`{text}` is outside media `{}`", media.id),
                     ));
                 }
-                Ok(time.seconds())
+                Ok(time)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let grabbed = kerf_engine::cached_exact_frames(
-            &self.viewable(media, width).to_string_lossy(),
-            &DerivativeCache::new(&self.dir),
-            &times,
-            width,
-        )
-        .map_err(engine_error)?;
+        let viewable = self.viewable(media, width);
+        let cache = DerivativeCache::new(&self.dir);
+        let max_frame = media
+            .rate
+            .frames_floor(media.duration)
+            .saturating_sub(1)
+            .max(0);
+        let frame_indices: Vec<i64> = times
+            .iter()
+            .map(|time| media.rate.frames_floor(*time).clamp(0, max_frame))
+            .collect();
+
+        // Check per-frame disk cache first so overlapping queries (e.g. [1s,2s,3s] -> [2s,3s,4s])
+        // reuse every previously cached frame individually.
+        let disk_entries: Option<Vec<_>> = frame_indices
+            .iter()
+            .map(|&frame_idx| {
+                cache
+                    .source_entry(
+                        &viewable,
+                        "source-frame",
+                        &json!({"frame": frame_idx, "width": width}),
+                    )
+                    .ok()
+            })
+            .collect();
+
+        if let Some(entries) = disk_entries {
+            let mut missing_positions = Vec::new();
+            let mut missing_times = Vec::new();
+            for (pos, entry) in entries.iter().enumerate() {
+                if !entry.is_complete(&["frame.jpg"]) {
+                    missing_positions.push(pos);
+                    missing_times.push(times[pos]);
+                }
+            }
+            let decoded_missing = if missing_times.is_empty() {
+                Ok(Vec::new())
+            } else {
+                self.decode_source_frames_rgb(&viewable, media, &missing_times, width)
+            };
+            if let Ok(decoded_missing) = decoded_missing {
+                let mut freshly_encoded: HashMap<usize, Vec<u8>> =
+                    HashMap::with_capacity(missing_positions.len());
+                for (pos, rgb) in missing_positions.into_iter().zip(decoded_missing) {
+                    let jpeg = encode_rgb_jpeg(&rgb)?;
+                    let entry = &entries[pos];
+                    write_bytes_to_path(&entry.path("frame.jpg"), &jpeg)?;
+                    entry.mark_complete(&["frame.jpg"]).map_err(engine_error)?;
+                    freshly_encoded.insert(pos, jpeg);
+                }
+                let mut frames = Vec::with_capacity(at.len());
+                for (pos, (text, entry)) in at.iter().zip(entries.iter()).enumerate() {
+                    let path = entry.path("frame.jpg");
+                    let mut value = json!({"at": text, "path": path});
+                    match freshly_encoded.get(&pos) {
+                        Some(bytes) => inline_image_bytes(&mut value, bytes, "image/jpeg")?,
+                        None => inline_image(&mut value)?,
+                    }
+                    frames.push(value);
+                }
+                return Ok(json!({"media": media.id.to_string(), "frames": frames}));
+            }
+        }
+
+        // Fallback for containers/formats libav cannot seek directly.
+        let secs: Vec<f64> = times.iter().map(|t| t.seconds()).collect();
+        let grabbed =
+            kerf_engine::cached_exact_frames(&viewable.to_string_lossy(), &cache, &secs, width)
+                .map_err(engine_error)?;
         let mut frames = Vec::new();
         for (text, frame) in at.iter().zip(grabbed.frames) {
             let mut value = json!({"at": text, "path": frame.path});
@@ -752,6 +866,81 @@ impl KerfMcpRouter {
             frames.push(value);
         }
         Ok(json!({"media": media.id.to_string(), "frames": frames}))
+    }
+
+    /// Decode `times` of `viewable` (`media`) at most `width` wide into packed RGB8 buffers
+    /// using the process-wide shared libav decoder pool and per-frame byte-bounded LRU cache
+    /// (zero external `ffmpeg` subprocesses).
+    fn decode_source_frames_rgb(
+        &self,
+        viewable: &Path,
+        media: &Media,
+        times: &[Time],
+        width: u32,
+    ) -> Result<Vec<Arc<PreviewRgb>>, String> {
+        let path_str = viewable.to_string_lossy().into_owned();
+        let (file_len, file_mtime) = source_file_stamp(viewable)?;
+        let max_frame = media
+            .rate
+            .frames_floor(media.duration)
+            .saturating_sub(1)
+            .max(0);
+        let requested_indices: Vec<i64> = times
+            .iter()
+            .map(|time| media.rate.frames_floor(*time).clamp(0, max_frame))
+            .collect();
+
+        let mut unique = requested_indices.clone();
+        unique.sort_unstable();
+        unique.dedup();
+
+        let mut frames_by_index: HashMap<i64, Arc<PreviewRgb>> =
+            HashMap::with_capacity(unique.len());
+        let mut missing: Vec<i64> = Vec::new();
+        for &frame_index in &unique {
+            let key = SourceFrameKey {
+                path: path_str.clone(),
+                file_len,
+                file_mtime,
+                frame_index,
+                width,
+            };
+            if let Some(hit) = source_frame_get(&key) {
+                frames_by_index.insert(frame_index, hit);
+            } else {
+                missing.push(frame_index);
+            }
+        }
+
+        // `missing` is sorted ascending, so `DecoderPool` keeps one warm decoder and reads forward.
+        for frame_index in missing {
+            let (w, h, rgb) =
+                still::decode_video_frame_rgb8(&path_str, media.rate, frame_index, width)?;
+            let frame = Arc::new(PreviewRgb {
+                width: w,
+                height: h,
+                rgb,
+            });
+            let key = SourceFrameKey {
+                path: path_str.clone(),
+                file_len,
+                file_mtime,
+                frame_index,
+                width,
+            };
+            source_frame_put(key, Arc::clone(&frame));
+            frames_by_index.insert(frame_index, frame);
+        }
+
+        requested_indices
+            .into_iter()
+            .map(|frame_index| {
+                frames_by_index
+                    .get(&frame_index)
+                    .cloned()
+                    .ok_or_else(|| "missing decoded source frame".to_owned())
+            })
+            .collect()
     }
 
     pub(super) fn program_frames(
@@ -785,12 +974,30 @@ impl KerfMcpRouter {
         let catalog = self.catalog();
         let mut resolved = project.clone();
         kerf_runtime::resolve_media_paths_with_catalog(&mut resolved, &catalog, &self.dir);
-        let capture =
-            self.capture_frames_pass(&resolved, sequence.id.as_str(), &times, width, None, pass)?;
-        let mut frames = Vec::new();
-        for (text, path) in at.iter().zip(capture.frames) {
+        let shown = if pass == kerf_compose::Pass::Picture {
+            self.with_proxies(&resolved, sequence.id.as_str(), &times, width)
+        } else {
+            Cow::Borrowed(&resolved)
+        };
+        let capture = self.capture_frames_pass(
+            shown.as_ref(),
+            sequence.id.as_str(),
+            &times,
+            width,
+            None,
+            pass,
+        )?;
+        let mut frames = Vec::with_capacity(at.len());
+        for (index, (text, path)) in at.iter().zip(capture.frames).enumerate() {
             let mut value = json!({"at": text, "path": path});
-            inline_image(&mut value)?;
+            match capture
+                .frame_bytes
+                .get(index)
+                .and_then(|bytes| bytes.as_deref())
+            {
+                Some(bytes) => inline_image_bytes(&mut value, bytes, "image/jpeg")?,
+                None => inline_image(&mut value)?,
+            }
             frames.push(value);
         }
         let mut result =
@@ -834,23 +1041,33 @@ impl KerfMcpRouter {
         columns: Option<usize>,
         pass: kerf_compose::Pass,
     ) -> Result<Capture, McpError> {
+        let sheet_only = columns.is_some();
         let mut options = json!({
             "times": times.iter().map(|time| time.flicks()).collect::<Vec<_>>(),
             "maxWidth": width,
             "columns": columns,
+            "sheetOnly": sheet_only,
         });
         if pass != kerf_compose::Pass::Picture {
             options["pass"] = json!(pass.name());
         }
         let entry = self.program_entry(project, sequence, "program-frames", &options)?;
         let sequence = program(project, Some(sequence))?;
-        let names: Vec<String> = (0..times.len())
-            .map(kerf_engine::media::probe::frame_file_name)
-            .collect();
-        let mut required: Vec<&str> = names.iter().map(String::as_str).collect();
-        if columns.is_some() {
-            required.push("sheet.jpg");
-        }
+        let names: Vec<String> = if sheet_only {
+            Vec::new()
+        } else {
+            (0..times.len())
+                .map(kerf_engine::media::probe::frame_file_name)
+                .collect()
+        };
+        let required: Vec<&str> = if sheet_only {
+            vec!["sheet.jpg"]
+        } else {
+            names.iter().map(String::as_str).collect()
+        };
+        let mut frame_bytes: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut sheet_bytes: Option<Vec<u8>> = None;
+
         if !entry.is_complete(&required) && !times.is_empty() {
             // 1. Key each preview frame by the sequence's Merkle-DAG root, catalog digest,
             //    external file stamps (media + meshes + LUTs), timestamp, preview width, and pass
@@ -943,14 +1160,13 @@ impl KerfMcpRouter {
                 }
             }
 
-            // 3. Encode each frame JPEG and optional labelled contact sheet 100% in-process
-            //    (zero external `ffmpeg` subprocesses).
+            // 3. Encode only what the caller asked for 100% in-process (zero external `ffmpeg`
+            //    subprocesses), retaining the in-memory JPEG bytes to avoid a disk read-back.
             let mut ordered: Vec<Arc<PreviewRgb>> = Vec::with_capacity(times.len());
-            for (index, &at) in times.iter().enumerate() {
+            for &at in times {
                 let rgb = frames_by_time.get(&at.flicks()).ok_or_else(|| {
                     McpError::new(McpCode::HandlerFailed, "missing rendered preview frame")
                 })?;
-                write_rgb_jpeg(&entry.path(&names[index]), rgb)?;
                 ordered.push(Arc::clone(rgb));
             }
             if let Some(columns) = columns {
@@ -960,7 +1176,16 @@ impl KerfMcpRouter {
                     .map(|time| clock.print_position(*time))
                     .collect();
                 let sheet = build_labelled_sheet(&ordered, columns.min(times.len()), &labels);
-                write_rgb_jpeg(&entry.path("sheet.jpg"), &sheet)?;
+                let jpeg = encode_rgb_jpeg(&sheet)?;
+                write_bytes_to_path(&entry.path("sheet.jpg"), &jpeg)?;
+                sheet_bytes = Some(jpeg);
+            } else {
+                frame_bytes.reserve(ordered.len());
+                for (index, rgb) in ordered.iter().enumerate() {
+                    let jpeg = encode_rgb_jpeg(rgb)?;
+                    write_bytes_to_path(&entry.path(&names[index]), &jpeg)?;
+                    frame_bytes.push(Some(jpeg));
+                }
             }
             entry.mark_complete(&required).map_err(engine_error)?;
         }
@@ -974,7 +1199,9 @@ impl KerfMcpRouter {
                 .iter()
                 .map(|name| entry.path(name).to_string_lossy().into_owned())
                 .collect(),
+            frame_bytes,
             sheet: columns.map(|_| entry.path("sheet.jpg").to_string_lossy().into_owned()),
+            sheet_bytes,
         })
     }
 }
@@ -982,7 +1209,9 @@ impl KerfMcpRouter {
 /// Frames of the program, and their contact sheet when one was asked for.
 pub(super) struct Capture {
     pub(super) frames: Vec<String>,
+    pub(super) frame_bytes: Vec<Option<Vec<u8>>>,
     pub(super) sheet: Option<String>,
+    pub(super) sheet_bytes: Option<Vec<u8>>,
 }
 
 /// Whether the picture of `media`, put down as `landing` says on a frame of `frame` pixels,
@@ -1050,11 +1279,63 @@ fn sheet_font() -> PathBuf {
     .clone()
 }
 
-/// Compact RGB8 preview frame kept in the process-wide Merkle-keyed preview frame LRU.
+/// Compact RGB8 preview frame kept in the process-wide byte-bounded frame LRUs.
 struct PreviewRgb {
     width: u32,
     height: u32,
     rgb: Vec<u8>,
+}
+
+impl PreviewRgb {
+    fn byte_len(&self) -> usize {
+        self.rgb.len()
+    }
+}
+
+/// Byte- and count-bounded LRU for [`PreviewRgb`] buffers.
+struct FrameLru<K> {
+    entries: VecDeque<(K, Arc<PreviewRgb>)>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<K: PartialEq> FrameLru<K> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(max_entries),
+            bytes: 0,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<Arc<PreviewRgb>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let hit = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(hit)
+    }
+
+    fn put(&mut self, key: K, frame: Arc<PreviewRgb>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key)
+            && let Some((_, old)) = self.entries.remove(pos)
+        {
+            self.bytes = self.bytes.saturating_sub(old.byte_len());
+        }
+        let incoming = frame.byte_len();
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.bytes.saturating_add(incoming) > self.max_bytes)
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.bytes = self.bytes.saturating_sub(evicted.byte_len());
+            }
+        }
+        self.bytes = self.bytes.saturating_add(incoming);
+        self.entries.push_back((key, frame));
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1068,12 +1349,16 @@ struct PreviewFrameKey {
 }
 
 const PREVIEW_FRAME_CACHE_CAP: usize = 128;
+const PREVIEW_FRAME_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 
-type PreviewCacheEntry = (PreviewFrameKey, Arc<PreviewRgb>);
-
-fn preview_frame_cache() -> &'static Mutex<VecDeque<PreviewCacheEntry>> {
-    static CACHE: OnceLock<Mutex<VecDeque<PreviewCacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(PREVIEW_FRAME_CACHE_CAP)))
+fn preview_frame_cache() -> &'static Mutex<FrameLru<PreviewFrameKey>> {
+    static CACHE: OnceLock<Mutex<FrameLru<PreviewFrameKey>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(FrameLru::new(
+            PREVIEW_FRAME_CACHE_CAP,
+            PREVIEW_FRAME_CACHE_MAX_BYTES,
+        ))
+    })
 }
 
 static PREVIEW_FRAME_CACHE_HITS: std::sync::atomic::AtomicU64 =
@@ -1093,28 +1378,90 @@ fn preview_frame_get(key: &PreviewFrameKey) -> Option<Arc<PreviewRgb>> {
     let mut guard = preview_frame_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(pos) = guard.iter().position(|(k, _)| k == key) else {
-        PREVIEW_FRAME_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return None;
-    };
-    let entry = guard.remove(pos)?;
-    let hit = Arc::clone(&entry.1);
-    guard.push_back(entry);
-    PREVIEW_FRAME_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Some(hit)
+    match guard.get(key) {
+        Some(hit) => {
+            PREVIEW_FRAME_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(hit)
+        }
+        None => {
+            PREVIEW_FRAME_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 fn preview_frame_put(key: PreviewFrameKey, frame: Arc<PreviewRgb>) {
     let mut guard = preview_frame_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
-        guard.remove(pos);
+    guard.put(key, frame);
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SourceFrameKey {
+    path: String,
+    file_len: u64,
+    file_mtime: u128,
+    frame_index: i64,
+    width: u32,
+}
+
+const SOURCE_FRAME_CACHE_CAP: usize = 128;
+const SOURCE_FRAME_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+fn source_frame_cache() -> &'static Mutex<FrameLru<SourceFrameKey>> {
+    static CACHE: OnceLock<Mutex<FrameLru<SourceFrameKey>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(FrameLru::new(
+            SOURCE_FRAME_CACHE_CAP,
+            SOURCE_FRAME_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
+static SOURCE_FRAME_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SOURCE_FRAME_CACHE_MISSES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Return cumulative `(hits, misses)` for the process-wide per-frame source media LRU.
+pub(crate) fn source_frame_cache_stats() -> (u64, u64) {
+    (
+        SOURCE_FRAME_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        SOURCE_FRAME_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn source_frame_get(key: &SourceFrameKey) -> Option<Arc<PreviewRgb>> {
+    let mut guard = source_frame_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match guard.get(key) {
+        Some(hit) => {
+            SOURCE_FRAME_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(hit)
+        }
+        None => {
+            SOURCE_FRAME_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            None
+        }
     }
-    if guard.len() >= PREVIEW_FRAME_CACHE_CAP {
-        guard.pop_front();
-    }
-    guard.push_back((key, frame));
+}
+
+fn source_frame_put(key: SourceFrameKey, frame: Arc<PreviewRgb>) {
+    let mut guard = source_frame_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.put(key, frame);
+}
+
+fn source_file_stamp(path: &Path) -> Result<(u64, u128), String> {
+    let meta = fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Ok((meta.len(), mtime))
 }
 
 fn rgba_frame_to_rgb(frame: &still::Frame) -> PreviewRgb {
@@ -1133,14 +1480,9 @@ fn rgba_frame_to_rgb(frame: &still::Frame) -> PreviewRgb {
     }
 }
 
-fn write_rgb_jpeg(path: &Path, frame: &PreviewRgb) -> Result<(), McpError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
-    }
-    let file = fs::File::create(path)
-        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(BufWriter::new(file), 82);
+fn encode_rgb_jpeg(frame: &PreviewRgb) -> Result<Vec<u8>, McpError> {
+    let mut buf = Vec::with_capacity((frame.rgb.len() / 8).max(4096));
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 82);
     encoder
         .encode(
             &frame.rgb,
@@ -1148,11 +1490,20 @@ fn write_rgb_jpeg(path: &Path, frame: &PreviewRgb) -> Result<(), McpError> {
             frame.height,
             image::ExtendedColorType::Rgb8,
         )
-        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    Ok(buf)
+}
+
+fn write_bytes_to_path(path: &Path, bytes: &[u8]) -> Result<(), McpError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    }
+    fs::write(path, bytes).map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))
 }
 
 /// Composite `frames` into a `columns × rows` contact sheet RGB8 buffer with crisp high-contrast
-/// bottom-left timestamp badges, entirely in-process (zero `ffmpeg` subprocesses).
+/// top-left timestamp badges, entirely in-process (zero `ffmpeg` subprocesses).
 fn build_labelled_sheet(
     frames: &[Arc<PreviewRgb>],
     columns: usize,
@@ -1196,8 +1547,8 @@ fn build_labelled_sheet(
     }
 }
 
-/// Draw a semi-transparent dark pill and crisp 5×7 bitmap timestamp in the bottom-left corner
-/// of a contact sheet tile.
+/// Draw a semi-transparent dark pill and crisp 5×7 bitmap timestamp in the top-left corner
+/// of a contact sheet tile (matching `create_labelled_contact_sheet`).
 fn draw_timestamp_badge(
     rgb: &mut [u8],
     (sheet_w, sheet_h): (u32, u32),
@@ -1214,9 +1565,10 @@ fn draw_timestamp_badge(
     let text_w = (label.len() as u32).saturating_mul(advance);
     let box_w = (text_w + pad_x * 2).min(tile_w);
     let box_h = (glyph_h + pad_y * 2).min(tile_h);
-    let margin = (4 * scale).min(tile_w.saturating_sub(box_w));
-    let bx = ox + margin;
-    let by = oy + tile_h.saturating_sub(box_h + margin.min(tile_h.saturating_sub(box_h)));
+    let margin_x = (4 * scale).min(tile_w.saturating_sub(box_w));
+    let margin_y = (4 * scale).min(tile_h.saturating_sub(box_h));
+    let bx = ox + margin_x;
+    let by = oy + margin_y;
 
     for y in by..(by + box_h).min(sheet_h) {
         for x in bx..(bx + box_w).min(sheet_w) {
@@ -1276,5 +1628,135 @@ fn bitmap_5x7(ch: char) -> [u8; 7] {
         'f' | 'F' => [0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08],
         's' | 'S' => [0x0E, 0x11, 0x10, 0x0E, 0x01, 0x11, 0x0E],
         _ => [0x00; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_frame(w: u32, h: u32, fill: u8) -> Arc<PreviewRgb> {
+        Arc::new(PreviewRgb {
+            width: w,
+            height: h,
+            rgb: vec![fill; (w as usize) * (h as usize) * 3],
+        })
+    }
+
+    #[test]
+    fn frame_lru_enforces_both_entry_and_byte_budgets() {
+        // Each 10x10 RGB frame is 300 bytes; max_bytes = 650 fits at most 2 frames despite cap = 10.
+        let mut lru = FrameLru::new(10, 650);
+        lru.put(1u32, synthetic_frame(10, 10, 1));
+        lru.put(2u32, synthetic_frame(10, 10, 2));
+        assert_eq!(lru.entries.len(), 2);
+        assert_eq!(lru.bytes, 600);
+        // Touch key 1 so key 2 becomes LRU.
+        assert!(lru.get(&1).is_some());
+        lru.put(3u32, synthetic_frame(10, 10, 3));
+        assert_eq!(lru.entries.len(), 2);
+        assert!(lru.bytes <= 650);
+        assert!(lru.get(&2).is_none(), "LRU entry 2 should be evicted");
+        assert!(lru.get(&1).is_some());
+        assert!(lru.get(&3).is_some());
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test setup generates synthetic footage with ffmpeg and waits on it"
+    )]
+    fn source_frames_reuse_per_frame_cache_and_sheets_skip_individual_frame_jpegs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let video_path = tmp.path().join("sample.mp4");
+        let ffmpeg = kerf_engine::process::ffmpeg::resolve_ffmpeg_bin();
+        let status = std::process::Command::new(ffmpeg)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=24:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "12",
+                "-y",
+            ])
+            .arg(&video_path)
+            .status()
+            .expect("run ffmpeg to make test video");
+        assert!(status.success(), "ffmpeg failed generating sample.mp4");
+
+        let doc = concat!(
+            "kerf 1\n",
+            "project name=\"FrameTest\"\n",
+            "media m1 path=\"sample.mp4\" rate=24 dur=00:00:02:00 video=640x360\n",
+            "sequence s1 name=\"Main\" rate=24 size=640x360 audio=48000 start=00:00:00:00\n",
+            "  track V1 video\n",
+            "    clip c1 media=m1 at=00:00:00:00 dur=00:00:02:00\n",
+        );
+        fs::write(tmp.path().join("project.kerf"), doc).expect("write project.kerf");
+        let router = KerfMcpRouter::new(tmp.path(), None).expect("router");
+        let project = kerf_lang::parse_document(doc, &router.catalog())
+            .expect("parse project")
+            .project;
+        let media = project.media("m1").expect("media m1");
+
+        // 1. Overlapping source_frames queries: second call reuses frames 8f and 16f per-frame.
+        let r1 = router
+            .source_frames(media, &["0f".into(), "8f".into(), "16f".into()], 320)
+            .expect("first source_frames");
+        let f1 = r1["frames"].as_array().unwrap();
+        assert_eq!(f1.len(), 3);
+        let p_8f = f1[1]["path"].as_str().unwrap().to_owned();
+        let p_16f = f1[2]["path"].as_str().unwrap().to_owned();
+        assert!(Path::new(&p_8f).is_file());
+
+        let r2 = router
+            .source_frames(media, &["8f".into(), "16f".into(), "24f".into()], 320)
+            .expect("overlapping source_frames");
+        let f2 = r2["frames"].as_array().unwrap();
+        assert_eq!(f2[0]["path"].as_str().unwrap(), p_8f);
+        assert_eq!(f2[1]["path"].as_str().unwrap(), p_16f);
+        assert!(f2[2]["imageBase64"].is_string());
+
+        // 2. source_sheet runs in-process and writes only sheet-timed.jpg (no frame-000.jpg).
+        let (hits_before, misses_before) = source_frame_cache_stats();
+        let sheet_input = LookInput {
+            sheet: Some(4),
+            ..LookInput::default()
+        };
+        let sheet = router
+            .source_sheet(media, &sheet_input, 320)
+            .expect("source_sheet");
+        let (hits_after, misses_after) = source_frame_cache_stats();
+        assert!(
+            hits_after + misses_after > hits_before + misses_before,
+            "source_sheet should use the in-process source frame decoder/cache"
+        );
+        let sheet_path = Path::new(sheet["path"].as_str().unwrap());
+        assert!(sheet_path.is_file());
+        assert!(sheet["imageBase64"].is_string());
+        assert!(
+            !sheet_path.with_file_name("frame-000.jpg").exists(),
+            "source_sheet should not write unused individual frame-000.jpg files"
+        );
+
+        // 3. program_sheet writes only sheet.jpg (skips unused frame-000.jpg .. frame-003.jpg).
+        let psheet = router
+            .program_sheet(&project, 1, &sheet_input, 320, kerf_compose::Pass::Picture)
+            .expect("program_sheet");
+        let psheet_path = Path::new(psheet["path"].as_str().unwrap());
+        assert!(psheet_path.is_file());
+        assert!(psheet["imageBase64"].is_string());
+        assert!(
+            !psheet_path.with_file_name("frame-000.jpg").exists(),
+            "program_sheet must not write unused individual frame-000.jpg files"
+        );
     }
 }

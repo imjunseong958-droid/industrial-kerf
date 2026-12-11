@@ -1,7 +1,7 @@
 //! Frames drawn by the compositor, written as images.
 
 use kerf_compose::ComposeOptions;
-pub use kerf_compose::{Compositor, Frame};
+pub use kerf_compose::{decode_video_frame_rgb8, Compositor, Frame};
 use kerf_media::error::{EngineError, Result};
 use kerf_media::process::ffmpeg::resolve_ffmpeg_bin;
 use kerf_model::{Catalog, Project, Time};

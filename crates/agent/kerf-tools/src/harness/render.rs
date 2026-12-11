@@ -673,6 +673,19 @@ impl KerfMcpRouter {
             }
             let job = if input.cancel {
                 self.runtime.cancel_render(job)?
+            } else if input.wait {
+                const MOST_WAIT: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+                const WAIT_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+                let started = std::time::Instant::now();
+                loop {
+                    let current = self.runtime.render_job(job)?;
+                    let active =
+                        matches!(current.status, RenderStatus::Queued | RenderStatus::Running);
+                    if !active || self.cancel.is_cancelled() || started.elapsed() >= MOST_WAIT {
+                        break current;
+                    }
+                    std::thread::sleep(WAIT_PAUSE);
+                }
             } else {
                 self.runtime.render_job(job)?
             };
@@ -689,6 +702,9 @@ impl KerfMcpRouter {
                 McpCode::InvalidArguments,
                 "cancel needs `job`",
             ));
+        }
+        if input.wait {
+            return Err(McpError::new(McpCode::InvalidArguments, "wait needs `job`"));
         }
         let draft = match input.quality.as_deref() {
             None | Some("draft") => true,

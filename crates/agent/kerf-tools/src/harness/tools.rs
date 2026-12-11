@@ -955,6 +955,9 @@ pub(super) struct RenderInput {
     /// With `job`: cancel the render.
     #[serde(default)]
     pub(super) cancel: bool,
+    /// With `job`: wait until the render finishes (up to 20 min).
+    #[serde(default)]
+    pub(super) wait: bool,
     /// Export timeline file (`otio` or `fcpxml`) to `deliveries/` instead of rendering; report `notCarried`.
     #[schemars(extend("enum" = kerf_interchange::Format::ALL.map(kerf_interchange::Format::name)))]
     pub(super) handoff: Option<String>,

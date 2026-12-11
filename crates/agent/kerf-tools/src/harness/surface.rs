@@ -243,7 +243,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
             let job = json!({"properties": {
                 "job": {"type": "string", "description": "Render or making job id."},
                 "cancel": {"type": "boolean", "description": "Stop the job."},
-                "wait": {"type": "boolean", "description": "With a making's job: wait until it ends (up to 20 min)."},
+                "wait": {"type": "boolean", "description": "Wait until the render or making job ends (up to 20 min)."},
             }});
             let sources: Vec<(&str, &Value, &[&str], &[&str])> = PRODUCE
                 .iter()
@@ -267,7 +267,7 @@ pub(crate) fn metadata(name: &str) -> Option<(&'static str, Value, ToolAnnotatio
         "python" | "script" => {
             let (_, schema, annotations) = crate::script::metadata();
             (
-                "Run a sandboxed Python authoring script with the bundled `kpy` SDK in the project folder: timeline/5+2 edits, procedural `.glb` (`Scene3D`), 4D `World` scenes, `Kernel`/`Transition` math & `.cube` LUTs, Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), and atomic CAS proposals (`Project.submit()` / `World.submit()`). Automatically collects staged `proposals` and `casAttachments`. Gated by permissions (`asked` when scripts are not allowed).",
+                "Run a sandboxed Python authoring script with the bundled `kpy` SDK in the project folder: timeline/5+2 edits, procedural `.glb` (`Scene3D`), 4D `World` scenes, `Kernel`/`Transition` math & `.cube` LUTs, Rust solvers (`kpy.solve`), Posterior v2 (`kpy.posterior`), inline visual inspection (`kpy.show_image`), and atomic CAS proposals (`Project.submit()` / `World.submit()`). Automatically collects staged `proposals`, `casAttachments`, and optional inline `images`. Gated by permissions (`asked` when scripts are not allowed).",
                 schema,
                 annotations,
             )
@@ -779,10 +779,6 @@ impl KerfMcpRouter {
                     "`scene` takes `proxy` with `project` or `vdtm`; the other proxy readings are `solve`'s",
                 ));
             }
-        }
-        let mut given = given;
-        if tool == "render" {
-            given.remove("wait");
         }
         match tool {
             "make" => self.make(Value::Object(given)),
