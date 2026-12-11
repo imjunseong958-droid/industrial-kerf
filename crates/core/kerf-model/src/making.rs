@@ -79,11 +79,16 @@ pub enum Pass {
     /// normal, for structure-conditioned video renderers. Flat clips out of depth draw as
     /// neutral mid-dark grey.
     Clay,
+    /// Domain-invariant symbolic RGB cue pass: every clip takes its deterministic identity hue
+    /// (matching [`Self::Ids`]) modulated by camera-space studio shading and a grazing silhouette
+    /// rim highlight so RGB-only video models receive unambiguous entity identity, 3D form, and
+    /// contour separation without requiring custom G-buffer conditioning channels.
+    Cue,
 }
 
 impl Pass {
     /// Every pass, in the order they are declared.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Picture,
         Self::Ids,
         Self::Depth,
@@ -91,6 +96,7 @@ impl Pass {
         Self::Normals,
         Self::Motion,
         Self::Clay,
+        Self::Cue,
     ];
 
     /// Whether a single frame has it: motion is between frames.
@@ -102,7 +108,8 @@ impl Pass {
             | Self::Depth
             | Self::Relative
             | Self::Normals
-            | Self::Clay => true,
+            | Self::Clay
+            | Self::Cue => true,
         }
     }
 
@@ -116,6 +123,7 @@ impl Pass {
             "normals" => Some(Self::Normals),
             "motion" => Some(Self::Motion),
             "clay" => Some(Self::Clay),
+            "cue" => Some(Self::Cue),
             _ => None,
         }
     }
@@ -130,6 +138,7 @@ impl Pass {
             Self::Normals => "normals",
             Self::Motion => "motion",
             Self::Clay => "clay",
+            Self::Cue => "cue",
         }
     }
 }

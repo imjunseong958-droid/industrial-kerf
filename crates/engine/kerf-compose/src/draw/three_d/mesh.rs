@@ -215,6 +215,8 @@ pub(in crate::draw) enum Shade<'a> {
     Facing,
     /// Untextured neutral grey studio-shaded clay pass.
     Clay,
+    /// Domain-invariant symbolic RGB cue pass: identity color modulated by facing + rim.
+    Cue([f32; 3]),
     /// Colored by how far each place goes on the screen in a frame, as a motion pass has it:
     /// to where the scene `0` sees it a frame on, the clip as `1` has it then, by a frame `2`
     /// tall, over `3` seconds (used for exact analytical `screen_velocity` on rigid-body meshes).
@@ -3114,7 +3116,7 @@ fn draw_inner(
                 motion_color(moved.unwrap_or((0.0, 0.0)), *height)
             }
             Shade::Near => [kerf_draw::color::to_linear(scene.nearness(f64::from(ahead))); 3],
-            Shade::Facing | Shade::Clay => {
+            Shade::Facing | Shade::Clay | Shade::Cue(_) => {
                 let corners = mesh_tris[triangle as usize];
                 let shares = [
                     f64::from(of[0]),
@@ -3128,10 +3130,12 @@ fn draw_inner(
                     }
                     sum
                 };
-                if matches!(shade, Shade::Clay) {
-                    scene.clay(mixed(&points), unit(mixed(&normals)))
-                } else {
-                    scene.facing(mixed(&points), unit(mixed(&normals)))
+                match shade {
+                    Shade::Clay => scene.clay(mixed(&points), unit(mixed(&normals))),
+                    Shade::Cue(id_linear) => {
+                        scene.cue(mixed(&points), unit(mixed(&normals)), id_linear)
+                    }
+                    _ => scene.facing(mixed(&points), unit(mixed(&normals))),
                 }
             }
             Shade::Lit(receiver) => {
@@ -3284,9 +3288,11 @@ fn draw_inner(
                             let ahead = nearest.ahead[at];
                             depth[x] = depth[x].min(ahead);
                             let once = match shade {
-                                Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => {
-                                    false
-                                }
+                                Shade::Near
+                                | Shade::Facing
+                                | Shade::Clay
+                                | Shade::Cue(_)
+                                | Shade::Moving(..) => false,
                                 Shade::Flat(_) => true,
                                 Shade::Lit(_) => {
                                     surface_colors.is_none()
@@ -3377,9 +3383,11 @@ fn draw_inner(
                             depth[x] = depth[x].min(ahead);
                             // Its own colors or PBR maps change within a pixel, read at each place.
                             let once = match shade {
-                                Shade::Near | Shade::Facing | Shade::Clay | Shade::Moving(..) => {
-                                    false
-                                }
+                                Shade::Near
+                                | Shade::Facing
+                                | Shade::Clay
+                                | Shade::Cue(_)
+                                | Shade::Moving(..) => false,
                                 Shade::Flat(_) => true,
                                 Shade::Lit(_) => {
                                     surface_colors.is_none()

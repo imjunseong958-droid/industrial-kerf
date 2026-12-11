@@ -404,11 +404,21 @@ pub(in crate::draw) struct PhysicsWorld {
 }
 
 impl PhysicsWorld {
-    /// Deterministically sample rigid-body poses and deformed cloth surfaces at sequence time `at`.
-    pub(in crate::draw) fn sample(&mut self, at: Time) -> PhysicsSample {
+    /// Deterministically sample rigid-body poses, $T(SE(3))$ observer-pulled-back twists, and
+    /// deformed cloth surfaces at observer time `obs_at` through an optional non-monotone
+    /// [`kerf_model::TimeWarp`].
+    pub(in crate::draw) fn sample_warped(
+        &mut self,
+        obs_at: Time,
+        warp: Option<&kerf_model::TimeWarp>,
+    ) -> PhysicsSample {
+        let world_at = warp.map_or(obs_at, |w| w.eval(obs_at).max(Time::ZERO));
         let mut rigid = HashMap::new();
         if let Some((dynamic_clips, timeline)) = self.rigid.as_mut() {
-            let state = timeline.state_at(at);
+            let state = match warp {
+                Some(w) => timeline.state_at_warped(obs_at, w),
+                None => timeline.state_at(obs_at),
+            };
             rigid.reserve(dynamic_clips.len());
             for (id, idx) in dynamic_clips.iter() {
                 if let Some(body) = state.bodies.get(*idx) {
@@ -419,9 +429,9 @@ impl PhysicsWorld {
         let mut surfaces = HashMap::with_capacity(self.surfaces.len());
         for (id, rt) in &mut self.surfaces {
             if let Some((_, world)) = self.rigid.as_mut() {
-                rt.meet(world, at);
+                rt.meet(world, world_at);
             }
-            surfaces.insert(id.clone(), rt.sample(at));
+            surfaces.insert(id.clone(), rt.sample(world_at));
         }
         PhysicsSample { rigid, surfaces }
     }

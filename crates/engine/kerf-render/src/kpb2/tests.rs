@@ -1260,3 +1260,60 @@ fn an_answer_read_as_footage_is_the_footage_wherever_the_model_was_held_to_it() 
         "{refused}"
     );
 }
+
+#[test]
+fn bullet_time_warp_scales_stream_c_speed_ratio_and_physics_twists() {
+    let doc = r#"kerf 1
+project name="warp_kpb2"
+sequence s1 rate=24 size=64x36 audio=48000
+  track V1 video
+    clip orb gen=mesh@1 at=0f dur=12f
+      set kind=ball three_d=true physics=dynamic width=0.3 height=0.3 length=0.3 x=-0.1 y=0.0 z=1.5 vel_x=0.6 vel_y=0.0 vel_z=0.0 world_gravity=0.0
+"#;
+    let project = kerf_lang::parse_document(doc, Catalog::builtin())
+        .expect("parses")
+        .project;
+    let freeze_at = kerf_model::Time::from_seconds(2.0 / 24.0).expect("valid time");
+    let freeze_dur = kerf_model::Time::from_seconds(4.0 / 24.0).expect("valid time");
+    let warp = kerf_model::TimeWarp::bullet_time(freeze_at, freeze_dur, kerf_model::Time::ZERO)
+        .expect("valid bullet-time warp");
+    let mut opts = options(None);
+    opts.packets.warp = Some(warp);
+    opts.frames = Some(0..8);
+    let (bytes, _) = packed(&project, &opts);
+    let file = Container::parse(&bytes, Kind::File).expect("kpb2 file");
+    let manifest: Kpb2Manifest = file.manifest_as().expect("manifest");
+    assert_eq!(manifest.stream_c.len(), 8);
+    // Frame 1 (t = 1/24s): normal time -> speed_ratio == 1.0 and non-zero linear velocity.
+    let f1 = &manifest.stream_c[1];
+    assert!(
+        (f1.clock.speed_ratio - 1.0).abs() < 1e-6,
+        "expected normal speed_ratio before freeze: {}",
+        f1.clock.speed_ratio
+    );
+    let v1 = f1
+        .entities
+        .first()
+        .expect("dynamic entity must be visible")
+        .velocity;
+    assert!(
+        v1.linear[0].abs() > 0.1,
+        "expected non-zero linear velocity before freeze: {v1:?}"
+    );
+    // Frame 3 (t = 3/24s, inside [2/24, 6/24] freeze): speed_ratio == 0.0 and velocity == 0.
+    let f3 = &manifest.stream_c[3];
+    assert!(
+        f3.clock.speed_ratio.abs() < 1e-6,
+        "expected zero speed_ratio inside bullet-time freeze: {}",
+        f3.clock.speed_ratio
+    );
+    let v3 = f3
+        .entities
+        .first()
+        .expect("dynamic entity must be visible during freeze")
+        .velocity;
+    assert!(
+        v3.linear.iter().all(|c| c.abs() < 1e-6) && v3.angular.iter().all(|c| c.abs() < 1e-6),
+        "expected zero observer-pulled-back twist during freeze: {v3:?}"
+    );
+}

@@ -26,6 +26,7 @@ class Stopped(Exception):
 # A model's name, as a `generate` line and `--model` name it, and its module.
 KNOWN = {
     "fake": "fake",
+    "interim": "interim_renderer",
     "proxy-vfx": "proxy_vfx",
     "solar-renderer": "solar_renderer",
     "wan-vace": "wan_vace",

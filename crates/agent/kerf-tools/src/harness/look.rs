@@ -948,7 +948,7 @@ fn parse_pass(given: Option<&str>) -> Result<kerf_model::Pass, McpError> {
             McpError::new(
                 McpCode::InvalidArguments,
                 format!(
-                    "unknown pass `{name}`: picture, clay, depth, relative, normals, motion, or ids"
+                    "unknown pass `{name}`: picture, clay, cue, depth, relative, normals, motion, or ids"
                 ),
             )
         }),

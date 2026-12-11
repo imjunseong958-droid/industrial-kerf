@@ -403,10 +403,51 @@ def direct(
     kerf_bin: str | Path | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Run inverse XPBD launch physics, SE(3) follow/orbit/crane camera, CBF avoidance, or cloth reading."""
+    """Run inverse XPBD launch physics, STL director, SE(3) follow/orbit/crane camera, CBF avoidance, or cloth reading."""
     merged = {**(spec or {}), **{k: v for k, v in kwargs.items() if v is not None}}
     return _project_look(
         {"direct": merged},
+        dir=dir,
+        sequence=sequence,
+        proposal=proposal,
+        kerfd=kerfd,
+        kerf_bin=kerf_bin,
+    )
+
+
+def direct_stl(
+    clip: str,
+    constraints: Sequence[dict[str, Any]],
+    *,
+    initial_velocity: Sequence[float] | None = None,
+    target_margin: float | None = None,
+    lock_axes: Sequence[str] | None = None,
+    freeze_window: Sequence[str] | None = None,
+    stage: bool = False,
+    dir: str | Path | None = None,
+    sequence: str | None = None,
+    proposal: str | None = None,
+    kerfd: str | Path | None = None,
+    kerf_bin: str | Path | None = None,
+) -> dict[str, Any]:
+    """Synthesize initial velocity for `clip` satisfying Signal Temporal Logic (STL) constraints."""
+    stl: dict[str, Any] = {
+        "clip": clip,
+        "constraints": [dict(c) for c in constraints],
+    }
+    if initial_velocity is not None:
+        stl["initialVelocity"] = [float(v) for v in initial_velocity]
+    if target_margin is not None:
+        stl["targetMargin"] = float(target_margin)
+    if lock_axes:
+        stl["lockAxes"] = [str(a) for a in lock_axes]
+    if freeze_window is not None:
+        stl["freezeWindow"] = [str(x) for x in freeze_window]
+    payload: dict[str, Any] = {"stl": stl}
+    if stage:
+        payload["stage"] = True
+    return direct(
+        payload,
         dir=dir,
         sequence=sequence,
         proposal=proposal,

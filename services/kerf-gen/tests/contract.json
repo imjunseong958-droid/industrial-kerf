@@ -126,7 +126,8 @@
       "relative",
       "normals",
       "motion",
-      "clay"
+      "clay",
+      "cue"
     ]
   },
   "request": {

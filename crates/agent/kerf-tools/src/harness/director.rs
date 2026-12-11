@@ -4,14 +4,18 @@
 //! Uses the exact [`kerf_compose::sequence_world_spec`] executed by the compositor so solved
 //! launch velocities and camera tracking trajectories match rendered frames identically.
 
-use super::tools::DirectInput;
+use super::tools::{DirectInput, StlDirectInput};
 use super::{program, program_position};
 use crate::{KerfMcpRouter, McpCode, McpError};
 use kerf_compose::sequence_world_spec;
-use kerf_model::{Clip, Content, Param, Project, Sequence, Time, TrackKind, Value as ParamValue};
+use kerf_geom::gauge::GaugeConnection;
+use kerf_geom::lie::Se3;
+use kerf_model::{
+    Clip, Content, Param, Project, Sequence, Time, TimeWarp, TrackKind, Value as ParamValue,
+};
 use kerf_sim::{
-    plan_tracking_camera, solve_cbf_avoidance, solve_launch_velocity, ActorTrack, CbfConfig,
-    TrajectoryGoal, WorldTimeline,
+    plan_tracking_camera, solve_cbf_avoidance, solve_launch_velocity, solve_stl_velocity,
+    ActorTrack, CbfConfig, StlFormula, StlPredicate, StlSolveConfig, TrajectoryGoal, WorldTimeline,
 };
 use serde_json::{json, Value};
 
@@ -76,8 +80,9 @@ fn fresh_video_track(seq: &Sequence) -> String {
 
 impl KerfMcpRouter {
     /// Handle `look` with `direct`: Frame-0-anchored `cameraPath` (`orbit`/`crane`/`whip`),
-    /// CBF multi-actor collision avoidance (`separate`), inverse trajectory velocity solving
-    /// (`clip` + `target` + `at`), or smooth $SE(3)$ physics tracking camera planning (`follow`).
+    /// CBF multi-actor collision avoidance (`separate`), Signal Temporal Logic synthesis (`stl`),
+    /// inverse trajectory velocity solving (`clip` + `target` + `at`), or smooth $SE(3)$ physics
+    /// tracking camera planning (`follow`).
     pub(crate) fn direct_scene(
         &self,
         project: &Project,
@@ -92,6 +97,7 @@ impl KerfMcpRouter {
                 || req.target.is_some()
                 || req.follow.is_some()
                 || !req.separate.is_empty()
+                || req.stl.is_some()
             {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
@@ -102,7 +108,11 @@ impl KerfMcpRouter {
         }
 
         if !req.separate.is_empty() {
-            if req.clip.is_some() || req.target.is_some() || req.follow.is_some() {
+            if req.clip.is_some()
+                || req.target.is_some()
+                || req.follow.is_some()
+                || req.stl.is_some()
+            {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
                     "use `separate` alone (with optional `radius`, `margin`, `gamma`, `every`)",
@@ -125,7 +135,7 @@ impl KerfMcpRouter {
                 })
         });
         if let Some(cloth) = cloth {
-            if req.target.is_some() || req.follow.is_some() {
+            if req.target.is_some() || req.follow.is_some() || req.stl.is_some() {
                 return Err(McpError::new(
                     McpCode::InvalidArguments,
                     format!(
@@ -147,6 +157,16 @@ impl KerfMcpRouter {
             ));
         };
 
+        if let Some(stl_req) = &req.stl {
+            if req.clip.is_some() || req.target.is_some() || req.follow.is_some() {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "use `stl` alone (with optional `stage`)",
+                ));
+            }
+            return solve_stl_direct(project, seq, &world, revision, stl_req);
+        }
+
         if let Some(follow_id) = &req.follow {
             if req.clip.is_some() || req.target.is_some() {
                 return Err(McpError::new(
@@ -160,7 +180,7 @@ impl KerfMcpRouter {
         let Some(clip_id) = &req.clip else {
             return Err(McpError::new(
                 McpCode::InvalidArguments,
-                "`direct` requires one of `clip`+`target`+`at`, a `physics=cloth` `clip`, `follow`, `cameraPath`, or `separate`",
+                "`direct` requires one of `clip`+`target`+`at`, `stl`, a `physics=cloth` `clip`, `follow`, `cameraPath`, or `separate`",
             ));
         };
         let Some(target) = req.target else {
@@ -805,6 +825,255 @@ fn separate_actors(seq: &Sequence, revision: u64, req: &DirectInput) -> Result<V
     }))
 }
 
+fn solve_stl_direct(
+    project: &Project,
+    seq: &Sequence,
+    world: &kerf_compose::SequenceWorldSpec,
+    revision: u64,
+    req: &StlDirectInput,
+) -> Result<Value, McpError> {
+    if req.constraints.is_empty() {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            "`stl.constraints` must contain at least one spatiotemporal constraint",
+        ));
+    }
+    let Some(body_idx) = world.body_index(&req.clip) else {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            format!(
+                "clip `{}` is not a 3D physics body in sequence `{}`",
+                req.clip, seq.id
+            ),
+        ));
+    };
+    if !world.spec.bodies[body_idx].is_dynamic() {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            format!(
+                "clip `{}` must have `physics=dynamic` for STL velocity synthesis",
+                req.clip
+            ),
+        ));
+    }
+
+    let lookup_body = |id: &str, field: &str| -> Result<usize, McpError> {
+        world.body_index(id).ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("`stl.constraints[].{field}` clip `{id}` is not a 3D physics body"),
+            )
+        })
+    };
+
+    let mut terms = Vec::with_capacity(req.constraints.len());
+    for c in &req.constraints {
+        if !c.value.is_finite() {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`stl.constraints[].value` must be finite",
+            ));
+        }
+        let from = match c.from.as_deref() {
+            Some(s) => program_position(project, seq, s)?,
+            None => Time::ZERO,
+        };
+        let to = program_position(project, seq, &c.to)?;
+        if to < from {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!("`stl.constraints[].to` (`{}`) must be >= `from`", c.to),
+            ));
+        }
+        let a_id = c.a.as_deref().unwrap_or(req.clip.as_str());
+        let a_idx = lookup_body(a_id, "a")?;
+        let pred = match c.kind.as_str() {
+            "minClearance" => {
+                let b_id = c.b.as_deref().ok_or_else(|| {
+                    McpError::new(
+                        McpCode::InvalidArguments,
+                        "`minClearance` constraint requires `b` clip id",
+                    )
+                })?;
+                StlPredicate::MinClearance {
+                    a: a_idx,
+                    b: lookup_body(b_id, "b")?,
+                    min_dist: c.value,
+                }
+            }
+            "maxDistance" => {
+                let b_id = c.b.as_deref().ok_or_else(|| {
+                    McpError::new(
+                        McpCode::InvalidArguments,
+                        "`maxDistance` constraint requires `b` clip id",
+                    )
+                })?;
+                StlPredicate::MaxDistance {
+                    a: a_idx,
+                    b: lookup_body(b_id, "b")?,
+                    max_dist: c.value,
+                }
+            }
+            "reachPoint" => {
+                let target = c.target.ok_or_else(|| {
+                    McpError::new(
+                        McpCode::InvalidArguments,
+                        "`reachPoint` constraint requires `target` as `[x, y, z]`",
+                    )
+                })?;
+                StlPredicate::ReachPoint {
+                    body: a_idx,
+                    target: [target[0] * world.aspect, target[1], target[2]],
+                    radius: c.value,
+                }
+            }
+            "inFrontOf" => {
+                let b_id = c.b.as_deref().ok_or_else(|| {
+                    McpError::new(
+                        McpCode::InvalidArguments,
+                        "`inFrontOf` constraint requires `b` clip id",
+                    )
+                })?;
+                StlPredicate::InFrontOf {
+                    front: a_idx,
+                    back: lookup_body(b_id, "b")?,
+                    camera: Se3::IDENTITY,
+                    min_margin: c.value,
+                }
+            }
+            "abovePlane" => StlPredicate::AbovePlane {
+                body: a_idx,
+                normal: c.normal.unwrap_or([0.0, -1.0, 0.0]),
+                offset: c.value,
+            },
+            "speedBelow" => StlPredicate::SpeedBelow {
+                body: a_idx,
+                max_speed: c.value,
+            },
+            "speedAbove" => StlPredicate::SpeedAbove {
+                body: a_idx,
+                min_speed: c.value,
+            },
+            other => {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    format!(
+                        "unknown STL predicate `{other}`: expected minClearance, maxDistance, \
+                         reachPoint, inFrontOf, abovePlane, speedBelow, or speedAbove"
+                    ),
+                ));
+            }
+        };
+        let atom = if c.negate {
+            StlFormula::negate(StlFormula::atom(pred))
+        } else {
+            StlFormula::atom(pred)
+        };
+        let temporal = match c.temporal.as_deref().unwrap_or("always") {
+            "always" => StlFormula::always(from, to, atom),
+            "eventually" => StlFormula::eventually(from, to, atom),
+            other => {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    format!("unknown STL temporal operator `{other}`: expected `always` or `eventually`"),
+                ));
+            }
+        };
+        terms.push(temporal);
+    }
+
+    let formula = if terms.len() == 1 {
+        terms.remove(0)
+    } else {
+        StlFormula::and(terms)
+    };
+
+    let mut generators: Vec<Vec<f64>> = Vec::new();
+    for axis in &req.lock_axes {
+        match axis.trim().to_ascii_lowercase().as_str() {
+            "x" => generators.push(vec![1.0, 0.0, 0.0]),
+            "y" => generators.push(vec![0.0, 1.0, 0.0]),
+            "z" => generators.push(vec![0.0, 0.0, 1.0]),
+            other => {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    format!("unknown `stl.lockAxes` entry `{other}`: expected `x`, `y`, or `z`"),
+                ));
+            }
+        }
+    }
+    let gauge = (!generators.is_empty())
+        .then(|| GaugeConnection::from_weighted(vec![1.0, 1.0, 1.0], generators));
+
+    let warp = match &req.freeze_window {
+        Some([start_s, dur_s]) => {
+            let freeze_at = program_position(project, seq, start_s)?;
+            let freeze_dur = program_position(project, seq, dur_s)?;
+            let w = TimeWarp::bullet_time(freeze_at, freeze_dur, Time::ZERO).ok_or_else(|| {
+                McpError::new(
+                    McpCode::InvalidArguments,
+                    "`stl.freezeWindow` duration must be non-negative",
+                )
+            })?;
+            Some(w)
+        }
+        None => None,
+    };
+
+    let mut cfg = StlSolveConfig::default();
+    if let Some(margin) = req.target_margin {
+        if !margin.is_finite() {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`stl.targetMargin` must be finite",
+            ));
+        }
+        cfg.target_margin = margin;
+    }
+    cfg.sample_dt = seq.rate.frame_duration().max(Time::from_flicks(1));
+    cfg.warp = warp;
+
+    let initial_guess = req
+        .initial_velocity
+        .unwrap_or(world.spec.bodies[body_idx].twist.v);
+
+    let sol = solve_stl_velocity(
+        &world.spec,
+        body_idx,
+        &formula,
+        initial_guess,
+        &cfg,
+        gauge.as_ref(),
+    )
+    .ok_or_else(|| {
+        McpError::new(
+            McpCode::HandlerFailed,
+            format!("STL director failed to solve velocity for `{}`", req.clip),
+        )
+    })?;
+
+    let vx = round4(sol.initial_velocity[0]);
+    let vy = round4(sol.initial_velocity[1]);
+    let vz = round4(sol.initial_velocity[2]);
+    let script = format!(
+        "set {} physics=dynamic vel_x={vx} vel_y={vy} vel_z={vz}",
+        req.clip
+    );
+
+    Ok(json!({
+        "sequence": seq.id.to_string(),
+        "revision": revision,
+        "clip": req.clip,
+        "initialVelocity": [vx, vy, vz],
+        "exactRobustness": round4(sol.evaluation.exact_robustness),
+        "smoothRobustness": round4(sol.evaluation.smooth_robustness),
+        "satisfied": sol.evaluation.satisfied,
+        "criticalTime": sol.evaluation.critical_time.map(|t| round4(t.seconds())),
+        "iterations": sol.iterations,
+        "script": script,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,6 +1109,66 @@ sequence s1 rate=24 size=1280x720 audio=48000
         assert!(
             !script.contains("48f:"),
             "must not leak sequence-global 48f keyframe into 24f-long clip: {script}"
+        );
+    }
+
+    #[test]
+    fn stl_direct_synthesizes_velocity_satisfying_reach_and_clearance() {
+        let doc = r#"kerf 1
+project name="stl"
+sequence s1 rate=24 size=1280x720 audio=48000
+  track V1 video
+    clip hero gen=mesh@1 at=0f dur=48f
+      set kind=ball three_d=true physics=dynamic x=-0.3 y=0.0 z=1.5 width=0.2 height=0.2 length=0.2 world_gravity=0.0
+  track V2 video
+    clip post gen=mesh@1 at=0f dur=48f
+      set kind=box three_d=true physics=static x=0.0 y=0.0 z=1.45 width=0.15 height=0.5 length=0.15
+"#;
+        let catalog = kerf_model::Catalog::builtin();
+        let project = parse_document(doc, catalog).expect("parses").project;
+        let seq = &project.sequences[0];
+        let world = sequence_world_spec(&project, catalog, Some("s1"))
+            .expect("world spec")
+            .expect("has physics");
+        let req: DirectInput = serde_json::from_value(json!({
+            "stl": {
+                "clip": "hero",
+                "initialVelocity": [0.8, 0.0, -0.05],
+                "targetMargin": 0.03,
+                "lockAxes": ["y"],
+                "constraints": [
+                    {
+                        "kind": "minClearance",
+                        "temporal": "always",
+                        "from": "0s",
+                        "to": "1s",
+                        "b": "post",
+                        "value": 0.20
+                    },
+                    {
+                        "kind": "reachPoint",
+                        "temporal": "eventually",
+                        "from": "0.5s",
+                        "to": "1s",
+                        "target": [0.3, 0.0, 1.95],
+                        "value": 0.20
+                    }
+                ]
+            }
+        }))
+        .expect("stl DirectInput deserializes");
+        let stl = req.stl.as_ref().expect("stl present");
+        let out = solve_stl_direct(&project, seq, &world, 1, stl).expect("solves stl");
+        assert_eq!(out["satisfied"], true, "expected satisfied STL: {out}");
+        let vel = out["initialVelocity"].as_array().expect("vel array");
+        assert!(
+            vel[1].as_f64().unwrap().abs() < 1e-6,
+            "lockAxes=[\"y\"] must hold vy fixed at 0: {vel:?}"
+        );
+        let script = out["script"].as_str().expect("script");
+        assert!(
+            script.starts_with("set hero physics=dynamic vel_x="),
+            "unexpected script: {script}"
         );
     }
 }

@@ -124,6 +124,7 @@ impl<'a> Builder<'a> {
             physics_digest,
             audio_digest: None,
             audio_table: None,
+            warp: None,
             name: sequence.name.clone(),
             width,
             height,

@@ -831,6 +831,10 @@ impl Drawing {
         if self.only_filmed {
             self.only_filmed.hash(&mut hash);
         }
+        if let Some(warp) = self.sequences[0].warp.as_ref() {
+            warp.eval(at).flicks().hash(&mut hash);
+            warp.rate_at(at).to_bits().hash(&mut hash);
+        }
         self.hash_sequence(&mut hash, 0, at)?;
         Some(hash.finish())
     }

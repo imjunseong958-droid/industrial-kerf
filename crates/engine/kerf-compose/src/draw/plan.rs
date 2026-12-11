@@ -28,6 +28,8 @@ pub(super) struct SequencePlan {
     pub(super) audio_digest: Option<u64>,
     /// Precomputed sequence audio feature table for audio-reactive programmable kernels.
     pub(super) audio_table: Option<Arc<kerf_model::AudioTable>>,
+    /// Optional non-monotone observer-to-world time warp applied when sampling physics.
+    pub(super) warp: Option<kerf_model::TimeWarp>,
 }
 
 /// A sound track, for the effects that draw it.
