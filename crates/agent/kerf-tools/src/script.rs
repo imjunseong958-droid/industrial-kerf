@@ -23,8 +23,8 @@
 use super::harness::{inline_image_bytes, input, input_schema};
 use super::{KerfMcpRouter, McpCode, McpError, ToolAnnotations};
 use kerf_engine::error::EngineError;
-use kerf_engine::process::sidecar::output_cancellable;
 pub use kerf_engine::process::sidecar::CancellationToken;
+use kerf_engine::process::sidecar::{output_cancellable, Sidecar};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -849,17 +849,9 @@ struct ZygoteKey {
 #[cfg(unix)]
 pub(crate) struct PythonZygote {
     key: ZygoteKey,
-    child: std::process::Child,
+    _sidecar: Sidecar,
     stdin: Arc<Mutex<std::process::ChildStdin>>,
     stdout: std::io::BufReader<std::process::ChildStdout>,
-}
-
-#[cfg(unix)]
-impl Drop for PythonZygote {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 #[cfg(not(unix))]
@@ -913,9 +905,9 @@ impl PythonZygote {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = cmd.spawn().ok()?;
-        let stdin = child.stdin.take()?;
-        let mut stdout = std::io::BufReader::new(child.stdout.take()?);
+        let mut sidecar = Sidecar::start_uncancellable(&mut cmd).ok()?;
+        let stdin = sidecar.stdin.take()?;
+        let mut stdout = std::io::BufReader::new(sidecar.stdout.take()?);
         let mut ready_line = String::new();
         let read_ok = stdout.read_line(&mut ready_line).ok().unwrap_or(0) > 0;
         let ready = read_ok
@@ -924,13 +916,12 @@ impl PythonZygote {
                 .and_then(|v| v.get("ready").and_then(Value::as_bool))
                 == Some(true);
         if !ready {
-            let _ = child.kill();
-            let _ = child.wait();
+            sidecar.kill();
             return None;
         }
         Some(Self {
             key,
-            child,
+            _sidecar: sidecar,
             stdin: Arc::new(Mutex::new(stdin)),
             stdout,
         })
@@ -1221,8 +1212,7 @@ fn execute(
     let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
     let timed_out = Arc::new(AtomicBool::new(false));
     let watch = {
-        let (ending, done_pair, timed_out) =
-            (ending.clone(), done_pair.clone(), timed_out.clone());
+        let (ending, done_pair, timed_out) = (ending.clone(), done_pair.clone(), timed_out.clone());
         let stop = stop.cloned();
         let deadline = Instant::now() + timeout;
         thread::spawn(move || {

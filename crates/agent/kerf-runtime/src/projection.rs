@@ -177,7 +177,8 @@ pub fn pose_keys(clip: &ViewClip, rate: Rate, fps: Option<f64>) -> Option<Value>
         let Param::Animated(cut) = uncut.keyed_at(&times) else {
             return None;
         };
-        let cut_interp: HashMap<Time, Interp> = cut.iter().map(|key| (key.at, key.interp)).collect();
+        let cut_interp: HashMap<Time, Interp> =
+            cut.iter().map(|key| (key.at, key.interp)).collect();
         times
             .iter()
             .map(|at| {

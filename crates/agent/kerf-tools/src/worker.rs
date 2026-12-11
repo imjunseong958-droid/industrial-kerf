@@ -714,13 +714,10 @@ fn dispatch_line(router: &KerfMcpRouter, line: &[u8], config: WorkerConfig) -> (
         );
     };
     let id = obj.remove("id").unwrap_or(Value::Null);
-    let Some(method) = obj
-        .remove("method")
-        .and_then(|value| match value {
-            Value::String(s) => Some(s),
-            _ => None,
-        })
-    else {
+    let Some(method) = obj.remove("method").and_then(|value| match value {
+        Value::String(s) => Some(s),
+        _ => None,
+    }) else {
         return (
             error_envelope(
                 id,

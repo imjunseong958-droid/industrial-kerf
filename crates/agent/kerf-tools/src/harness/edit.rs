@@ -546,7 +546,7 @@ impl KerfMcpRouter {
         let after = apply_script(&before, &catalog, &staged.script)
             .map_err(refused)?
             .project;
-        let mut result = self.staged(staged, revision, &before, &after)?;
+        let mut result = self.staged(staged, revision, &before, &after, false)?;
         result["forwarded"] = json!(id);
         Ok(result)
     }
@@ -579,7 +579,11 @@ impl KerfMcpRouter {
             json!({"unavailable": "preview omitted by caller"})
         } else {
             let mut before_program = before.clone();
-            kerf_runtime::resolve_media_paths_with_catalog(&mut before_program, &catalog, &self.dir);
+            kerf_runtime::resolve_media_paths_with_catalog(
+                &mut before_program,
+                &catalog,
+                &self.dir,
+            );
             match changed_range(before, after) {
                 None => json!({"unavailable": "the edit changes nothing on the sequence"}),
                 Some((sequence, from, to)) => self

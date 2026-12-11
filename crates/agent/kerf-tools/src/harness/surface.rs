@@ -872,7 +872,11 @@ fn bounded(
             .saturating_add(1) // `:`
             .saturating_add(json_len(&value))
             .saturating_add(usize::from(!ir.is_empty())); // `,`
-        if current_bytes.saturating_add(entry_bytes).saturating_add(OMITTED) <= MAX_STATE_BYTES {
+        if current_bytes
+            .saturating_add(entry_bytes)
+            .saturating_add(OMITTED)
+            <= MAX_STATE_BYTES
+        {
             ir.insert(name, value);
             current_bytes = current_bytes.saturating_add(entry_bytes);
         } else {

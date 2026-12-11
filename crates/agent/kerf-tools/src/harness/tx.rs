@@ -658,8 +658,10 @@ impl KerfMcpRouter {
                 ),
             ));
         }
-        let needs_project_doc =
-            matches!(envelope.mode, TxMode::Stage | TxMode::Apply | TxMode::Revise);
+        let needs_project_doc = matches!(
+            envelope.mode,
+            TxMode::Stage | TxMode::Apply | TxMode::Revise
+        );
         let (revision, doc_opt) = self.runtime.get_document(needs_project_doc)?;
         if envelope.base_revision != revision {
             return Err(super::revision_conflict(envelope.base_revision, revision));
@@ -703,7 +705,7 @@ impl KerfMcpRouter {
                 return self.tx_stage(
                     &envelope,
                     target.as_deref(),
-                    doc_opt.as_deref(),
+                    needs_project_doc.then_some(doc_opt.as_str()),
                     include_preview,
                 );
             }
@@ -896,10 +898,7 @@ impl KerfMcpRouter {
             .then_some(target)
             .flatten();
         let (revision, before) = match (extend, preloaded_doc) {
-            (None, Some(doc)) => (
-                envelope.base_revision,
-                super::parse(doc, &self.catalog())?,
-            ),
+            (None, Some(doc)) => (envelope.base_revision, super::parse(doc, &self.catalog())?),
             _ => self.project_at(extend)?,
         };
         if revision != envelope.base_revision {

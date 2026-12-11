@@ -213,7 +213,10 @@ fn mcp_connection_status(line: &str) -> &'static str {
 pub(super) struct Native(
     Box<AgentSession>,
     KerfMcpRouter,
-    #[expect(dead_code, reason = "keeps local worker socket alive for this agent session")]
+    #[expect(
+        dead_code,
+        reason = "keeps local worker socket alive for this agent session"
+    )]
     Option<kerf_tools::worker::WorkerServerHandle>,
 );
 

@@ -160,7 +160,7 @@ struct ProjectionStamp {
 }
 
 fn projection_stamp(path: &Path) -> Option<ProjectionStamp> {
-    let meta = fs::metadata(path).ok()?;
+    let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok()?;
     #[cfg(unix)]
     let inode = {
