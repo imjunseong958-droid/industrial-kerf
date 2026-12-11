@@ -2897,6 +2897,7 @@ fn write_claps(path: &Path, seconds: f64, moment: impl Fn(f64) -> f64, seed: u32
 }
 
 #[test]
+#[ignore = "slow e2e: kerfd + multi-recording audio sync"]
 fn look_says_when_no_one_offset_lines_two_recordings_up() {
     let Some((directory, router)) = router() else {
         return;
@@ -3276,6 +3277,7 @@ fn marker_at(project: &kerf_model::Project, at: i64) -> Option<[f64; 2]> {
 }
 
 #[test]
+#[ignore = "slow e2e: kerfd + FFmpeg + 3D camera solve"]
 fn look_solves_a_shots_camera_and_a_clip_stays_where_it_is_pinned() {
     let (width, height) = (480, 270);
     let (w, h) = (width as f64, height as f64);
@@ -3396,6 +3398,7 @@ fn look_solves_a_shots_camera_and_a_clip_stays_where_it_is_pinned() {
 }
 
 #[test]
+#[ignore = "slow e2e: kerfd + FFmpeg + zooming lens camera solve"]
 fn look_solves_a_lens_that_zooms_and_a_clip_stays_where_it_is_pinned() {
     let (width, height) = (480, 270);
     let (w, h) = (width as f64, height as f64);
@@ -3484,6 +3487,7 @@ fn look_solves_a_lens_that_zooms_and_a_clip_stays_where_it_is_pinned() {
 }
 
 #[test]
+#[ignore = "slow e2e: kerfd + FFmpeg + keyframed camera solve"]
 fn look_keeps_a_solved_camera_on_the_picture_between_its_keyframes() {
     let (width, height) = (480, 270);
     let (w, h) = (width as f64, height as f64);
@@ -4977,6 +4981,7 @@ fn look_holds_a_takes_depth_to_its_guide_by_the_clip() {
 /// `look` says where a take has the subject of one of its guide's clips. How far that is is
 /// `kerf-engine`'s to say (`tests/placed.rs`); this is that it is asked.
 #[test]
+#[ignore = "slow e2e: kerfd + FFmpeg + take subject tracking"]
 fn look_says_where_a_take_has_a_clips_subject() {
     let Some((_directory, router)) = router_with(
         "    clip sky gen=solid@1 at=0f dur=60f
@@ -6207,6 +6212,7 @@ fn tools_tolerate_null_optional_fields_and_single_string_lists() {
 }
 
 #[test]
+#[ignore = "slow e2e: kerfd + proxy fit and trust video render"]
 fn proxy_look_measures_coverage_refs_fits_and_writes_trust_video() {
     let dir = TempDir::new().unwrap();
 
@@ -6398,6 +6404,7 @@ fn direct_camera_path_anchors_frame0_and_cbf_separates_crossing_actors() {
 }
 
 #[test]
+#[ignore = "slow e2e: kerfd + 3D proxy lift and track fit"]
 fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
     let dir = TempDir::new().unwrap();
 
@@ -6505,6 +6512,7 @@ fn proxy_lift_and_fit_track_sketch_moving_car_and_room_in_3d() {
 }
 
 #[test]
+#[ignore = "slow e2e: kerfd + footage horizon and auto-block solve"]
 fn proxy_horizon_and_auto_block_sketch_from_footage_in_one_call() {
     if !ffmpeg_available() {
         return;
@@ -6614,6 +6622,7 @@ fn proxy_horizon_and_auto_block_sketch_from_footage_in_one_call() {
 /// zero-model `autoBlock`, applies the 3D proxy script, adds a Frame-0 anchored 20° camera orbit,
 /// picks submodular multi-view references, and wires the `wan-vace` `spectral_rms` shot recipe.
 #[test]
+#[ignore = "slow e2e: full agent session autoblock + camera + spectral render"]
 fn agent_session_autoblocks_raw_footage_orbits_camera_and_wires_spectral_render() {
     use kerf_providers::{
         AgentSession, LlmProvider, OpenAiApiMode, ProviderChunk, ProviderError, ProviderName,
@@ -7813,6 +7822,7 @@ fn a_cage_the_fit_bends_draws_the_silhouette_the_renderer_draws() {
 /// picture, than the clip the rigid fit's script leaves. Unasked, or asked not to, the fit
 /// is the rigid one.
 #[test]
+#[ignore = "slow e2e: kerfd + skinned mesh cage fitting"]
 fn look_fit_with_cage_bends_a_skinned_clip_closer_to_its_matte_than_the_pose_alone() {
     let dir = TempDir::new().unwrap();
     let glb = dir.path().join("bar.glb");
@@ -10159,6 +10169,7 @@ fn wave3b_agent_4d_sovereignty_world_pick_handles_stage_and_schema_docs() {
 /// it, lowering the loss, and `weigh` names a card's distance against its size, which no
 /// picture of it decides.
 #[test]
+#[ignore = "slow e2e: kerfd + FFmpeg + reference scene fitting"]
 fn an_authored_scene_is_compared_and_fitted_to_a_reference_without_a_matte() {
     if !ffmpeg_available() {
         eprintln!("skipping: ffmpeg is not installed");
@@ -10845,6 +10856,7 @@ fn a_transaction_with_one_refused_op_changes_nothing() {
 /// not a file, not the journal. What a solver would write elsewhere is written to the cache
 /// and named for a `tx` to attach, and what it finds is a patch a `tx` takes as it is.
 #[test]
+#[ignore = "slow e2e: kerfd + full observe/solve read-only audit"]
 fn observing_and_solving_leave_the_project_folder_as_it_was() {
     if !ffmpeg_available() {
         eprintln!("skipping: ffmpeg is not installed");
@@ -11855,6 +11867,7 @@ fn a_former_name_of_the_built_in_agent_passes_the_gates_of_the_tool_it_is_now() 
 /// the project's media, kerfd's own files or the document, nor through a link out of the
 /// project; and through the built-in agent's `look`, a solver writes only into the cache.
 #[test]
+#[ignore = "slow e2e: kerfd + full tool output path confinement audit"]
 fn a_tool_never_writes_its_output_over_the_media_or_kerfds_own_files() {
     if !ffmpeg_available() {
         eprintln!("skipping: ffmpeg is not installed");

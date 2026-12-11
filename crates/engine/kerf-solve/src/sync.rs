@@ -816,6 +816,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow: long-duration clock-drift audio sync solver"]
     fn clocks_that_drift_apart_are_told_by_how_fast() {
         // Its clock runs slow by one part in 5000, 12 ms a minute: after five minutes it is
         // 60 ms further into the first than it began.
@@ -849,6 +850,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow: long-duration segmented audio sync solver"]
     fn a_recording_that_stopped_and_went_on_is_told_by_where_and_how_far() {
         // It began 5 s into the first, and at 137 s of itself lost half a second of the event.
         let found = lined_up(290.0, |t| Some(if t < 137.0 { t + 5.0 } else { t + 5.5 }));

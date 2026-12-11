@@ -3639,6 +3639,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow: multi-shot adjoint 3D scene fit"]
     fn shot_boundary_cut_gating_prevents_cross_cut_temporal_smear_and_uses_active_camera() {
         // Multi-shot sequence: Shot 1 (`cam1` [0f, 12f), fov=35), Shot 2 (`cam2` [12f, 24f), fov=65).
         let doc = concat!(

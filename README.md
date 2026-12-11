@@ -103,11 +103,14 @@ services/kerf-gen/kerf-gen serve --data ~/kerf-gen --listen 127.0.0.1:8190 --mod
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --no-deps -- -D warnings
-cargo test --workspace
+cargo test --workspace                                # fast local suite (skips #[ignore = "slow ..."] E2E tests)
+cargo test --workspace -- --ignored --skip crash_on_purpose --skip real_keychain --skip real_footage_roto_under_a_shutter
 KERF_BIN="$PWD/target/debug/kerf" KERFD_BIN="$PWD/target/debug/kerfd" \
   python3 -m unittest discover -s sdk/python/tests -t sdk/python
 python3 -m unittest discover -s services/kerf-gen -t services/kerf-gen
 ```
+
+Heavy FFmpeg render, multi-second daemon, and 3D solver E2E tests are marked `#[ignore = "slow ..."]` so local `cargo test` stays fast while CI runs both the fast and slow/E2E suites.
 
 ## Licenses
 

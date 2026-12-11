@@ -455,6 +455,7 @@ fn cancelling_stops_reading_text() {
 }
 
 #[test]
+#[ignore = "slow e2e: full rendered-frame text-clipping QC"]
 fn a_full_check_says_which_text_the_frame_cuts_off() {
     if !ffmpeg_available() {
         return;

@@ -2004,6 +2004,7 @@ mod tests {
     /// next is read off the dense flow as that many pixels, pair by pair, whatever the size of
     /// what is in the picture: none is left at no motion, and none is a fraction of it.
     #[test]
+    #[ignore = "slow: dense 2D optical-flow zoom/pan solve"]
     fn fallback_dense_2d_zoom_pan_follows_a_pan_of_a_tenth_of_the_frame_between_frames() {
         let (w, h, n) = (320usize, 180usize, 5usize);
         let times: Vec<f64> = (0..n).map(|i| i as f64 / 24.0).collect();
@@ -2086,6 +2087,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow: cross-shot Sim(3) camera relocalization solve"]
     fn cross_shot_sim3_relocalization_unifies_revisited_scene_and_separates_distinct_scene() {
         let (width, height) = (320usize, 180usize);
         let aspect = width as f64 / height as f64;
@@ -2222,6 +2224,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow e2e: FFmpeg MP4 encode/decode + camera track solve"]
     fn track_video_file_cameras_probes_and_tracks_standalone_mp4() {
         use std::io::Write;
         use std::process::Stdio;

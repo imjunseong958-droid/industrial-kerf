@@ -994,6 +994,7 @@ fn what_a_motion_pass_says_of_a_pixel_is_where_its_clip_is_a_frame_on() {
 /// and a camera with an aperture, a clip with an effect, a masked clip dissolving into another, and
 /// a nested sequence.
 #[test]
+#[ignore = "slow: full multi-pass compositor parity sweep"]
 fn passes_drawn_together_are_each_as_drawn_alone() {
     let body = concat!(
         "  track V1 video\n    clip sky gen=solid@1 at=0f dur=24f\n      set color=#88aaff\n",

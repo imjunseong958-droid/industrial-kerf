@@ -981,6 +981,7 @@ mod tests {
     /// on three fifths of the interior or more: whatever the texture's scale, from white noise
     /// to a few pixels a blob to a mix of scales.
     #[test]
+    #[ignore = "slow: dense optical interior flow solver"]
     fn a_translation_of_up_to_a_tenth_of_the_frame_is_recovered_within_a_pixel() {
         let (w, h) = (160usize, 120usize);
         let margin = 16usize;

@@ -722,6 +722,7 @@ fn streams(path: &Path) -> Vec<serde_json::Value> {
 }
 
 #[test]
+#[ignore = "slow e2e: full ProRes FFmpeg render through kerfd"]
 fn a_prores_master_renders_through_kerfd_into_the_folder_chosen() {
     if !["prores_ks", "prores_videotoolbox"]
         .into_iter()
@@ -1170,6 +1171,7 @@ fn lease_holder_process() {
 }
 
 #[test]
+#[ignore = "slow e2e: multi-second kerfd lease timeout after client SIGKILL"]
 fn a_killed_client_releases_its_lease() {
     let _project = Project::new("killed");
     let directory = _project.0.clone();
@@ -1217,6 +1219,7 @@ fn a_killed_client_releases_its_lease() {
 }
 
 #[test]
+#[ignore = "slow e2e: multi-second kerfd idle exit and restart recovery"]
 fn a_client_restarts_a_daemon_that_exited_and_finds_its_project_as_it_was() {
     let _project = Project::new("restart");
     let directory = _project.0.clone();
@@ -1289,6 +1292,7 @@ fn a_client_outwaits_a_daemon_still_letting_go_of_the_project() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "slow e2e: kerfd startup-failure backoff check"]
 fn a_daemon_that_cannot_start_is_not_started_again_for_a_read() {
     use std::os::unix::fs::PermissionsExt;
 

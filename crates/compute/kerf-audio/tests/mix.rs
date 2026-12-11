@@ -127,6 +127,7 @@ sequence inner rate=24 size=64x36 audio=48000
 ";
 
 #[test]
+#[ignore = "slow: exhaustive audio mix block-size invariance sweep"]
 fn blocks_of_any_size_mix_the_same_samples_as_one_pass() {
     let project = project(EVERYTHING);
     let program = program(&project);
@@ -357,6 +358,7 @@ fn largest_step(mixed: &[f32]) -> f64 {
 /// of a clip or of an effect, written with `{}` where its value goes, and the two values it
 /// moves between over two seconds.
 #[test]
+#[ignore = "slow: exhaustive multi-block audio mix click sweep"]
 fn a_keyed_parameter_moves_without_a_click_however_the_blocks_are_cut() {
     let rows = [
         ("set pan={}", -1.0, 1.0),

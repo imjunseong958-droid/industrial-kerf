@@ -170,7 +170,7 @@ fn alone(test: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
     let home = std::env::temp_dir().join("kerf-bridge-api-home");
     fs::create_dir_all(&home).unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact"])
+        .args([test, "--exact", "--include-ignored"])
         .env(ALONE, "1")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
@@ -191,6 +191,7 @@ fn alone(test: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
 }
 
 #[test]
+#[ignore = "slow e2e: kerf-bridge shutdown thread-reaping check"]
 fn a_bridge_let_go_leaves_none_of_the_threads_it_started_at_work() {
     if !alone(
         "api::a_bridge_let_go_leaves_none_of_the_threads_it_started_at_work",

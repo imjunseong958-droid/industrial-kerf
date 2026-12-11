@@ -552,6 +552,7 @@ proptest! {
     }
 
     #[test]
+    #[ignore = "slow: 512-case proptest fuzzing of arbitrary edit scripts"]
     fn running_any_script_on_a_document_never_panics(
         pair in any::<Index>(),
         document in prop::collection::vec(change(), 0..2),

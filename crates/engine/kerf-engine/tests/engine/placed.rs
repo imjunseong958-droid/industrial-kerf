@@ -65,6 +65,7 @@ fn a_take_with_its_subject_where_the_guide_has_it_is_not_off() {
 }
 
 #[test]
+#[ignore = "slow e2e: full take render and subject placement analysis"]
 fn a_take_with_its_subject_to_one_side_says_how_far_and_which_way() {
     let guide = scene(DRIVES);
     // The take has the car a tenth of the frame's width to the right throughout, which at

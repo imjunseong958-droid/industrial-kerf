@@ -854,6 +854,7 @@ fn a_render_model_is_spoken_to_in_posterior_v2() {
 /// as a slab however often they are asked for again; and a key the server does not take is
 /// refused with where to set one, never printed, and nothing written.
 #[test]
+#[ignore = "slow e2e: live streaming through render model CLI"]
 #[expect(
     clippy::disallowed_methods,
     reason = "a test runs the program it checks, and waits on it"
@@ -4261,6 +4262,7 @@ fn kerf_world_track_help_and_smoke() {
 }
 
 #[test]
+#[ignore = "slow e2e: FFmpeg synthetic video + kerf world segment CLI"]
 #[expect(
     clippy::disallowed_methods,
     reason = "end-to-end CLI test checks ffmpeg availability and runs `kerf world segment`"

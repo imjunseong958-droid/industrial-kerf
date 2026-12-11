@@ -522,6 +522,7 @@ impl Score {
 }
 
 #[test]
+#[ignore = "slow e2e: full speech/audio pause-snapping QC analysis"]
 fn a_cut_snapped_into_a_pause_takes_nothing_off_a_word() {
     for (room, name) in [(-55.0, "a quiet room"), (-38.0, "a noisy room")] {
         let directory = TempDir::new().unwrap();
@@ -834,6 +835,7 @@ fn placed_in(room: &Room) -> Option<(Score, Score, Score)> {
 }
 
 #[test]
+#[ignore = "slow e2e: full speech/audio room-tone QC analysis"]
 fn a_tick_and_a_room_that_changes_leave_a_pause_a_pause() {
     for (name, room) in [
         (
@@ -1314,6 +1316,7 @@ fn dips_in(tone: f64, seed: u64) -> Option<(Score, Vec<Way>)> {
 }
 
 #[test]
+#[ignore = "slow e2e: full speech/audio cut-edge QC analysis"]
 fn a_dip_between_two_words_is_not_told_from_one_inside_a_word() {
     let (Some((quiet, in_quiet)), Some((noisy, in_noise))) =
         (dips_in(-55.0, 0x5eed_cafe), dips_in(-38.0, 0x5eed_cafe))
