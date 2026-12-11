@@ -24,7 +24,7 @@ pub(crate) fn alone(test: &str) -> bool {
         return true;
     }
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact"])
+        .args([test, "--exact", "--include-ignored"])
         .env(MARKER, "1")
         .output()
         .unwrap();

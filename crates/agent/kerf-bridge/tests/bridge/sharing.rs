@@ -43,7 +43,7 @@ fn hermetic(test: &str) -> bool {
     let empty = home.join("gitconfig");
     fs::write(&empty, "").unwrap();
     let out = Command::new(std::env::current_exe().unwrap())
-        .args([&format!("sharing::{test}"), "--exact"])
+        .args([&format!("sharing::{test}"), "--exact", "--include-ignored"])
         .env(HERMETIC, "1")
         .env("HOME", &home)
         .env("GIT_CONFIG_GLOBAL", &empty)

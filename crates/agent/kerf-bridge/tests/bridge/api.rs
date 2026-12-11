@@ -170,7 +170,7 @@ fn alone(test: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
     let home = std::env::temp_dir().join("kerf-bridge-api-home");
     fs::create_dir_all(&home).unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact"])
+        .args([test, "--exact", "--include-ignored"])
         .env(ALONE, "1")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
