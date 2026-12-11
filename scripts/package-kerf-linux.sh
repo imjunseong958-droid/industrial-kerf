@@ -60,11 +60,14 @@ rm -rf "$out"
 mkdir -p "$stage/bin" "$stage/lib"
 
 # Optimized: the editor's live preview and its exports draw frames in kerf-bridge, which it
-# links. The FFmpeg in FFMPEG_DIR is the one they all link (ffmpeg-sys-next reads it).
-cargo build --release -p kerf-editor --bin kerf-editor
-cargo build --release -p kerfd --bin kerfd
-cargo build --release -p kerf-cli --bin kerf
-cargo build --release -p kerf-mcp --bin kerf-mcp
+# links. Build all four binaries in one Cargo invocation so shared engine/media crates are
+# compiled once under one unified feature set. The FFmpeg in FFMPEG_DIR is the one they all
+# link (ffmpeg-sys-next reads it).
+cargo build --release \
+    -p kerf-editor --bin kerf-editor \
+    -p kerfd --bin kerfd \
+    -p kerf-cli --bin kerf \
+    -p kerf-mcp --bin kerf-mcp
 
 # The editor looks beside itself for kerfd and kerf-mcp, and each of them for ffmpeg and
 # ffprobe (kerf-engine's ffmpeg.rs).

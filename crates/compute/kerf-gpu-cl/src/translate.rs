@@ -1589,11 +1589,8 @@ impl<'a> Writer<'a> {
                 arg2,
                 arg3: _,
             } => self.math(scope, *fun, *arg, *arg1, *arg2)?,
-            Expression::As {
-                expr,
-                kind,
-                convert,
-            } => self.cast(scope, *expr, *kind, *convert)?,
+            Expression::As { expr, target } => self.cast(scope, *expr, *target)?,
+            Expression::Bitcast { expr, ty } => self.bitcast(scope, *expr, *ty)?,
             other => return unsupported(format!("the expression {other:?}")),
         })
     }
@@ -1838,22 +1835,12 @@ impl<'a> Writer<'a> {
         })
     }
 
-    fn cast(
-        &mut self,
-        scope: &Scope<'a>,
-        expr: Handle<Expression>,
-        kind: ScalarKind,
-        convert: Option<u8>,
-    ) -> Result<String> {
+    fn cast(&mut self, scope: &Scope<'a>, expr: Handle<Expression>, to: Scalar) -> Result<String> {
         let value = self.value(scope, expr)?;
         let (from, count) = match self.type_of(scope, expr) {
             TypeInner::Scalar(scalar) => (*scalar, 1),
             TypeInner::Vector { size, scalar } => (*scalar, size_of(*size)),
             other => return unsupported(format!("a cast of {other:?}")),
-        };
-        let to = Scalar {
-            kind,
-            width: convert.unwrap_or(from.width),
         };
         let of = match count {
             1 => scalar_name(to)?.to_owned(),
@@ -1861,21 +1848,13 @@ impl<'a> Writer<'a> {
             3 => vector_name(VectorSize::Tri, to)?,
             _ => vector_name(VectorSize::Quad, to)?,
         };
-        if convert.is_none() {
-            // The same bits read as another kind of number.
-            return Ok(if from.kind == kind {
-                value
-            } else {
-                format!("as_{of}({value})")
-            });
-        }
-        let one = match kind {
+        let one = match to.kind {
             ScalarKind::Float => "1.0f",
             ScalarKind::Uint => "1u",
             _ => "1",
         };
-        Ok(match (from.kind, kind, count) {
-            (from, to, _) if from == to => value,
+        Ok(match (from.kind, to.kind, count) {
+            (from_k, to_k, _) if from_k == to_k && from.width == to.width => value,
             (ScalarKind::Bool, _, 1) => format!("(({value}) ? {one} : ({of})0)"),
             (ScalarKind::Bool, _, _) => {
                 format!("select(({of})(0), ({of})({one}), {value})")
@@ -1898,6 +1877,27 @@ impl<'a> Writer<'a> {
             }
             (from, to, _) => return unsupported(format!("a cast from {from:?} to {to:?}")),
         })
+    }
+
+    /// The same bits read as another scalar or vector type.
+    fn bitcast(
+        &mut self,
+        scope: &Scope<'a>,
+        expr: Handle<Expression>,
+        ty: Handle<Type>,
+    ) -> Result<String> {
+        let value = self.value(scope, expr)?;
+        let from_inner = self.type_of(scope, expr).clone();
+        let to_inner = &self.module.types[ty].inner;
+        if &from_inner == to_inner {
+            return Ok(value);
+        }
+        let of = match to_inner {
+            TypeInner::Scalar(scalar) => scalar_name(*scalar)?.to_owned(),
+            TypeInner::Vector { size, scalar } => vector_name(*size, *scalar)?,
+            other => return unsupported(format!("a bitcast to {other:?}")),
+        };
+        Ok(format!("as_{of}({value})"))
     }
 }
 

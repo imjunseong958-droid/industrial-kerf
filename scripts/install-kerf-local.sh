@@ -21,13 +21,22 @@ mkdir -p "$dest"
 mode="${1:-all}"
 
 build_cli() {
-    cargo build --release -p kerf-cli --bin kerf
-    cargo build --release -p kerfd --bin kerfd
-    cargo build --release -p kerf-mcp --bin kerf-mcp
+    cargo build --release \
+        -p kerf-cli --bin kerf \
+        -p kerfd --bin kerfd \
+        -p kerf-mcp --bin kerf-mcp
 }
 
 build_editor() {
     cargo build --release -p kerf-editor --bin kerf-editor
+}
+
+build_all() {
+    cargo build --release \
+        -p kerf-editor --bin kerf-editor \
+        -p kerf-cli --bin kerf \
+        -p kerfd --bin kerfd \
+        -p kerf-mcp --bin kerf-mcp
 }
 
 # Copy a file over whatever is at the destination, including an older
@@ -80,8 +89,7 @@ install_editor() {
 
 case "$mode" in
     all)
-        build_cli
-        build_editor
+        build_all
         install_cli
         install_editor
         ;;

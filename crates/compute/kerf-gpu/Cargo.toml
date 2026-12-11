@@ -15,7 +15,16 @@ kerf-raster = { path = "../kerf-raster" }
 pollster = "1.0"
 rayon.workspace = true
 # `custom` is what lets kerf-gpu-cl hand wgpu a device of its own.
-wgpu = { version = "30", default-features = false, features = ["wgsl", "metal", "vulkan", "dx12", "custom"] }
+wgpu = { workspace = true, features = ["wgsl", "custom"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { workspace = true, features = ["dx12", "vulkan"] }
+
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+wgpu = { workspace = true, features = ["vulkan"] }
 
 [lints]
 workspace = true
