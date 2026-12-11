@@ -215,6 +215,12 @@ class InterimPosteriorTest(unittest.TestCase):
         self.assertEqual(said_cut["interim"]["short_term_frames"], 1)
         self.assertEqual(said_cut["interim"]["long_term_entries"], 1)
 
+    def test_capabilities_keeps_reference_default_first_and_advertises_interim(self):
+        caps = posterior_v2.capabilities(posterior_v2.MODELS)
+        names = [m["name"] for m in caps["models"]]
+        self.assertEqual(names[0], "kerf-reference")
+        self.assertIn("kerf-interim", names)
+
 
 if __name__ == "__main__":
     unittest.main()

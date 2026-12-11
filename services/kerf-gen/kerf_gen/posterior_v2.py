@@ -178,11 +178,17 @@ MODELS = {
 }
 
 
+def _ordered_model_names(models):
+    """Order model names deterministically with `kerf-reference` first when present so default
+    probe and batch selection stays backward-compatible while advertising newer models."""
+    return sorted(models, key=lambda name: (name != ReferenceModel.NAME, name))
+
+
 def capabilities(models):
     """What `GET /v2/capabilities` answers of `models`, by name."""
     return {
         "posterior": POSTERIOR_VERSION,
-        "models": [model.CAPABILITIES for _, model in sorted(models.items())],
+        "models": [models[name].CAPABILITIES for name in _ordered_model_names(models)],
         "tensors": [
             {key: row[key] for key in ("name", "stream", "dtype", "channels")} for row in kpb2.CATALOG
         ],
@@ -361,7 +367,7 @@ class Service:
     def posterior(self, body, model_name):
         """A `.kpb2` file of what the model made of the file `body`, frame by frame."""
         if model_name is None:
-            model_name = sorted(self.models)[0]
+            model_name = _ordered_model_names(self.models)[0]
         model = self.models.get(model_name)
         if model is None:
             raise Refused(f"no model `{model_name}` here")
