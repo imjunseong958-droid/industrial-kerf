@@ -281,6 +281,16 @@ impl RuntimeClient {
         }
     }
 
+    /// This client, waiting up to `timeout` for a freshly spawned kerfd to
+    /// accept its first connection instead of 5 seconds.
+    pub fn with_startup_timeout(self, timeout: Duration) -> Self {
+        let mut inner = Arc::unwrap_or_clone(self.inner);
+        inner.startup_timeout = timeout;
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
     /// This client, starting a daemon with `vars` set in its environment over
     /// this process's: what a host hands kerfd, and the git it runs, without
     /// changing its own environment. A daemon already listening keeps the
