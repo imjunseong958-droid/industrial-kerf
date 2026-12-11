@@ -237,11 +237,11 @@ impl Workspace {
             self.stage
                 .read(cx)
                 .picture_bounds()
-                .map(|picture| (picture, drawn.panel_left))
+                .map(|picture| (picture, drawn.panel_top))
         });
         match placed {
             Some((picture, (drawn, rest))) => Bounds::new(
-                point(picture.origin.x + px(rest - drawn), picture.origin.y),
+                point(picture.origin.x, picture.origin.y + px(rest - drawn)),
                 picture.size,
             ),
             None => picture_in(

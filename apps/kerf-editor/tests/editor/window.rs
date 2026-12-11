@@ -25,9 +25,10 @@ use kerf_editor::ui::{
     modal_bounds, tip_anchor, tip_for, tip_height, tip_is_quick, tip_origin, Tip,
 };
 use kerf_editor::workspace::{
-    app_menu_place, app_menu_room, bar_takes_error, edited_ago_changes_in, edited_ago_in,
-    first_line, frame_step, kept_in_bar, local_day, picture_in, picture_within, readable_error,
-    running_words, standing_problem, title_tip, toolbar_places, StandingInput, ToolbarPlaces,
+    app_menu_place, app_menu_room, bar_takes_error, dock_rest, dock_room, dock_top,
+    edited_ago_changes_in, edited_ago_in, first_line, frame_step, kept_in_bar, local_day,
+    picture_in, picture_within, readable_error, running_words, standing_problem, title_tip,
+    toolbar_places, StandingInput, ToolbarPlaces,
 };
 use kerf_editor::{commands, keymap, theme};
 use proptest::prelude::*;
@@ -197,6 +198,42 @@ proptest! {
         prop_assert!(placed.left() >= slot.left() && placed.right() <= slot.right() + px(0.5));
         prop_assert!(placed.top() >= slot.top() && placed.bottom() <= slot.bottom());
     }
+}
+
+proptest! {
+    /// The picture's card stays in the conversation's column, its foot a
+    /// gap over the composer's top however far it has come up; it comes
+    /// up from nothing and takes at most its share of the conversation.
+    #[test]
+    fn the_picture_comes_up_in_the_conversations_column_over_the_composer(
+        left in 0.0f32..900.0, width in 240.0f32..720.0, foot in 500.0f32..1400.0,
+        aspect in 0.4f32..2.5, content in 400.0f32..1400.0, shown in 0.0f32..1.0,
+    ) {
+        let room = rect(left, foot - 10.0, width, 10.0);
+        let dock = dock_rest(Some(room), aspect, 0.0, 2000.0, 1500.0, content);
+        prop_assert_eq!(dock.left(), room.left());
+        prop_assert_eq!(dock.size.width, room.size.width);
+        prop_assert!((f32::from(dock.bottom()) - (foot - layout::DOCK_GAP)).abs() < 0.01);
+        let most = (content * layout::DOCK_MOST).max(layout::DOCK_LEAST);
+        prop_assert!(f32::from(dock.size.height) <= most + 0.01);
+        // The stage places the picture inside the card at its own shape.
+        let placed = picture_in(dock, aspect);
+        prop_assert!(placed.top() >= dock.top() && placed.bottom() <= dock.bottom());
+        // Coming up, its top goes from the composer's top to where it rests,
+        // and the conversation keeps just that room.
+        prop_assert!((dock_top(dock, 0.0) - foot).abs() < 0.01);
+        prop_assert!((dock_top(dock, 1.0) - f32::from(dock.top())).abs() < 0.01);
+        prop_assert!((dock_top(dock, shown) + dock_room(dock, shown) - foot).abs() < 0.01);
+    }
+}
+
+#[test]
+fn the_picture_has_a_place_before_the_conversation_is_laid_out() {
+    let dock = dock_rest(None, 16.0 / 9.0, 280.0, 1320.0, 1000.0, 952.0);
+    assert_eq!(f32::from(dock.size.width), layout::CONVERSATION_COLUMN);
+    let middle = f32::from(dock.left() + dock.size.width / 2.0);
+    assert!((middle - (280.0 + 1320.0 / 2.0)).abs() < 0.01);
+    assert!(f32::from(dock.bottom()) < 1000.0);
 }
 
 #[test]

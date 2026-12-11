@@ -156,8 +156,8 @@ impl Workspace {
         ]
     }
 
-    /// Watching changes, the picture comes in and the stage reaches over
-    /// the conversation; done watching, it falls back.
+    /// Watching changes, the picture comes in (the conversation falls
+    /// back by itself, `ChatView` dims).
     pub(super) fn follow_reel(&mut self, cx: &mut Context<Self>) {
         let watching = self.session.read(cx).reel().is_some();
         if watching != (self.reel_reach.target() > 0.5) {

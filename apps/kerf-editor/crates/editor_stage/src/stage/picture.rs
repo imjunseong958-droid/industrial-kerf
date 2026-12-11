@@ -9,7 +9,7 @@ use super::reel::paint_compare;
 use super::StageView;
 use editor_session::session::Session;
 use editor_state::model::TimelineShow;
-use editor_ui::theme::{self, over_picture, radius};
+use editor_ui::theme::{self, layout, over_picture, radius};
 use gpui::{
     canvas, fill, point, prelude::*, px, quad, size, BorderStyle, Bounds, ContentMask, Context,
     Corners, Pixels, Point, RenderImage, Rgba, Window,
@@ -105,8 +105,10 @@ pub fn snap_bounds(bounds: Bounds<Pixels>, scale: f32) -> Bounds<Pixels> {
 }
 
 pub(super) fn place(area: Bounds<Pixels>, aspect: f32, scale: f32) -> Placement {
-    let margin = px(20.0);
-    let mat = px(2.0);
+    // The picture fills its card but for a slim rim, its corners inside the
+    // card's own.
+    let margin = px(layout::PICTURE_RIM);
+    let mat = px(0.0);
     let room = size(
         (area.size.width - margin * 2.0).max(px(40.0)),
         (area.size.height - margin * 2.0).max(px(40.0)),
@@ -134,7 +136,7 @@ pub(super) fn place(area: Bounds<Pixels>, aspect: f32, scale: f32) -> Placement 
             picture.size.height + mat * 2.0,
         ),
     );
-    let picture_radius = px(radius::CARD);
+    let picture_radius = px((radius::PANEL - layout::PICTURE_RIM).max(0.0));
     let frame_radius = picture_radius + mat;
     Placement {
         frame,

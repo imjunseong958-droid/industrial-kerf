@@ -1,4 +1,4 @@
-//! The picture: the studio preview monitor, scrub bar, transport, skimming, and stand-ins.
+//! The picture: the studio preview monitor, transport, skimming, and stand-ins.
 
 use crate::support::event;
 use gpui::{point, px, size, Bounds};
@@ -9,11 +9,10 @@ use kerf_editor::chip;
 use kerf_editor::model::{Snapshot, SnapshotShow, Timeline};
 use kerf_editor::session::{fitted_size, resample_bgra};
 use kerf_editor::stage::{
-    base64_decode, hud, kerf_cutting, meter_bar_fill, next_volume_step, placed_clips,
+    base64_decode, hud, kerf_cutting, meter_bar_fill, next_volume_step, now_showing, placed_clips,
     poster_source, preview_chip_words, preview_offer, previewed_version, releases_cover,
-    scrub_fraction, scrub_time, snap_bounds, time_fraction, transport_reasons,
-    transport_reasons_typed, transport_tip, volume_button_label, wide, zoom_words, zoomed, Heard,
-    Kept, PreviewOffer, TRANSPORT, WIDE_FROM, ZOOMS,
+    snap_bounds, transport_reasons, transport_reasons_typed, transport_tip, volume_button_label,
+    wide, zoom_words, zoomed, Heard, Kept, PreviewOffer, TRANSPORT, WIDE_FROM, ZOOMS,
 };
 use kerf_editor::store::{EditorState, Making, Preview};
 use kerf_editor::workspace::render_stop_holds;
@@ -78,59 +77,6 @@ proptest! {
         // Nothing stopped, nothing held.
         prop_assert!(!render_stop_holds(None, &event));
     }
-}
-
-// ------------------------------------------------------------ scrub bar
-
-proptest! {
-    /// Dragging across the scrub rail stays clamped to `[0, duration]`, is
-    /// monotonically non-decreasing with pointer X, and round-trips through
-    /// `time_fraction` back to the normalized position on the rail.
-    #[test]
-    fn the_scrub_bar_clamps_to_the_program_and_stays_monotonic(
-        left in -200.0f32..1600.0,
-        width in 10.0f32..2400.0,
-        duration in 0.05f64..7200.0,
-        x1 in -400.0f32..3200.0,
-        x2 in -400.0f32..3200.0,
-    ) {
-        let (lo, hi) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
-        let f_lo = scrub_fraction(lo, left, width);
-        let f_hi = scrub_fraction(hi, left, width);
-        prop_assert!((0.0..=1.0).contains(&f_lo));
-        prop_assert!((0.0..=1.0).contains(&f_hi));
-        prop_assert!(f_lo <= f_hi);
-
-        let t_lo = scrub_time(lo, left, width, duration);
-        let t_hi = scrub_time(hi, left, width, duration);
-        prop_assert!((0.0..=duration).contains(&t_lo));
-        prop_assert!((0.0..=duration).contains(&t_hi));
-        prop_assert!(t_lo <= t_hi);
-
-        let back = f64::from(time_fraction(t_lo, duration));
-        prop_assert!((back - f_lo).abs() < 1e-5, "{back} vs {f_lo}");
-
-        if lo <= left {
-            prop_assert_eq!(t_lo, 0.0);
-        }
-        if hi >= left + width {
-            prop_assert!((t_hi - duration).abs() < 1e-6);
-        }
-    }
-}
-
-#[test]
-fn the_scrub_bar_handles_degenerate_rails_and_durations() {
-    assert_eq!(scrub_fraction(100.0, 50.0, 0.0), 0.0);
-    assert_eq!(scrub_fraction(100.0, 50.0, -20.0), 0.0);
-    assert_eq!(scrub_fraction(f32::NAN, 0.0, 200.0), 0.0);
-    assert_eq!(scrub_time(100.0, 0.0, 200.0, 0.0), 0.0);
-    assert_eq!(scrub_time(100.0, 0.0, 200.0, -5.0), 0.0);
-    assert_eq!(scrub_time(100.0, 0.0, 200.0, f64::INFINITY), 0.0);
-    assert_eq!(time_fraction(5.0, 0.0), 0.0);
-    assert_eq!(time_fraction(-2.0, 10.0), 0.0);
-    assert_eq!(time_fraction(25.0, 10.0), 1.0);
-    assert_eq!(time_fraction(f64::NAN, 10.0), 0.0);
 }
 
 // ------------------------------------------------------------ skimming
@@ -843,4 +789,33 @@ fn typed_transport_reasons_match_json_and_scale_cache_is_deterministic() {
     let cache_hit = resample_bgra(&rgba, sw, sh, 48, 32).expect("cache hit");
     assert_eq!(baseline, after_eviction);
     assert_eq!(baseline, cache_hit);
+}
+
+// ------------------------------------------------------------ what shows now
+
+/// Under the picture, where a timeline's playhead stood: which clip shows
+/// at the playhead, out of how many, and what it goes by.
+#[test]
+fn the_transport_names_the_clip_at_the_playhead() {
+    let cut: Timeline = serde_json::from_value(serde_json::json!({
+        "tracks": [
+            { "id": "A1", "type": "audio", "clips": [
+                { "id": "a", "timelineStart": 0.0, "duration": 12.0, "name": "Music" } ] },
+            { "id": "V1", "type": "video", "clips": [
+                { "id": "c2", "timelineStart": 4.0, "duration": 4.0 },
+                { "id": "c1", "timelineStart": 0.0, "duration": 4.0, "name": "First sight of the sea" },
+                { "id": "c3", "timelineStart": 8.0, "duration": 4.0, "name": "  " } ] }
+        ]
+    }))
+    .expect("a timeline");
+    assert_eq!(
+        now_showing(&cut, 0.0),
+        Some((1, 3, "First sight of the sea".to_owned()))
+    );
+    assert_eq!(now_showing(&cut, 3.99).map(|shown| shown.0), Some(1));
+    // A clip with no name of its own goes by its place.
+    assert_eq!(now_showing(&cut, 4.0), Some((2, 3, "Clip 2".to_owned())));
+    assert_eq!(now_showing(&cut, 99.0), Some((3, 3, "Clip 3".to_owned())));
+    assert_eq!(now_showing(&cut, -1.0).map(|shown| shown.0), Some(1));
+    assert_eq!(now_showing(&Timeline::default(), 0.0), None);
 }

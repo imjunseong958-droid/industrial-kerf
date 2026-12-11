@@ -1,7 +1,9 @@
-//! The transport under the scrub bar: Go to start, Previous frame, Play,
-//! Next frame and Go to end (each its command, its key in its tip, greyed
-//! with why while it cannot run), the tabular timecode, Loop, the viewer's
-//! zoom menu, audio monitor mute/VU meter, and preview status when relevant.
+//! The transport under the picture: a round Play (its command, its key in
+//! its tip, greyed with why while it cannot run), a line where a timeline's
+//! playhead would stand with what the picture shows now beside it, the
+//! tabular timecode, Loop, the viewer's zoom menu, audio monitor mute/VU
+//! meter, and preview status when relevant. Going to the start or end and
+//! stepping a frame keep their commands and keys ([`TRANSPORT`]).
 
 use super::picture::{zoom_words, ZOOMS};
 use super::StageView;
@@ -10,7 +12,7 @@ use editor_state::store::Connection;
 use editor_ui::icons::Icon;
 use editor_ui::theme::{self, layout, text};
 use editor_ui::ui::{self, icon_button};
-use gpui::{div, prelude::*, px, App, Context, DismissEvent, Div, ElementId, Window};
+use gpui::{div, prelude::*, px, App, Context, DismissEvent, Div, Window};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -143,7 +145,7 @@ impl StageView {
         changed
     }
 
-    /// The clean studio transport strip under the scrub bar.
+    /// The clean studio transport strip under the picture.
     pub(super) fn transport(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let keys = self.keys.1.clone();
         let reasons = self
@@ -153,36 +155,64 @@ impl StageView {
             .unwrap_or_default();
         let session = self.session.read(cx);
         let fps = session.timeline().rate();
-        let shown_pos = if self.scrubbing {
-            self.scrub_hover.unwrap_or(session.state.position)
-        } else {
-            session.state.position
-        };
-        let position = model::timecode(shown_pos, fps);
+        let position = model::timecode(session.state.position, fps);
         let length = model::timecode(session.state.program_length(), fps);
         let playing = session.state.playing;
         let (mark_in, mark_out, looping) = session.marks();
         let marked = mark_in.is_some() || mark_out.is_some();
         let preview_control = self.preview_control(cx);
+        let showing = now_showing(session.timeline(), session.state.position);
+        let (name, place) = match showing {
+            Some((index, count, name)) => (name, format!("{index} of {count}")),
+            None => (
+                session.project_name(),
+                "Nothing on the timeline yet".to_owned(),
+            ),
+        };
+        let (slit_width, slit_height) = layout::TRANSPORT_SLIT;
         div()
             .h(px(layout::TRANSPORT))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(theme::space::S4))
-            .px(px(theme::space::S12))
-            .children(transport_buttons(playing, &keys, &reasons))
+            .gap(px(theme::space::S12))
+            .pl(px(theme::space::S12))
+            .pr(px(theme::space::S8))
+            .child(play_button(playing, &keys, &reasons))
+            // Where a timeline's playhead would stand: one line, and beside
+            // it what the picture shows now.
             .child(
                 div()
+                    .flex_none()
+                    .w(px(slit_width))
+                    .h(px(slit_height))
+                    .rounded(px(slit_width / 2.0))
+                    .bg(theme::marker::orange()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        ui::label(name, text::TITLE, theme::ink())
+                            .truncate()
+                            .min_w_0(),
+                    )
+                    .child(ui::label(place, text::CONTROL, theme::ink3())),
+            )
+            .child(
+                div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(theme::space::S4))
-                    .pl(px(theme::space::S6))
+                    .pr(px(theme::space::S4))
                     .child(ui::label(position, text::TIMECODE_STRONG, theme::ink()))
                     .child(ui::label("/", text::TIMECODE, theme::ink3()))
                     .child(ui::label(length, text::TIMECODE, theme::ink3())),
             )
-            .child(div().flex_1())
             .children(preview_control)
             .child(loop_button(looping, marked, &keys, cx))
             .child(self.zoom_button(&keys, cx))
@@ -410,41 +440,75 @@ impl StageView {
     }
 }
 
-/// Go to start, Previous frame, Play (Pause while `playing`), Next frame
-/// and Go to end: each runs its command, its key (`keys`) in its tip,
-/// greyed with why while it cannot run (`reasons`).
-fn transport_buttons(
+/// What the picture shows at `at` seconds into `cut`: which of the clips
+/// on its first picture track that has any (counted from 1, in time
+/// order), how many there are, and what that clip goes by (its name, else
+/// "Clip 3"). Before the first clip, the first; past the last, the last.
+/// None with no picture clip.
+pub fn now_showing(cut: &model::Timeline, at: f64) -> Option<(usize, usize, String)> {
+    let track = cut
+        .tracks
+        .iter()
+        .find(|track| track.kind == model::TrackKind::Video && !track.clips.is_empty())?;
+    let mut clips: Vec<_> = track.clips.iter().collect();
+    clips.sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
+    let index = clips
+        .iter()
+        .rposition(|clip| clip.timeline_start <= at)
+        .unwrap_or(0);
+    let name = clips[index]
+        .name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| format!("Clip {}", index + 1));
+    Some((index + 1, clips.len(), name))
+}
+
+/// Play (Pause while `playing`): round, the one bright thing under the
+/// picture. It runs its command, its key (`keys`) in its tip, greyed with
+/// why while it cannot run (`reasons`).
+fn play_button(
     playing: bool,
     keys: &HashMap<String, String>,
     reasons: &HashMap<&'static str, String>,
-) -> [ui::IconButton; 5] {
-    TRANSPORT.map(|(id, name, icon)| {
-        let play = id == "playback.toggle";
-        let (name, icon) = match (play, playing) {
-            (true, true) => ("Pause", Icon::Pause),
-            _ => (name, icon),
-        };
-        let reason = reasons.get(id).cloned();
-        let mut button = icon_button(ElementId::Name(format!("transport-{id}").into()), icon)
-            .tooltip(name)
-            .disabled(reason.is_some())
-            .on_click(move |_, window, cx| {
-                window.dispatch_action(
-                    Box::new(editor_session::commands::RunCommand { id: id.into() }),
-                    cx,
-                );
-            });
-        if play {
-            button = button.color(theme::ink());
-        }
-        if let Some(key) = keys.get(id) {
-            button = button.key(key.clone());
-        }
-        if let Some(reason) = reason {
-            button = button.reason(transport_tip(name, Some(&reason)));
-        }
-        button
-    })
+) -> impl IntoElement + use<> {
+    const ID: &str = "playback.toggle";
+    let (name, icon) = if playing {
+        ("Pause", Icon::Pause)
+    } else {
+        ("Play", Icon::Play)
+    };
+    let reason = reasons.get(ID);
+    let tip = match reason {
+        Some(reason) => ui::Tip::new(transport_tip(name, Some(reason))),
+        None => ui::Tip::new(name).maybe_key(keys.get(ID).cloned()),
+    };
+    let greyed = reason.is_some();
+    ui::tip_on(
+        div()
+            .id("transport-playback.toggle")
+            .flex_none()
+            .size(px(layout::TRANSPORT_PLAY))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::ink())
+            .when(greyed, |button| button.opacity(0.4))
+            .when(!greyed, |button| {
+                button
+                    .cursor_pointer()
+                    .hover(|button| button.opacity(0.88))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(
+                            Box::new(editor_session::commands::RunCommand::new(ID)),
+                            cx,
+                        );
+                    })
+            })
+            .child(icon.view(14.0, theme::surround())),
+        Some(tip),
+    )
 }
 
 /// Loop, held down while it is on: "Loop in to out" with marks set.
