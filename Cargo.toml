@@ -179,6 +179,17 @@ opt-level = 0
 debug = 1
 incremental = true
 
+# Build scripts and proc-macros (bindgen, serde_derive, schemars_derive, gpui_macros)
+# never need debug info; skipping it speeds up dev/test builds and shrinks target/.
+[profile.dev.build-override]
+debug = 0
+
+# External dependencies rarely need DWARF line tables in local dev/test builds;
+# keeping `debug = 1` on workspace crates preserves exact file:line backtraces in
+# Kerf while reducing target/ size and link times.
+[profile.dev.package."*"]
+debug = 0
+
 # Core pixel, kernel, and geometry loops stay optimized in debug builds so interactive
 # previews and CPU/GPU parity tests stay fast.
 [profile.dev.package.kerf-raster]
