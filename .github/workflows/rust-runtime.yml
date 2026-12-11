@@ -1,16 +1,15 @@
 name: Rust runtime
 
-# Linux carries the testing, the editor included; Windows and macOS
-# check what differs on them. The repository is public, so hosted runners
-# cost nothing: the systems run side by side, and so do the parts of one
-# that do not wait on each other (Linux's tests, lint and editor; macOS's
-# editor and workspace), on every pull request and every merge to main that
-# touches what they check, and by hand (Actions > Rust runtime > Run
-# workflow). A run takes as long as its slowest job, not the sum of them.
-# Feature branches are not built on push: their pull request runs the
-# jobs. A weekly run catches what a newer FFmpeg (Homebrew's, on macOS) or
-# runner image broke; the Rust release is rust-toolchain.toml's, and moves
-# only with a change to that file.
+# Linux carries the full test suite, the editor included; Windows and macOS
+# check what differs on them (Win32/named pipes/Credential Manager/MSVC on
+# Windows; Metal/CoreAudio/VideoToolbox/Homebrew FFmpeg/Keychain/AppKit on
+# macOS). The repository is public, so hosted runners cost nothing: the systems
+# run side by side, and Linux splits fast tests, slow/E2E tests, Python SDK,
+# lint, and editor into parallel jobs. A run takes as long as its slowest job,
+# not the sum of them. Feature branches are not built on push: their pull
+# request runs the jobs. A weekly run catches what a newer FFmpeg (Homebrew's,
+# on macOS) or runner image broke; the Rust release is rust-toolchain.toml's,
+# and moves only with a change to that file.
 on:
   schedule:
     # Mondays, 03:00 in Seoul.
@@ -32,7 +31,7 @@ on:
       - "skills/**"
       - "fixtures/**"
       # The Python SDK and the generation service, tested against the kerf
-      # the Linux job builds.
+      # and kerfd binaries built in linux-python.
       - "sdk/python/**"
       - "services/kerf-gen/**"
       - "scripts/smoke-editor-close.sh"
@@ -58,6 +57,14 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  # Workspace crates rebuild each run on CI, so incremental compilation only
+  # adds query-graph I/O with no reuse; local builds still inherit
+  # incremental=true from Cargo.toml.
+  CARGO_INCREMENTAL: "0"
+  # Omit DWARF/PDB line tables on CI across all OSes to speed up codegen,
+  # linking, and cache transfers; symbol tables still give crash backtraces
+  # function names.
+  CARGO_PROFILE_DEV_DEBUG: "0"
   EDITOR_PKGS: >-
     -p kerf-editor -p editor_chat -p editor_launcher -p editor_session
     -p editor_sidebar -p editor_stage -p editor_state -p editor_ui
@@ -65,6 +72,16 @@ env:
     --exclude kerf-editor --exclude editor_chat --exclude editor_launcher
     --exclude editor_session --exclude editor_sidebar --exclude editor_stage
     --exclude editor_state --exclude editor_ui
+  # Packages with macOS-specific code or OS infrastructure: Metal GPU
+  # (kerf-gpu, kerf-compose), CoreAudio (kerf-playback), Homebrew FFmpeg /
+  # VideoToolbox (kerf-media, kerf-render), LOCAL_PEERCRED & daemon
+  # (kerf-runtime, kerfd, kerf-sidecar), login Keychain & editor pipe
+  # (kerf-bridge), and macOS paths, system fonts & updater target
+  # (kerf-paths, kerf-text, kerf-cloud).
+  MACOS_PKGS: >-
+    -p kerf-paths -p kerf-text -p kerf-sidecar -p kerf-cloud
+    -p kerf-gpu -p kerf-media -p kerf-compose -p kerf-playback -p kerf-render
+    -p kerf-runtime -p kerfd -p kerf-bridge
   # Ignored tests that require special harnesses (crash child, OS keychain, external footage),
   # distinct from `#[ignore = "slow ..."]` tests that CI runs alongside the fast suite.
   MANUAL_IGNORED_FILTER: >-
@@ -82,7 +99,7 @@ jobs:
     outputs:
       rust: ${{ steps.paths.outputs.rust }}
       workspace: ${{ steps.paths.outputs.workspace }}
-      linux: ${{ steps.paths.outputs.linux }}
+      python: ${{ steps.paths.outputs.python }}
       editor: ${{ steps.paths.outputs.editor }}
     steps:
       # The pull request's merge into main, and that merge's parents, the first
@@ -98,7 +115,7 @@ jobs:
         run: |
           workspace=true
           editor=true
-          python=true
+          python_diff=true
           if [ "$BASE" = main ]; then
             has_diff() {
               status=0
@@ -124,17 +141,17 @@ jobs:
               editor=false
             fi
             if has_diff sdk/python/ services/kerf-gen/; then
-              python=true
+              python_diff=true
             else
-              python=false
+              python_diff=false
             fi
           fi
-          # The Linux job tests the Python SDK and the generation service as
-          # well, against the kerf it builds: a change to those alone runs it,
-          # and none of the other systems' jobs.
-          linux=false
-          if [ "$workspace" = true ] || [ "$python" = true ]; then
-            linux=true
+          # Python SDK and kerf-gen tests run when Python code or the workspace
+          # binaries they exercise changed. A Python-only PR skips the Rust test
+          # suites and runs only linux-python.
+          python=false
+          if [ "$workspace" = true ] || [ "$python_diff" = true ]; then
+            python=true
           fi
           rust=false
           if [ "$workspace" = true ] || [ "$editor" = true ]; then
@@ -143,19 +160,19 @@ jobs:
           {
             echo "rust=$rust"
             echo "workspace=$workspace"
-            echo "linux=$linux"
+            echo "python=$python"
             echo "editor=$editor"
           } | tee -a "$GITHUB_OUTPUT"
 
+  # Full non-editor workspace tests on Linux (fast suite, doc tests, system
+  # keychain, and llvmpipe software-GPU parity). Slow/E2E tests and the Python
+  # SDK run in parallel jobs (`linux-slow`, `linux-python`) reusing this cache.
   linux:
     needs: changes
-    if: ${{ needs.changes.outputs.linux == 'true' }}
+    if: ${{ needs.changes.outputs.workspace == 'true' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     env:
-      # Omit DWARF line tables on CI to speed up codegen/linking and shrink
-      # caches; ELF symbol tables still give crash backtraces function names.
-      CARGO_PROFILE_DEV_DEBUG: "0"
       # The runner has no GPU. Limiting wgpu to Vulkan keeps it off Mesa's
       # software GL, and Vulkan's one driver here is llvmpipe, on the CPU,
       # which Kerf takes for a GPU only where a step asks (KERF_GPU=software):
@@ -186,14 +203,120 @@ jobs:
         run: |
           cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast
           cargo test --workspace $EDITOR_EXCLUDES --doc
+      # The real store API keys and the Kerf Cloud token go to, which every
+      # other test replaces with one in memory: here the Secret Service,
+      # gnome-keyring on a session bus of its own, its login keyring unlocked
+      # with a throwaway password. Locked, it refuses every write.
+      # Asked of the whole non-editor workspace, so the tests built above are
+      # the ones run.
+      - name: Test the system keychain
+        run: |
+          dbus-run-session -- sh -e -c '
+            printf kerf | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            tries=0
+            until dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets | grep -q "boolean true"; do
+              tries=$((tries + 1))
+              [ "$tries" -lt 300 ] || { echo "gnome-keyring never took org.freedesktop.secrets" >&2; exit 1; }
+              sleep 0.1
+            done
+            cargo nextest run -j 1 --workspace $EDITOR_EXCLUDES --run-ignored only -E "kind(lib) & test(real_keychain)"'
+      # Invoke the already-built `compose` test binary directly (instead of
+      # `cargo test -p kerf-compose`, whose smaller package set changes feature
+      # unification and recompiles ~20 crates) while still running in a single
+      # process so llvmpipe device and shader caches are shared across tests.
+      - name: Test what the catalog sends to the CPU
+        env:
+          KERF_GPU: software
+        run: |
+          compose_bin="$(cargo test --workspace $EDITOR_EXCLUDES --no-run --message-format=json \
+            | jq -r 'select(.reason=="compiler-artifact" and .target.name=="compose" and (.target.kind | index("test")) and .executable != null) | .executable' \
+            | tail -n 1)"
+          test -x "$compose_bin"
+          (cd crates/engine/kerf-compose && CARGO_MANIFEST_DIR="$PWD" "$compose_bin" catalog_cost:: --nocapture)
+      # The compositor's frames drawn on the GPU against the CPU's, on
+      # llvmpipe as well: `Test workspace` above skips them for want of a GPU.
+      # The step before fails where the driver is missing, so these have not
+      # skipped if it passed.
+      - name: Test the compositor's drawing on the GPU
+        env:
+          KERF_GPU: software
+        run: |
+          compose_bin="$(cargo test --workspace $EDITOR_EXCLUDES --no-run --message-format=json \
+            | jq -r 'select(.reason=="compiler-artifact" and .target.name=="compose" and (.target.kind | index("test")) and .executable != null) | .executable' \
+            | tail -n 1)"
+          test -x "$compose_bin"
+          (cd crates/engine/kerf-compose && CARGO_MANIFEST_DIR="$PWD" "$compose_bin" gpu::)
+
+  # Heavy FFmpeg render, multi-second daemon, and 3D solver E2E tests marked
+  # `#[ignore = "slow ..."]`, run in parallel with `linux` using the same
+  # read-only dependency cache so they do not sit behind the fast suite.
+  linux-slow:
+    needs: changes
+    if: ${{ needs.changes.outputs.workspace == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      WGPU_BACKEND: vulkan
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: ./.github/actions/linux-setup
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+          save-if: false
+      - name: Build workspace tests
+        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-run
       - name: Test workspace (slow / E2E)
         run: >-
           cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --run-ignored only
           -E 'not (${{ env.MANUAL_IGNORED_FILTER }})'
-      # The Python SDK (sdk/python/kerf) and the generation service, which the
-      # Rust tests reach only in part, against the kerf and kerfd built above
-      # for the workspace's tests. With NumPy, Pillow and PyTorch installed,
-      # so that no test skips for want of one of them.
+
+  # The Python SDK (sdk/python/kpy, sdk/python/kerf) and the generation service,
+  # tested against fresh `kerf` and `kerfd` binaries. Runs in parallel with
+  # `linux` and alone on Python-only pull requests, with a cached venv for
+  # NumPy, Pillow, and CPU PyTorch.
+  linux-python:
+    needs: changes
+    if: ${{ needs.changes.outputs.python == 'true' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: ./.github/actions/linux-setup
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+          save-if: false
+      - name: Build kerf and kerfd
+        run: cargo build --locked -p kerf-cli --bin kerf -p kerfd --bin kerfd
+      - name: Identify Python environment
+        id: py
+        run: |
+          py_ver="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          os_ver="$(. /etc/os-release && echo "$VERSION_ID")"
+          echo "key=kerf-python-ubuntu-${os_ver}-py${py_ver}-numpy-pillow-torch-cpu-v1" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        id: py-venv
+        with:
+          path: ${{ runner.temp }}/kerf-python
+          key: ${{ steps.py.outputs.key }}
+      - name: Prepare Python test environment
+        run: |
+          venv="$RUNNER_TEMP/kerf-python"
+          python="$venv/bin/python"
+          if ! [ -x "$python" ] || ! "$python" -c "import numpy, PIL, torch" 2>/dev/null; then
+            rm -rf "$venv"
+            python3 -m venv "$venv"
+            "$python" -m pip install --quiet numpy pillow
+            "$python" -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          fi
       - name: Test the Python SDK and the generation service
         env:
           KERF_BIN: ${{ github.workspace }}/target/debug/kerf
@@ -201,10 +324,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           test -x "$KERF_BIN" && test -x "$KERFD_BIN"
-          python3 -m venv "$RUNNER_TEMP/kerf-python"
           python="$RUNNER_TEMP/kerf-python/bin/python"
-          "$python" -m pip install --quiet numpy pillow
-          "$python" -m pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
           "$python" -m unittest discover -s sdk/python/tests -t sdk/python
           "$python" -m unittest discover -s services/kerf-gen -t services/kerf-gen
       # sdk/python/kerf/glb.py is written to run on a Python with nothing
@@ -220,41 +340,10 @@ jobs:
           python="$RUNNER_TEMP/kerf-python-bare/bin/python"
           if "$python" -c "import numpy" 2>/dev/null; then echo "NumPy is installed here" >&2; exit 1; fi
           "$python" -m unittest discover -s sdk/python/tests -t sdk/python -p "test_glb.py"
-      # The real store API keys and the Kerf Cloud token go to, which every
-      # other test replaces with one in memory: here the Secret Service,
-      # gnome-keyring on a session bus of its own, its login keyring unlocked
-      # with a throwaway password. Locked, it refuses every write.
-      # Asked of the whole non-editor workspace, here and in the step after, so
-      # the tests built above are the ones run.
-      - name: Test the system keychain
-        run: |
-          dbus-run-session -- sh -e -c '
-            printf kerf | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-            tries=0
-            until dbus-send --session --print-reply --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner string:org.freedesktop.secrets | grep -q "boolean true"; do
-              tries=$((tries + 1))
-              [ "$tries" -lt 300 ] || { echo "gnome-keyring never took org.freedesktop.secrets" >&2; exit 1; }
-              sleep 0.1
-            done
-            cargo nextest run -j 1 --workspace $EDITOR_EXCLUDES --run-ignored only -E "kind(lib) & test(real_keychain)"'
-      # Which of the catalog goes to the CPU, asked of Mesa's llvmpipe in place
-      # of a GPU: looks, grades and transitions stay on the GPU.
-      - name: Test what the catalog sends to the CPU
-        env:
-          KERF_GPU: software
-        run: "cargo test -p kerf-compose --test compose -- catalog_cost:: --nocapture"
-      # The compositor's frames drawn on the GPU against the CPU's, on
-      # llvmpipe as well: `Test workspace` above skips them for want of a GPU,
-      # which left them to macOS's Metal alone. The step before fails where
-      # the driver is missing, so these have not skipped if it passed.
-      - name: Test the compositor's drawing on the GPU
-        env:
-          KERF_GPU: software
-        run: "cargo test -p kerf-compose --test compose -- gpu::"
 
   # The rest of the checks README.md's Verification names. Clippy checks
   # rather than builds, so it shares nothing with the tests' build and
-  # waits on none of it. The 12 editor crates are linted in `linux-editor`
+  # waits on none of it. The editor crates are linted in `linux-editor`
   # against its GPUI cache so GPUI is not cold-compiled in two caches.
   linux-lint:
     needs: changes
@@ -300,8 +389,6 @@ jobs:
     if: ${{ needs.changes.outputs.editor == 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 45
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
       # The release rust-toolchain.toml names, with clippy and rustfmt.
@@ -311,6 +398,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
       - uses: ./.github/actions/linux-setup
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-editor
@@ -360,14 +450,15 @@ jobs:
             scripts/smoke-editor-close.sh target/debug/kerf-editor "$RUNNER_TEMP/smoke-project"
       - name: Lint the editor
         run: cargo clippy $EDITOR_PKGS --all-targets --no-deps -- -D warnings
-      # Test all 12 editor crates alongside kerf-protocol, kerf-runtime, kerfd,
-      # kerf-bridge, and kerf-generate-api in one invocation so GPUI's
-      # `serde_json/preserve_order` unification is exercised against journal
-      # sealing/verification, edit fingerprinting, and golden wire/contract tests.
+      # Test all editor crates alongside kerf-protocol, kerf-runtime, kerfd,
+      # kerf-bridge, and kerf-generate-api in one parallel nextest invocation so
+      # GPUI's `serde_json/preserve_order` unification is exercised against
+      # journal sealing/verification, edit fingerprinting, and wire/contract tests.
       - name: Test the editor (and runtime/bridge/contract under preserve_order)
-        run: |
-          cargo test --locked $EDITOR_PKGS -p kerf-protocol -p kerf-runtime -p kerfd -p kerf-bridge -p kerf-generate-api
-          cargo test --locked $EDITOR_PKGS -p kerf-protocol -p kerf-runtime -p kerfd -p kerf-bridge -p kerf-generate-api --lib --tests -- --ignored --skip crash_on_purpose --skip real_keychain
+        run: >-
+          cargo nextest run --locked --no-fail-fast --run-ignored all
+          $EDITOR_PKGS -p kerf-protocol -p kerf-runtime -p kerfd -p kerf-bridge -p kerf-generate-api
+          -E 'not (${{ env.MANUAL_IGNORED_FILTER }})'
 
   windows-runtime:
     needs: changes
@@ -388,8 +479,8 @@ jobs:
           shared-key: windows-runtime
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Build kerfd and every Windows-tested package together in a single Cargo
-      # invocation so shared crates (kerf-compose, kerf-fx, kerf-engine, etc.)
-      # are not compiled twice across separate feature sets. Cargo builds
+      # invocation so shared crates (kerf-compose, kerf-engine, etc.) are not
+      # compiled twice across separate feature sets. Cargo builds
       # target/debug/kerfd.exe automatically alongside kerfd's integration tests.
       - name: Build daemon and Windows tests
         shell: pwsh
@@ -441,8 +532,6 @@ jobs:
     if: ${{ needs.changes.outputs.editor == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 75
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
       # The release rust-toolchain.toml names, with clippy and rustfmt.
@@ -468,9 +557,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.editor == 'true' }}
     runs-on: macos-latest
-    timeout-minutes: 90
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       # The release rust-toolchain.toml names, with clippy and rustfmt.
@@ -482,19 +569,20 @@ jobs:
           shared-key: macos-editor
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Only what Linux cannot show: the editor against Homebrew's libav,
-      # drawn with GPUI's Metal renderer (macos-workspace builds kerfd).
+      # drawn with GPUI's Metal renderer (macos-runtime builds kerfd).
       - name: Build the editor
         run: cargo build --locked -p kerf-editor --bin kerf-editor
 
-  # The whole non-editor workspace on macOS, split into two parallel nextest
-  # shards so macOS arm64's 3-core runner does not dominate total CI wall time.
-  macos-workspace-1:
+  # What differs on macOS (mirroring `windows-runtime` rather than re-running
+  # the full platform-independent suite already verified on Linux): Metal GPU
+  # compute/compositor parity, CoreAudio playback, Homebrew FFmpeg 9 & Apple
+  # VideoToolbox, LOCAL_PEERCRED unix sockets & kerfd, macOS login Keychain,
+  # system fonts/paths/updater, and cfg(target_os = "macos") clippy.
+  macos-runtime:
     needs: changes
     if: ${{ needs.changes.outputs.workspace == 'true' }}
     runs-on: macos-latest
-    timeout-minutes: 90
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       # The release rust-toolchain.toml names, with clippy and rustfmt.
@@ -506,51 +594,46 @@ jobs:
       - uses: ./.github/actions/macos-setup
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: macos
+          shared-key: macos-runtime
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build workspace tests
-        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-run
-      # The runner's sound device is a virtual one that stops asking for
-      # sound for up to a second at a time. With the stats on, a playback test
-      # that fails says what its device and clock did (the lines are part of
-      # a test's own output, so a passing test shows none).
-      - name: Test workspace (shard 1/2 + compose + docs)
+      # Build all macOS-tested packages and `kerfd` in one Cargo invocation so
+      # shared crates are compiled once under one unified feature set.
+      - name: Build macOS runtime tests
+        run: |
+          cargo nextest run --no-run --locked $MACOS_PKGS
+          test -x target/debug/kerfd
+      # The runner's sound device is a virtual one that stops asking for sound
+      # for up to a second at a time. With the stats on, a playback test that
+      # fails says what its device and clock did. `streamed_sound` (pure CPU
+      # audio decoding) is already covered in `linux-slow`; `compose` runs
+      # single-process below to share its Metal device and shader pipelines.
+      - name: Test macOS GPU, CoreAudio, FFmpeg/VideoToolbox, IPC, and OS adapters
         env:
           KERF_PLAYBACK_STATS: "1"
+        run: >-
+          cargo nextest run --locked --no-fail-fast --run-ignored all $MACOS_PKGS
+          -E '(package(kerf-paths) | package(kerf-text) | package(kerf-sidecar) | package(kerf-cloud) | package(kerf-gpu) | package(kerf-media) | (package(kerf-compose) & not binary(compose)) | package(kerf-playback) | (package(kerf-render) & not binary(streamed_sound)) | package(kerf-runtime) | package(kerfd) | (package(kerf-bridge) & binary(connection))) & not (${{ env.MANUAL_IGNORED_FILTER }})'
+      # Run the already-built `compose` test binary directly (avoiding the
+      # ~70s feature-unification recompile of `cargo test -p kerf-compose`) so
+      # all 275 Metal GPU/CPU parity tests share one Metal device.
+      - name: Test Metal compositor parity (kerf-compose)
         run: |
-          cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --run-ignored all --partition hash:1/2 -E 'not (package(kerf-compose) & binary(compose)) & not (${{ env.MANUAL_IGNORED_FILTER }})'
-          cargo test -p kerf-compose --test compose -- --include-ignored
-          cargo test --workspace $EDITOR_EXCLUDES --doc
+          compose_bin="$(cargo test --locked $MACOS_PKGS --no-run --message-format=json \
+            | jq -r 'select(.reason=="compiler-artifact" and .target.name=="compose" and (.target.kind | index("test")) and .executable != null) | .executable' \
+            | tail -n 1)"
+          test -x "$compose_bin"
+          (cd crates/engine/kerf-compose && CARGO_MANIFEST_DIR="$PWD" "$compose_bin" --include-ignored)
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here the login keychain.
       - name: Test the system keychain
-        run: cargo nextest run -j 1 --workspace $EDITOR_EXCLUDES --run-ignored only -E 'kind(lib) & test(real_keychain)'
-
-  macos-workspace-2:
-    needs: changes
-    if: ${{ needs.changes.outputs.workspace == 'true' }}
-    runs-on: macos-latest
-    timeout-minutes: 90
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install the pinned Rust toolchain
-        run: rustup toolchain install
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - uses: ./.github/actions/macos-setup
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: macos
-          save-if: false
-      - name: Build workspace tests
-        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-run
-      - name: Test workspace (shard 2/2)
-        env:
-          KERF_PLAYBACK_STATS: "1"
-        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --run-ignored all --partition hash:2/2 -E 'not (package(kerf-compose) & binary(compose)) & not (${{ env.MANUAL_IGNORED_FILTER }})'
+        if: ${{ !cancelled() }}
+        run: cargo nextest run --locked -j 1 $MACOS_PKGS --run-ignored only -E 'package(kerf-bridge) & kind(lib) & test(real_keychain)'
+      # Clippy on every non-editor crate with #[cfg(target_os = "macos")] branches
+      # under the same MACOS_PKGS feature set so macOS-only warnings are caught
+      # without triggering extra dependency builds.
+      - name: Lint macOS-specific crates
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked $MACOS_PKGS --all-targets --no-deps -- -D warnings
 
   # The one check main's ruleset requires, so it has to run however the others
   # end: a job skipped for want of a success counts as passed. It fails unless
@@ -561,14 +644,15 @@ jobs:
     needs:
       - changes
       - linux
+      - linux-slow
+      - linux-python
       - linux-lint
       - deny
       - linux-editor
       - windows-runtime
       - windows-editor
+      - macos-runtime
       - macos-editor
-      - macos-workspace-1
-      - macos-workspace-2
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -581,11 +665,12 @@ jobs:
             def want($flag): if $flag == "true" then "success" else "skipped" end;
             .changes.result == "success"
               and .deny.result == want(.changes.outputs.rust)
-              and .linux.result == want(.changes.outputs.linux)
+              and .linux.result == want(.changes.outputs.workspace)
+              and ."linux-slow".result == want(.changes.outputs.workspace)
+              and ."linux-python".result == want(.changes.outputs.python)
               and ."linux-lint".result == want(.changes.outputs.workspace)
               and ."windows-runtime".result == want(.changes.outputs.workspace)
-              and ."macos-workspace-1".result == want(.changes.outputs.workspace)
-              and ."macos-workspace-2".result == want(.changes.outputs.workspace)
+              and ."macos-runtime".result == want(.changes.outputs.workspace)
               and ."linux-editor".result == want(.changes.outputs.editor)
               and ."windows-editor".result == want(.changes.outputs.editor)
               and ."macos-editor".result == want(.changes.outputs.editor)
