@@ -900,8 +900,10 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
-    // The agent holds kerfd for the whole session.
+    // The agent holds kerfd for the whole session, and shares a warm local worker socket
+    // with any sandboxed Python scripts it runs.
     let router = router.held();
+    let _worker_server = router.start_worker_server().ok();
     let mut tools = router.agent_tools();
     inbound::add_agent_tools(&mut tools, &directory, args.mcp_tools, |line| {
         eprintln!("{line}")
