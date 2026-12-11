@@ -28,8 +28,8 @@ pub use reel::{base64_decode, compare_at};
 pub use skim::{Heard, Kept};
 pub use stand_in::{placed_clips, poster_source, releases_cover};
 pub use transport::{
-    meter_bar_fill, now_showing, next_volume_step, transport_reasons, transport_reasons_typed, transport_tip,
-    volume_button_label, TRANSPORT,
+    meter_bar_fill, next_volume_step, now_showing, transport_reasons, transport_reasons_typed,
+    transport_tip, volume_button_label, TRANSPORT,
 };
 
 use activity::{Hue, Said};
