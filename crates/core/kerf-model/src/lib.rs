@@ -21,6 +21,7 @@ pub mod program;
 pub mod speed;
 pub mod time;
 pub mod time_map;
+pub mod time_warp;
 pub mod validate;
 pub mod value;
 pub mod world;
@@ -52,6 +53,7 @@ pub use path::{parse_moves, parse_path_points, parse_points, MotionPath, PathPoi
 pub use speed::{Ramp, RampKey, Speed};
 pub use time::{Rate, Ratio, Time, TimeError};
 pub use time_map::TimeMap;
+pub use time_warp::{Preimage, Stratum, StratumKind, TimeWarp, WarpInterp, WarpKnot};
 pub use validate::validate;
 pub use world::{EntityRole, World};
 

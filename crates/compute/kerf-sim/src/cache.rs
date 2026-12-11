@@ -5,7 +5,7 @@ use crate::obstacle::{project_obstacles, SurfaceObstacle};
 use crate::solver::{interpolate_state, step_world};
 use crate::surface::{solve_surface_step_pcg, SurfaceMeshSpec, SurfaceState};
 use crate::world::{WorldSpec, WorldState};
-use kerf_model::Time;
+use kerf_model::{Time, TimeWarp};
 use kerf_oracle::{OracleError, OracleResult};
 use std::collections::{BTreeMap, VecDeque};
 
@@ -130,6 +130,33 @@ impl WorldTimeline {
         };
         let alpha = rem as f64 / step_flicks as f64;
         interpolate_state(&lo, &hi, alpha)
+    }
+
+    /// Evaluate the world at observer time `obs_time` through a possibly non-monotone [`TimeWarp`]
+    /// $\tau = \omega(t)$, pulling every body twist and particle velocity back to observer time
+    /// via the Maurer–Cartan chain rule on $T(SE(3))$:
+    ///
+    /// $$\xi_{\text{obs}}(t) = \dot{\omega}(t)\,\xi_{\text{world}}\big(\omega(t)\big).$$
+    ///
+    /// Because XPBD runs on world proper time $\tau$, bullet-time freezes ($\dot{\omega}=0$) and
+    /// rewinds ($\dot{\omega}<0$) reuse existing checkpoints with zero re-simulation.
+    pub fn state_at_warped(&mut self, obs_time: Time, warp: &TimeWarp) -> WorldState {
+        let world_time = warp.eval(obs_time);
+        let rate = warp.rate_at(obs_time);
+        let mut state = self.state_at(world_time);
+        if rate != 1.0 {
+            for body in &mut state.bodies {
+                body.twist = body.twist.scale(rate);
+            }
+            for particle in &mut state.particles {
+                particle.vel = [
+                    particle.vel[0] * rate,
+                    particle.vel[1] * rate,
+                    particle.vel[2] * rate,
+                ];
+            }
+        }
+        state
     }
 
     fn insert_checkpoint(&mut self, step: u64, state: WorldState) {
@@ -516,6 +543,21 @@ impl SurfaceTimeline {
             Time::from_flicks(rel_flicks),
             self.pins_move,
         )
+    }
+
+    /// Evaluate the deformed soft surface at observer time `obs_time` through a possibly
+    /// non-monotone [`TimeWarp`], scaling vertex velocities by $\dot{\omega}(t)$ without
+    /// re-simulating the DEC surface solver.
+    pub fn state_at_warped(&mut self, obs_time: Time, warp: &TimeWarp) -> SurfaceState {
+        let world_time = warp.eval(obs_time);
+        let rate = warp.rate_at(obs_time);
+        let mut state = self.state_at(world_time);
+        if rate != 1.0 {
+            for vel in &mut state.velocities {
+                *vel = [vel[0] * rate, vel[1] * rate, vel[2] * rate];
+            }
+        }
+        state
     }
 
     fn insert_checkpoint(&mut self, step: u64, state: SurfaceState) {

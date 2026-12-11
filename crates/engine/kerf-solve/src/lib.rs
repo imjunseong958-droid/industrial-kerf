@@ -8,6 +8,7 @@ pub mod eye;
 pub mod flicker;
 pub mod follows;
 pub use kerf_track::homography_motion;
+pub mod interaction_report;
 pub mod interior_flow;
 pub mod loudness;
 pub mod placed;

@@ -299,6 +299,106 @@ impl GaugeConnection {
             })
             .sum()
     }
+
+    /// Horizontal least-change bidirectional lens putback under the $W$-metric:
+    ///
+    /// $$\delta\theta = \arg\min_{\delta\theta \in \mathcal{H}}
+    ///   \left(\tfrac{1}{2}\|\delta\theta\|_W^2 + \tfrac{1}{2\lambda}\|J\,\delta\theta - \delta y\|_2^2\right)$$
+    ///
+    /// where $\mathcal{H} = \{\delta\theta : G^\top W\,\delta\theta = 0\}$ is the horizontal
+    /// subspace of this connection, $J \in \mathbb{R}^{m \times n}$ is the linearized forward
+    /// compiler map (`jacobian_rows`), $\delta y \in \mathbb{R}^m$ is the requested output edit,
+    /// and $\lambda \ge 0$ (`damping`) is Tikhonov regularization ($\lambda = 0$ computes the
+    /// exact minimum-$W$-norm horizontal Moore–Penrose pseudoinverse, even when $J$ is
+    /// rank-deficient or overconstrained).
+    ///
+    /// Coordinates with zero metric weight ($w_k = 0$) are held fixed ($\delta\theta_k = 0$).
+    /// Returns `None` on dimension mismatch, negative/non-finite `damping`, or non-finite inputs.
+    pub fn least_change_putback<R: AsRef<[f64]>>(
+        &self,
+        jacobian_rows: &[R],
+        delta_y: &[f64],
+        damping: f64,
+    ) -> Option<Vec<f64>> {
+        let dim = self.weight.len();
+        let m = delta_y.len();
+        if jacobian_rows.len() != m || !damping.is_finite() || damping < 0.0 {
+            return None;
+        }
+        if !delta_y.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if m == 0 || dim == 0 {
+            return Some(vec![0.0; dim]);
+        }
+
+        // Project each Jacobian row (a covector) into the horizontal cotangent space: h_a = P^* j_a.
+        let mut horiz_rows: Vec<Vec<f64>> = Vec::with_capacity(m);
+        for row in jacobian_rows {
+            let slice = row.as_ref();
+            if slice.len() != dim || !slice.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let mut h = slice.to_vec();
+            self.project_gradient(&mut h);
+            horiz_rows.push(h);
+        }
+
+        // Form the symmetric positive semidefinite dual Gram matrix A = J_H W^+ J_H^T.
+        let mut gram = vec![0.0f64; m * m];
+        for a in 0..m {
+            for b in a..m {
+                let mut acc = 0.0f64;
+                for ((&ha, &hb), &w) in horiz_rows[a].iter().zip(&horiz_rows[b]).zip(&self.weight) {
+                    if w > 0.0 {
+                        acc += (ha * hb) / w;
+                    }
+                }
+                if !acc.is_finite() {
+                    return None;
+                }
+                gram[a * m + b] = acc;
+                gram[b * m + a] = acc;
+            }
+        }
+
+        // Spectral regularized pseudoinverse u = (A + lambda I)^+ delta_y on the active range.
+        let (eigvals, eigvecs) = crate::linalg::symmetric_eigen(&gram, m);
+        let max_ev = eigvals.iter().copied().fold(0.0f64, f64::max);
+        let cutoff = 1e-12 * max_ev.max(1.0);
+        let mut dual = vec![0.0f64; m];
+        for (idx, &ev) in eigvals.iter().enumerate() {
+            if !ev.is_finite() || ev <= cutoff {
+                continue;
+            }
+            let mut proj = 0.0f64;
+            for r in 0..m {
+                proj += eigvecs[r * m + idx] * delta_y[r];
+            }
+            let coeff = proj / (ev + damping);
+            if !coeff.is_finite() {
+                return None;
+            }
+            for r in 0..m {
+                dual[r] += coeff * eigvecs[r * m + idx];
+            }
+        }
+
+        // Lift dual multipliers back to horizontal primal step: delta_theta = P (W^+ J_H^T u).
+        let mut step = vec![0.0f64; dim];
+        for (a, &u_a) in dual.iter().enumerate() {
+            if u_a == 0.0 {
+                continue;
+            }
+            for ((s, &h_ak), &w) in step.iter_mut().zip(&horiz_rows[a]).zip(&self.weight) {
+                if w > 0.0 {
+                    *s += (h_ak / w) * u_a;
+                }
+            }
+        }
+        self.project_step(&mut step);
+        step.iter().all(|v| v.is_finite()).then_some(step)
+    }
 }
 
 #[cfg(test)]
@@ -449,5 +549,73 @@ mod tests {
         assert!(v[0].abs() < 1e-12);
         assert!((v[4] - 1.0).abs() < 1e-12);
         assert_eq!(v[5], 42.0); // trailing elements beyond dim untouched
+    }
+
+    proptest! {
+        /// Horizontal bidirectional lens laws:
+        /// 1. GetPut: delta_y = 0 => delta_theta = 0.
+        /// 2. Horizontality: G^T W delta_theta = 0 (zero gauge drift).
+        /// 3. PutGet (exact for realizable horizontal edits when damping = 0): J delta_theta = delta_y.
+        /// 4. Least-change optimality: ||delta_theta||_W^2 <= ||v_horiz||_W^2 for any feasible
+        ///    horizontal edit v_horiz producing the same delta_y.
+        #[test]
+        fn least_change_putback_satisfies_horizontal_lens_axioms(
+            weights in proptest::collection::vec(0.2f64..10.0, 3..=7),
+            raw_cols in proptest::collection::vec(
+                proptest::collection::vec(-5.0f64..5.0, 7),
+                0..=2,
+            ),
+            raw_jac in proptest::collection::vec(
+                proptest::collection::vec(-5.0f64..5.0, 7),
+                1..=4,
+            ),
+            v_raw in proptest::collection::vec(-5.0f64..5.0, 7),
+        ) {
+            let dim = weights.len();
+            let cols: Vec<Vec<f64>> = raw_cols.into_iter().map(|c| c[..dim].to_vec()).collect();
+            let jac: Vec<Vec<f64>> = raw_jac.into_iter().map(|r| r[..dim].to_vec()).collect();
+            let conn = GaugeConnection::from_weighted(weights, cols);
+
+            // 1. GetPut: zero output edit yields zero parameter edit.
+            let zeros = vec![0.0; jac.len()];
+            let zero_step = conn.least_change_putback(&jac, &zeros, 0.0).expect("valid");
+            for &s in &zero_step {
+                prop_assert!(s.abs() < 1e-12);
+            }
+
+            // Construct a realizable horizontal edit delta_y = J (P v).
+            let mut v_horiz = v_raw[..dim].to_vec();
+            conn.project_step(&mut v_horiz);
+            let delta_y: Vec<f64> = jac.iter().map(|row| dot(row, &v_horiz)).collect();
+
+            let step = conn.least_change_putback(&jac, &delta_y, 0.0).expect("solvable");
+
+            // 2. Horizontality: G^T W step = 0.
+            let step_scale = weighted_dot(&step, &step, &conn.sqrt_weight).sqrt() + 1.0;
+            for b in conn.basis() {
+                prop_assert!(
+                    weighted_dot(b, &step, &conn.sqrt_weight).abs() < 1e-9 * step_scale,
+                    "vertical leak"
+                );
+            }
+
+            // 3. PutGet: J step = delta_y (since delta_y is in range(J P)).
+            let y_scale = delta_y.iter().map(|x| x * x).sum::<f64>().sqrt() + 1.0;
+            for (row, &dy) in jac.iter().zip(&delta_y) {
+                let got = dot(row, &step);
+                prop_assert!(
+                    (got - dy).abs() < 1e-7 * y_scale,
+                    "PutGet mismatch: got={got} dy={dy}"
+                );
+            }
+
+            // 4. Least-change optimality under W: ||step||_W^2 <= ||v_horiz||_W^2.
+            let step_norm_sq = weighted_dot(&step, &step, &conn.sqrt_weight);
+            let v_norm_sq = weighted_dot(&v_horiz, &v_horiz, &conn.sqrt_weight);
+            prop_assert!(
+                step_norm_sq <= v_norm_sq + 1e-7 * (1.0 + v_norm_sq),
+                "step_norm_sq={step_norm_sq} > v_norm_sq={v_norm_sq}"
+            );
+        }
     }
 }

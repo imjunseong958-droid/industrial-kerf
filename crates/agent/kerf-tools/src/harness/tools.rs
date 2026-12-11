@@ -247,6 +247,9 @@ pub(super) struct LookInput {
     /// 3D floor contact check (`floats`, `sunk`, `through`, grounding `script`). See `help: "stands"`.
     #[serde(default)]
     pub(super) stands: bool,
+    /// Full-shot spatiotemporal interaction compiler report (screen overlaps vs 3D contacts, sub-frame Z-order swaps, occlusions, frame crossings).
+    #[serde(default)]
+    pub(super) interactions: bool,
     /// Beat/onset keyframes for a `gen=signal@1` clip from an audio clip (`of`, `clip`, `hold`). Use alone.
     pub(super) signal: Option<SignalInput>,
     /// Inspect a `gen=mesh@1` glTF clip, extract embedded/external cameras, align sets (`beside`), or fit scale (`fits`). See `help: "mesh"`.
