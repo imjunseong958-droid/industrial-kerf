@@ -9,7 +9,7 @@ use kerf_editor::chip;
 use kerf_editor::model::{Snapshot, SnapshotShow, Timeline};
 use kerf_editor::session::{fitted_size, resample_bgra};
 use kerf_editor::stage::{
-    base64_decode, hud, kerf_cutting, meter_bar_fill, next_volume_step, placed_clips,
+    base64_decode, hud, kerf_cutting, meter_bar_fill, next_volume_step, now_showing, placed_clips,
     poster_source, preview_chip_words, preview_offer, previewed_version, releases_cover,
     snap_bounds, transport_reasons, transport_reasons_typed, transport_tip, volume_button_label,
     wide, zoom_words, zoomed, Heard, Kept, PreviewOffer, TRANSPORT, WIDE_FROM, ZOOMS,
@@ -789,4 +789,33 @@ fn typed_transport_reasons_match_json_and_scale_cache_is_deterministic() {
     let cache_hit = resample_bgra(&rgba, sw, sh, 48, 32).expect("cache hit");
     assert_eq!(baseline, after_eviction);
     assert_eq!(baseline, cache_hit);
+}
+
+// ------------------------------------------------------------ what shows now
+
+/// Under the picture, where a timeline's playhead stood: which clip shows
+/// at the playhead, out of how many, and what it goes by.
+#[test]
+fn the_transport_names_the_clip_at_the_playhead() {
+    let cut: Timeline = serde_json::from_value(serde_json::json!({
+        "tracks": [
+            { "id": "A1", "type": "audio", "clips": [
+                { "id": "a", "timelineStart": 0.0, "duration": 12.0, "name": "Music" } ] },
+            { "id": "V1", "type": "video", "clips": [
+                { "id": "c2", "timelineStart": 4.0, "duration": 4.0 },
+                { "id": "c1", "timelineStart": 0.0, "duration": 4.0, "name": "First sight of the sea" },
+                { "id": "c3", "timelineStart": 8.0, "duration": 4.0, "name": "  " } ] }
+        ]
+    }))
+    .expect("a timeline");
+    assert_eq!(
+        now_showing(&cut, 0.0),
+        Some((1, 3, "First sight of the sea".to_owned()))
+    );
+    assert_eq!(now_showing(&cut, 3.99).map(|shown| shown.0), Some(1));
+    // A clip with no name of its own goes by its place.
+    assert_eq!(now_showing(&cut, 4.0), Some((2, 3, "Clip 2".to_owned())));
+    assert_eq!(now_showing(&cut, 99.0), Some((3, 3, "Clip 3".to_owned())));
+    assert_eq!(now_showing(&cut, -1.0).map(|shown| shown.0), Some(1));
+    assert_eq!(now_showing(&Timeline::default(), 0.0), None);
 }

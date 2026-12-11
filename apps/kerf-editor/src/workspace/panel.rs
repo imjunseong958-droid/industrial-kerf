@@ -172,12 +172,11 @@ pub fn picture_in(slot: Bounds<Pixels>, aspect: f32) -> Bounds<Pixels> {
 
 /// The stage's air round its studio frame, and the frame's neutral mat
 /// (matching `editor_stage::stage::picture::place`).
-const STAGE_MARGIN: f32 = 20.0;
-const STAGE_MAT: f32 = 2.0;
+const STAGE_MARGIN: f32 = layout::PICTURE_RIM;
+const STAGE_MAT: f32 = 0.0;
 
-/// What stands under the picture in the stage: its transport, the air
-/// over it and its line.
-const STAGE_FOOT: f32 = layout::TRANSPORT + theme::space::S2 + 1.0;
+/// What stands under the picture in the stage: its transport.
+const STAGE_FOOT: f32 = layout::TRANSPORT;
 
 /// Where the picture's card rests in the window: in the conversation's
 /// column where the conversation last kept its room (`room`: its foot is

@@ -587,7 +587,13 @@ pub mod layout {
     pub const SIDEBAR_WINDOW_LEAST: f32 = 1100.0;
     pub const SIDEBAR_FOOT: f32 = 44.0;
     pub const CONVERSATION_COLUMN: f32 = 720.0;
-    pub const TRANSPORT: f32 = 42.0;
+    pub const TRANSPORT: f32 = 56.0;
+    /// The transport's round Play, and the line beside it that stands where
+    /// a timeline's playhead would.
+    pub const TRANSPORT_PLAY: f32 = 36.0;
+    pub const TRANSPORT_SLIT: (f32, f32) = (2.0, 24.0);
+    /// The rim of the card left round the picture.
+    pub const PICTURE_RIM: f32 = 6.0;
     /// The picture in the conversation's column: the air between it and
     /// the composer, and the most of the conversation's height it takes.
     pub const DOCK_GAP: f32 = 12.0;

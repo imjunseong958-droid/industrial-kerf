@@ -28,7 +28,7 @@ pub use reel::{base64_decode, compare_at};
 pub use skim::{Heard, Kept};
 pub use stand_in::{placed_clips, poster_source, releases_cover};
 pub use transport::{
-    meter_bar_fill, next_volume_step, transport_reasons, transport_reasons_typed, transport_tip,
+    meter_bar_fill, now_showing, next_volume_step, transport_reasons, transport_reasons_typed, transport_tip,
     volume_button_label, TRANSPORT,
 };
 
@@ -457,12 +457,8 @@ impl Render for StageView {
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .border_t_1()
-                    .border_color(theme::line())
-                    .bg(theme::chrome())
-                    // The card it stands in has round corners at its foot.
-                    .rounded_b(px(theme::radius::PANEL - 1.0))
-                    .pt(px(theme::space::S2))
+                    // One surface with the picture's card: no line between
+                    // the picture and what says where it is.
                     .child(self.transport(cx)),
             )
     }
