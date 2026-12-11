@@ -80,6 +80,7 @@ fn decoded_whole(path: &str) -> Vec<f32> {
 /// Two clips read across the joins at 10 and 20 seconds, one of them from inside the other's
 /// reach.
 #[test]
+#[ignore = "slow e2e: full audio decode render comparison"]
 fn a_render_hears_each_file_as_it_decodes_whole() {
     let ffmpeg = resolve_ffmpeg_bin();
     if run(ffmpeg, &["-version"]).is_none() {

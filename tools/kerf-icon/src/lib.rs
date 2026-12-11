@@ -488,6 +488,7 @@ mod tests {
     /// The files in the repository are what the SVG makes: after a change to the SVG,
     /// `cargo run -p kerf-icon` writes them again.
     #[test]
+    #[ignore = "slow: renders full SVG-to-raster icon set"]
     fn the_icon_files_are_what_the_svg_makes() {
         let stale = stale();
         assert!(

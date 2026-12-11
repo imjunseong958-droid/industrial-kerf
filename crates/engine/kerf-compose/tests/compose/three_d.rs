@@ -2264,6 +2264,7 @@ fn a_flat_layer_that_draws_nothing_leaves_clips_in_depth_as_they_were() {
 }
 
 #[test]
+#[ignore = "slow: multi-frame 3D cloth + rigid-body simulation"]
 fn cloth_lies_on_the_rigid_bodies_under_it_and_a_thrown_ball_pushes_it() {
     let project_of = |body: &str| {
         parse_document(

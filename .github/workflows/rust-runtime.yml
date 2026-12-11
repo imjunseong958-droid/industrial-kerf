@@ -65,6 +65,10 @@ env:
     --exclude kerf-editor --exclude editor_chat --exclude editor_launcher
     --exclude editor_session --exclude editor_sidebar --exclude editor_stage
     --exclude editor_state --exclude editor_ui
+  # Ignored tests that require special harnesses (crash child, OS keychain, external footage),
+  # distinct from `#[ignore = "slow ..."]` tests that CI runs alongside the fast suite.
+  MANUAL_IGNORED_FILTER: >-
+    test(crash_on_purpose) | (package(kerf-bridge) & kind(lib) & test(real_keychain)) | test(real_footage_roto_under_a_shutter)
 
 jobs:
   # Whether a pull request into main touches what the jobs below check.
@@ -182,6 +186,10 @@ jobs:
         run: |
           cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast
           cargo test --workspace $EDITOR_EXCLUDES --doc
+      - name: Test workspace (slow / E2E)
+        run: >-
+          cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --run-ignored only
+          -E 'not (${{ env.MANUAL_IGNORED_FILTER }})'
       # The Python SDK (sdk/python/kerf) and the generation service, which the
       # Rust tests reach only in part, against the kerf and kerfd built above
       # for the workspace's tests. With NumPy, Pillow and PyTorch installed,
@@ -357,7 +365,9 @@ jobs:
       # `serde_json/preserve_order` unification is exercised against journal
       # sealing/verification, edit fingerprinting, and golden wire/contract tests.
       - name: Test the editor (and runtime/bridge/contract under preserve_order)
-        run: cargo test --locked $EDITOR_PKGS -p kerf-protocol -p kerf-runtime -p kerfd -p kerf-bridge -p kerf-generate-api
+        run: |
+          cargo test --locked $EDITOR_PKGS -p kerf-protocol -p kerf-runtime -p kerfd -p kerf-bridge -p kerf-generate-api
+          cargo test --locked $EDITOR_PKGS -p kerf-protocol -p kerf-runtime -p kerfd -p kerf-bridge -p kerf-generate-api --lib --tests -- --ignored --skip crash_on_purpose --skip real_keychain
 
   windows-runtime:
     needs: changes
@@ -391,7 +401,10 @@ jobs:
       # pipe), and sidecar supervision (job objects).
       - name: Test kernel, runtime, and sidecars
         shell: pwsh
-        run: cargo nextest run --no-fail-fast -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-media -p kerf-bridge -E 'package(kerf-model) | package(kerf-lang) | package(kerf-interchange) | package(kerf-runtime) | package(kerfd) | package(kerf-sidecar) | (package(kerf-media) & kind(lib) & test(sidecar::))'
+        run: >-
+          cargo nextest run --no-fail-fast --run-ignored all
+          -p kerf-model -p kerf-lang -p kerf-interchange -p kerf-runtime -p kerfd -p kerf-sidecar -p kerf-media -p kerf-bridge
+          -E '(package(kerf-model) | package(kerf-lang) | package(kerf-interchange) | package(kerf-runtime) | package(kerfd) | package(kerf-sidecar) | (package(kerf-media) & kind(lib) & test(sidecar::))) & not (${{ env.MANUAL_IGNORED_FILTER }})'
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here Credential Manager, which
       # also refuses a value over 1280 UTF-16 units.
@@ -505,8 +518,8 @@ jobs:
         env:
           KERF_PLAYBACK_STATS: "1"
         run: |
-          cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --partition hash:1/2 -E 'not (package(kerf-compose) & binary(compose))'
-          cargo test -p kerf-compose --test compose
+          cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --run-ignored all --partition hash:1/2 -E 'not (package(kerf-compose) & binary(compose)) & not (${{ env.MANUAL_IGNORED_FILTER }})'
+          cargo test -p kerf-compose --test compose -- --include-ignored
           cargo test --workspace $EDITOR_EXCLUDES --doc
       # The real store API keys and the Kerf Cloud token go to, which every
       # other test replaces with one in memory: here the login keychain.
@@ -537,7 +550,7 @@ jobs:
       - name: Test workspace (shard 2/2)
         env:
           KERF_PLAYBACK_STATS: "1"
-        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --partition hash:2/2 -E 'not (package(kerf-compose) & binary(compose))'
+        run: cargo nextest run --workspace $EDITOR_EXCLUDES --no-fail-fast --run-ignored all --partition hash:2/2 -E 'not (package(kerf-compose) & binary(compose)) & not (${{ env.MANUAL_IGNORED_FILTER }})'
 
   # The one check main's ruleset requires, so it has to run however the others
   # end: a job skipped for want of a success counts as passed. It fails unless

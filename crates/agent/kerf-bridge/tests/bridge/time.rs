@@ -214,6 +214,7 @@ proptest! {
     /// The editor's view of a clip says what it plays from seconds into it: the second of
     /// its source, the frame of its media, and the way back.
     #[test]
+    #[ignore = "slow: exhaustive proptest over bridge timeline view framing"]
     fn the_view_names_the_frame_the_model_names(case in case()) {
         let (document, project) = read(&case)?;
         let top = &project.sequences[0].tracks[0].clips[0];

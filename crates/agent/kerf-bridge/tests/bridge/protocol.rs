@@ -925,6 +925,7 @@ fn a_proposal_made_reaches_the_editor_as_kerfd_tells_of_it() {
 /// the last of them is read, and nothing is left to read once it has been.
 #[cfg(unix)]
 #[test]
+#[ignore = "slow e2e: rapid kerfd change coalescing over kerf-bridge"]
 fn changes_told_faster_than_the_project_is_read_are_read_together() {
     let kerfd = Kerfd::start("burst");
     let mut editor = Editor::open(kerfd.front());
@@ -976,6 +977,7 @@ fn changes_told_faster_than_the_project_is_read_are_read_together() {
 /// changes itself.
 #[cfg(unix)]
 #[test]
+#[ignore = "slow e2e: kerfd fallback polling over kerf-bridge"]
 fn a_kerfd_that_does_not_tell_of_changes_is_asked_again_only_once_reached_again() {
     for code in [
         kerf_runtime::ErrorCode::UnknownOperation,
@@ -1228,6 +1230,7 @@ fn rendered_preview(event: &Value, proposal: &str) -> bool {
 /// a rendered preview or a stop sent after it ends it; and a leave
 /// sent before it has started keeps it from starting.
 #[test]
+#[ignore = "slow e2e: multi-second competing live previews over kerf-bridge"]
 fn a_live_preview_and_the_other_previews_take_the_viewer_from_each_other() {
     let Some(project) = tone_project("takes") else {
         return;
@@ -1313,6 +1316,7 @@ fn opened(event: &Value) -> bool {
 /// begun to render it or just as it begins, still stops that preview: it
 /// answers `stopped` once and nothing is shown in place of the program.
 #[test]
+#[ignore = "slow e2e: multi-second live preview cancellation over kerf-bridge"]
 fn a_stop_or_exit_sent_straight_after_a_preview_keeps_it_from_showing() {
     let Some(project) = tone_project("stop") else {
         return;

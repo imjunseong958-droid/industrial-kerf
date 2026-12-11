@@ -134,6 +134,7 @@ fn fov_of(focal: f64, height: f64) -> f64 {
 }
 
 #[test]
+#[ignore = "slow: full 3D camera trajectory bundle adjustment"]
 fn paths_without_noise_give_the_camera_and_nothing_off() {
     let shots = moving(40, 1100.0);
     let points = scattered(400, 1, [0.0, 0.0, 10.0], [14.0, 8.0, 8.0]);
@@ -160,6 +161,7 @@ fn paths_without_noise_give_the_camera_and_nothing_off() {
 }
 
 #[test]
+#[ignore = "slow: noisy synthetic 3D camera bundle adjustment"]
 fn known_noise_comes_back_as_the_error_it_should_be() {
     let shots = moving(40, 1100.0);
     let points = scattered(400, 3, [0.0, 0.0, 10.0], [14.0, 8.0, 8.0]);
@@ -179,6 +181,7 @@ fn known_noise_comes_back_as_the_error_it_should_be() {
 }
 
 #[test]
+#[ignore = "slow: 3D homography camera bundle adjustment"]
 fn a_flat_scene_solves_from_its_homography() {
     let focal = 1000.0;
     let shots: Vec<Shot> = (0..40)
@@ -204,6 +207,7 @@ fn a_flat_scene_solves_from_its_homography() {
 }
 
 #[test]
+#[ignore = "slow: outlier rejection in 3D camera bundle adjustment"]
 fn points_going_their_own_ways_do_not_fit() {
     let mut draws = Draws::new(51);
     let paths = (0..300)
@@ -233,6 +237,7 @@ fn points_going_their_own_ways_do_not_fit() {
 }
 
 #[test]
+#[ignore = "slow: rendered room 3D camera tracking solve"]
 fn pictures_of_a_room_give_the_camera_that_filmed_them() {
     let (width, height) = (480usize, 270usize);
     let focal = 380.0;
@@ -286,6 +291,7 @@ fn pictures_of_a_room_give_the_camera_that_filmed_them() {
 }
 
 #[test]
+#[ignore = "slow: multi-shot camera tracking with cut detection"]
 fn a_cut_ends_the_shot_where_it_falls() {
     let (width, height) = (480usize, 270usize);
     let shots = scene::across_the_room(30, 380.0);
@@ -1161,6 +1167,7 @@ fn apply_sim3_to_shot_preserves_projection_invariance_and_ransac_recovers_with_o
 }
 
 #[test]
+#[ignore = "slow: multi-shot 3D SfM relocalization solve"]
 fn align_shots_by_frames_relocalizes_overlapping_room_shots_and_rejects_different_scenes() {
     use kerf_geom::lie::Se3;
 

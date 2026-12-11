@@ -96,6 +96,7 @@ fn apart(a: &[u8], b: &[u8]) -> f64 {
 }
 
 #[test]
+#[ignore = "slow e2e: multi-section incremental FFmpeg render"]
 #[expect(
     clippy::disallowed_methods,
     reason = "a test runs the programs it checks, and git or FFmpeg to set itself up, and waits on each"

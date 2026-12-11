@@ -455,6 +455,7 @@ fn hard() -> Hard {
 /// drawn in along the way the subject went: see `shutter.rs`. These say how far it goes, so that it cannot
 /// go less far.
 #[test]
+#[ignore = "slow: multi-frame motion-blur roto tracking"]
 fn a_subject_under_an_open_shutter_is_kept_up_with() {
     let size = (640, 360);
     for (shape, least) in [

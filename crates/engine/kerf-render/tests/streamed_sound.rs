@@ -159,6 +159,7 @@ fn fifo(path: &Path) -> bool {
 }
 
 #[test]
+#[ignore = "slow e2e: full streamed audio decode/render pipeline"]
 fn a_sound_decoded_from_its_start_is_decoded_once_and_kept_where_it_is_read() {
     // A file that does not answer is given up on after three seconds, not the minutes a slow
     // disk is given. Set before any thread starts: this is the only test of the process.

@@ -4317,6 +4317,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow: 3D proxy depth knot trajectory fit"]
     fn track_fit_reports_the_knots_at_the_depths_the_clip_was_placed_at() {
         let scale = (FIT_HEIGHT / 180.0_f64).min(1.0);
         let targets = moving_car_targets(scale);
@@ -4431,6 +4432,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow: zero-model outline rasterizer + 3D auto-block fit"]
     fn outline_rasterizer_and_auto_block_sketch_moving_car_zero_models() {
         // Check exact polygon rasterization area invariant on a known rectangle [0.25..0.75] x [0.25..0.75].
         let rect = [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]];

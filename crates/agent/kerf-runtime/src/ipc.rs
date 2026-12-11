@@ -2558,6 +2558,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow: multi-second kerfd lease idle-timeout test"]
     fn a_held_lease_outlasts_the_idle_timeout() {
         // The idle timeout leaves the lease ample time to attach, and the
         // wait is well past it.
@@ -2575,6 +2576,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "slow: multi-second kerfd idle-timeout retention during background work"]
     fn background_work_keeps_it_running_until_the_work_ends() {
         let daemon = Daemon::start(
             "work",

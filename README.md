@@ -342,11 +342,11 @@ local copy with `xmllint` installed) in `crates/core/kerf-interchange/tests`.
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --no-deps -- -D warnings
-cargo test --workspace
+cargo test --workspace                                # fast local suite (skips #[ignore = "slow ..."] E2E tests)
+cargo test --workspace -- --ignored --skip crash_on_purpose --skip real_keychain --skip real_footage_roto_under_a_shutter
 ```
 
-CI runs these on Linux plus Windows clippy and `cargo deny --workspace check`
-against `deny.toml`. Python SDK and `kerf-gen` tests run with:
+Heavy FFmpeg render, multi-second daemon, and 3D solver E2E tests are marked `#[ignore = "slow ..."]` so local `cargo test` runs stay fast while CI runs both the fast and slow/E2E suites (plus Windows clippy and `cargo deny --workspace check` against `deny.toml`). Python SDK and `kerf-gen` tests run with:
 
 ```bash
 KERF_BIN="$PWD/target/debug/kerf" KERFD_BIN="$PWD/target/debug/kerfd" \

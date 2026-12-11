@@ -317,6 +317,7 @@ sequence s2 rate=24 size=640x360 audio=48000
 ";
 
 #[test]
+#[ignore = "slow e2e: lossless multi-pass FFmpeg render"]
 fn a_pass_is_written_with_no_loss_and_each_pixel_of_an_ids_pass_is_one_clips() {
     use kerf_compose::{ComposeOptions, Compositor, Pass};
     use kerf_model::Rate;
@@ -821,6 +822,7 @@ fn what_clips_of_a_guide_say_they_are_goes_to_a_model_with_where_each_is() {
 }
 
 #[test]
+#[ignore = "slow e2e: simultaneous multi-AOV render and cancellation"]
 fn simultaneous_multi_aov_mixed_sections_whole_and_cancellation() {
     use kerf_compose::Pass;
     use kerf_engine::render::{render_passes_with_cancellation, CacheFolder, RenderOptions};
