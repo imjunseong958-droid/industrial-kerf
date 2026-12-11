@@ -25,12 +25,12 @@ use wgpu::custom::{
     DispatchBindGroupLayout, DispatchBlas, DispatchBuffer, DispatchBufferMappedRange,
     DispatchCommandBuffer, DispatchCommandEncoder, DispatchComputePass, DispatchComputePipeline,
     DispatchDevice, DispatchExternalTexture, DispatchPipelineCache, DispatchPipelineLayout,
-    DispatchQuerySet, DispatchQueue, DispatchQueueWriteBuffer, DispatchRenderBundleEncoder,
-    DispatchRenderPass, DispatchRenderPipeline, DispatchSampler, DispatchShaderModule,
-    DispatchSurface, DispatchSurfaceOutputDetail, DispatchTexture, DispatchTextureView,
-    DispatchTlas, PipelineLayoutInterface, PopErrorScopeFuture, QueueInterface,
-    RequestDeviceFuture, ShaderCompilationInfoFuture, ShaderModuleInterface, TextureInterface,
-    TextureViewInterface,
+    DispatchQuerySet, DispatchQueue, DispatchQueueWriteBuffer, DispatchRayTracingPass,
+    DispatchRayTracingPipeline, DispatchRenderBundleEncoder, DispatchRenderPass,
+    DispatchRenderPipeline, DispatchSampler, DispatchShaderModule, DispatchSurface,
+    DispatchSurfaceOutputDetail, DispatchTexture, DispatchTextureView, DispatchTlas,
+    PipelineLayoutInterface, PopErrorScopeFuture, QueueInterface, RequestDeviceFuture,
+    ShaderCompilationInfoFuture, ShaderModuleInterface, TextureInterface, TextureViewInterface,
 };
 use wgpu::WriteOnly;
 
@@ -549,8 +549,8 @@ impl AdapterInterface for Adapter {
         Vec::new()
     }
 
-    fn ray_tracing_invocation_reorder_mode(&self) -> wgpu::RayTracingInvocationReorderMode {
-        wgpu::RayTracingInvocationReorderMode::None
+    fn ray_tracing_invocation_reorder_mode(&self) -> wgpu::wgt::RayTracingInvocationReorderMode {
+        wgpu::wgt::RayTracingInvocationReorderMode::None
     }
 }
 
@@ -572,25 +572,18 @@ impl DeviceInterface for Device {
         self.shared.limits.clone()
     }
 
-    fn adapter_info(&self) -> wgpu::AdapterInfo {
-        self.shared.info.clone()
-    }
-
     fn is_surface_supported(&self, _surface: &DispatchSurface) -> bool {
         false
+    }
+
+    fn adapter_info(&self) -> wgpu::AdapterInfo {
+        self.shared.info.clone()
     }
 
     fn queue(&self) -> DispatchQueue {
         DispatchQueue::custom(Queue {
             shared: self.shared.clone(),
         })
-    }
-
-    fn create_ray_tracing_pipeline(
-        &self,
-        _desc: &wgpu::RayTracingPipelineDescriptor<'_>,
-    ) -> wgpu::custom::DispatchRayTracingPipeline {
-        never!("ray tracing pipeline")
     }
 
     fn create_shader_module(
@@ -723,6 +716,13 @@ impl DeviceInterface for Device {
         }))
     }
 
+    fn create_ray_tracing_pipeline(
+        &self,
+        _desc: &wgpu::RayTracingPipelineDescriptor<'_>,
+    ) -> DispatchRayTracingPipeline {
+        never!("ray tracing pipeline")
+    }
+
     unsafe fn create_pipeline_cache(
         &self,
         _desc: &wgpu::PipelineCacheDescriptor<'_>,
@@ -765,15 +765,16 @@ impl DeviceInterface for Device {
                 None
             }
         };
-        let meta = TextureMeta {
+        DispatchTexture::custom(Texture {
+            inner,
             size: desc.size,
             mip_level_count: desc.mip_level_count,
             sample_count: desc.sample_count,
             dimension: desc.dimension,
             format: desc.format,
             usage: desc.usage,
-        };
-        DispatchTexture::custom(Texture(inner, meta))
+            texture_binding_view_dimension: desc.texture_binding_view_dimension,
+        })
     }
 
     fn create_external_texture(
@@ -1189,7 +1190,7 @@ impl QueueInterface for Queue {
         let Some(inner) = texture
             .texture
             .as_custom::<Texture>()
-            .and_then(|texture| texture.0.as_ref())
+            .and_then(|texture| texture.inner.as_ref())
         else {
             self.shared
                 .report("a write into a texture that was not made");
@@ -1347,7 +1348,7 @@ struct BufferInner {
     shared: Arc<Shared>,
     /// None where the device had no memory for it.
     held: Option<Arc<Held>>,
-    size: u64,
+    size: wgpu::BufferAddress,
     usage: wgpu::BufferUsages,
     mapped: Mutex<Option<Mapped>>,
     /// Reusable fixed-address write-back pinned host readback buffer kept across pooled staging
@@ -1376,13 +1377,6 @@ impl std::fmt::Debug for BufferInner {
 }
 
 impl BufferInterface for Buffer {
-    fn size(&self) -> u64 {
-        self.0.size
-    }
-
-    fn usage(&self) -> wgpu::BufferUsages {
-        self.0.usage
-    }
     fn map_async(
         &self,
         mode: wgpu::MapMode,
@@ -1535,6 +1529,14 @@ impl BufferInterface for Buffer {
     }
 
     fn destroy(&self) {}
+
+    fn size(&self) -> wgpu::BufferAddress {
+        self.0.size
+    }
+
+    fn usage(&self) -> wgpu::BufferUsages {
+        self.0.usage
+    }
 }
 
 enum MappedStorage {
@@ -1632,53 +1634,52 @@ struct TextureInner {
     texel: Texel,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct TextureMeta {
+#[derive(Debug)]
+struct Texture {
+    inner: Option<Arc<TextureInner>>,
     size: wgpu::Extent3d,
     mip_level_count: u32,
     sample_count: u32,
     dimension: wgpu::TextureDimension,
     format: wgpu::TextureFormat,
     usage: wgpu::TextureUsages,
+    texture_binding_view_dimension: Option<wgpu::TextureViewDimension>,
 }
 
-#[derive(Debug)]
-struct Texture(Option<Arc<TextureInner>>, TextureMeta);
-
 impl TextureInterface for Texture {
-    fn size(&self) -> wgpu::Extent3d {
-        self.1.size
-    }
-
-    fn mip_level_count(&self) -> u32 {
-        self.1.mip_level_count
-    }
-
-    fn sample_count(&self) -> u32 {
-        self.1.sample_count
-    }
-
-    fn dimension(&self) -> wgpu::TextureDimension {
-        self.1.dimension
-    }
-
-    fn format(&self) -> wgpu::TextureFormat {
-        self.1.format
-    }
-
-    fn usage(&self) -> wgpu::TextureUsages {
-        self.1.usage
-    }
-
-    fn texture_binding_view_dimension(&self) -> Option<wgpu::TextureViewDimension> {
-        None
-    }
-
     fn create_view(&self, _desc: &wgpu::TextureViewDescriptor<'_>) -> DispatchTextureView {
-        DispatchTextureView::custom(TextureView(self.0.clone()))
+        DispatchTextureView::custom(TextureView(self.inner.clone()))
     }
 
     fn destroy(&self) {}
+
+    fn size(&self) -> wgpu::Extent3d {
+        self.size
+    }
+
+    fn mip_level_count(&self) -> u32 {
+        self.mip_level_count
+    }
+
+    fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    fn dimension(&self) -> wgpu::TextureDimension {
+        self.dimension
+    }
+
+    fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    fn usage(&self) -> wgpu::TextureUsages {
+        self.usage
+    }
+
+    fn texture_binding_view_dimension(&self) -> Option<wgpu::TextureViewDimension> {
+        self.texture_binding_view_dimension
+    }
 }
 
 #[derive(Debug)]
@@ -1942,7 +1943,7 @@ impl CommandEncoder {
         let found = info
             .texture
             .as_custom::<Texture>()
-            .and_then(|texture| texture.0.as_ref());
+            .and_then(|texture| texture.inner.as_ref());
         if found.is_none() {
             self.shared.report("a copy of a texture that was not made");
         }
@@ -1959,13 +1960,6 @@ impl CommandEncoder {
 }
 
 impl CommandEncoderInterface for CommandEncoder {
-    fn begin_ray_tracing_pass(
-        &self,
-        _desc: &wgpu::RayTracingPassDescriptor<'_>,
-    ) -> wgpu::custom::DispatchRayTracingPass {
-        never!("ray tracing pass")
-    }
-
     fn copy_buffer_to_buffer(
         &self,
         source: &DispatchBuffer,
@@ -2103,6 +2097,13 @@ impl CommandEncoderInterface for CommandEncoder {
 
     fn begin_render_pass(&self, _desc: &wgpu::RenderPassDescriptor<'_>) -> DispatchRenderPass {
         never!("render pass")
+    }
+
+    fn begin_ray_tracing_pass(
+        &self,
+        _desc: &wgpu::RayTracingPassDescriptor<'_>,
+    ) -> DispatchRayTracingPass {
+        never!("ray tracing pass")
     }
 
     fn finish(&mut self) -> DispatchCommandBuffer {

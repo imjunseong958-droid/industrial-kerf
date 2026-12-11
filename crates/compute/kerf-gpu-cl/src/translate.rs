@@ -1835,7 +1835,12 @@ impl<'a> Writer<'a> {
         })
     }
 
-    fn cast(&mut self, scope: &Scope<'a>, expr: Handle<Expression>, to: Scalar) -> Result<String> {
+    fn cast(
+        &mut self,
+        scope: &Scope<'a>,
+        expr: Handle<Expression>,
+        target: Scalar,
+    ) -> Result<String> {
         let value = self.value(scope, expr)?;
         let (from, count) = match self.type_of(scope, expr) {
             TypeInner::Scalar(scalar) => (*scalar, 1),
@@ -1843,18 +1848,19 @@ impl<'a> Writer<'a> {
             other => return unsupported(format!("a cast of {other:?}")),
         };
         let of = match count {
-            1 => scalar_name(to)?.to_owned(),
-            2 => vector_name(VectorSize::Bi, to)?,
-            3 => vector_name(VectorSize::Tri, to)?,
-            _ => vector_name(VectorSize::Quad, to)?,
+            1 => scalar_name(target)?.to_owned(),
+            2 => vector_name(VectorSize::Bi, target)?,
+            3 => vector_name(VectorSize::Tri, target)?,
+            _ => vector_name(VectorSize::Quad, target)?,
         };
-        let one = match to.kind {
+        let kind = target.kind;
+        let one = match kind {
             ScalarKind::Float => "1.0f",
             ScalarKind::Uint => "1u",
             _ => "1",
         };
-        Ok(match (from.kind, to.kind, count) {
-            (from_k, to_k, _) if from_k == to_k && from.width == to.width => value,
+        Ok(match (from.kind, kind, count) {
+            (from_kind, to_kind, _) if from_kind == to_kind && from.width == target.width => value,
             (ScalarKind::Bool, _, 1) => format!("(({value}) ? {one} : ({of})0)"),
             (ScalarKind::Bool, _, _) => {
                 format!("select(({of})(0), ({of})({one}), {value})")
@@ -1879,7 +1885,6 @@ impl<'a> Writer<'a> {
         })
     }
 
-    /// The same bits read as another scalar or vector type.
     fn bitcast(
         &mut self,
         scope: &Scope<'a>,
@@ -1887,15 +1892,14 @@ impl<'a> Writer<'a> {
         ty: Handle<Type>,
     ) -> Result<String> {
         let value = self.value(scope, expr)?;
-        let from_inner = self.type_of(scope, expr).clone();
-        let to_inner = &self.module.types[ty].inner;
-        if &from_inner == to_inner {
+        let target = &self.module.types[ty].inner;
+        if self.type_of(scope, expr) == target {
             return Ok(value);
         }
-        let of = match to_inner {
-            TypeInner::Scalar(scalar) => scalar_name(*scalar)?.to_owned(),
-            TypeInner::Vector { size, scalar } => vector_name(*size, *scalar)?,
-            other => return unsupported(format!("a bitcast to {other:?}")),
+        let of = match *target {
+            TypeInner::Scalar(scalar) => scalar_name(scalar)?.to_owned(),
+            TypeInner::Vector { size, scalar } => vector_name(size, scalar)?,
+            ref other => return unsupported(format!("a bitcast to {other:?}")),
         };
         Ok(format!("as_{of}({value})"))
     }
