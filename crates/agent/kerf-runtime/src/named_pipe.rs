@@ -48,7 +48,7 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 
 /// One connected end of a pipe: a client's, or kerfd's for one client.
-pub(crate) struct PipeStream {
+pub struct PipeStream {
     pipe: OwnedHandle,
     /// Signalled when the pending operation on `pipe` completes.
     event: OwnedHandle,
@@ -66,12 +66,12 @@ impl PipeStream {
         })
     }
 
-    pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.read_timeout = timeout;
         Ok(())
     }
 
-    pub(crate) fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.write_timeout = timeout;
         Ok(())
     }
@@ -79,7 +79,7 @@ impl PipeStream {
     /// Wait until the other end has read everything written to it, or has
     /// gone. Closing a server end straight after writing could otherwise
     /// lose the response.
-    pub(crate) fn wait_until_read(&self) {
+    pub fn wait_until_read(&self) {
         // SAFETY: the handle is owned by `self` and open.
         unsafe { FlushFileBuffers(self.handle()) };
     }
@@ -169,7 +169,7 @@ impl Write for PipeStream {
 /// is busy. The pipe must belong to the user this process runs as: one that
 /// another user created first under the same name is refused with
 /// `PermissionDenied`, before anything is written to it.
-pub(crate) fn connect(name: &str, timeout: Duration) -> io::Result<PipeStream> {
+pub fn connect(name: &str, timeout: Duration) -> io::Result<PipeStream> {
     let wide = wide(name);
     let deadline = Instant::now() + timeout;
     let pipe = loop {
@@ -212,7 +212,7 @@ pub(crate) fn connect(name: &str, timeout: Duration) -> io::Result<PipeStream> {
 
 /// The server end: one instance waiting for a client at a time, each made
 /// for the current user only.
-pub(crate) struct PipeListener {
+pub struct PipeListener {
     name: Vec<u16>,
     security: SecurityDescriptor,
     instance: PipeStream,
@@ -225,7 +225,7 @@ pub(crate) struct PipeListener {
 impl PipeListener {
     /// Create the pipe `name`. Fails with `AddrInUse` when the name is
     /// taken, by another kerfd or anything else.
-    pub(crate) fn bind(name: &str) -> io::Result<Self> {
+    pub fn bind(name: &str) -> io::Result<Self> {
         let name = wide(name);
         let security = SecurityDescriptor::current_user_only()?;
         let instance = create_instance(&name, &security, true).map_err(|error| {
@@ -247,7 +247,7 @@ impl PipeListener {
 
     /// Wait up to `timeout` for a client. Returns its connection, or `None`
     /// when none came.
-    pub(crate) fn accept(&mut self, timeout: Duration) -> io::Result<Option<PipeStream>> {
+    pub fn accept(&mut self, timeout: Duration) -> io::Result<Option<PipeStream>> {
         let handle = self.instance.handle();
         if !self.connecting {
             // SAFETY: no operation holds the OVERLAPPED while not connecting.

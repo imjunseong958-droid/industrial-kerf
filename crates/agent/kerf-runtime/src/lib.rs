@@ -30,6 +30,11 @@ mod runtime;
 mod store;
 mod timeline;
 
+#[cfg(unix)]
+pub use ipc::{
+    bind_unix_listener_named, unix_path_len, user_runtime_directory, verify_unix_peer,
+    wait_for_connection,
+};
 pub use ipc::{
     response_value, run_ipc, run_ipc_with, run_stdio, EndpointAddress, IpcOptions, RuntimeClient,
     RuntimeLease, MAX_REQUEST_BYTES, UNIX_SOCKET_PATH_LIMIT,
@@ -50,6 +55,8 @@ pub use kernel::{
     lower_ops, resolve_media_paths, resolve_media_paths_with_catalog, use_proxies, CachedFacts,
     RATE_NEEDS_EMPTY,
 };
+#[cfg(windows)]
+pub use named_pipe::{connect as connect_named_pipe, PipeListener, PipeStream};
 pub use projection::{
     describe_param, document_view, extract_suggested_scripts, format_value, fx_json, param_json,
     pose_keys, pose_names, script_sets, CATALOG_MACROS,

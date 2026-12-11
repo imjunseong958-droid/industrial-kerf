@@ -386,9 +386,14 @@ pub fn render_frame_png_with_catalog(
         return Err(EngineError::msg("--at cannot be empty"));
     }
     let multi_sheet = options.sheet.is_some() || tokens.len() > 1;
-    let compositor = Compositor::new(
+    let plan = kerf_compose::CompiledWorldsheet::compile_cached(
         project,
         catalog,
+        options.sequence.as_deref(),
+    )
+    .map_err(|error| kerf_compose::ComposeError::Invalid(error.to_string()))?;
+    let compositor = Compositor::from_worldsheet(
+        &plan,
         &ComposeOptions {
             sequence: options.sequence.clone(),
             captions: options.captions
@@ -501,11 +506,37 @@ pub fn render_frame_png_with_catalog(
     }))
 }
 
-/// Write `frame` to `path` as a PNG.
+/// Write `frame` to `path` as a PNG (in-process via `image` for `.png` paths with zero
+/// subprocess overhead, falling back to FFmpeg only for non-PNG image formats).
 pub fn write_png(frame: &Frame, path: &Path) -> Result<()> {
+    let is_png = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_none_or(|ext| ext.eq_ignore_ascii_case("png"));
+    if is_png {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        use image::{ExtendedColorType, ImageEncoder};
+        let file = std::fs::File::create(path)?;
+        let encoder = PngEncoder::new_with_quality(
+            std::io::BufWriter::new(file),
+            CompressionType::Fast,
+            FilterType::Sub,
+        );
+        encoder
+            .write_image(
+                &frame.rgba,
+                frame.width,
+                frame.height,
+                ExtendedColorType::Rgba8,
+            )
+            .map_err(|error| {
+                EngineError::msg(format!("could not write PNG {}: {error}", path.display()))
+            })?;
+        return Ok(());
+    }
     #[expect(
         clippy::disallowed_methods,
-        reason = "short-lived and waited on: FFmpeg writes one frame it is given as a PNG"
+        reason = "short-lived and waited on: FFmpeg writes non-PNG still formats"
     )]
     let mut child = kerf_media::process::ffmpeg::hidden_command(resolve_ffmpeg_bin())
         .args(["-hide_banner", "-loglevel", "error", "-y"])

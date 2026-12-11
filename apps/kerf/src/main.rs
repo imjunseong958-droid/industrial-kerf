@@ -419,9 +419,8 @@ enum Command {
         #[command(subcommand)]
         part: Option<ContractPart>,
     },
-    /// Answer commands written to the input a line at a time, each `{"args": [...], "cwd": "..."}`, with a line of JSON: what the command printed and the code it ended with, or `{"unsupported": true}` for one that has to be started by itself. Ends when its input does. What the Python SDK runs its commands through.
-    #[command(hide = true)]
-    Worker,
+    /// Run a persistent NDJSON local IPC worker over one project router (`--dir <proj> [--stdio | --socket <path>]`) to keep Phase 3 caches warm across calls, or legacy stdio CLI dispatch when invoked without project flags.
+    Worker(worker::WorkerArgs),
     /// Inspect or clear Kerf's disk frame and section render caches.
     Cache {
         #[command(subcommand)]
@@ -785,7 +784,27 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
-        Some(Command::Worker) => return worker::run(),
+        Some(Command::Worker(worker_args)) => {
+            if worker_args.stdio || worker_args.socket.is_some() || args.dir.is_some() {
+                let directory = resolve_directory(&requested.unwrap_or_else(current))?;
+                let router = open_router(&directory, args.kerfd.as_deref())?.held();
+                let served = match worker_args.socket.as_deref() {
+                    Some(socket) => kerf_tools::worker::serve_socket(
+                        &router,
+                        socket,
+                        kerf_tools::worker::WorkerConfig::standalone(),
+                    ),
+                    None => kerf_tools::worker::serve_stdio(
+                        &router,
+                        kerf_tools::worker::WorkerConfig::standalone(),
+                    ),
+                };
+                router.finish_renders(true);
+                router.finish_makings(true);
+                return served.map_err(|error| anyhow!(error));
+            }
+            return worker::run();
+        }
         Some(Command::Posterior { action }) => return posterior::run(action),
         None => {}
     }

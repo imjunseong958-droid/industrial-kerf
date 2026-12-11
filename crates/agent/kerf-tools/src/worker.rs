@@ -1,0 +1,2091 @@
+//! Persistent NDJSON local IPC worker over a single [`KerfMcpRouter`] instance.
+//!
+//! Eliminates per-call CLI process startup overhead (~20–50 ms) and preserves Phase 3
+//! process-wide caches (`SharedFootage`, `CompiledWorldsheet::compile_cached`, `QcCache`,
+//! `PREVIEW_FRAME_CACHE`) across `kpy` calls and multi-turn MCP `python` tool executions.
+//!
+//! Wire format: newline-delimited JSON (`\n`), bounded by [`WorkerConfig::max_request_bytes`].
+//! - Request:  `{"id": <any>, "method": "<name>", "params": {...}}`
+//! - Response: `{"id": <any>, "ok": true, "result": ...}`
+//!   or `{"id": <any>, "ok": false, "error": {"code": "...", "message": "...", "details"?: ...}}`
+//!
+//! Security:
+//! - Unix domain sockets are created with mode `0600` and enforce same-UID peer verification via
+//!   [`kerf_runtime::verify_unix_peer`] (`SO_PEERCRED` on Linux, `getpeereid` on macOS).
+//! - Windows named pipes use [`kerf_runtime::PipeListener`], which enforces a current-user-only
+//!   SDDL DACL and `PIPE_REJECT_REMOTE_CLIENTS`.
+//! - Request line length is strictly bounded before allocation; oversized lines are drained to
+//!   the next `\n` to preserve stream framing without unbounded buffering.
+
+use crate::{KerfMcpRouter, McpCode, McpError};
+use kerf_engine::render::still::{
+    load_project_document_with_catalog, parse_pass, render_frame_png_with_catalog, FrameOptions,
+};
+use kerf_model::Catalog;
+use kerf_runtime::{
+    document_view, extract_suggested_scripts, AuthorKind, EndpointAddress, RuntimeClient,
+};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+
+/// Worker NDJSON RPC protocol version.
+pub const WORKER_PROTOCOL_VERSION: u32 = 1;
+
+/// Environment variable carrying the local worker endpoint to child `kpy` processes.
+pub const WORKER_ENDPOINT_ENV: &str = "KERF_WORKER_ENDPOINT";
+
+/// Maximum request line size accepted by the worker (64 MiB: accommodates `tx` base64
+/// attachments up to ~48 MiB while preventing unbounded memory allocation).
+pub const MAX_WORKER_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+
+/// How often a socket/pipe accept loop polls for a shutdown signal.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Buffer chunk size for [`BufferedRw`].
+const IO_CHUNK_BYTES: usize = 8192;
+
+/// Supported worker methods advertised in `ping`.
+const CAPABILITIES: &[&str] = &[
+    "ping", "tx", "observe", "solve", "preset", "look", "check", "frame", "kerfd", "shutdown",
+];
+
+/// Configuration for a persistent NDJSON worker server.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkerConfig {
+    /// Maximum allowed bytes per single NDJSON request line.
+    pub max_request_bytes: usize,
+    /// Whether a client's `shutdown` request terminates the entire worker server (`true` for
+    /// standalone `kerf worker`) or only closes that client connection (`false` when embedded
+    /// inside `kerf-mcp`).
+    pub allow_shutdown: bool,
+}
+
+impl WorkerConfig {
+    /// Default configuration for a standalone `kerf worker` process.
+    pub const fn standalone() -> Self {
+        Self {
+            max_request_bytes: MAX_WORKER_REQUEST_BYTES,
+            allow_shutdown: true,
+        }
+    }
+
+    /// Default configuration for a host-managed worker endpoint embedded in `kerf-mcp`.
+    pub const fn managed() -> Self {
+        Self {
+            max_request_bytes: MAX_WORKER_REQUEST_BYTES,
+            allow_shutdown: false,
+        }
+    }
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self::standalone()
+    }
+}
+
+/// RAII handle owning a background local worker server attached to a [`KerfMcpRouter`].
+///
+/// Dropping this handle stops the accept loop, removes the Unix socket file (when applicable),
+/// and clears the router's advertised worker endpoint.
+pub struct WorkerServerHandle {
+    endpoint: String,
+    #[cfg(unix)]
+    socket_path: PathBuf,
+    router: KerfMcpRouter,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl WorkerServerHandle {
+    /// The endpoint string clients pass to `KERF_WORKER_ENDPOINT` (Unix socket path or Windows
+    /// named pipe path).
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+}
+
+impl std::fmt::Debug for WorkerServerHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkerServerHandle")
+            .field("endpoint", &self.endpoint)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for WorkerServerHandle {
+    fn drop(&mut self) {
+        self.router.clear_worker_endpoint(&self.endpoint);
+        self.stop.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
+        {
+            // Connect once so `poll`/`accept` wakes up immediately instead of waiting a full
+            // poll interval.
+            let _ = UnixStream::connect(&self.socket_path);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+/// Serve NDJSON worker requests over stdin/stdout until EOF or `shutdown`.
+pub fn serve_stdio(router: &KerfMcpRouter, config: WorkerConfig) -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    serve_stream(
+        router,
+        io::BufReader::new(stdin.lock()),
+        io::BufWriter::new(stdout.lock()),
+        config,
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+/// Serve NDJSON worker requests on a blocking local Unix socket (or Windows named pipe) until
+/// a client sends `shutdown` (when `config.allow_shutdown` is true) or the listener fails.
+pub fn serve_socket(
+    router: &KerfMcpRouter,
+    socket_path: &Path,
+    config: WorkerConfig,
+) -> Result<(), String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        let listener = kerf_runtime::bind_unix_listener_named(socket_path, "kerf worker")
+            .map_err(crate::runtime_error_text)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("configure worker socket: {error}"))?;
+        let socket_buf = socket_path.to_path_buf();
+        let result = run_unix_accept_loop(
+            listener,
+            &socket_buf,
+            router.clone(),
+            config,
+            Arc::clone(&stop),
+        );
+        let _ = fs::remove_file(&socket_buf);
+        result
+    }
+    #[cfg(windows)]
+    {
+        let pipe_name = windows_pipe_name(socket_path);
+        let listener = kerf_runtime::PipeListener::bind(&pipe_name)
+            .map_err(|error| format!("bind worker named pipe {pipe_name}: {error}"))?;
+        run_pipe_accept_loop(listener, router.clone(), config, stop)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (router, socket_path, config, stop);
+        Err("socket worker mode is unsupported on this platform".into())
+    }
+}
+
+/// Start a background local worker server attached to `router` and advertise its endpoint on
+/// `router` for sandboxed Python tool runs.
+pub fn spawn_background_server(
+    router: &KerfMcpRouter,
+    explicit_socket: Option<&Path>,
+    config: WorkerConfig,
+) -> Result<WorkerServerHandle, String> {
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        let socket_path = match explicit_socket {
+            Some(path) => path.to_path_buf(),
+            None => default_unix_socket_path(router.directory()),
+        };
+        let listener = kerf_runtime::bind_unix_listener_named(&socket_path, "kerf worker")
+            .map_err(crate::runtime_error_text)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("configure worker socket: {error}"))?;
+        let endpoint = socket_path.to_string_lossy().into_owned();
+        let thread_router = router.clone();
+        let thread_stop = Arc::clone(&stop);
+        let thread_path = socket_path.clone();
+        let thread = thread::Builder::new()
+            .name("kerf-worker-ipc".into())
+            .spawn(move || {
+                if let Err(error) =
+                    run_unix_accept_loop(listener, &thread_path, thread_router, config, thread_stop)
+                {
+                    log::warn!("kerf worker listener exited: {error}");
+                }
+                let _ = fs::remove_file(&thread_path);
+            })
+            .map_err(|error| {
+                let _ = fs::remove_file(&socket_path);
+                format!("spawn worker accept thread: {error}")
+            })?;
+        router.set_worker_endpoint(endpoint.clone());
+        Ok(WorkerServerHandle {
+            endpoint,
+            socket_path,
+            router: router.clone(),
+            stop,
+            thread: Some(thread),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let pipe_name = match explicit_socket {
+            Some(path) => windows_pipe_name(path),
+            None => default_windows_pipe_name(router.directory()),
+        };
+        let endpoint = pipe_name.clone();
+        let thread_router = router.clone();
+        let thread_stop = Arc::clone(&stop);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let thread = thread::Builder::new()
+            .name("kerf-worker-ipc".into())
+            .spawn(move || {
+                // Bind inside the accept thread because `PipeListener` owns an `OVERLAPPED`
+                // buffer (`*mut c_void`) and is `!Send`.
+                let listener = match kerf_runtime::PipeListener::bind(&pipe_name) {
+                    Ok(listener) => {
+                        let _ = ready_tx.send(Ok(()));
+                        listener
+                    }
+                    Err(error) => {
+                        let _ = ready_tx
+                            .send(Err(format!("bind worker named pipe {pipe_name}: {error}")));
+                        return;
+                    }
+                };
+                if let Err(error) =
+                    run_pipe_accept_loop(listener, thread_router, config, thread_stop)
+                {
+                    log::warn!("kerf worker pipe listener exited: {error}");
+                }
+            })
+            .map_err(|error| format!("spawn worker pipe thread: {error}"))?;
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = thread.join();
+                return Err(format!(
+                    "worker pipe thread exited before binding {endpoint}"
+                ));
+            }
+        }
+        router.set_worker_endpoint(endpoint.clone());
+        Ok(WorkerServerHandle {
+            endpoint,
+            router: router.clone(),
+            stop,
+            thread: Some(thread),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (router, explicit_socket, config, stop);
+        Err("background worker server is unsupported on this platform".into())
+    }
+}
+
+fn project_hash(directory: &Path) -> String {
+    let canonical = kerf_paths::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    hex::encode(&digest[..8])
+}
+
+#[cfg(unix)]
+fn default_unix_socket_path(directory: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let hash = project_hash(directory);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let candidate =
+        kerf_runtime::user_runtime_directory().join(format!("kw-{hash}-{pid}-{seq}.sock"));
+    if kerf_runtime::unix_path_len(&candidate) < kerf_runtime::UNIX_SOCKET_PATH_LIMIT {
+        candidate
+    } else {
+        std::env::temp_dir().join(format!("kw-{pid}-{seq}.sock"))
+    }
+}
+
+#[cfg(windows)]
+fn default_windows_pipe_name(directory: &Path) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let hash = project_hash(directory);
+    let pid = std::process::id();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(r"\\.\pipe\kerf-worker-{hash}-{pid}-{seq}")
+}
+
+#[cfg(windows)]
+fn windows_pipe_name(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\.\pipe\") {
+        raw.into_owned()
+    } else {
+        let digest = Sha256::digest(raw.as_bytes());
+        format!(r"\\.\pipe\kerf-worker-{}", hex::encode(&digest[..8]))
+    }
+}
+
+#[cfg(unix)]
+fn run_unix_accept_loop(
+    listener: UnixListener,
+    socket_path: &Path,
+    router: KerfMcpRouter,
+    config: WorkerConfig,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut clients: Vec<thread::JoinHandle<()>> = Vec::new();
+    while !stop.load(Ordering::SeqCst) {
+        clients.retain(|handle| !handle.is_finished());
+        match kerf_runtime::wait_for_connection(&listener, ACCEPT_POLL_INTERVAL) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(error) => return Err(crate::runtime_error_text(error)),
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let client_router = router.clone();
+                    let client_stop = Arc::clone(&stop);
+                    let wake_path = socket_path.to_path_buf();
+                    match thread::Builder::new()
+                        .name("kerf-worker-conn".into())
+                        .spawn(move || {
+                            serve_unix_connection(
+                                stream,
+                                client_router,
+                                config,
+                                client_stop,
+                                wake_path,
+                            );
+                        }) {
+                        Ok(handle) => clients.push(handle),
+                        Err(error) => log::warn!("could not spawn worker client thread: {error}"),
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(format!("accept worker client: {error}")),
+            }
+        }
+    }
+    for handle in clients {
+        let _ = handle.join();
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn serve_unix_connection(
+    mut stream: UnixStream,
+    router: KerfMcpRouter,
+    config: WorkerConfig,
+    stop: Arc<AtomicBool>,
+    wake_path: PathBuf,
+) {
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
+    if let Err(error) = kerf_runtime::verify_unix_peer(&stream) {
+        let _ = write_json_line(
+            &mut stream,
+            &error_envelope(Value::Null, "IPC_UNAUTHORIZED_PEER", &error.message, None),
+        );
+        return;
+    }
+    match serve_rw(&router, &mut stream, config) {
+        Ok(true) if config.allow_shutdown => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&wake_path);
+        }
+        Ok(_) => {}
+        Err(error) if is_disconnect(&error) => {}
+        Err(error) => log::debug!("worker unix connection closed with error: {error}"),
+    }
+}
+
+#[cfg(windows)]
+fn run_pipe_accept_loop(
+    mut listener: kerf_runtime::PipeListener,
+    router: KerfMcpRouter,
+    config: WorkerConfig,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let mut clients: Vec<thread::JoinHandle<()>> = Vec::new();
+    while !stop.load(Ordering::SeqCst) {
+        clients.retain(|handle| !handle.is_finished());
+        match listener.accept(ACCEPT_POLL_INTERVAL) {
+            Ok(None) => continue,
+            Ok(Some(mut stream)) => {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let client_router = router.clone();
+                let client_stop = Arc::clone(&stop);
+                match thread::Builder::new()
+                    .name("kerf-worker-conn".into())
+                    .spawn(move || {
+                        match serve_rw(&client_router, &mut stream, config) {
+                            Ok(true) if config.allow_shutdown => {
+                                client_stop.store(true, Ordering::SeqCst);
+                            }
+                            Ok(_) => {}
+                            Err(error) if is_disconnect(&error) => {}
+                            Err(error) => {
+                                log::debug!("worker pipe connection closed with error: {error}")
+                            }
+                        }
+                        stream.wait_until_read();
+                    }) {
+                    Ok(handle) => clients.push(handle),
+                    Err(error) => log::warn!("could not spawn worker pipe client thread: {error}"),
+                }
+            }
+            Err(error) => return Err(format!("accept worker pipe client: {error}")),
+        }
+    }
+    for handle in clients {
+        let _ = handle.join();
+    }
+    Ok(())
+}
+
+fn is_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::UnexpectedEof
+    )
+}
+
+/// Serve NDJSON requests on a split `BufRead` + `Write` stream (stdio and unit tests).
+///
+/// Returns `Ok(true)` if the client requested `shutdown` and `config.allow_shutdown` is true.
+pub fn serve_stream<R: BufRead, W: Write>(
+    router: &KerfMcpRouter,
+    mut input: R,
+    mut output: W,
+    config: WorkerConfig,
+) -> io::Result<bool> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut input)
+            .take(config.max_request_bytes as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok(false);
+        }
+        if line.len() > config.max_request_bytes && line.last() != Some(&b'\n') {
+            skip_buf_line(&mut input)?;
+            let resp = too_large_envelope(config.max_request_bytes);
+            write_json_line(&mut output, &resp)?;
+            continue;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let (response, close_connection, stop_server) = dispatch_line(router, &line, config);
+        write_json_line(&mut output, &response)?;
+        if close_connection {
+            return Ok(stop_server);
+        }
+    }
+}
+
+/// Buffered reader/writer over a bidirectional `Read + Write` transport (Unix socket or Windows
+/// named pipe) that requires no descriptor cloning.
+struct BufferedRw<'a, S: Read + Write> {
+    inner: &'a mut S,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+}
+
+enum LineRead {
+    Eof,
+    Line,
+    TooLarge,
+}
+
+impl<'a, S: Read + Write> BufferedRw<'a, S> {
+    fn new(inner: &'a mut S) -> Self {
+        Self {
+            inner,
+            buf: vec![0_u8; IO_CHUNK_BYTES],
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    fn read_line_bounded(&mut self, max_bytes: usize, out: &mut Vec<u8>) -> io::Result<LineRead> {
+        out.clear();
+        let mut total = 0usize;
+        let mut too_large = false;
+        loop {
+            if self.pos < self.filled {
+                let avail = &self.buf[self.pos..self.filled];
+                if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                    let take = nl + 1;
+                    total = total.saturating_add(take);
+                    if !too_large && total <= max_bytes + 1 {
+                        // Allow up to `max_bytes` payload plus the trailing `\n`.
+                        let payload_len = if nl > 0 && avail[nl - 1] == b'\r' {
+                            nl - 1
+                        } else {
+                            nl
+                        };
+                        if out.len() + payload_len > max_bytes {
+                            too_large = true;
+                        } else {
+                            out.extend_from_slice(&avail[..take]);
+                        }
+                    } else {
+                        too_large = true;
+                    }
+                    self.pos += take;
+                    return Ok(if too_large {
+                        LineRead::TooLarge
+                    } else {
+                        LineRead::Line
+                    });
+                }
+                total = total.saturating_add(avail.len());
+                if !too_large && total <= max_bytes {
+                    out.extend_from_slice(avail);
+                } else {
+                    too_large = true;
+                }
+                self.pos = self.filled;
+            }
+            match self.inner.read(&mut self.buf) {
+                Ok(0) => {
+                    if total == 0 {
+                        return Ok(LineRead::Eof);
+                    }
+                    return Ok(if too_large {
+                        LineRead::TooLarge
+                    } else {
+                        LineRead::Line
+                    });
+                }
+                Ok(n) => {
+                    self.pos = 0;
+                    self.filled = n;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn serve_rw<S: Read + Write>(
+    router: &KerfMcpRouter,
+    stream: &mut S,
+    config: WorkerConfig,
+) -> io::Result<bool> {
+    let mut rw = BufferedRw::new(stream);
+    let mut line = Vec::new();
+    loop {
+        match rw.read_line_bounded(config.max_request_bytes, &mut line)? {
+            LineRead::Eof => return Ok(false),
+            LineRead::TooLarge => {
+                let resp = too_large_envelope(config.max_request_bytes);
+                write_json_line(rw.inner, &resp)?;
+                continue;
+            }
+            LineRead::Line => {}
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let (response, close_connection, stop_server) = dispatch_line(router, &line, config);
+        write_json_line(rw.inner, &response)?;
+        if close_connection {
+            return Ok(stop_server);
+        }
+    }
+}
+
+fn skip_buf_line<R: BufRead>(input: &mut R) -> io::Result<()> {
+    loop {
+        let buffer = input.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        if let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+            input.consume(end + 1);
+            return Ok(());
+        }
+        let length = buffer.len();
+        input.consume(length);
+    }
+}
+
+fn write_json_line<W: Write>(output: &mut W, value: &Value) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(value).unwrap_or_else(|_| {
+        b"{\"id\":null,\"ok\":false,\"error\":{\"code\":\"SERIALIZATION_FAILED\",\"message\":\"worker response could not be serialized\"}}".to_vec()
+    });
+    bytes.push(b'\n');
+    output.write_all(&bytes)?;
+    output.flush()
+}
+
+fn ok_envelope(id: Value, result: Value) -> Value {
+    json!({"id": id, "ok": true, "result": result})
+}
+
+fn error_envelope(id: Value, code: &str, message: &str, details: Option<Value>) -> Value {
+    let mut err = json!({"code": code, "message": message});
+    if let Some(details) = details {
+        err["details"] = details;
+    }
+    json!({"id": id, "ok": false, "error": err})
+}
+
+fn too_large_envelope(max_bytes: usize) -> Value {
+    error_envelope(
+        Value::Null,
+        "REQUEST_TOO_LARGE",
+        &format!("worker request exceeds maximum size of {max_bytes} bytes"),
+        Some(json!({"maxBytes": max_bytes})),
+    )
+}
+
+/// Dispatch one parsed NDJSON request line.
+/// Returns `(response_json, close_this_connection, stop_entire_server)`.
+fn dispatch_line(router: &KerfMcpRouter, line: &[u8], config: WorkerConfig) -> (Value, bool, bool) {
+    let request: Value = match serde_json::from_slice(line) {
+        Ok(value) => value,
+        Err(error) => {
+            return (
+                error_envelope(
+                    Value::Null,
+                    "INVALID_JSON",
+                    &format!("invalid JSON request: {error}"),
+                    None,
+                ),
+                false,
+                false,
+            );
+        }
+    };
+    let Some(obj) = request.as_object() else {
+        return (
+            error_envelope(
+                Value::Null,
+                "INVALID_REQUEST",
+                "worker request must be a JSON object",
+                None,
+            ),
+            false,
+            false,
+        );
+    };
+    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return (
+            error_envelope(
+                id,
+                "INVALID_REQUEST",
+                "worker request requires string `method`",
+                None,
+            ),
+            false,
+            false,
+        );
+    };
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return (
+                error_envelope(
+                    id,
+                    "INVALID_ARGUMENTS",
+                    "worker request `params` must be a JSON object",
+                    None,
+                ),
+                false,
+                false,
+            );
+        }
+    };
+
+    if method == "shutdown" {
+        return if config.allow_shutdown {
+            (ok_envelope(id, json!({"shutdown": true})), true, true)
+        } else {
+            (
+                ok_envelope(id, json!({"shutdown": false, "managed": true})),
+                true,
+                false,
+            )
+        };
+    }
+
+    let id_for_panic = id.clone();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_method(router, method, params)
+    }));
+    match result {
+        Ok(Ok(value)) => (ok_envelope(id, value), false, false),
+        Ok(Err(error)) => {
+            let shape = error.shape();
+            (
+                error_envelope(id, shape.code.as_str(), &shape.message, shape.details),
+                false,
+                false,
+            )
+        }
+        Err(_) => (
+            error_envelope(
+                id_for_panic,
+                "INTERNAL_PANIC",
+                "kerf worker panicked while handling request",
+                None,
+            ),
+            false,
+            false,
+        ),
+    }
+}
+
+fn handle_method(
+    router: &KerfMcpRouter,
+    method: &str,
+    params: Map<String, Value>,
+) -> Result<Value, McpError> {
+    match method {
+        "ping" => Ok(handle_ping(router)),
+        "kerfd" | "kerfd.status" => Ok(handle_kerfd(router, &params)),
+        "observe" => handle_observe(router, params),
+        "look" => handle_look(router, params),
+        "tx" => handle_tx(router, params),
+        "check" => handle_check(router, params, false),
+        "frame" => handle_frame(router, params),
+        "solve" => handle_solve(router, params),
+        "preset" => handle_preset(router, params),
+        other => Err(McpError::new(
+            McpCode::UnknownTool,
+            format!(
+                "unknown worker method `{other}`; supported: {}",
+                CAPABILITIES.join(", ")
+            ),
+        )),
+    }
+}
+
+fn handle_ping(router: &KerfMcpRouter) -> Value {
+    let dir = kerf_paths::canonicalize(router.directory())
+        .unwrap_or_else(|_| router.directory().to_path_buf());
+    let (qc_hits, qc_misses) = kerf_qc::qc_cache_stats();
+    let (ws_hits, ws_misses) = kerf_compose::CompiledWorldsheet::cache_stats();
+    let (pf_hits, pf_misses) = crate::harness::preview_frame_cache_stats();
+    json!({
+        "pong": true,
+        "pid": std::process::id(),
+        "protocol": WORKER_PROTOCOL_VERSION,
+        "dir": dir.to_string_lossy(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "capabilities": CAPABILITIES,
+        "cacheStats": {
+            "qc": {"hits": qc_hits, "misses": qc_misses},
+            "worldsheet": {"hits": ws_hits, "misses": ws_misses},
+            "previewFrame": {"hits": pf_hits, "misses": pf_misses},
+        },
+    })
+}
+
+fn handle_kerfd(router: &KerfMcpRouter, params: &Map<String, Value>) -> Value {
+    let endpoint_str = match router.runtime().endpoint() {
+        EndpointAddress::Unix { path } => path.to_string_lossy().into_owned(),
+        EndpointAddress::WindowsNamedPipe { name } => name.clone(),
+    };
+    let dir = router.runtime().directory().to_string_lossy().into_owned();
+    let ensure = params
+        .get("ensure")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let snapshot = if ensure {
+        router.runtime().get_state()
+    } else {
+        RuntimeClient::new(router.directory()).and_then(|client| client.get_state())
+    };
+    match snapshot {
+        Ok(state) => {
+            let pending = state
+                .proposals
+                .iter()
+                .filter(|entry| entry.is_pending())
+                .count();
+            json!({
+                "running": true,
+                "endpoint": endpoint_str,
+                "dir": dir,
+                "revision": state.revision,
+                "projectionStatus": state.projection_status,
+                "pendingProposals": pending,
+                "canUndo": state.can_undo,
+                "canRedo": state.can_redo,
+                "duration": state.duration,
+            })
+        }
+        Err(error) => json!({
+            "running": false,
+            "endpoint": endpoint_str,
+            "dir": dir,
+            "error": {
+                "code": error.code,
+                "message": error.message,
+            },
+        }),
+    }
+}
+
+fn take_bool_flag(params: &mut Map<String, Value>, names: &[&str], default: bool) -> bool {
+    for name in names {
+        if let Some(value) = params.remove(*name)
+            && let Some(flag) = value.as_bool()
+        {
+            return flag;
+        }
+    }
+    default
+}
+
+fn omit_images(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.remove("imageBase64");
+            for child in fields.values_mut() {
+                omit_images(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                omit_images(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn call_router_tool(
+    router: &KerfMcpRouter,
+    tool: &str,
+    arguments: Value,
+    include_images: bool,
+) -> Result<Value, McpError> {
+    let mut result = router.answer(tool, arguments)?;
+    if !include_images {
+        omit_images(&mut result);
+    }
+    Ok(result)
+}
+
+fn handle_observe(
+    router: &KerfMcpRouter,
+    mut params: Map<String, Value>,
+) -> Result<Value, McpError> {
+    let include_images = take_bool_flag(&mut params, &["includeImages", "include_images"], false);
+    if !params.contains_key("op") {
+        params.insert("op".into(), json!("state"));
+    }
+    call_router_tool(router, "observe", Value::Object(params), include_images)
+}
+
+fn handle_look(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let include_images = take_bool_flag(&mut params, &["includeImages", "include_images"], false);
+    call_router_tool(router, "look", Value::Object(params), include_images)
+}
+
+fn handle_tx(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let include_images = take_bool_flag(&mut params, &["includeImages", "include_images"], false);
+    let mode = params
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("stage")
+        .to_owned();
+    if mode == "check" || mode == "validate" {
+        let has_ops = params
+            .get("ops")
+            .and_then(Value::as_array)
+            .is_some_and(|ops| !ops.is_empty());
+        let has_doc_target = params.contains_key("document") || params.contains_key("path");
+        if has_ops && !has_doc_target {
+            let base_revision = params
+                .get("baseRevision")
+                .or_else(|| params.get("base_revision"))
+                .and_then(Value::as_u64);
+            let proposal = params
+                .get("proposal")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let ops = params.remove("ops").unwrap_or_else(|| json!([]));
+            let attachments = params.remove("attachments");
+            return router.validate_tx_ops(base_revision, proposal.as_deref(), ops, attachments);
+        }
+        return handle_check(router, params, mode == "validate");
+    }
+    call_router_tool(router, "tx", Value::Object(params), include_images)
+}
+
+fn handle_check(
+    router: &KerfMcpRouter,
+    params: Map<String, Value>,
+    default_qc: bool,
+) -> Result<Value, McpError> {
+    let apply_fixes = params.get("fix").and_then(Value::as_bool).unwrap_or(false);
+    let view = params.get("view").and_then(Value::as_bool).unwrap_or(false);
+    let view_fps = params
+        .get("viewFps")
+        .or_else(|| params.get("view_fps"))
+        .and_then(Value::as_f64);
+    let run_qc = params
+        .get("qc")
+        .and_then(Value::as_bool)
+        .unwrap_or(default_qc);
+    let inline_doc = params
+        .get("document")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    if apply_fixes {
+        if inline_doc.is_some() {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`fix: true` writes the document back, and an inline `document` has no file",
+            ));
+        }
+        if router.author().kind != AuthorKind::Person {
+            return Err(McpError::new(
+                McpCode::Permissions,
+                "`check` with `fix: true` writes the document directly; an agent proposes changes with `tx`",
+            ));
+        }
+    }
+
+    let path = match params.get("path").and_then(Value::as_str) {
+        Some(raw) if !raw.is_empty() => {
+            let candidate = Path::new(raw);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                router.directory().join(candidate)
+            };
+            let resolved = if joined.is_dir() {
+                joined.join("project.kerf")
+            } else {
+                joined
+            };
+            std::path::absolute(&resolved).unwrap_or(resolved)
+        }
+        _ => {
+            let default_path = router.directory().join("project.kerf");
+            std::path::absolute(&default_path).unwrap_or(default_path)
+        }
+    };
+
+    let mut current_text = match inline_doc {
+        Some(text) => text,
+        None => {
+            if !path.is_file() {
+                return Err(McpError::new(
+                    McpCode::UnreadableFile,
+                    format!("no .kerf document at {}", path.display()),
+                ));
+            }
+            fs::read_to_string(&path).map_err(|error| {
+                McpError::new(
+                    McpCode::UnreadableFile,
+                    format!("reading {}: {error}", path.display()),
+                )
+            })?
+        }
+    };
+
+    let folder = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| router.directory());
+    let catalog = router.catalog();
+
+    let mut applied_scripts: Vec<String> = Vec::new();
+    let mut failed_fixes: Vec<Value> = Vec::new();
+
+    if apply_fixes
+        && let Ok((proj, errors, warnings)) =
+            kerf_lang::parse_document_relaxed(&current_text, &catalog)
+    {
+        let mut all_diags = errors;
+        all_diags.extend(warnings);
+        let fixes = extract_suggested_scripts(&all_diags);
+        if !fixes.is_empty() {
+            let mut working = proj;
+            let mut changed = false;
+            for fix in &fixes {
+                let Some(script) = fix.get("script").and_then(Value::as_str) else {
+                    continue;
+                };
+                match kerf_lang::apply_script(&working, &catalog, script) {
+                    Ok(applied) => {
+                        working = applied.project;
+                        applied_scripts.push(script.to_owned());
+                        changed = true;
+                    }
+                    Err(diags) => {
+                        failed_fixes.push(json!({
+                            "script": script,
+                            "errors": diags.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        }));
+                    }
+                }
+            }
+            if changed {
+                let updated = kerf_lang::print_document(
+                    &working,
+                    &catalog,
+                    kerf_lang::PrintOptions::default(),
+                );
+                fs::write(&path, &updated).map_err(|error| {
+                    McpError::new(
+                        McpCode::HandlerFailed,
+                        format!("writing {}: {error}", path.display()),
+                    )
+                })?;
+                current_text = updated;
+            }
+        }
+    }
+
+    match kerf_lang::parse_document(&current_text, &catalog) {
+        Ok(mut parsed) => {
+            let kernel_errors = kerf_engine::compose::validate_kernels(&parsed.project);
+            if !kernel_errors.is_empty() {
+                let formatted: Vec<Value> = kernel_errors
+                    .iter()
+                    .map(|err| {
+                        json!({
+                            "code": "kernel.compile",
+                            "sequence": err.sequence,
+                            "entity": err.entity,
+                            "line": Value::Null,
+                            "column": Value::Null,
+                            "message": err.message,
+                        })
+                    })
+                    .collect();
+                let mut out = json!({
+                    "ok": false,
+                    "path": path,
+                    "errors": formatted,
+                    "fixes": extract_suggested_scripts(&parsed.warnings),
+                    "applied_fixes": applied_scripts,
+                });
+                if !failed_fixes.is_empty() {
+                    out["failed_fixes"] = json!(failed_fixes);
+                }
+                if view {
+                    out["view"] = document_view_in(
+                        &parsed.project,
+                        &catalog,
+                        &current_text,
+                        view_fps,
+                        folder,
+                    );
+                }
+                return Ok(out);
+            }
+            let fixes = extract_suggested_scripts(&parsed.warnings);
+            let read = view.then(|| {
+                document_view_in(&parsed.project, &catalog, &current_text, view_fps, folder)
+            });
+            parsed.project.resolve_paths(&catalog, folder);
+            let missing_media: Vec<Value> = parsed
+                .project
+                .media
+                .iter()
+                .filter(|media| media.steps.is_empty() && !Path::new(&media.path).is_file())
+                .map(|media| json!({ "id": media.id.as_str(), "path": media.path }))
+                .collect();
+            let sequences: Vec<Value> = parsed
+                .project
+                .sequences
+                .iter()
+                .map(|seq| {
+                    let clips: usize = seq.tracks.iter().map(|t| t.clips.len()).sum();
+                    json!({
+                        "id": seq.id.as_str(),
+                        "name": seq.name,
+                        "size": format!("{}x{}", seq.width, seq.height),
+                        "rate": seq.rate.fps(),
+                        "duration_s": (seq.duration().seconds() * 1000.0).round() / 1000.0,
+                        "tracks": seq.tracks.len(),
+                        "clips": clips,
+                        "markers": seq.markers.len(),
+                    })
+                })
+                .collect();
+            let mut warnings: Vec<String> =
+                parsed.warnings.iter().map(ToString::to_string).collect();
+            warnings.extend(kerf_engine::render::still::missing_glyph_warnings(
+                &parsed.project,
+            ));
+            warnings.extend(
+                kerf_engine::compose::kernel_scene_warnings(&parsed.project)
+                    .into_iter()
+                    .map(|warning| warning.message),
+            );
+            let mut out = json!({
+                "ok": true,
+                "path": path,
+                "project": parsed.project.name,
+                "media": parsed.project.media.len(),
+                "missing_media": missing_media,
+                "sequences": sequences,
+                "warnings": warnings,
+                "fixes": fixes,
+                "applied_fixes": applied_scripts,
+            });
+            if !failed_fixes.is_empty() {
+                out["failed_fixes"] = json!(failed_fixes);
+            }
+            if let Some(read) = read {
+                out["view"] = read;
+            }
+            if run_qc {
+                let qc_report = kerf_qc::check_with_catalog(&parsed.project, &catalog, folder);
+                out["valid"] = json!(qc_report.valid);
+                out["check"] = serde_json::to_value(&qc_report).unwrap_or(Value::Null);
+            }
+            Ok(out)
+        }
+        Err(errors) => {
+            let fixes = extract_suggested_scripts(&errors);
+            let formatted: Vec<Value> = errors
+                .iter()
+                .map(|diag| {
+                    json!({
+                        "code": diag.code,
+                        "entity": diag.entity.as_ref().map(kerf_model::Id::as_str),
+                        "line": diag.span.map(|span| span.line),
+                        "column": diag.span.map(|span| span.column),
+                        "message": diag.message,
+                    })
+                })
+                .collect();
+            let mut out = json!({
+                "ok": false,
+                "path": path,
+                "errors": formatted,
+                "fixes": fixes,
+                "applied_fixes": applied_scripts,
+            });
+            if !failed_fixes.is_empty() {
+                out["failed_fixes"] = json!(failed_fixes);
+            }
+            if view
+                && let Ok((project, _)) =
+                    kerf_lang::parse_document_as_far_as_read(&current_text, &catalog)
+            {
+                out["view"] = document_view_in(&project, &catalog, &current_text, view_fps, folder);
+            }
+            Ok(out)
+        }
+    }
+}
+
+/// [`document_view`] annotated with each sequence's 4D `world` block, legacy anchor lifting, and
+/// non-foreground clip `role`s — matching `kerf check --view`.
+fn document_view_in(
+    project: &kerf_model::Project,
+    catalog: &Catalog,
+    text: &str,
+    pose_fps: Option<f64>,
+    folder: &Path,
+) -> Value {
+    use kerf_lang::legacy::{is_anchor_id, world_json, Lifted};
+    let mut view = document_view(project, catalog, text, pose_fps);
+    let has_anchor = project
+        .sequences
+        .iter()
+        .flat_map(|sequence| &sequence.tracks)
+        .flat_map(|track| &track.clips)
+        .any(|clip| is_anchor_id(clip.id.as_str()));
+    let mut lifted = None;
+    let mut did = Vec::new();
+    if has_anchor {
+        let mut copy = project.clone();
+        did = kerf_engine::analysis::world_sheet::lift_world_anchors(&mut copy, folder);
+        lifted = Some(copy);
+    }
+    let worlds = lifted.as_ref().unwrap_or(project);
+    let Some(said) = view.get_mut("sequences").and_then(Value::as_array_mut) else {
+        return view;
+    };
+    for (index, said) in said.iter_mut().enumerate() {
+        let Some(sequence) = project.sequences.get(index) else {
+            continue;
+        };
+        said["world"] = worlds.sequences[index]
+            .world
+            .as_ref()
+            .map_or(Value::Null, world_json);
+        let anchor = match did.get(index) {
+            Some(Lifted::Lifted { clip, file }) => {
+                Some(json!({"clip": clip.as_str(), "file": file, "read": "lifted"}))
+            }
+            Some(Lifted::Missing { clip, file }) => {
+                Some(json!({"clip": clip.as_str(), "file": file, "read": "missing"}))
+            }
+            Some(Lifted::Unread { clip, file, why }) => {
+                Some(json!({"clip": clip.as_str(), "file": file, "read": "unread", "why": why}))
+            }
+            Some(Lifted::Nothing) | None => None,
+        };
+        if let Some(anchor) = anchor {
+            said["legacyAnchor"] = anchor;
+        }
+        let roles: HashMap<&str, &str> = sequence
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter(|clip| clip.role != kerf_model::EntityRole::Foreground)
+            .map(|clip| (clip.id.as_str(), clip.role.id()))
+            .collect();
+        if roles.is_empty() {
+            continue;
+        }
+        for clip in said
+            .get_mut("tracks")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+            .filter_map(|track| track.get_mut("clips")?.as_array_mut())
+            .flatten()
+        {
+            let role = clip
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| roles.get(id));
+            if let Some(role) = role {
+                clip["role"] = json!(role);
+            }
+        }
+    }
+    view
+}
+
+fn handle_frame(router: &KerfMcpRouter, params: Map<String, Value>) -> Result<Value, McpError> {
+    let out_raw = params
+        .get("out")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`frame` requires a non-empty `out` PNG path",
+            )
+        })?;
+    let out_path = resolve_write_path(router, out_raw, "out")?;
+
+    let doc_path = match params
+        .get("project")
+        .or_else(|| params.get("path"))
+        .and_then(Value::as_str)
+    {
+        Some(raw) if !raw.is_empty() => {
+            let candidate = Path::new(raw);
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
+            } else {
+                router.directory().join(candidate)
+            };
+            if joined.is_dir() {
+                joined.join("project.kerf")
+            } else {
+                joined
+            }
+        }
+        _ => router.directory().join("project.kerf"),
+    };
+    let doc_path = std::path::absolute(&doc_path).unwrap_or(doc_path);
+    if !doc_path.is_file() {
+        return Err(McpError::new(
+            McpCode::UnreadableFile,
+            format!("no .kerf document at {}", doc_path.display()),
+        ));
+    }
+    let pass_str = params
+        .get("pass")
+        .or_else(|| params.get("passKind"))
+        .and_then(Value::as_str)
+        .unwrap_or("picture");
+    let pass = parse_pass(pass_str)
+        .map_err(|error| McpError::new(McpCode::InvalidArguments, error.to_string()))?;
+    let at = params
+        .get("at")
+        .and_then(Value::as_str)
+        .unwrap_or("0f")
+        .to_owned();
+    let sequence = params
+        .get("sequence")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let scale = params.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
+    let captions = params
+        .get("captions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let frames = params
+        .get("frames")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32)
+        .unwrap_or(1);
+    let sheet = params
+        .get("sheet")
+        .and_then(Value::as_u64)
+        .map(|n| n as u32);
+    let gpu = params.get("gpu").and_then(Value::as_bool).unwrap_or(false);
+    let matte: Vec<String> = match params.get("matte") {
+        Some(Value::String(one)) => vec![one.clone()],
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            McpError::new(
+                McpCode::HandlerFailed,
+                format!("creating {}: {error}", parent.display()),
+            )
+        })?;
+    }
+    let (project, catalog, _) = load_project_document_with_catalog(&doc_path)
+        .map_err(|error| McpError::new(McpCode::InvalidProject, error.to_string()))?;
+    let report = render_frame_png_with_catalog(
+        &project,
+        &catalog,
+        &FrameOptions {
+            sequence,
+            at,
+            scale,
+            captions,
+            frames,
+            sheet,
+            pass,
+            matte,
+            gpu,
+            out: out_path,
+        },
+    )
+    .map_err(|error| McpError::new(McpCode::RenderFailed, error.to_string()))?;
+    serde_json::to_value(&report)
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))
+}
+
+/// Resolve an output file path, enforcing [`crate::check_output`] when acting on behalf of an
+/// agent (matching `apps/kerf/src/acting.rs`).
+fn resolve_write_path(router: &KerfMcpRouter, raw: &str, field: &str) -> Result<PathBuf, McpError> {
+    let candidate = Path::new(raw);
+    let abs = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        router.directory().join(candidate)
+    };
+    let abs = std::path::absolute(&abs).unwrap_or(abs);
+    if router.author().kind != AuthorKind::Person {
+        let project_root = kerf_paths::canonicalize(router.directory())
+            .unwrap_or_else(|_| router.directory().to_path_buf());
+        let rel = if let Ok(stripped) = abs.strip_prefix(&project_root) {
+            stripped.to_string_lossy().replace('\\', "/")
+        } else if let Ok(stripped) = abs.strip_prefix(router.directory()) {
+            stripped.to_string_lossy().replace('\\', "/")
+        } else {
+            return Err(McpError::new(
+                McpCode::Permissions,
+                format!(
+                    "`{field}` cannot be written outside the project ({}) while acting as an agent",
+                    abs.display()
+                ),
+            ));
+        };
+        return crate::check_output(router.directory(), &rel)
+            .map_err(|message| McpError::new(McpCode::Permissions, message));
+    }
+    Ok(abs)
+}
+
+fn handle_solve(router: &KerfMcpRouter, mut params: Map<String, Value>) -> Result<Value, McpError> {
+    let include_images = take_bool_flag(&mut params, &["includeImages", "include_images"], false);
+    let raw = take_bool_flag(&mut params, &["raw"], false);
+    let op = params
+        .remove("op")
+        .or_else(|| params.remove("solver"))
+        .and_then(|v| v.as_str().map(str::to_owned));
+
+    if let Some(op_name) = op.as_deref() {
+        match op_name {
+            "camera-track" | "track-camera" | "trackCamera" if params.contains_key("video") => {
+                return handle_standalone_camera_track(router, &params);
+            }
+            "segment-layers" | "segment" => {
+                return handle_standalone_segment(router, &params);
+            }
+            "world-sheet" | "worldSheet" => {
+                return handle_standalone_world_sheet(router, &params);
+            }
+            _ => {}
+        }
+
+        let payload = build_solver_payload(op_name, params)?;
+        let tool = if raw { "look" } else { "solve" };
+        return call_router_tool(router, tool, Value::Object(payload), include_images);
+    }
+
+    let tool = if raw { "look" } else { "solve" };
+    call_router_tool(router, tool, Value::Object(params), include_images)
+}
+
+const SOLVE_CONTEXT_KEYS: &[&str] = &["media", "at", "from", "to", "width", "sequence", "proposal"];
+
+fn build_solver_payload(
+    op_name: &str,
+    mut params: Map<String, Value>,
+) -> Result<Map<String, Value>, McpError> {
+    let mut payload = Map::new();
+    for key in SOLVE_CONTEXT_KEYS {
+        if let Some(value) = params.remove(*key) {
+            payload.insert((*key).to_owned(), value);
+        }
+    }
+    match op_name {
+        "camera-track" | "track-camera" | "trackCamera" => {
+            let spec = params
+                .remove("trackCamera")
+                .unwrap_or(Value::Object(params));
+            payload.insert("trackCamera".into(), spec);
+        }
+        "fit-scene" | "fitScene" => {
+            let spec = params.remove("fitScene").unwrap_or(Value::Object(params));
+            payload.insert("proxy".into(), json!({"fitScene": spec}));
+        }
+        "match-grade" | "matchGrade" => {
+            let spec = params.remove("matchGrade").unwrap_or(Value::Object(params));
+            payload.insert("matchGrade".into(), spec);
+        }
+        "match-sensor" | "matchSensor" => {
+            let spec = params
+                .remove("matchSensor")
+                .unwrap_or(Value::Object(params));
+            payload.insert("matchSensor".into(), spec);
+        }
+        "direct" => {
+            let spec = params.remove("direct").unwrap_or(Value::Object(params));
+            payload.insert("direct".into(), spec);
+        }
+        "proxy" => {
+            let spec = params.remove("proxy").unwrap_or(Value::Object(params));
+            payload.insert("proxy".into(), spec);
+        }
+        "fit" | "track" | "sync" | "mesh" | "signal" => {
+            let spec = params.remove(op_name).unwrap_or(Value::Object(params));
+            payload.insert(op_name.to_owned(), spec);
+        }
+        other => {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                format!(
+                    "unknown `solve` op `{other}`: expected camera-track, fit-scene, match-grade, \
+                     match-sensor, direct, proxy, fit, track, sync, mesh, signal, segment-layers, or world-sheet"
+                ),
+            ));
+        }
+    }
+    Ok(payload)
+}
+
+fn handle_standalone_camera_track(
+    router: &KerfMcpRouter,
+    params: &Map<String, Value>,
+) -> Result<Value, McpError> {
+    let video_str = params
+        .get("video")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`solve` `camera-track` requires `video` path",
+            )
+        })?;
+    let video = Path::new(video_str);
+    let resolved = if video.is_absolute() {
+        video.to_path_buf()
+    } else {
+        let under_dir = router.directory().join(video);
+        if under_dir.is_file() || !video.is_file() {
+            under_dir
+        } else {
+            video.to_path_buf()
+        }
+    };
+    let resolved = std::path::absolute(&resolved).unwrap_or(resolved);
+    let split_cuts = params
+        .get("splitCuts")
+        .or_else(|| params.get("split_cuts"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let max_frames = params
+        .get("maxFrames")
+        .or_else(|| params.get("max_frames"))
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let fov = params.get("fov").and_then(Value::as_f64);
+    if let Some(deg) = fov
+        && (!deg.is_finite() || !(1.0..=170.0).contains(&deg))
+    {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            format!("`fov` must be between 1 and 170 degrees, got {deg}"),
+        ));
+    }
+    let aspect = match params.get("frameSize").or_else(|| params.get("frame_size")) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let (w, h) = parse_wxh(raw)?;
+            Some(f64::from(w) / f64::from(h))
+        }
+        Some(Value::Array(pair)) if pair.len() == 2 => {
+            let w = pair[0].as_u64().unwrap_or(0) as u32;
+            let h = pair[1].as_u64().unwrap_or(0) as u32;
+            if w == 0 || h == 0 {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`frameSize` dimensions must be positive",
+                ));
+            }
+            Some(f64::from(w) / f64::from(h))
+        }
+        Some(_) => {
+            return Err(McpError::new(
+                McpCode::InvalidArguments,
+                "`frameSize` must be `WIDTHxHEIGHT` or `[width, height]`",
+            ));
+        }
+    };
+    let sample_at: Option<Vec<f64>> =
+        match params.get("sampleAt").or_else(|| params.get("sample_at")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => {
+                let mut times = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(t) = item.as_f64().filter(|t| t.is_finite()) else {
+                        return Err(McpError::new(
+                            McpCode::InvalidArguments,
+                            "`sampleAt` entries must be finite numbers",
+                        ));
+                    };
+                    times.push(t);
+                }
+                Some(times)
+            }
+            Some(Value::String(asked)) => {
+                let listed = match asked.strip_prefix('@') {
+                    Some(file) => fs::read_to_string(file).map_err(|error| {
+                        McpError::new(McpCode::UnreadableFile, format!("reading {file}: {error}"))
+                    })?,
+                    None => asked.clone(),
+                };
+                let times: Option<Vec<f64>> = listed
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|word| !word.is_empty())
+                    .map(|word| word.parse::<f64>().ok().filter(|t| t.is_finite()))
+                    .collect();
+                Some(times.ok_or_else(|| {
+                    McpError::new(
+                        McpCode::InvalidArguments,
+                        "`sampleAt` must be finite times in seconds",
+                    )
+                })?)
+            }
+            Some(_) => {
+                return Err(McpError::new(
+                    McpCode::InvalidArguments,
+                    "`sampleAt` must be an array of seconds or comma-separated string",
+                ));
+            }
+        };
+    let result = kerf_engine::analysis::camera_track::track_video_file_cameras(
+        &resolved, split_cuts, max_frames, fov,
+    )
+    .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    let mut said = serde_json::to_value(&result)
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    if let (Some(times), Some(aspect)) = (&sample_at, aspect) {
+        said["sampled"] = serde_json::to_value(kerf_engine::analysis::world_frames::sample_track(
+            &result, times, aspect,
+        ))
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    }
+    Ok(said)
+}
+
+fn parse_wxh(raw: &str) -> Result<(u32, u32), McpError> {
+    let trimmed = raw.trim();
+    let Some((w_s, h_s)) = trimmed.split_once('x').or_else(|| trimmed.split_once('X')) else {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            format!("invalid frame size `{raw}`: expected <W>x<H>"),
+        ));
+    };
+    let w: u32 = w_s.trim().parse().map_err(|_| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!("invalid width in `{raw}`"),
+        )
+    })?;
+    let h: u32 = h_s.trim().parse().map_err(|_| {
+        McpError::new(
+            McpCode::InvalidArguments,
+            format!("invalid height in `{raw}`"),
+        )
+    })?;
+    if w == 0 || h == 0 {
+        return Err(McpError::new(
+            McpCode::InvalidArguments,
+            format!("frame size dimensions must be positive, got `{raw}`"),
+        ));
+    }
+    Ok((w, h))
+}
+
+fn handle_standalone_segment(
+    router: &KerfMcpRouter,
+    params: &Map<String, Value>,
+) -> Result<Value, McpError> {
+    let video_str = params
+        .get("video")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`solve` `segment-layers` requires `video` path",
+            )
+        })?;
+    let video = Path::new(video_str);
+    let video_path =
+        if video.is_relative() && !router.directory().join(video).is_file() && video.is_file() {
+            std::path::absolute(video).unwrap_or_else(|_| video.to_path_buf())
+        } else {
+            video.to_path_buf()
+        };
+    let base_dir = std::path::absolute(router.directory())
+        .unwrap_or_else(|_| router.directory().to_path_buf());
+    let out_dir = match params
+        .get("outDir")
+        .or_else(|| params.get("out_dir"))
+        .and_then(Value::as_str)
+    {
+        Some(raw) if !raw.is_empty() => Some(resolve_write_path(router, raw, "outDir")?),
+        _ => None,
+    };
+    let spec = kerf_engine::analysis::world_segment::WorldSegmentSpec {
+        video_path,
+        max_frames: params
+            .get("maxFrames")
+            .or_else(|| params.get("max_frames"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(12),
+        max_layers: params
+            .get("maxLayers")
+            .or_else(|| params.get("max_layers"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(3),
+        work_width: params
+            .get("workWidth")
+            .or_else(|| params.get("work_width"))
+            .and_then(Value::as_u64)
+            .map(|n| n as u32)
+            .unwrap_or(384),
+        from: params
+            .get("from")
+            .or_else(|| params.get("fromSecs"))
+            .or_else(|| params.get("from_secs"))
+            .and_then(Value::as_f64),
+        to: params
+            .get("to")
+            .or_else(|| params.get("toSecs"))
+            .or_else(|| params.get("to_secs"))
+            .and_then(Value::as_f64),
+        frame_rate: params
+            .get("frameRate")
+            .or_else(|| params.get("frame_rate"))
+            .and_then(Value::as_f64),
+        out_dir,
+        png: params.get("png").and_then(Value::as_bool).unwrap_or(false),
+    };
+    let report = kerf_engine::analysis::world_segment::segment_video_layers(&spec, &base_dir)
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    serde_json::to_value(&report)
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))
+}
+
+fn handle_standalone_world_sheet(
+    router: &KerfMcpRouter,
+    params: &Map<String, Value>,
+) -> Result<Value, McpError> {
+    let world_raw = params
+        .get("world")
+        .or_else(|| params.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or(".");
+    let world = Path::new(world_raw);
+    let resolved = if world.is_absolute() {
+        world.to_path_buf()
+    } else {
+        router.directory().join(world)
+    };
+    let sheet = kerf_engine::analysis::world_sheet::sheet_at(&resolved)
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))?;
+    serde_json::to_value(&sheet)
+        .map_err(|error| McpError::new(McpCode::HandlerFailed, error.to_string()))
+}
+
+fn handle_preset(
+    router: &KerfMcpRouter,
+    mut params: Map<String, Value>,
+) -> Result<Value, McpError> {
+    let include_images = take_bool_flag(&mut params, &["includeImages", "include_images"], false);
+    let op = params
+        .remove("op")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                "`preset` requires `op`: `list`, `show`, `save`, or `apply`",
+            )
+        })?;
+    match op.as_str() {
+        "list" => call_router_tool(router, "look", json!({"presets": true}), include_images),
+        "show" | "inspect" => {
+            let file = params
+                .get("file")
+                .or_else(|| params.get("preset"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    McpError::new(
+                        McpCode::InvalidArguments,
+                        "`preset` `show` requires `file` (or `preset`)",
+                    )
+                })?;
+            call_router_tool(router, "look", json!({"preset": file}), include_images)
+        }
+        "save" => {
+            let file = params
+                .get("file")
+                .or_else(|| params.get("savePreset"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    McpError::new(McpCode::InvalidArguments, "`preset` `save` requires `file`")
+                })?;
+            let mut args = json!({"savePreset": file});
+            if let Some(name) = params.get("name").and_then(Value::as_str) {
+                args["name"] = json!(name);
+            }
+            if let Some(sequence) = params.get("sequence").and_then(Value::as_str) {
+                args["sequence"] = json!(sequence);
+            }
+            call_router_tool(router, "edit", args, include_images)
+        }
+        "apply" => {
+            let file = params
+                .get("file")
+                .or_else(|| params.get("preset"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    McpError::new(
+                        McpCode::InvalidArguments,
+                        "`preset` `apply` requires `file` (or `preset`)",
+                    )
+                })?
+                .to_owned();
+            // When `baseRevision` or `mode` is specified, execute via atomic `tx` `apply-preset`.
+            if params.contains_key("baseRevision")
+                || params.contains_key("base_revision")
+                || params.contains_key("mode")
+            {
+                let base_revision = match params
+                    .get("baseRevision")
+                    .or_else(|| params.get("base_revision"))
+                    .and_then(Value::as_u64)
+                {
+                    Some(rev) => rev,
+                    None => router.runtime().get_state()?.revision,
+                };
+                let mode = params
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stage");
+                let mut tx_op = json!({"op": "apply-preset", "preset": file});
+                for key in ["bindings", "texts", "params", "sequence"] {
+                    if let Some(val) = params.get(key)
+                        && !val.is_null()
+                    {
+                        tx_op[key] = val.clone();
+                    }
+                }
+                let envelope = json!({
+                    "baseRevision": base_revision,
+                    "mode": mode,
+                    "ops": [tx_op],
+                });
+                return call_router_tool(router, "tx", envelope, include_images);
+            }
+            let mut args = json!({"preset": file});
+            for key in ["bindings", "texts", "params", "sequence"] {
+                if let Some(val) = params.get(key)
+                    && !val.is_null()
+                {
+                    args[key] = val.clone();
+                }
+            }
+            call_router_tool(router, "edit", args, include_images)
+        }
+        other => Err(McpError::new(
+            McpCode::InvalidArguments,
+            format!("unknown `preset` op `{other}`: `list`, `show`, `save`, or `apply`"),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn sample_doc() -> &'static str {
+        concat!(
+            "kerf 1\n",
+            "project name=\"WorkerTest\"\n",
+            "sequence s1 name=\"Main\" rate=24 size=160x90 audio=48000 start=00:00:00:00\n",
+            "  track V1 video\n",
+            "    clip bg gen=solid@1 at=0f dur=24f\n",
+            "      set color=#224466\n",
+        )
+    }
+
+    fn test_router(dir: &Path) -> KerfMcpRouter {
+        fs::write(dir.join("project.kerf"), sample_doc()).expect("write project.kerf");
+        let router = KerfMcpRouter::new(dir, None).expect("router");
+        router.set_author(kerf_runtime::Author::new(AuthorKind::Person, "worker-test"));
+        router
+    }
+
+    fn round_trip(router: &KerfMcpRouter, requests: &[Value], config: WorkerConfig) -> Vec<Value> {
+        let mut raw_in = String::new();
+        for req in requests {
+            raw_in.push_str(&req.to_string());
+            raw_in.push('\n');
+        }
+        let mut raw_out = Vec::new();
+        serve_stream(router, Cursor::new(raw_in.as_bytes()), &mut raw_out, config)
+            .expect("serve_stream");
+        String::from_utf8(raw_out)
+            .expect("utf8")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json line"))
+            .collect()
+    }
+
+    #[test]
+    fn worker_handles_ping_check_frame_kerfd_and_shutdown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let router = test_router(tmp.path());
+        let png_out = tmp.path().join("frame.png");
+        let responses = round_trip(
+            &router,
+            &[
+                json!({"id": 1, "method": "ping"}),
+                json!({"id": 2, "method": "tx", "params": {"mode": "check"}}),
+                json!({"id": 3, "method": "tx", "params": {"mode": "validate"}}),
+                json!({"id": 4, "method": "frame", "params": {"out": png_out.to_str().unwrap(), "at": "0f"}}),
+                json!({"id": 5, "method": "kerfd"}),
+                json!({"id": 6, "method": "shutdown"}),
+                // Never executed because shutdown closed the stream.
+                json!({"id": 7, "method": "ping"}),
+            ],
+            WorkerConfig::standalone(),
+        );
+        assert_eq!(responses.len(), 6, "{responses:?}");
+        assert_eq!(responses[0]["ok"], true);
+        assert_eq!(responses[0]["result"]["pong"], true);
+        assert_eq!(responses[0]["result"]["pid"], std::process::id());
+        assert_eq!(responses[1]["ok"], true, "{:?}", responses[1]);
+        assert_eq!(responses[1]["result"]["ok"], true);
+        assert_eq!(responses[2]["ok"], true, "{:?}", responses[2]);
+        assert_eq!(responses[2]["result"]["valid"], true);
+        assert_eq!(responses[3]["ok"], true, "{:?}", responses[3]);
+        assert!(png_out.is_file());
+        assert_eq!(responses[4]["ok"], true);
+        assert_eq!(responses[4]["result"]["running"], false);
+        assert_eq!(responses[5]["result"]["shutdown"], true);
+    }
+
+    #[test]
+    fn worker_rejects_oversized_request_and_resyncs_stream() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let router = test_router(tmp.path());
+        let big = format!(
+            "{{\"id\":1,\"method\":\"ping\",\"params\":{{\"pad\":\"{}\"}}}}\n{{\"id\":2,\"method\":\"ping\"}}\n",
+            "x".repeat(512)
+        );
+        let mut out = Vec::new();
+        let config = WorkerConfig {
+            max_request_bytes: 128,
+            allow_shutdown: true,
+        };
+        serve_stream(&router, Cursor::new(big.as_bytes()), &mut out, config).expect("serve");
+        let lines: Vec<Value> = String::from_utf8(out)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["ok"], false);
+        assert_eq!(lines[0]["error"]["code"], "REQUEST_TOO_LARGE");
+        assert_eq!(lines[1]["id"], 2);
+        assert_eq!(lines[1]["ok"], true);
+        assert_eq!(lines[1]["result"]["pong"], true);
+    }
+
+    #[test]
+    fn managed_worker_refuses_global_shutdown_and_agent_cannot_check_fix() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let router = test_router(tmp.path());
+        router.set_author(kerf_runtime::Author::new(AuthorKind::Mcp, "Claude Code"));
+        let responses = round_trip(
+            &router,
+            &[
+                json!({"id": 1, "method": "check", "params": {"fix": true}}),
+                json!({"id": 2, "method": "shutdown"}),
+            ],
+            WorkerConfig::managed(),
+        );
+        assert_eq!(responses.len(), 2, "{responses:?}");
+        assert_eq!(responses[0]["ok"], false);
+        assert_eq!(responses[0]["error"]["code"], "PERMISSIONS");
+        assert_eq!(responses[1]["ok"], true);
+        assert_eq!(responses[1]["result"]["shutdown"], false);
+        assert_eq!(responses[1]["result"]["managed"], true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_unix_socket_enforces_0600_mode_and_cleans_up_on_drop() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let router = test_router(tmp.path());
+        let handle =
+            spawn_background_server(&router, None, WorkerConfig::managed()).expect("spawn worker");
+        let sock_path = PathBuf::from(handle.endpoint());
+        assert!(sock_path.exists());
+        assert_eq!(router.worker_endpoint().as_deref(), Some(handle.endpoint()));
+        let mode = fs::metadata(&sock_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "socket permissions must be 0600, got {mode:o}");
+
+        // Two sequential client connections hit the same server process and warm QcCache.
+        let mut stream = UnixStream::connect(&sock_path).expect("connect 1");
+        stream
+            .write_all(b"{\"id\":1,\"method\":\"tx\",\"params\":{\"mode\":\"validate\"}}\n")
+            .expect("write 1");
+        stream.flush().expect("flush 1");
+        let mut reader = io::BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read 1");
+        let resp1: Value = serde_json::from_str(&line).expect("json 1");
+        assert_eq!(resp1["ok"], true, "{resp1}");
+        drop(reader);
+
+        // Second connection checks ping cacheStats after a second validate call.
+        let mut stream2 = UnixStream::connect(&sock_path).expect("connect 2");
+        stream2
+            .write_all(
+                b"{\"id\":2,\"method\":\"ping\"}\n{\"id\":3,\"method\":\"tx\",\"params\":{\"mode\":\"validate\"}}\n{\"id\":4,\"method\":\"ping\"}\n",
+            )
+            .expect("write 2");
+        stream2.flush().expect("flush 2");
+        let mut reader2 = io::BufReader::new(stream2);
+        let mut replies = Vec::new();
+        for _ in 0..3 {
+            let mut l = String::new();
+            reader2.read_line(&mut l).expect("read 2");
+            replies.push(serde_json::from_str::<Value>(&l).expect("json 2"));
+        }
+        let before_qc_hits = replies[0]["result"]["cacheStats"]["qc"]["hits"]
+            .as_u64()
+            .unwrap();
+        let after_qc_hits = replies[2]["result"]["cacheStats"]["qc"]["hits"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            after_qc_hits > before_qc_hits,
+            "expected warm QcCache hit across connections: before={before_qc_hits}, after={after_qc_hits}"
+        );
+        drop(reader2);
+
+        drop(handle);
+        assert!(
+            !sock_path.exists(),
+            "socket should be cleaned up on drop: {}",
+            sock_path.display()
+        );
+        assert_eq!(router.worker_endpoint(), None);
+    }
+}

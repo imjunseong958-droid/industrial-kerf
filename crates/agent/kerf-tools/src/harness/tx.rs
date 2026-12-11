@@ -912,6 +912,51 @@ impl KerfMcpRouter {
         Ok(envelope_of(answer, Some((&before, &lowered.after))))
     }
 
+    /// Dry-run validate `ops` (and optional `attachments`) against the current project (or
+    /// `proposal`) without staging a proposal or mutating disk, returning the compiled script
+    /// and full Merkle-cached `kerf_qc::check_full` report.
+    pub(crate) fn validate_tx_ops(
+        &self,
+        base_revision: Option<u64>,
+        proposal: Option<&str>,
+        ops_val: Value,
+        attachments_val: Option<Value>,
+    ) -> Result<Value, McpError> {
+        let ops: Vec<TxOp> = serde_json::from_value(ops_val).map_err(|error| {
+            McpError::new(
+                McpCode::InvalidArguments,
+                format!("invalid tx `ops`: {error}"),
+            )
+        })?;
+        let attachments: Vec<CasAttachment> = match attachments_val {
+            Some(val) if !val.is_null() => serde_json::from_value(val).map_err(|error| {
+                McpError::new(
+                    McpCode::InvalidArguments,
+                    format!("invalid tx `attachments`: {error}"),
+                )
+            })?,
+            _ => Vec::new(),
+        };
+        let (revision, before) = self.project_at(proposal)?;
+        if let Some(expected) = base_revision
+            && revision != expected
+        {
+            return Err(super::revision_conflict(expected, revision));
+        }
+        let lowered = self.lower_tx(&before, &ops, &attachments)?;
+        let catalog = self.catalog();
+        let report = kerf_qc::check_with_catalog(&lowered.after, &catalog, &self.dir);
+        let valid = report.valid;
+        Ok(json!({
+            "ok": valid,
+            "valid": valid,
+            "mode": "validate",
+            "revision": revision,
+            "script": lowered.script,
+            "check": report,
+        }))
+    }
+
     /// Lower `ops` and `attachments` against `before`: the script, the files, the project they
     /// make. Refused, naming the op, where one is.
     pub(crate) fn lower_tx(

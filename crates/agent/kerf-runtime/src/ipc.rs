@@ -139,7 +139,7 @@ fn canonical_project_directory(directory: &Path) -> Result<PathBuf, RuntimeError
 }
 
 #[cfg(unix)]
-fn unix_path_len(path: &Path) -> usize {
+pub fn unix_path_len(path: &Path) -> usize {
     path.as_os_str().as_encoded_bytes().len()
 }
 
@@ -154,7 +154,7 @@ fn project_directory_hash(directory: &Path) -> String {
 }
 
 #[cfg(unix)]
-fn user_runtime_directory() -> PathBuf {
+pub fn user_runtime_directory() -> PathBuf {
     let directory = std::env::var_os("KERF_RUNTIME_DIR")
         .or_else(|| std::env::var_os("XDG_RUNTIME_DIR"))
         .map(PathBuf::from)
@@ -276,6 +276,16 @@ impl RuntimeClient {
     pub fn with_request_timeout(self, timeout: Duration) -> Self {
         let mut inner = Arc::unwrap_or_clone(self.inner);
         inner.request_timeout = timeout;
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// This client, waiting up to `timeout` for a freshly spawned kerfd to
+    /// accept its first connection instead of 5 seconds.
+    pub fn with_startup_timeout(self, timeout: Duration) -> Self {
+        let mut inner = Arc::unwrap_or_clone(self.inner);
+        inner.startup_timeout = timeout;
         Self {
             inner: Arc::new(inner),
         }
@@ -2028,7 +2038,10 @@ impl Drop for Connection {
 
 /// Wait up to `timeout` for a pending connection on `listener`.
 #[cfg(unix)]
-fn wait_for_connection(listener: &UnixListener, timeout: Duration) -> Result<bool, RuntimeError> {
+pub fn wait_for_connection(
+    listener: &UnixListener,
+    timeout: Duration,
+) -> Result<bool, RuntimeError> {
     let mut descriptor = libc::pollfd {
         fd: listener.as_raw_fd(),
         events: libc::POLLIN,
@@ -2054,6 +2067,13 @@ fn wait_for_connection(listener: &UnixListener, timeout: Duration) -> Result<boo
 
 #[cfg(unix)]
 fn bind_unix_listener(path: &Path) -> Result<UnixListener, RuntimeError> {
+    bind_unix_listener_named(path, "kerfd")
+}
+
+/// Bind a local Unix-domain socket at `path` with `0600` permissions, replacing a stale socket
+/// file if no live listener answers on it.
+#[cfg(unix)]
+pub fn bind_unix_listener_named(path: &Path, service: &str) -> Result<UnixListener, RuntimeError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(io_error)?;
     }
@@ -2072,7 +2092,7 @@ fn bind_unix_listener(path: &Path) -> Result<UnixListener, RuntimeError> {
             match UnixStream::connect(path) {
                 Ok(_) => Err(RuntimeError::new(
                     ErrorCode::RuntimeAlreadyRunning,
-                    format!("another kerfd is listening at {}", path.display()),
+                    format!("another {service} is listening at {}", path.display()),
                 )),
                 Err(connect_error)
                     if matches!(
@@ -2290,6 +2310,8 @@ fn write_ipc_response<W: Write>(
     stream.flush().map_err(ipc_error)
 }
 
+/// Verify that the peer on a Unix-domain stream has the same effective UID as this process
+/// (`SO_PEERCRED` on Linux, `getpeereid` on macOS).
 #[cfg(unix)]
 #[cfg_attr(
     any(target_os = "linux", target_os = "macos"),
@@ -2298,7 +2320,7 @@ fn write_ipc_response<W: Write>(
         reason = "asks libc for the peer's user and this process's, which stable std does not"
     )
 )]
-fn verify_unix_peer(stream: &UnixStream) -> Result<(), RuntimeError> {
+pub fn verify_unix_peer(stream: &UnixStream) -> Result<(), RuntimeError> {
     #[cfg(target_os = "linux")]
     {
         let mut credentials = libc::ucred {

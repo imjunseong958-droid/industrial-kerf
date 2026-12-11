@@ -10,10 +10,11 @@ measurements without shelling out by hand.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from .project import _find_kerf_bin, _kerf_ran, _spoken_for, look
+from .project import _call_project_worker, _find_kerf_bin, _kerf_ran, _spoken_for, look
 
 
 def _run_json(args: list[str], *, kerf_bin: str | Path | None = None) -> dict[str, Any]:
@@ -21,6 +22,15 @@ def _run_json(args: list[str], *, kerf_bin: str | Path | None = None) -> dict[st
     res = _kerf_ran(exe, args)
     text = res.stdout.strip()
     return json.loads(text) if text else {}
+
+
+def _standalone_project_dir(target: str | Path) -> Path:
+    p = Path(target)
+    if p.is_dir():
+        return p.resolve()
+    if p.parent.is_dir():
+        return p.parent.resolve()
+    return Path.cwd()
 
 
 # ----------------------------------------------------------------- Standalone video / world solvers (no kerfd needed)
@@ -37,6 +47,32 @@ def track_camera(
     kerf_bin: str | Path | None = None,
 ) -> dict[str, Any]:
     """Track moving-camera SO(3)/SE(3) poses from a standalone video file (`kerf world track`)."""
+    video_p = Path(video)
+    params: dict[str, Any] = {
+        "op": "camera-track",
+        "video": str(video_p.resolve()) if video_p.exists() else str(video),
+        "splitCuts": bool(split_cuts),
+    }
+    if max_frames is not None:
+        params["maxFrames"] = int(max_frames)
+    if fov is not None:
+        params["fov"] = float(fov)
+    if sample_at is not None:
+        params["sampleAt"] = sample_at if isinstance(sample_at, str) else [float(t) for t in sample_at]
+    if frame_size is not None:
+        params["frameSize"] = (
+            frame_size if isinstance(frame_size, str) else f"{int(frame_size[0])}x{int(frame_size[1])}"
+        )
+    via_worker = _call_project_worker(
+        _standalone_project_dir(video_p),
+        "solve",
+        params,
+        kerf_bin=kerf_bin,
+        match_dir=False,
+    )
+    if via_worker is not None:
+        return via_worker
+
     cmd = ["world", "track", str(video)]
     if not split_cuts:
         cmd.append("--no-split-cuts")
@@ -68,6 +104,31 @@ def segment_layers(
     kerf_bin: str | Path | None = None,
 ) -> dict[str, Any]:
     """Segment a standalone video into motion layers (`kerf world segment`)."""
+    video_p = Path(video)
+    params: dict[str, Any] = {
+        "op": "segment-layers",
+        "video": str(video_p.resolve()) if video_p.exists() else str(video),
+    }
+    if max_frames is not None:
+        params["maxFrames"] = int(max_frames)
+    if max_layers is not None:
+        params["maxLayers"] = int(max_layers)
+    if work_width is not None:
+        params["workWidth"] = int(work_width)
+    if from_secs is not None:
+        params["fromSecs"] = float(from_secs)
+    if to_secs is not None:
+        params["toSecs"] = float(to_secs)
+    via_worker = _call_project_worker(
+        _standalone_project_dir(video_p),
+        "solve",
+        params,
+        kerf_bin=kerf_bin,
+        match_dir=False,
+    )
+    if via_worker is not None:
+        return via_worker
+
     cmd = ["world", "segment", str(video)]
     if max_frames is not None:
         cmd.extend(["--max-frames", str(int(max_frames))])
@@ -88,10 +149,21 @@ def world_sheet(
     kerf_bin: str | Path | None = None,
 ) -> dict[str, Any]:
     """Compute the compact Sovereign 4D World Matrix Sheet (`kerf world sheet`)."""
+    wp = Path(world_path)
+    resolved = str(wp.resolve()) if wp.exists() else str(world_path)
+    via_worker = _call_project_worker(
+        _standalone_project_dir(wp),
+        "solve",
+        {"op": "world-sheet", "world": resolved},
+        kerf_bin=kerf_bin,
+        match_dir=False,
+    )
+    if via_worker is not None:
+        return via_worker
     return _run_json(["world", "sheet", str(world_path)], kerf_bin=kerf_bin)
 
 
-# ----------------------------------------------------------------- Project-scoped Rust solvers (via kerf look)
+# ----------------------------------------------------------------- Project-scoped Rust solvers (via persistent kerf worker / kerf look)
 
 
 def _project_look(
@@ -113,6 +185,8 @@ def _project_look(
         q["sequence"] = sequence
     if proposal is not None:
         q["proposal"] = proposal
+    if from_ is not None:
+        q["from"] = from_
     if to is not None:
         q["to"] = to
     if at is not None:
@@ -121,7 +195,17 @@ def _project_look(
         q["media"] = media
     if width is not None:
         q["width"] = int(width)
-    return look(q, dir=dir, from_=from_, kerfd=kerfd, kerf_bin=kerf_bin)
+    project_dir = Path(dir) if dir is not None else Path(os.environ.get("KERF_PROJECT_DIR") or ".")
+    via_worker = _call_project_worker(
+        project_dir,
+        "solve",
+        {**q, "raw": True},
+        kerfd=kerfd,
+        kerf_bin=kerf_bin,
+    )
+    if via_worker is not None:
+        return via_worker
+    return look(q, dir=dir, kerfd=kerfd, kerf_bin=kerf_bin)
 
 
 def horizon(

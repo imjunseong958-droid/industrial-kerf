@@ -660,14 +660,29 @@ fn qc_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<(QcCacheKe
     })
 }
 
+static QC_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static QC_CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Return cumulative `(hits, misses)` for the process-wide Merkle-keyed QC cache.
+pub fn qc_cache_stats() -> (u64, u64) {
+    (
+        QC_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        QC_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 fn qc_cache_get(key: &QcCacheKey) -> Option<CheckReport> {
     let mut guard = qc_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let pos = guard.iter().position(|(k, _)| k == key)?;
+    let Some(pos) = guard.iter().position(|(k, _)| k == key) else {
+        QC_CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return None;
+    };
     let entry = guard.remove(pos)?;
     let hit = entry.1.clone();
     guard.push_back(entry);
+    QC_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Some(hit)
 }
 

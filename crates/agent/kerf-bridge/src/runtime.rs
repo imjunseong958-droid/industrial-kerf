@@ -216,7 +216,7 @@ fn connect_runtime(
 ) -> Option<RuntimeClient> {
     connection_event(tx, ConnectionStatus::Connecting, None);
     let bootstrap = match RuntimeClient::connect_or_spawn(directory, Some(binary)) {
-        Ok(client) => client,
+        Ok(client) => client.with_startup_timeout(Duration::from_secs(15)),
         Err(error) => {
             connection_event(tx, ConnectionStatus::Disconnected, Some(&error.message));
             return None;

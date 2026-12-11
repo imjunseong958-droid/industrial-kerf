@@ -541,8 +541,9 @@ impl KerfMcpRouter {
     /// `observe` `state`.
     fn state(&self, query: StateQuery) -> Result<Value, McpError> {
         let catalog = self.catalog();
-        let (revision, project) = self.project_at(query.proposal.as_deref())?;
         let state = self.runtime.get_state()?;
+        let (revision, project) =
+            self.project_at_from_state(&state, &catalog, query.proposal.as_deref())?;
         let includes = |slice: StateSlice| query.include.contains(&slice);
         let mut ir = Map::new();
         ir.insert("schema".into(), json!("kerf.state.v1"));
